@@ -1,0 +1,196 @@
+"""The key scenes (demo/benchmarks/suite.json), each rendered several times, at commits.
+
+With no commits named, the working tree is measured (built in place). Named commits, or
+`--history N --every K` (master's first-parent history), are each checked out into a scratch
+worktree (target/benchmark/worktree), built there with their own Cargo.lock into a target
+directory of their own, and render the suite's scenes from *this* checkout: every commit
+renders the same files, so old commits measure the same work as new ones (a scene an old
+commit can't read is recorded as failed). A commit whose renderer this machine has already
+measured on every scene is skipped (`--force` measures it again), so the history can be
+backfilled a little at a time, and a new machine can catch up on old renderers.
+
+Each scene is copied with its overrides (width, height, supersamples: top-level fields every
+version of the format reads) into target/benchmark/suite/ and rendered from the repository's
+root, where scenes' asset paths resolve, without options (old commits know few), its saved
+render state removed first so that each render starts afresh.
+"""
+import json
+import os
+import shutil
+import subprocess
+
+from benchmarking import analysis, common, results
+
+SUITE = os.path.join(common.BENCH, "suite.json")
+WORKTREE = os.path.join(common.OUT, "worktree")
+TARGET = os.path.join(common.OUT, "worktree-target")
+SCENES = os.path.join(common.OUT, "suite")
+IMAGES = os.path.join(common.OUT, "images")
+OVERRIDES = ["width", "height", "supersamples"]
+
+
+def load(path=SUITE, only=None):
+    """The suite's entries: {name, scene, overrides}, and its default number of runs."""
+    with open(path) as f:
+        suite = json.load(f)
+    entries = []
+    for e in suite["scenes"]:
+        name = e.get("name") or common.scene_name(e["scene"])
+        if only and name not in only:
+            continue
+        entries.append({"name": name, "scene": e["scene"],
+                        "overrides": {k: e[k] for k in OVERRIDES if k in e}})
+    missing = set(only or []) - {e["name"] for e in entries}
+    if missing:
+        raise SystemExit(f"Not in the suite: {', '.join(sorted(missing))}")
+    return entries, suite.get("runs", 3)
+
+
+def scene_bytes(entry):
+    """What is rendered for an entry: its file, or with overrides, the file's JSON with them."""
+    with open(os.path.join(common.ROOT, entry["scene"]), "rb") as f:
+        data = f.read()
+    if not entry["overrides"]:
+        return data
+    if not entry["scene"].endswith(".json"):
+        raise SystemExit(f"{entry['scene']}: only JSON scenes take overrides")
+    doc = json.loads(data)
+    doc.update(entry["overrides"])
+    return (json.dumps(doc, indent=2) + "\n").encode()
+
+
+def prepare(entry):
+    """The entry's scene in target/benchmark/suite/, and its hash (the file's own hash when
+    there are no overrides, so that it compares with `all` runs of the scene)."""
+    import hashlib
+    data = scene_bytes(entry)
+    os.makedirs(SCENES, exist_ok=True)
+    path = os.path.join(SCENES, entry["name"] + os.path.splitext(entry["scene"])[1])
+    with open(path, "wb") as f:
+        f.write(data)
+    return path, hashlib.sha256(data).hexdigest()[:12]
+
+
+def measured(rows, machine, renderer, scene_hashes):
+    """Whether this machine has measured that renderer on all of these scenes."""
+    have = {r["scene_hash"] for r in rows if r["kind"] == "suite" and common.machine_key(r) == machine
+            and r["dirty"] != "1" and analysis.renderer_key(r["commit"]) == renderer}
+    return scene_hashes <= have
+
+
+def worktree():
+    if not os.path.exists(os.path.join(WORKTREE, ".git")):
+        os.makedirs(common.OUT, exist_ok=True)
+        subprocess.run(["git", "worktree", "add", "--detach", "--force", WORKTREE, "HEAD"],
+                       cwd=common.ROOT, check=True, capture_output=True)
+    return WORKTREE
+
+
+def build_commit(sha, log):
+    """Build a commit in the worktree; with the GPU where the commit has it. The binary, or None."""
+    src = worktree()
+    common.git("checkout", "--detach", "--force", sha, cwd=src)
+    common.git("clean", "-fdq", cwd=src)
+    if not common.build(log, gpu=True, cwd=src, target_dir=TARGET):
+        if "does not have" not in common.read_text(log) and "feature" not in common.read_text(log):
+            return None
+        if not common.build(log, gpu=False, cwd=src, target_dir=TARGET):
+            return None
+    return os.path.join(TARGET, "release/rays")
+
+
+def commits(args):
+    """The commits to measure, oldest first; None for the working tree."""
+    if not args.revs and not args.history:
+        return None
+    master = next((r for r in ("origin/master", "master")
+                   if common.git("rev-parse", "--verify", "--quiet", r)), None)
+    if args.history:
+        if master is None:
+            raise SystemExit("No master branch for --history")
+        revs = common.git("rev-list", "--first-parent", master).split()[::args.every][:args.history]
+    else:
+        revs = args.revs
+    shas = []
+    for r in revs:
+        sha = common.git("rev-parse", "--verify", "--quiet", r + "^{commit}")
+        if not sha:
+            raise SystemExit(f"No commit {r}")
+        shas.append(sha)
+    order = {}
+    if master:
+        order = {s: i for i, s in enumerate(common.git("rev-list", "--first-parent", "--topo-order",
+                                                       "--reverse", master).split())}
+    when = lambda s: int(common.git("show", "-s", "--format=%ct", s) or 0)
+    return sorted(dict.fromkeys(shas), key=lambda s: (order.get(s, float("inf")), when(s)))
+
+
+def measure(binary, commit, dirty, entries, runs, timeout):
+    """Render each entry `runs` times with the binary and record a row per scene."""
+    run = common.now_utc()
+    logs = os.path.join(common.OUT, "logs", run.replace(":", ""))
+    os.makedirs(logs, exist_ok=True)
+    os.makedirs(IMAGES, exist_ok=True)
+    columns = common.machine_columns(run, commit, dirty)
+    for entry in entries:
+        path, scene_hash = prepare(entry)
+        image = os.path.splitext(path)[0] + ".png"
+        renders = []
+        for i in range(runs):
+            for stale in [image, image + ".accum", path + ".accum"]:
+                if os.path.exists(stale):
+                    os.remove(stale)
+            log = os.path.join(logs, f"{entry['name']}.{i}.log")
+            timing = os.path.join(logs, f"{entry['name']}.{i}.time")
+            status, wall = common.timed([binary, os.path.relpath(path, common.ROOT)], log, timing,
+                                        timeout=timeout)
+            renders.append(results.render_figures(log, timing, wall, status))
+            if status != 0:
+                break
+        row = {k: "" for k in results.FIELDS}
+        row.update(columns)
+        row.update(results.combine(renders))
+        row.update({"kind": "suite", "scene": entry["name"], "scene_hash": scene_hash})
+        row["gpu"] = renders[-1].get("gpu", "")
+        last = os.path.join(IMAGES, entry["name"] + ".png")
+        if row["status"] == "ok" and os.path.exists(image):
+            # Against the last picture this machine took of the scene: the commit before,
+            # when backfilling oldest first.
+            if os.path.exists(last):
+                with open(image, "rb") as a, open(last, "rb") as b:
+                    row["diff_mean"], row["diff_rmse"] = common.image_diff(a.read(), b.read())
+            shutil.copy(image, last)
+        results.append(row)
+        spread = f" ± {row['render_std_s']}" if row.get("render_std_s") else ""
+        print(f"  {entry['name']:<20} {row['status']:<6} render {row.get('render_s') or '-':>8}{spread} s"
+              f"  {row.get('integrator') or ''}", flush=True)
+    return run
+
+
+def suite(args):
+    entries, default_runs = load(args.suite, args.scene or None)
+    runs = args.runs or default_runs
+    shas = commits(args)
+    if shas is None:
+        print("Building the working tree...", flush=True)
+        if not common.build(os.path.join(common.OUT, "build.log"), gpu=not args.cpu):
+            raise SystemExit(f"Build failed: see {common.relative(os.path.join(common.OUT, 'build.log'))}")
+        head = common.git("rev-parse", "HEAD")
+        print(f"{head[:9]} (working tree) x{runs}", flush=True)
+        measure(common.RAYS, head, common.dirty_tree(), entries, runs, args.timeout)
+        return
+    rows = results.read()
+    machine = common.machine_key(common.machine_columns("", "", ""))
+    hashes = {prepare(e)[1] for e in entries}
+    for sha in shas:
+        subject = common.git("show", "-s", "--format=%cs %s", sha)
+        if not args.force and measured(rows, machine, analysis.renderer_key(sha), hashes):
+            print(f"{sha[:9]} {subject[:70]}: measured", flush=True)
+            continue
+        print(f"{sha[:9]} {subject[:70]}: building...", flush=True)
+        log = os.path.join(common.OUT, "logs", f"build-{sha[:12]}.log")
+        binary = build_commit(sha, log)
+        if binary is None:
+            print(f"  build failed: see {common.relative(log)}", flush=True)
+            continue
+        measure(binary, sha, "0", entries, runs, args.timeout)

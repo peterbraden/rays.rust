@@ -105,20 +105,21 @@ Rays.rust is a raytracer written in Rust with the following features:
   stress test, of detail and lights at night: a decorated spruce (hundreds of bulb emitters on a
   curve wire, fur tinsel, baubles, presents) in a snow-laden forest, with fog; edit the script, not
   the JSON (`--preview` writes it cheaply lit, for framing).
-  Fixed scenes for measurements (`scripts/variance.sh`) are in demo/benchmarks/. Forests' levels
+  Fixed scenes for measurements (`scripts/benchmark.py variance`, `suite`) are in demo/benchmarks/. Forests' levels
   of detail are checked against full detail under many conditions (view, sun, species, density,
   season) by `scripts/lod-suite.py` (FLIP, brightness near and far, memory, time; results in
   `target/lod-suite/`, docs/research/learned-lod/suite.md)
-- Render speed over history: `scripts/benchmark.py` builds master commits in a scratch worktree
-  (target/bench) and renders `demo/benchmarks/teapot-sky.json` (mesh, plane, skysphere; kept in
-  the oldest scene format so every commit can read it) 5 times each, appending time, rays and
-  the image difference to the previous row to `demo/benchmarks/history.csv` (skipping commits
-  already there; `--history N --every K` to backfill); `scripts/plot-benchmark.py` graphs it as SVG
-- Every demo scene at full settings: `scripts/render-all.sh` appends a row per scene to
-  `demo/benchmarks/render-all.csv` (machine, renderer, times, memory); `scripts/render-all-stats.py`
-  `report`s a run, compares `machines` (factors from scenes rendered alike: same scene file, same
-  trees of src/ and shaders/), and `plot`s every scene by commit, a colour a scene and a marker a machine
-  (target/render-all/history.png; `uv run --with matplotlib`); its tests: `python3 scripts/test_render_all_stats.py`
+- Benchmarks: `scripts/benchmark.py` (code in `scripts/benchmarking/`, tests
+  `python3 scripts/test_benchmark.py`). `suite` renders the key scenes (`demo/benchmarks/suite.json`,
+  with size and sample overrides) several times each, on the working tree or at commits built in a
+  scratch worktree (`--history N --every K` backfills master, skipping renderers this machine has
+  measured); `all` renders every demo scene at full settings (refreshing their images, hours);
+  both append to `demo/benchmarks/results.csv` (who measured, means and standard deviations, memory;
+  logs of `all` in `demo/benchmarks/logs/<run>/`). `report`, `machines` (factors between machines
+  from work both measured: the same scene, the same trees of src/ and shaders/) and `plot`
+  (`uv run --with matplotlib`: time by commit, a colour a scene, a marker a machine, error bars);
+  `compare` (the integrators' time and FLIP) and `variance` (noise efficiency) append to their own
+  CSVs beside it. On a Mac it keeps the machine awake while it runs
 
 ## Development Best Practices
 - Make small, incremental changes focused on a single concern

@@ -1,0 +1,15 @@
+{
+  "description": "The key scenes `scripts/benchmark.py suite` measures at each commit: a few of each kind of work, each a few seconds to a minute. Overrides (width, height, supersamples) make a scene quicker; a scene rendered as it is compares with full-settings `all` runs too. Old commits render the same files, so keep to what their parsers read where it matters (teapot-sky is in the oldest format), and avoid scenes with a `cache`, which would speed up later renders of a commit.",
+  "runs": 3,
+  "scenes": [
+    {"scene": "demo/benchmarks/teapot-sky.json", "why": "mesh, plane and skysphere: reaches the oldest commits"},
+    {"scene": "demo/benchmarks/glossy-sun.json", "why": "glossy materials under the sun"},
+    {"scene": "demo/benchmarks/lamps.json", "why": "point and area lights"},
+    {"scene": "demo/demo.json", "why": "plain geometry on the GPU"},
+    {"scene": "demo/scenes/cirrocumulus.json", "why": "a cloud layer on the GPU"},
+    {"scene": "demo/scenes/block-terrain.json", "width": 1080, "height": 480, "supersamples": 32, "why": "terrain, a host shape for the wavefront"},
+    {"scene": "demo/scenes/cumulus.json", "supersamples": 8, "why": "media on the path tracer"},
+    {"scene": "demo/scenes/forest-aerial.json", "width": 600, "height": 350, "supersamples": 8, "why": "a forest's levels of detail"},
+    {"scene": "demo/scenes/ocean-boat.json", "width": 600, "height": 600, "supersamples": 32, "why": "the ocean"}
+  ]
+}

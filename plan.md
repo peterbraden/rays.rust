@@ -2653,3 +2653,47 @@ paths that only it uses (step 5). What stays, on purpose: `MaterialModel`, `Geom
   frame comes first.
 - Whether `trace` is kept, frozen, as the tests' reference after step 5, or the references
   become stored images.
+
+
+## 16. One benchmarking tool
+
+Five scripts measured performance, each with its own output and idea of a machine:
+`render-all.sh` and `render-all-stats.py` (every demo scene, a row each in
+`demo/benchmarks/render-all.csv`), `benchmark.py` and `plot-benchmark.py` (old master commits
+built in a worktree, timing `teapot-sky`; `demo/benchmarks/history.csv`), `benchmark-gpu.sh`
+(the path tracer, the wavefront integrator and the GPU against a reference, CSV to stdout) and
+`variance.sh` (noise efficiency, a table to stdout). They become `scripts/benchmark.py`, with
+subcommands, and a package `scripts/benchmarking/` behind it.
+
+Known:
+- Speed rows from `run` and `history` share a schema: run, commit, machine, scene, scene hash,
+  integrator, times, rays, memory. `history.csv`'s 12 rows (an Intel Xeon, 4 threads) map onto
+  it; teapot-sky.json has not changed since it was added, so its hash today is theirs.
+- Machines compare through work both measured (same scene file, renderer trees, integrator);
+  `history` builds old commits, so it is how a new machine catches up on old renderers.
+- Integrator comparisons and variance have other shapes (spp, FLIP; relMSE, efficiency).
+
+Decisions:
+- Routine measurement is a suite of key scenes (`demo/benchmarks/suite.json`: nine, a few of
+  each kind of work, quickened by size and sample overrides), each rendered several times (3 by
+  default) for a mean and standard deviation; the plot draws ±1 s.d. as error bars. Rendering
+  every scene (`all`) is for refreshing the demo images, not for each commit.
+- Old renderers are backfilled by building commits in a worktree and rendering the same suite
+  files from this checkout; a renderer this machine has measured is skipped.
+- One results file for speed, `demo/benchmarks/results.csv`, with a `kind` column (`suite` or
+  `all`). `history.csv`'s rows become suite rows of teapot-sky. Logs of `all` runs move to
+  `demo/benchmarks/logs/<run>/`.
+- `compare` and `variance` append to their own CSVs (`demo/benchmarks/integrators.csv`,
+  `variance.csv`) with the same who-measured columns, and print their tables.
+- Subcommands: `suite`, `all` (was render-all.sh), `compare` (benchmark-gpu.sh), `variance`
+  (variance.sh), `report`, `machines`, `plot`. The old scripts are removed.
+
+Assumed:
+- Nothing outside the scripts reads the old CSVs' names (checked: only CLAUDE.md, plan.md and
+  the scripts mention them).
+- Python's subprocess can stand in for the shell's process handling: a render in its own
+  session, killed with its group when the run is stopped.
+- The suite's scenes parse far enough back to be useful; those that don't are recorded as
+  failed for those commits. Unverified until a backfill runs.
+- Build times of old commits (the shader crate on its nightly) are minutes each, so a backfill
+  of 20 commits with the suite at 3 runs is several hours.

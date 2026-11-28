@@ -107,6 +107,11 @@ Rays.rust is a raytracer written in Rust with the following features:
   the oldest scene format so every commit can read it) 5 times each, appending time, rays and
   the image difference to the previous row to `demo/benchmarks/history.csv` (skipping commits
   already there; `--history N --every K` to backfill); `scripts/plot-benchmark.py` graphs it as SVG
+- Every demo scene at full settings: `scripts/render-all.sh` appends a row per scene to
+  `demo/benchmarks/render-all.csv` (machine, renderer, times, memory); `scripts/render-all-stats.py`
+  `report`s a run, compares `machines` (factors from scenes rendered alike: same scene file, same
+  trees of src/ and shaders/), and `plot`s every scene by commit, a colour a scene and a marker a machine
+  (target/render-all/history.png; `uv run --with matplotlib`); its tests: `python3 scripts/test_render_all_stats.py`
 
 ## Development Best Practices
 - Make small, incremental changes focused on a single concern

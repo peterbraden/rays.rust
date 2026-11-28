@@ -24,8 +24,26 @@ target/render-all/previews.csv (runs with --samples), with:
 
   # A run in progress, or one made before render-all.sh recorded: import its logs
   scripts/render-all-stats.py import
+  machine, model, os, rustc, power
+                       the machine's name (RAYS_BENCH_MACHINE; blank: it is known by its CPU),
+                       its hardware model, operating system, compiler and power source (ac or
+                       battery, which may throttle a laptop)
+
+  # A run in progress, or one made before render-all.sh recorded: import its logs
+  scripts/render-all-stats.py import
   # Compare the latest run with the previous one on this machine
   scripts/render-all-stats.py report
+  # How fast each machine is against the reference, from the scenes both rendered alike
+  scripts/render-all-stats.py machines
+  # Every scene's time by commit on one chart (target/render-all/history.png; needs matplotlib)
+  uv run --with matplotlib scripts/render-all-stats.py plot [--normalise] [scene...]
+
+Machines are compared through work both measured: the same scene file rendered by the same
+renderer (the trees of src/, shaders/, Cargo.toml and build.rs, so commits changing only
+scripts or statistics count as one) with the same integrator. The median ratio is the
+machines' factor, separately for the GPU and the CPU; machines that never measured the same
+work are linked through others. To link a new machine, run it at a commit another machine
+has run (`git checkout <commit>`; a dirty tree compares with nothing).
 """
 import argparse
 import csv
@@ -47,6 +65,7 @@ FIELDS = [
     "status", "wall_s", "build_s", "render_s", "integrator", "width", "height", "samples",
     "rays", "mrays_per_s", "peak_build_mib", "peak_rss_mib", "peak_footprint_mib", "major_faults",
     "cpu_s", "ram_gib", "primitives", "diff_mean", "diff_rmse", "note",
+    "machine", "model", "os", "rustc", "power",
 ]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -157,6 +176,41 @@ def parse_time(path):
     return row
 
 
+def machine_model():
+    """The hardware's model name (MacBookPro18,3; a Linux board's product name)."""
+    if sys.platform == "darwin":
+        return subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True).stdout.strip()
+    try:
+        with open("/sys/devices/virtual/dmi/id/product_name") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def power_source():
+    """ac or battery: a laptop on battery may run slower."""
+    if sys.platform == "darwin":
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+        return "battery" if "Battery Power" in out else "ac" if "AC Power" in out else ""
+    supplies = "/sys/class/power_supply"
+    try:
+        for name in os.listdir(supplies):
+            path = os.path.join(supplies, name, "online")
+            if os.path.exists(path):
+                with open(path) as f:
+                    return "ac" if f.read().strip() == "1" else "battery"
+    except OSError:
+        pass
+    return ""
+
+
+def rustc_version():
+    try:
+        return subprocess.run(["rustc", "-V"], cwd=ROOT, capture_output=True, text=True).stdout.split(" (")[0]
+    except OSError:
+        return ""
+
+
 def ram_gib():
     try:
         if sys.platform == "darwin":
@@ -235,6 +289,9 @@ def make_row(run, commit, dirty, scene, status, wall, preview, log, image):
         "threads": os.cpu_count(), "preview_samples": preview or "",
         "scene": os.path.splitext(os.path.basename(scene))[0], "scene_hash": scene_hash(scene),
         "status": status, "wall_s": wall,
+        # RAYS_BENCH_MACHINE names the machine; otherwise it is known by its CPU.
+        "machine": os.environ.get("RAYS_BENCH_MACHINE", ""), "model": machine_model(),
+        "os": platform.platform(terse=True), "rustc": rustc_version(), "power": power_source(),
     })
     if status != "ok":
         row["note"] = parsed.get("last_line", "")
@@ -304,9 +361,9 @@ def report(args):
     if not this:
         print(f"No run {run} in {os.path.relpath(path, ROOT)}")
         return
-    cpu = this[0]["cpu"]
+    cpu = machine_key(this[0])
     # The previous run on this machine at the same settings.
-    earlier = sorted({r["run"] for r in rows if r["run"] < run and r["cpu"] == cpu
+    earlier = sorted({r["run"] for r in rows if r["run"] < run and machine_key(r) == cpu
                       and r["preview_samples"] == this[0]["preview_samples"]})
     prev_run = args.against or (earlier[-1] if earlier else None)
     prev = {r["scene"]: r for r in rows if r["run"] == prev_run}
@@ -392,6 +449,243 @@ def report(args):
             print(f"    {r['scene']:<28} {r['diff_rmse']}")
 
 
+# Comparing machines and commits.
+#
+# A machine is known by the `machine` column (RAYS_BENCH_MACHINE), or by its CPU. Two rows
+# measure the same work when they render the same scene file (scene_hash) with the same
+# renderer: the trees of src/, shaders/, Cargo.toml and build.rs at the row's commit, so
+# commits that change only scripts, scenes' images or statistics count as one. A dirty row
+# is a renderer of its own. Rows that measure the same work on two machines give the ratio
+# of their speeds; the median over many scenes is the machines' factor, kept apart for the
+# GPU and the CPU, which differ between machines by different amounts.
+
+def machine_key(row):
+    return row.get("machine") or row["cpu"]
+
+
+def device(row):
+    return "gpu" if row["integrator"] == "gpu" else "cpu"
+
+
+RENDERER_PATHS = ["src", "shaders", "Cargo.toml", "build.rs"]
+
+
+def renderer_keys(commits):
+    """Each commit's renderer: a hash of the trees it builds from; the commit if unknown."""
+    keys = {}
+    for c in commits:
+        out = subprocess.run(["git", "ls-tree", c, "--", *RENDERER_PATHS], cwd=ROOT,
+                             capture_output=True, text=True)
+        keys[c] = hashlib.sha256(out.stdout.encode()).hexdigest()[:12] if out.returncode == 0 and out.stdout else c[:12]
+    return keys
+
+
+def commit_dates(commits):
+    dates = {}
+    for c in commits:
+        dates[c] = git("log", "-1", "--format=%cI", c) or ""
+    return dates
+
+
+def renderer(row, keys):
+    key = keys.get(row["commit"], row["commit"][:12])
+    return f"{key}+dirty@{row['run']}" if row["dirty"] == "1" else key
+
+
+def median(values):
+    v = sorted(values)
+    n = len(v)
+    return None if not n else v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def work(row, keys):
+    """What a row measured, so that rows with equal keys can be compared."""
+    return (renderer(row, keys), row["scene"], row["scene_hash"], row["integrator"])
+
+
+def timings(rows, keys, metric, min_seconds):
+    """{work: {machine: median metric}} over the rows that rendered."""
+    out = {}
+    for r in rows:
+        v = num(r, metric)
+        if r["status"] != "ok" or v is None or v < min_seconds:
+            continue
+        out.setdefault(work(r, keys), {}).setdefault(machine_key(r), []).append(v)
+    return {w: {m: median(vs) for m, vs in ms.items()} for w, ms in out.items()}
+
+
+def machine_factors(rows, keys, metric="render_s", reference=None, min_seconds=1.0):
+    """Each (machine, device)'s factor onto the reference machine's times.
+
+    A time on machine M times its factor is the time the reference would take. Factors are
+    medians of the ratios over the work both machines measured, chained through other
+    machines where two never measured the same work (the link with the most pairs first).
+    Returns ({(machine, device): (factor, pairs, via)}, reference).
+    """
+    machines = sorted({machine_key(r) for r in rows})
+    if not machines:
+        return {}, reference
+    if reference is None:
+        runs = {m: len({r["run"] for r in rows if machine_key(r) == m}) for m in machines}
+        reference = max(machines, key=lambda m: (runs[m], m))
+    times = timings(rows, keys, metric, min_seconds)
+    ratios = {}
+    for w, ms in times.items():
+        dev = "gpu" if w[3] == "gpu" else "cpu"
+        for a in ms:
+            for b in ms:
+                if a != b:
+                    ratios.setdefault((a, b, dev), []).append(ms[a] / ms[b])
+    factors = {}
+    for dev in ["cpu", "gpu"]:
+        known = {reference: 1.0}
+        factors[(reference, dev)] = (1.0, None, None)
+        while True:
+            links = [(len(ratios[(a, b, dev)]), a, b) for (a, b, d) in ratios
+                     if d == dev and a in known and b not in known]
+            if not links:
+                break
+            n, a, b = max(links)
+            # t_a = t_b * r, so the reference's time is t_b * r * factor_a.
+            known[b] = known[a] * median(ratios[(a, b, dev)])
+            factors[(b, dev)] = (known[b], n, None if a == reference else a)
+    return factors, reference
+
+
+def run_index(rows, keys, metric="render_s", min_seconds=1.0):
+    """Each machine's runs as an index of speed: 1 at its first run, then chained.
+
+    From one run to the next on a machine, the geometric mean ratio of the times of the
+    scenes both rendered from the same file with the same integrator. Returns
+    {machine: [(run, index, scenes compared)]}, oldest first.
+    """
+    import math
+    out = {}
+    for m in sorted({machine_key(r) for r in rows}):
+        by_run = {}
+        for r in rows:
+            v = num(r, metric)
+            if machine_key(r) == m and r["status"] == "ok" and v is not None and v >= min_seconds:
+                by_run.setdefault(r["run"], {})[(r["scene"], r["scene_hash"], r["integrator"])] = v
+        series, index, prev = [], 1.0, None
+        for run in sorted(by_run):
+            n = 0
+            if prev is not None:
+                shared = by_run[run].keys() & by_run[prev].keys()
+                n = len(shared)
+                if n:
+                    index *= math.exp(sum(math.log(by_run[run][k] / by_run[prev][k]) for k in shared) / n)
+            series.append((run, index, n))
+            prev = run
+        out[m] = series
+    return out
+
+
+def machines(args):
+    path = PREVIEW_CSV if args.preview else FULL_CSV
+    rows = read_rows(path)
+    keys = renderer_keys({r["commit"] for r in rows})
+    factors, ref = machine_factors(rows, keys, args.metric, args.reference, args.min_seconds)
+    print(f"Machines in {os.path.relpath(path, ROOT)}, against {ref} ({args.metric}; "
+          f"a factor above 1: slower than it):")
+    for m in sorted({machine_key(r) for r in rows}):
+        mine = [r for r in rows if machine_key(r) == m]
+        first = mine[0]
+        print(f"\n  {m}: {len({r['run'] for r in mine})} runs, {first['threads']} threads"
+              f"{', ' + first['ram_gib'] + ' GiB' if first['ram_gib'] else ''}"
+              f"{', GPU ' + next((r['gpu'] for r in mine if r['gpu']), '') if any(r['gpu'] for r in mine) else ''}")
+        for dev in ["cpu", "gpu"]:
+            f = factors.get((m, dev))
+            if f is None:
+                print(f"    {dev}: no work in common with {ref}")
+            elif f[1] is None:
+                print(f"    {dev}: the reference")
+            else:
+                print(f"    {dev}: x{1 / f[0]:.2f} the time, over {f[1]} scenes{' via ' + f[2] if f[2] else ''}")
+
+
+
+LINESTYLES = ["-", "--", ":", "-."]
+MARKERS = ["o", "s", "^", "D", "v", "P"]
+
+
+def plot(args):
+    """Every scene's time by the renderer's version on one chart: a colour a scene, a marker
+    and line style a machine. Lines join versions of the same scene file."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+    except ImportError:
+        sys.exit("plot needs matplotlib: uv run --with matplotlib scripts/render-all-stats.py plot")
+    path = PREVIEW_CSV if args.preview else FULL_CSV
+    rows = [r for r in read_rows(path) if not args.scene or r["scene"] in args.scene]
+    if not rows:
+        sys.exit(f"No rows in {os.path.relpath(path, ROOT)}")
+    commits = {r["commit"] for r in rows}
+    keys, dates = renderer_keys(commits), commit_dates(commits)
+    # The renderer's versions in order of their first commit, labelled by it.
+    labels = {}
+    for r in sorted(rows, key=lambda r: (dates.get(r["commit"], ""), r["run"])):
+        labels.setdefault(renderer(r, keys), r["commit"][:7] + ("*" if r["dirty"] == "1" else ""))
+    xi = {v: i for i, v in enumerate(labels)}
+    machines_ = sorted({machine_key(r) for r in rows},
+                       key=lambda m: min(r["run"] for r in rows if machine_key(r) == m))
+    factors, ref = machine_factors(rows, keys, args.metric, args.reference, args.min_seconds)
+    scenes = sorted({r["scene"] for r in rows})
+    palette = [*plt.get_cmap("tab20").colors, *plt.get_cmap("tab20b").colors, *plt.get_cmap("tab20c").colors]
+    colour = {s: palette[i % len(palette)] for i, s in enumerate(scenes)}
+
+    def value(r):
+        v = num(r, args.metric)
+        if r["status"] != "ok" or v is None or v <= 0:
+            return None
+        if args.normalise:
+            f = factors.get((machine_key(r), device(r)))
+            return None if f is None else v * f[0]
+        return v
+
+    fig, ax = plt.subplots(figsize=(max(10, 1.2 * len(labels) + 6), 10))
+    for m_i, m in enumerate(machines_):
+        style, mark = LINESTYLES[m_i % len(LINESTYLES)], MARKERS[m_i % len(MARKERS)]
+        for scene in scenes:
+            pts = [(xi[renderer(r, keys)], value(r), r["scene_hash"]) for r in rows
+                   if r["scene"] == scene and machine_key(r) == m]
+            pts = sorted((p for p in pts if p[1] is not None), key=lambda p: p[0])
+            # A changed scene file starts a new line.
+            segment = []
+            for p in pts + [None]:
+                if segment and (p is None or p[2] != segment[-1][2]):
+                    ax.plot([q[0] for q in segment], [q[1] for q in segment], linestyle=style,
+                            marker=mark, color=colour[scene], linewidth=1.2, markersize=5)
+                    segment = []
+                if p is not None:
+                    segment.append(p)
+    ax.set_yscale("log")
+    ax.set_xticks(range(len(labels)), list(labels.values()), rotation=45, ha="right")
+    ax.set_xlim(-0.5, len(labels) - 0.5)
+    ax.set_xlabel("renderer version (first commit; commits changing only scripts or statistics share one; * dirty)")
+    what = {"render_s": "render time", "wall_s": "wall time", "build_s": "build time"}[args.metric]
+    ax.set_ylabel(f"{what}, s" + (f" (on {ref}'s scale)" if args.normalise else ""))
+    ax.grid(True, which="major", alpha=0.3)
+    ax.set_title(f"render-all: {what} by commit, {len(scenes)} scenes on {len(machines_)} machines")
+    machine_legend = ax.legend(
+        [Line2D([], [], color="black", linestyle=LINESTYLES[i % len(LINESTYLES)], marker=MARKERS[i % len(MARKERS)])
+         for i in range(len(machines_))],
+        [m + (" (reference)" if args.normalise and m == ref else "") for m in machines_],
+        loc="upper left", title="machine")
+    ax.add_artist(machine_legend)
+    ax.legend([Line2D([], [], color=colour[s], linewidth=3) for s in scenes], scenes,
+              loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=7, title="scene",
+              ncol=max(1, (len(scenes) + 44) // 45), frameon=False)
+    fig.tight_layout()
+    target = args.output or os.path.join(OUT, "history.png")
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    fig.savefig(target, dpi=130, bbox_inches="tight")
+    print(f"Wrote {os.path.relpath(target, ROOT) if os.path.abspath(target).startswith(ROOT) else target}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -414,8 +708,23 @@ def main():
     p.add_argument("--threshold", type=float, default=0.1, help="the change in render time worth listing")
     p.add_argument("--min-seconds", type=float, default=30, help="ignore scenes quicker than this")
     p.add_argument("--diff", type=float, default=8, help="RMS difference in levels worth listing")
+    for name, help_ in [("machines", "list the machines and how fast each is against the reference"),
+                        ("plot", "chart every scene's time by commit, a colour a scene, a marker a machine")]:
+        q = sub.add_parser(name, help=help_)
+        q.add_argument("--preview", action="store_true", help="preview runs")
+        q.add_argument("--metric", default="render_s", choices=["render_s", "wall_s", "build_s"])
+        q.add_argument("--reference", help="the machine others are scaled to (default: the one with most runs)")
+        q.add_argument("--min-seconds", type=float, default=1.0,
+                       help="times shorter than this don't count towards factors (timer noise)")
+        if name == "plot":
+            q.add_argument("-o", "--output", help="the image to write, .png, .svg or .pdf "
+                                                    "(default: target/render-all/history.png)")
+            q.add_argument("--normalise", action="store_true",
+                           help="scale each machine's times onto the reference's by its factor")
+            q.add_argument("scene", nargs="*", help="only these scenes")
     args = ap.parse_args()
-    {"record": record, "import": import_run, "report": report}[args.command](args)
+    {"record": record, "import": import_run, "report": report, "machines": machines,
+     "plot": plot}[args.command](args)
 
 
 if __name__ == "__main__":

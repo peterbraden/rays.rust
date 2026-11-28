@@ -32,6 +32,10 @@
 # demo/benchmarks/render-all.csv (target/render-all/previews.csv with --samples), and the run
 # ends with a report comparing it with the previous one on this machine
 # (scripts/render-all-stats.py; `scripts/render-all-stats.py report` repeats it).
+# A machine is known by its CPU, or by RAYS_BENCH_MACHINE if set (eg. two machines with one
+# CPU). `scripts/render-all-stats.py machines` compares machines through scenes both rendered
+# with the same renderer, and `plot` charts every scene's time by commit, a colour a scene,
+# to target/render-all/history.png (`uv run --with matplotlib`).
 set -u
 cd "$(dirname "$0")/.."
 
@@ -44,7 +48,7 @@ while [ $# -gt 0 ]; do
         --list) list=1 ;;
         --resume) resume=1 ;;
         --cpu) cpu=1 ;;
-        -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "Unknown option $1" >&2; exit 1 ;;
         *) break ;;
     esac

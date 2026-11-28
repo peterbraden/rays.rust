@@ -75,6 +75,12 @@ fi
 
 if [ $list = 1 ]; then printf '%s\n' "${scenes[@]}"; exit 0; fi
 
+# A sleeping Mac pauses the render and throttles it in maintenance wakes, spoiling the times:
+# keep it awake (on AC power, as `-s` needs) for as long as this script runs.
+if [ "$(uname)" = Darwin ] && command -v caffeinate > /dev/null; then
+    caffeinate -ims -w $$ &
+fi
+
 out=target/render-all
 mkdir -p "$out"
 summary="$out/summary.txt"

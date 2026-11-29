@@ -8700,13 +8700,19 @@
     "lambertian": {
       "label": "Lambertian",
       "group": "Other",
-      "doc": "A matte, perfectly diffuse surface.",
+      "doc": "A matte, diffuse surface; rough with a `roughness`.",
       "fields": [
         {
           "name": "albedo",
           "kind": "color",
           "required": true,
           "doc": "Fraction of light reflected, per channel. A texture object is also accepted: {\"texture\": file, \"scale\", \"offset\", \"filter\": ewa|trilinear|bilinear|point, \"wrap\": repeat|clamp|black, \"linear\"}, or a grey level by {\"slope\": [from, to]} or {\"height\": [from, to]} (with \"jitter\", \"jitter_scale\", \"seed\"), or {\"terrain\": washes|hollows|joints, \"scale\", \"spread\"}, or a pattern coloured by a map, {\"pattern\": graph, \"color_map\": [[value, colour or texture], ...], \"interpolation\": linear|smooth|step} (docs/procedural-materials.md)."
+        },
+        {
+          "name": "roughness",
+          "kind": "number",
+          "default": 0,
+          "doc": "How rough the surface is: the spread of its facets' slopes, degrees (Oren and Nayar's model). Rough surfaces look flatter and brighter back towards the light: sand, soil, rock, plaster. 0 is smooth (Lambertian)."
         }
       ],
       "example": {"type": "lambertian", "albedo": [0.8, 0.3, 0.2]}

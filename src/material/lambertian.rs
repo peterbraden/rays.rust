@@ -26,3 +26,19 @@ impl MaterialModel for Lambertian {
         scatter_bsdf(&LambertianBSDF { albedo, normal: intersection.normal }, r, &intersection.point, s)
     }
 }
+
+/// Diffuse reflection from a rough surface: `lambertian` with a `roughness`, Oren and Nayar's
+/// model (`bsdf::OrenNayarBSDF`), its facets' slopes spread `sigma` radians. (Not in the
+/// kernels: the wavefront hands it to the host.)
+pub struct RoughLambertian {
+    pub albedo: crate::textures::ColorTexture,
+    pub sigma: f64,
+}
+
+impl MaterialModel for RoughLambertian {
+    fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
+        let intersection = &intersection.facing(r);
+        let albedo = self.albedo.eval(intersection, s).as_reflectance();
+        scatter_bsdf(&crate::material::bsdf::OrenNayarBSDF { albedo, normal: intersection.normal, sigma: self.sigma }, r, &intersection.point, s)
+    }
+}

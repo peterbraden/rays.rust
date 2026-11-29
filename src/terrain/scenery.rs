@@ -404,6 +404,10 @@ const CRAG_LONGEST: f64 = 600.;
 const ROUGH_ROCK: f64 = 32.;
 const ROUGH_ROCK_AMOUNT: f64 = 0.8;
 
+/// How rough bare ground is, degrees: the spread of the slopes of its grains, stones and
+/// cracks (`bsdf::OrenNayarBSDF`; Oren and Nayar found 20-40 for sand, plaster and soil).
+const GROUND_ROUGHNESS: f64 = 30.;
+
 impl Relief {
     /// `finest`: the spacing below which detail is synthetic; layers coarser than it have the
     /// planet's own relief down to it put back.
@@ -1187,7 +1191,8 @@ fn lava_material(kind: Bare, seed: u64) -> serde_json::Value {
 }
 /// A library material made matte, as rock and soil out on a landscape are: its glossy layers
 /// (`plastic`, for polished or freshly broken stone) made `lambertian`, keeping their colours
-/// and bumps. Weathered rock is rough at every scale down to its grains, which scatter what a
+/// and bumps, and its diffuse layers rough (`GROUND_ROUGHNESS`, Oren and Nayar's model: rough
+/// ground looks flatter than a smooth matte surface, and brighter back towards the sun). Weathered rock is rough at every scale down to its grains, which scatter what a
 /// smooth surface would reflect as a sheen; drawn glossy, a mountainside looked like plastic.
 fn weathered(m: &mut serde_json::Value) {
     match m {
@@ -1196,6 +1201,9 @@ fn weathered(m: &mut serde_json::Value) {
                 o.insert("type".into(), serde_json::json!("lambertian"));
                 o.remove("roughness");
                 o.remove("refractive_index");
+            }
+            if o.get("type").and_then(|t| t.as_str()) == Some("lambertian") && o.get("roughness").is_none() {
+                o.insert("roughness".into(), serde_json::json!(GROUND_ROUGHNESS));
             }
             for v in o.values_mut() { weathered(v); }
         }
@@ -1875,7 +1883,7 @@ impl MaterialModel for Land {
                 } else { intersection };
                 let mut sr = match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
                     Some(m) => m.scatter(r, at, s),
-                    None => scatter_bsdf(&LambertianBSDF { albedo: c.ground.as_reflectance(), normal: at.normal }, r, &i.point, s),
+                    None => scatter_bsdf(&crate::material::bsdf::OrenNayarBSDF { albedo: c.ground.as_reflectance(), normal: at.normal, sigma: GROUND_ROUGHNESS.to_radians() }, r, &i.point, s),
                 };
                 if weathered > 0. {
                     // (Its light sampled at the vertex is in `emit`, through the same albedo.)

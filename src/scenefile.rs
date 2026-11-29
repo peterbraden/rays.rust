@@ -3811,6 +3811,13 @@ impl SceneFile {
         }
 
         if t == "lambertian" {
+            // `"roughness"`: the spread of its facets' slopes, degrees (Oren-Nayar); 0 smooth.
+            let roughness = SceneFile::parse_number(&o["roughness"], 0.).clamp(0., 90.);
+            if roughness > 0. {
+                return Some(Box::new(crate::material::lambertian::RoughLambertian {
+                    albedo: SceneFile::parse_color_texture(&o["albedo"]), sigma: roughness.to_radians(),
+                }));
+            }
             let d:Lambertian = Lambertian {
                 albedo: SceneFile::parse_color_texture(&o["albedo"]),
             };

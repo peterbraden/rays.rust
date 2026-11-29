@@ -1588,6 +1588,40 @@ impl Ground {
     }
 }
 
+/// Evaluations of the cover a vertex's shading averages (`Ground::bake`): the cover picks its
+/// class and its kind of bare ground at random, as a hit's shading does, blending them over a
+/// pixel's samples; a vertex stands for its own area, so it takes several.
+pub const BAKE_SAMPLES: u32 = 8;
+
+impl Ground {
+    /// What covers the ground at the hit `i` (`Covered`), for shading at vertices: the cover
+    /// averaged over `BAKE_SAMPLES` evaluations, each on a Sobol' point of its own seeded by the
+    /// point, so that a vertex bakes alike whatever thread and order it is baked in; the bare
+    /// ground as its library material bakes there, or its colour.
+    pub fn bake(&self, i: &Intersection, s: &Scene) -> crate::material::model::Covered {
+        use crate::material::model::{Baked, Covered};
+        let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
+        let mut out = Covered::bare(Baked::diffuse(Color::black()));
+        for k in 0..BAKE_SAMPLES {
+            crate::geometry::begin_sample(seed, k);
+            let c = self.cover(&i.point, &i.normal);
+            let bare = self.materials.get(c.surface.index()).and_then(|m| m.as_deref())
+                .and_then(|m| m.bake(i, s)).unwrap_or_else(|| Baked::diffuse(c.ground));
+            crate::geometry::end_sample();
+            let w = 1. / (k + 1) as f64;
+            out = Covered {
+                bare: out.bare.mix(&bare, w),
+                snow: out.snow + (c.snow - out.snow) * w,
+                snow_age: out.snow_age + (c.snow_age - out.snow_age) * w,
+                ice: out.ice + (c.ice - out.ice) * w,
+                blue: out.blue + (c.blue - out.blue) * w,
+                water: 0.,
+            };
+        }
+        out
+    }
+}
+
 impl crate::graph::Fields for Ground {
     /// Round the planet, whose centre is the planet's radius below the scene's origin.
     fn vertical(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> {
@@ -1645,6 +1679,9 @@ pub struct Land {
 }
 
 impl MaterialModel for Land {
+    /// Snow, ice and bare ground by `scatter_bsdf`, or bare ground by its library materials.
+    fn direct_emit(&self) -> bool { self.ground.materials.iter().flatten().all(|m| m.direct_emit()) }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let i = &intersection.facing(r);
         let g = &self.ground;
@@ -1667,6 +1704,8 @@ impl MaterialModel for Land {
 pub struct LandscapeMedium {
     ground: Arc<Ground>,
     land: Box<dyn MaterialModel + Sync + Send>,
+    /// Whether `land` is the ground's own cover (`Land`), rather than the scene's material.
+    own: bool,
     /// An eruption in progress, its lava glowing (`terrain::eruption`).
     active: Option<crate::terrain::eruption::ActiveLava>,
     water: PhysicalOcean,
@@ -1684,6 +1723,7 @@ impl LandscapeMedium {
     pub fn with_ground(ground: Arc<Ground>, material: Option<Box<dyn MaterialModel + Sync + Send>>) -> LandscapeMedium {
         let centre = ground.frame.centre();
         LandscapeMedium {
+            own: material.is_none(),
             land: material.unwrap_or_else(|| Box::new(Land { ground: ground.clone() })),
             // Rivers are shallow and carry silt, sending back more green and brown than the sea.
             water: PhysicalOcean { water: Color::new(0.01, 0.018, 0.018), roughness: 0.004, center: Some(centre), foam: None, absorption: None },
@@ -1701,6 +1741,12 @@ impl LandscapeMedium {
         });
         self
     }
+
+    /// Whether its ground is shaded at vertices: only the ground's own cover, and not while an
+    /// eruption's lava glows on it, which is the hit's own.
+    fn bakes(&self) -> bool {
+        self.own && self.active.is_none()
+    }
 }
 
 impl Medium for LandscapeMedium {
@@ -1714,6 +1760,60 @@ impl Medium for LandscapeMedium {
     }
 
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { Some(&*self.ground) }
+
+    fn ground(&self) -> Option<crate::material::model::GroundExport> {
+        if !self.bakes() {
+            return None;
+        }
+        let g = &self.ground;
+        Some(crate::material::model::GroundExport {
+            snow: [g.snow[0].albedo(), g.snow[1].albedo()],
+            ice: [g.ice[0].albedo(), g.ice[1].albedo()],
+            ice_index: crate::material::snow::ICE_REFRACTIVE_INDEX,
+            ice_roughness: [g.ice[0].style.roughness.sqrt(), g.ice[1].style.roughness.sqrt()],
+            water: self.water.water(),
+        })
+    }
+
+    /// Shaded from what its vertices' covers say, interpolated, as `Land::scatter` shades from
+    /// the cover at the hit: one of water, snow, ice or bare ground, by their shares; bare ground
+    /// a plastic for its coated share, else Lambertian, of its baked parameters.
+    fn scatter_covered(&self, r: &Ray, i: &Intersection, c: &crate::material::model::Covered, s: &Scene) -> Option<ScatteredRay> {
+        if !self.bakes() {
+            return None;
+        }
+        if c.water > 0. && rand() < c.water {
+            let water = if self.ground.salt_lake(&i.point) { &self.brine } else { &self.water };
+            return Some(water.scatter(r, i, s));
+        }
+        let facing = &i.facing(r);
+        let g = &self.ground;
+        Some(match crate::material::snow::pick(&[(1. - c.snow - c.ice).max(0.), c.snow, c.ice]) {
+            1 => scatter_bsdf(&g.snow[(rand() < c.snow_age) as usize].bsdf(&facing.point, &facing.normal, Some(s)), r, &facing.point, s),
+            2 => scatter_bsdf(&g.ice[(rand() < c.blue) as usize].bsdf(&facing.normal, Some(s)), r, &facing.point, s),
+            _ => {
+                let b = &c.bare;
+                if b.coat > 0. && rand() < b.coat {
+                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, i, s)
+                } else {
+                    crate::material::lambertian::Lambertian { albedo: b.albedo.into() }.scatter(r, i, s)
+                }
+            },
+        })
+    }
+
+    /// The ground's cover (`Ground::bake`), wet where a river or lake is: only for the
+    /// landscape's own ground, not a scene's material in its place.
+    fn bake_at(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Covered> {
+        if !self.bakes() {
+            return None;
+        }
+        let mut c = self.ground.bake(i, s);
+        if self.ground.wet(&i.point) || self.ground.salt_lake(&i.point) {
+            c.water = 1.;
+        }
+        Some(c)
+    }
 }
 
 #[cfg(test)]
@@ -1778,6 +1878,41 @@ mod tests {
         let coarse = Terrain::new(Domain::patch(lat + 0.01, lon, 16, 4000., params.planet.radius), params.clone());
         let globe = Terrain::new(Domain::sphere(16, params.planet.radius), params);
         (planet, Arc::new(vec![Layer::new(fine, 0.), Layer::new(coarse, 0.), Layer::new(globe, 0.)]), (lat, lon))
+    }
+
+    #[test]
+    fn test_a_vertex_bakes_alike_wherever_it_is_baked() {
+        // The cover's averaged shares and the bare ground's parameters, its library materials
+        // included, for shading at vertices: in range, and the same baked on any thread in any
+        // order (the cover's numbers are the point's own, not the thread's).
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame.clone(), &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 1, -5], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        let points: Vec<(Vector3<f64>, Vector3<f64>)> = (0..64).map(|k| {
+            let (x, z) = ((k % 8) as f64 * 1700. - 6000., (k / 8) as f64 * 1700. - 6000.);
+            let d = frame.dir(x, z);
+            let up = (frame.to_scene(&d, 1.) - frame.to_scene(&d, 0.)).normalize();
+            // Level, and steep, where the rock shows.
+            let normal = if k % 2 == 0 { up } else { (up + Vector3::new(1., 0., 0.)).normalize() };
+            (frame.to_scene(&d, 500. + 40. * k as f64), normal)
+        }).collect();
+        let bake = |&(point, normal): &(Vector3<f64>, Vector3<f64>)| {
+            let i = Intersection { dist: 1., point, normal, face: 0, object, part: 0 };
+            ground.bake(&i, &s)
+        };
+        let here: Vec<_> = points.iter().map(bake).collect();
+        let elsewhere: Vec<_> = { use rayon::prelude::*; points.par_iter().rev().map(bake).collect::<Vec<_>>().into_iter().rev().collect() };
+        assert_eq!(here, elsewhere);
+        for c in &here {
+            assert!(c.snow >= 0. && c.ice >= 0. && c.snow + c.ice <= 1. + 1e-9 && (0. ..=1.).contains(&c.snow_age) && (0. ..=1.).contains(&c.blue), "{:?}", c);
+            assert!(c.bare.albedo.rgb.iter().all(|a| (0. ..=1.).contains(a)) && (0. ..=1.).contains(&c.bare.coat), "{:?}", c);
+        }
+        // Some of the steep points show coated rock (the library's plastics).
+        assert!(here.iter().any(|c| c.bare.coat > 0.), "no coated rock among {:?}", here.iter().map(|c| c.bare.coat).collect::<Vec<_>>());
     }
 
     #[test]

@@ -18,6 +18,37 @@ pub trait Medium : Sync{
     /// The material as data, if the medium is one material throughout and it can be
     /// flattened (`wavefront::flat`).
     fn flat_material(&self) -> Option<crate::wavefront::flat::FlatMaterial> { None }
+
+    /// For a medium of several materials by place (`procedural::rock::Assorted`, the pebbles):
+    /// each region's material as data, where it is (`MaterialModel::flat`), so that flattening
+    /// gives each triangle its region's (`region_at`, at its centre). None for one material.
+    fn flat_regions(&self) -> Option<Vec<Option<crate::wavefront::flat::FlatMaterial>>> { None }
+
+    /// The region (`flat_regions`) a point is in.
+    fn region_at(&self, _pt: Vector3<f64>) -> usize { 0 }
+    /// The one material the medium is throughout, if it is one (as `Solid` is): what may be
+    /// judged for the whole object. Not what `material_at` gives at some point, which for a
+    /// medium that varies (a landscape: water in its rivers, ground elsewhere) is only that
+    /// point's.
+    fn uniform(&self) -> Option<&(dyn MaterialModel + Sync + Send)> { None }
+    /// What covers the surface at the hit `i`, for shading it at vertices (`Covered`): by
+    /// default, its material there, baked (`MaterialModel::bake`); None if that can't be.
+    fn bake_at(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::material::model::Covered> {
+        self.material_at(i.point).bake(i, s).map(crate::material::model::Covered::bare)
+    }
+    /// What the kernels need to shade this medium's surface from its vertices' covers
+    /// (`bake_at`), if they can. By default bare all over, with no snow, ice or water, which
+    /// the kernels then read only the bare parameters of (`pathtrace::ground_material`): any
+    /// medium whose material bakes (a procedural rock's pebbles, small on the screen) is shaded
+    /// at its vertices where they are near enough; a landscape's ground says more.
+    fn ground(&self) -> Option<crate::material::model::GroundExport> {
+        let black = crate::color::Color::black();
+        Some(crate::material::model::GroundExport { snow: [black; 2], ice: [black; 2], ice_index: 1.31, ice_roughness: [1.; 2], water: None })
+    }
+    /// Shade the hit `i` from what covers it, `c`, interpolated from its triangle's vertices
+    /// (`bake_at`), rather than by its material there; None to shade it by its material.
+    fn scatter_covered(&self, _r: &crate::ray::Ray, _i: &crate::intersection::Intersection, _c: &crate::material::model::Covered,
+                       _s: &crate::scene::Scene) -> Option<crate::material::model::ScatteredRay> { None }
     /// What the surface knows about itself at its points, for function graphs' `field` nodes
     /// (`graph::Fields`): a landscape's simulation.
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { None }
@@ -87,6 +118,10 @@ impl Medium for Solid {
 
     fn flat_material(&self) -> Option<crate::wavefront::flat::FlatMaterial> {
         self.m.flat()
+    }
+
+    fn uniform(&self) -> Option<&(dyn MaterialModel + Sync + Send)> {
+        Some(&*self.m)
     }
 }
 

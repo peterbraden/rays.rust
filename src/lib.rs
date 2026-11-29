@@ -113,6 +113,8 @@ pub mod shapes {
     pub mod group;
 }
 pub mod bvh;
+#[cfg(test)]
+mod bvh_measure;
 pub mod scenegraph;
 pub mod scene;
 pub mod scenefile;
@@ -124,6 +126,7 @@ pub mod ocean;
 pub mod camera;
 pub mod trace;
 pub mod rendercontext;
+pub mod report;
 pub mod paint;
 pub mod output;
 #[cfg(feature = "cli")]
@@ -145,6 +148,7 @@ pub mod procedural {
     pub mod grass;
     pub mod rock;
     pub mod iceberg;
+    pub mod building;
     pub mod nubis_clouds;
     pub mod cauliflower;
     pub mod hogan_kew_cirrus;

@@ -286,8 +286,12 @@ impl GeometryLibrary {
     }
 }
 
-static KEEP_OBJECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static KEPT_OBJECTS: std::sync::Mutex<Option<HashMap<String, Vec<Arc<SceneObject>>>>> = std::sync::Mutex::new(None);
+thread_local! {
+    // Per thread, so that a build elsewhere (another editor, a render, a test) neither takes
+    // nor replaces what this thread's editor keeps.
+    static KEEP_OBJECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT_OBJECTS: RefCell<Option<HashMap<String, Vec<Arc<SceneObject>>>>> = const { RefCell::new(None) };
+}
 
 /// Command-line settings that take precedence over the scene file.
 #[derive(Default)]
@@ -910,8 +914,8 @@ impl SceneFile {
          // keep from this one. Not those built from other entries too (a deck with the hills'
          // cloud, mountains raising theirs): their key, their own description, doesn't say all
          // they are made of.
-         let reuse = KEEP_OBJECTS.load(std::sync::atomic::Ordering::Relaxed);
-         let previous = if reuse { KEPT_OBJECTS.lock().unwrap().take().unwrap_or_default() } else { HashMap::new() };
+         let reuse = KEEP_OBJECTS.get();
+         let previous = if reuse { KEPT_OBJECTS.take().unwrap_or_default() } else { HashMap::new() };
          let mut kept: HashMap<String, Vec<Arc<SceneObject>>> = HashMap::new();
          for (i, mut obj) in objs.into_iter().enumerate() {
             if obj["type"] == "valley_fog" {
@@ -1015,7 +1019,7 @@ impl SceneFile {
             SceneFile::say(format!("- Built valley_fog in {:.2} s", t));
             crate::report::phase(format!("build: objects[{}] (valley_fog)", i), t);
          }
-         if reuse { *KEPT_OBJECTS.lock().unwrap() = Some(kept); }
+         if reuse { KEPT_OBJECTS.set(Some(kept)); }
          objects
     }
 
@@ -1047,7 +1051,7 @@ impl SceneFile {
         key
     }
 
-    /// Keep each built object between builds (in this process), and reuse it when the next
+    /// Keep each built object between builds (on this thread), and reuse it when the next
     /// scene has an object with the same description and the same definitions behind it.
     ///
     /// For an editor, which rebuilds the scene on every change: only what changed is built
@@ -1055,8 +1059,8 @@ impl SceneFile {
     /// so sharing one between scenes is safe. Off by default: a single render gains nothing,
     /// and the objects of the last scene would be held in memory for no reason.
     pub fn keep_objects_between_builds(keep: bool) {
-        KEEP_OBJECTS.store(keep, std::sync::atomic::Ordering::Relaxed);
-        if !keep { *KEPT_OBJECTS.lock().unwrap() = None; }
+        KEEP_OBJECTS.set(keep);
+        if !keep { KEPT_OBJECTS.set(None); }
     }
 
     /// Fog pooled in the valleys (see `procedural::valley_fog`), over the ground the scene's

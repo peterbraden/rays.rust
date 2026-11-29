@@ -516,7 +516,9 @@ pub fn solitary(height: f64, depth: f64, x0: f64, g: f64) -> (impl Fn(f64) -> f6
 /// (closer where it curves) from three crest heights behind its crest to two and a half in
 /// front. In units of the crest's height above the still water as it overturns, x shoreward
 /// from a point moving with the wave (the crest as it overturns, at the speed it had then).
-pub fn breaker_frames(slope: f64, frames: usize, points: usize) -> Vec<Vec<Vector2<f64>>> {
+/// With the time the frames span and that speed, in the same units (lengths in crest heights
+/// H, times in √(H / g)).
+pub fn breaker_frames(slope: f64, frames: usize, points: usize) -> (Vec<Vec<Vector2<f64>>>, f64, f64) {
     let mut record: Vec<(f64, Vec<Vector2<f64>>)> = vec![];
     let b = break_on_slope(0.45, slope, 0.08, |tank| record.push((tank.time, tank.surface.clone())));
     assert!(b.tube.is_some(), "the wave on 1:{} never closed a tube", slope);
@@ -528,7 +530,7 @@ pub fn breaker_frames(slope: f64, frames: usize, points: usize) -> Vec<Vec<Vecto
     let t0 = t1 - (t2 - t1);
     let unit = b.crest.y;
     let speed = (crest_at(t1).x - crest_at(t1 - 0.5).x) / 0.5;
-    (0..frames).map(|f| {
+    let frames = (0..frames).map(|f| {
         let t = t0 + (t2 - t0) * f as f64 / (frames - 1) as f64;
         let k = record.partition_point(|r| r.0 < t).min(record.len() - 1);
         let surface = &record[k].1;
@@ -560,7 +562,9 @@ pub fn breaker_frames(slope: f64, frames: usize, points: usize) -> Vec<Vec<Vecto
             let p = line[i - 1] + (line[i] - line[i - 1]) * u;
             Vector2::new((p.x - origin) / unit, p.y / unit)
         }).collect()
-    }).collect()
+    }).collect();
+    // (The tank's g is 1.)
+    (frames, (t2 - t0) / unit.sqrt(), speed / unit.sqrt())
 }
 
 #[cfg(test)]
@@ -721,10 +725,12 @@ mod breaking {
     #[test]
     #[ignore]
     fn write_breaker_frames() {
-        let frames = breaker_frames(15., 33, 240);
+        let (frames, duration, speed) = breaker_frames(15., 33, 240);
         let round = |v: f64| (v * 1e4).round() / 1e4;
         let json = serde_json::json!({
-            "source": "wave_tank::breaker_frames(15., 33, 240): a solitary wave H/h 0.45 on a 1:15 slope, from overturning less the time to touchdown, to touchdown",
+            "source": "wave_tank::breaker_frames(15., 33, 240): a solitary wave H/h 0.45 on a 1:15 slope, from overturning less the time to touchdown, to touchdown; in crest heights H, times (duration, the frames' span) in sqrt(H / g), the wave's speed in sqrt(g H)",
+            "duration": round(duration),
+            "speed": round(speed),
             "frames": frames.iter().map(|f| f.iter().map(|p| [round(p.x), round(p.y)]).collect::<Vec<_>>()).collect::<Vec<_>>(),
         });
         std::fs::write("src/procedural/breaker_frames.json", json.to_string()).unwrap();

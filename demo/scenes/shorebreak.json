@@ -20,29 +20,29 @@
    "depth": 2,
    "width": 60,
    "stage": 1.0,
-   "peel": 1.5,
    "seed": 3,
    "lace": 0,
-   "model": "simulated"
+   "model": "simulated",
+   "peel_angle": 45
   }
  },
  "camera": {
   "location": [
-   -4,
+   -1.2,
    0.7,
-   0.3
+   0.5
   ],
   "lookat": [
-   -16,
+   -13.2,
    0.8,
-   0.1
+   0.3
   ],
   "up": [
    0,
    1,
    0
   ],
-  "angle": 0.85,
+  "angle": 0.6,
   "aperture": 0.003,
   "focus_distance": 3
  },
@@ -81,10 +81,10 @@
    "depth": 2,
    "width": 60,
    "stage": 1.0,
-   "peel": 1.5,
    "seed": 3,
    "lace": 0,
-   "model": "simulated"
+   "model": "simulated",
+   "peel_angle": 45
   },
   {
    "type": "volume",

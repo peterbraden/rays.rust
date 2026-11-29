@@ -30,13 +30,31 @@ pub type ChurnedSection = (Vec<Vector2<f64>>, Vec<f64>, Vec<(f64, f64)>);
 /// touchdown, each the same number of points from behind its crest to in front, x shoreward,
 /// in units of its crest's height.
 fn simulated_frames() -> &'static Vec<Vec<Vector2<f64>>> {
-    static FRAMES: std::sync::OnceLock<Vec<Vec<Vector2<f64>>>> = std::sync::OnceLock::new();
+    &simulated().0
+}
+
+/// The wave tank's breaker: its frames, the time they span (in √(H / g), H its crest's height)
+/// and the speed of the wave as its face overturns (in √(g H)).
+fn simulated() -> &'static (Vec<Vec<Vector2<f64>>>, f64, f64) {
+    static FRAMES: std::sync::OnceLock<(Vec<Vec<Vector2<f64>>>, f64, f64)> = std::sync::OnceLock::new();
     FRAMES.get_or_init(|| {
         let v: Value = serde_json::from_str(include_str!("breaker_frames.json")).unwrap();
-        v["frames"].as_array().unwrap().iter().map(|f| {
+        let frames = v["frames"].as_array().unwrap().iter().map(|f| {
             f.as_array().unwrap().iter().map(|p| Vector2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect()
-        }).collect()
+        }).collect();
+        (frames, v["duration"].as_f64().unwrap(), v["speed"].as_f64().unwrap())
     })
+}
+
+/// How much the simulated wave's stage changes along `width` m of crest for a peel angle of
+/// `degrees` (between the crest's line and the line along which it breaks: the break runs
+/// along the crest at the wave's speed over tan of it, Hutt, Black and Mead's measure of how
+/// surfable a break is, about 30 to 90 degrees for the surfable ones). The stage runs from 0
+/// to 1 in the frames' time, so over the crest's length that the break runs along in that
+/// time, (time × wave speed) / tan α: in crest heights the frames' span times their speed.
+pub fn peel_for_angle(degrees: f64, width: f64, height: f64) -> f64 {
+    let (_, duration, speed) = simulated();
+    width * degrees.to_radians().tan() / (duration * speed * height)
 }
 
 /// A plunging breaker, the wave travelling towards -z, its crest along x.
@@ -102,13 +120,20 @@ impl Breaker {
             Some(a) if a.len() == 2 => (a[0].as_u64().unwrap_or(360) as usize, a[1].as_u64().unwrap_or(600) as usize),
             _ => (360, 600),
         };
+        let simulated = o["model"].as_str() == Some("simulated");
+        let (width, height) = (n("width", 40.).max(0.1), n("height", 2.).max(0.05));
+        // A simulated wave's peel by its angle, if given (`peel_for_angle`).
+        let peel = match o["peel_angle"].as_f64() {
+            Some(a) if simulated => peel_for_angle(a.clamp(1., 89.), width, height),
+            _ => n("peel", 0.8),
+        };
         Breaker {
             center: SceneFile::parse_vec3_def(o, "center", Vector3::zeros()),
-            height: n("height", 2.).max(0.05),
+            height,
             depth: n("depth", 2.).max(0.05),
-            width: n("width", 40.).max(0.1),
+            width,
             stage: n("stage", 0.9).clamp(0., 1.),
-            peel: n("peel", 0.8),
+            peel,
             variation: n("variation", 1.).max(0.),
             lace: n("lace", 1.).clamp(0., 1.),
             lip: 1.,
@@ -116,7 +141,7 @@ impl Breaker {
             finger: 0.,
             churn: 0.,
             resolution: (resolution.0.max(60), resolution.1.max(2)),
-            simulated: o["model"].as_str() == Some("simulated"),
+            simulated,
             seed: SceneFile::parse_int(&o["seed"], 0) as u64,
         }
     }
@@ -1149,6 +1174,21 @@ mod tests {
         let volume: f64 = m.triangles.iter().map(|t| m.positions[t[0]].dot(&m.positions[t[1]].cross(&m.positions[t[2]])) / 6.).sum();
         let area = 0.5 * signed_area(&w.section(0.5, 200));
         assert!(volume > 0.5 * area * w.width && volume < 1.5 * area * w.width, "{} vs {}", volume, area * w.width);
+    }
+
+    #[test]
+    fn test_a_peel_angle_sets_how_fast_the_break_runs_along_the_crest() {
+        // At 45 degrees the break runs along the crest at the wave's speed: the stage changes
+        // by 1 over the crest the wave travels in the frames' time.
+        let (_, duration, speed) = simulated();
+        let w = Breaker::parse(&serde_json::json!({"model": "simulated", "height": 2, "width": 60, "peel_angle": 45}));
+        let travelled = duration * (2. / 9.81f64).sqrt() * speed * (9.81f64 * 2.).sqrt();
+        assert!((w.peel / 60. * travelled - 1.).abs() < 1e-9, "{} over {} m", w.peel, travelled);
+        // Wider angles break along the crest more slowly (more stage to the metre); the drawn
+        // wave keeps its peel.
+        let slow = Breaker::parse(&serde_json::json!({"model": "simulated", "height": 2, "width": 60, "peel_angle": 60}));
+        assert!(slow.peel > w.peel);
+        assert_eq!(Breaker::parse(&serde_json::json!({"peel_angle": 45, "peel": 1.2})).peel, 1.2);
     }
 
     #[test]

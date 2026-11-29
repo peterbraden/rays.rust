@@ -1021,8 +1021,20 @@ pub struct Spray {
     /// Each section's tube: its middle (y, z), its lip's tip (y, z), and its stage (beyond 1
     /// where it has landed).
     tubes: Vec<(f64, f64, f64, f64, f64)>,
+    /// Each section's distance along the crest (m) back from where the tube closes (the
+    /// first section landed), negative beyond it.
+    along: Vec<f64>,
     height: f64,
     noise: crate::noise::PerlinNoise,
+}
+
+/// The sections' distances along the crest back from the first that has landed (stage 1),
+/// every `step` m: negative beyond it; all far when none has.
+fn closing_distances(stages: &[f64], step: f64) -> Vec<f64> {
+    match stages.iter().position(|&s| s >= 1.) {
+        Some(c) => (0..stages.len()).map(|i| (c as f64 - i as f64) * step).collect(),
+        None => vec![1e9; stages.len()],
+    }
 }
 
 impl Spray {
@@ -1037,11 +1049,12 @@ impl Spray {
             let crest = section.iter().fold(Vector2::new(0., f64::MIN), |a, p| if p.y > a.y { *p } else { a });
             (breaker.center.y + crest.y, breaker.center.z + crest.x + bend)
         }).collect();
-        let tubes = (0..n).map(|i| {
+        let tubes: Vec<(f64, f64, f64, f64, f64)> = (0..n).map(|i| {
             let (centre, tip, stage) = breaker.tube(start + i as f64 * step - breaker.center.x);
             (centre.y, centre.z, tip.y, tip.z, stage)
         }).collect();
-        Spray { start, step, crests, tubes, height: breaker.height, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x5b7a)) }
+        let along = closing_distances(&tubes.iter().map(|t| t.4).collect::<Vec<_>>(), step);
+        Spray { start, step, crests, tubes, along, height: breaker.height, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x5b7a)) }
     }
 }
 
@@ -1086,9 +1099,92 @@ impl crate::volume::DensityField for Spray {
             let closing = 0.25 + 0.75 * crate::math::smoothstep(0.85, 1.0, stage);
             // (In wisps with clear air between: as a haze it fogged the whole view along the tube.)
             let mist = (-r * r).exp() * closing * 0.4 * (2.5 * swirl - 1.4).max(0.);
-            thrown * fall.max(mist)
+            // The spit: the air the closing tube traps blown out along it towards its opening,
+            // carrying spray in streamers drawn out along the tube, strongest by where it
+            // closes and reaching three metres or so out, widening as it goes; about the tube's
+            // upper middle.
+            let along = mix(self.along[i], self.along[i + 1]);
+            let reach = crate::math::smoothstep(-0.5, 0.3, along) * (-along.max(0.) / 3.).exp();
+            let spit = if reach > 0.01 {
+                let r = ((p.y - my - 0.1 * h).powi(2) + (p.z - mz).powi(2)).sqrt() / (0.25 * h * (1. + 0.15 * along.max(0.)));
+                let streamers = 0.5 + 0.5 * self.noise.noise(p.x / 0.8 + 5.3, p.y / 0.07, p.z / 0.07) + 0.25 * self.noise.noise(p.x / 0.3 + 8.9, p.y / 0.03, p.z / 0.03);
+                // (Sparse: denser, it fogged the view along the tube.)
+                reach * (-r * r).exp() * 0.3 * crate::math::smoothstep(0.55, 0.9, streamers)
+            } else { 0. };
+            thrown * fall.max(mist).max(spit)
         } else { 0. };
         crest.max(tube).clamp(0., 1.)
+    }
+
+    fn majorant(&self) -> f64 { 1. }
+}
+
+/// Drops of water shed from a breaker's lip, as a density (0 or 1) for a volume dense enough
+/// that each drop shows (scattering some tens per metre): a drop a centimetre or so across in
+/// some of the cells of a 5 cm lattice, more of them near the lip's edge, falling from its tip
+/// and thrown a little ahead, drawn out into streaks as they fall; from once the lip has thrown
+/// until soon after it lands. Found from each section's tip, every ten centimetres.
+pub struct Droplets {
+    start: f64,
+    step: f64,
+    /// Each section's lip's tip (y, z) and stage.
+    tips: Vec<(f64, f64, f64)>,
+    height: f64,
+    seed: u64,
+}
+
+impl Droplets {
+    pub fn new(breaker: &Breaker) -> Droplets {
+        let step = 0.1;
+        let start = breaker.center.x - 0.5 * breaker.width;
+        let n = (breaker.width / step).ceil() as usize + 1;
+        let tips = (0..n).map(|i| {
+            let (_, tip, stage) = breaker.tube(start + i as f64 * step - breaker.center.x);
+            (tip.y, tip.z, stage)
+        }).collect();
+        Droplets { start, step, tips, height: breaker.height, seed: breaker.seed }
+    }
+
+    fn hash(&self, i: i64, j: i64, k: i64, salt: u64) -> f64 {
+        let mut x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (j as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ (k as u64).wrapping_mul(0x1656_67b1_9e37_79f9) ^ self.seed.wrapping_mul(0x27d4_eb2f_1656_67c5) ^ salt;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+impl crate::volume::DensityField for Droplets {
+    fn density(&self, p: &Vector3<f64>) -> f64 {
+        let f = (p.x - self.start) / self.step;
+        if f.is_nan() || f < 0. || f >= (self.tips.len() - 1) as f64 { return 0.; }
+        let (i, a) = (f.floor() as usize, f.fract());
+        let (t0, t1) = (self.tips[i], self.tips[i + 1]);
+        let (ty, tz, stage) = (t0.0 + (t1.0 - t0.0) * a, t0.1 + (t1.1 - t0.1) * a, t0.2 + (t1.2 - t0.2) * a);
+        let thrown = crate::math::smoothstep(0.45, 0.7, stage) * (1. - crate::math::smoothstep(1.0, 1.1, stage));
+        let h = self.height;
+        if thrown <= 0. || p.y > ty + 0.08 * h { return 0.; }
+        let below = ((ty - p.y) / (0.5 * h)).clamp(0., 1.);
+        let dz = (p.z - tz + 0.08 * h * below) / (0.07 * h * (1. + below));
+        let near = (-dz * dz).exp() * (1. - below).powf(1.5) * thrown;
+        if near < 0.02 { return 0.; }
+        // A drop in this cell, kept within it (so no neighbour need be asked).
+        let c = 0.05;
+        let (ci, cj, ck) = ((p.x / c).floor() as i64, (p.y / c).floor() as i64, (p.z / c).floor() as i64);
+        // (A tenth of the cells at most: seen along the tube, more stood as a snowstorm.)
+        if self.hash(ci, cj, ck, 1) > 0.1 * near { return 0.; }
+        let centre = Vector3::new(
+            (ci as f64 + 0.25 + 0.5 * self.hash(ci, cj, ck, 2)) * c,
+            (cj as f64 + 0.25 + 0.5 * self.hash(ci, cj, ck, 3)) * c,
+            (ck as f64 + 0.25 + 0.5 * self.hash(ci, cj, ck, 4)) * c);
+        let radius = c * (0.08 + 0.17 * self.hash(ci, cj, ck, 5));
+        // (Drawn out down their fall.)
+        let d = p - centre;
+        let stretch = 1. + 2. * below;
+        if d.x * d.x + (d.y / stretch).powi(2) + d.z * d.z < radius * radius { 1. } else { 0. }
     }
 
     fn majorant(&self) -> f64 { 1. }

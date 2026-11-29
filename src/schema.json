@@ -5991,6 +5991,12 @@
           "doc": "Density from the spray a breaker throws off its crest, following the crest: a breaker's fields (procedural::breaker::Spray); give min and max."
         },
         {
+          "name": "droplets",
+          "kind": "json",
+          "default": null,
+          "doc": "Density from the drops a breaker sheds from its lip, each a centimetre or so across (0 or 1; give the volume a scattering of some tens per metre to see them): a breaker's fields (procedural::breaker::Droplets); give min and max."
+        },
+        {
           "name": "albedo",
           "kind": "color",
           "default": [1, 1, 1],

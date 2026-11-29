@@ -2260,6 +2260,8 @@ impl SceneFile {
             _ if o["aeration"].is_object() => Arc::new(crate::procedural::breaker::Aeration::new(&crate::procedural::breaker::Breaker::parse(&o["aeration"]))),
             // The spray a breaker throws off its crest.
             _ if o["spray"].is_object() => Arc::new(crate::procedural::breaker::Spray::new(&crate::procedural::breaker::Breaker::parse(&o["spray"]))),
+            // The drops shed from a breaker's lip.
+            _ if o["droplets"].is_object() => Arc::new(crate::procedural::breaker::Droplets::new(&crate::procedural::breaker::Breaker::parse(&o["droplets"]))),
             _ if graphed => {
                 assert!(o.get("grid").is_none() && o.get("noise").is_none(), "Give a volume a density graph, or a grid or noise, not both");
                 let g = crate::graph::Graph::parse(&o["density"]).unwrap_or_else(|e| panic!("volume's density: {}", e));

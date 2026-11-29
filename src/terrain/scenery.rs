@@ -404,6 +404,9 @@ const CRAG_LONGEST: f64 = 600.;
 const ROUGH_ROCK: f64 = 32.;
 const ROUGH_ROCK_AMOUNT: f64 = 0.8;
 
+/// The brightest bare rock's albedo, before it is greyed towards this (`Land::scatter`).
+const PALEST_ROCK: f64 = 0.22;
+
 /// How rough bare ground is, degrees: the spread of the slopes of its grains, stones and
 /// cracks (`bsdf::OrenNayarBSDF`; Oren and Nayar found 20-40 for sand, plaster and soil).
 const GROUND_ROUGHNESS: f64 = 30.;
@@ -1251,7 +1254,10 @@ impl Ground {
         Ground {
             frame, layers, snowline: p.snowline, treeline: p.treeline, climate, glaciers, time,
             noise: PerlinNoise::shuffled(seed.wrapping_add(77)),
-            snow: [Snow::new(SnowStyle::preset("settled"), 1., seed), Snow::new(SnowStyle::preset("firn"), 1., seed)],
+            // (Old snow, not firn, as the aged: firn's dust and coarse grains, albedo 0.75 to
+            // 0.84 and yellow-brown, made a mountain's snowfields look dirty from afar, where
+            // they look white.)
+            snow: [Snow::new(SnowStyle::preset("settled"), 1., seed), Snow::new(SnowStyle::preset("old"), 1., seed)],
             ice: [Ice::new(IceStyle::preset("white")), Ice::new(IceStyle::preset("glacier"))],
             materials: (0..Bare::COUNT).map(|k| {
                 let s = Bare::from_index(k);
@@ -1531,8 +1537,8 @@ impl Ground {
         let mix = |a: Color, b: Color, t: f64| { let t = t.clamp(0., 1.); a * (1. - t) + b * t };
         let snowline = self.snowline(&d);
         let treeline = self.treeline(&d);
-        // Snow ages towards the snowline: coarser, dustier, turning to firn.
-        let age = |h: f64| 1. - smoothstep(snowline, snowline + 800., h + (n(300., 0.35) - 0.5) * 300.);
+        // Snow ages near the snowline: coarser and a little dustier (old snow).
+        let age = |h: f64| 0.7 * (1. - smoothstep(snowline - 200., snowline + 300., h + (n(300., 0.35) - 0.5) * 200.));
         // Lava flowed in the landscape's time: bare where it is young, weathering, and grown
         // over in its turn (at the end).
         let lava = self.lava(&d, h, &n);
@@ -1546,7 +1552,15 @@ impl Ground {
             // carried on the ice, more of it towards the snout.
             let blue = smoothstep(0.45, 0.7, n(80., 0.4) + 0.3 * (n(15., 0.45) - 0.5));
             let low = smoothstep(snowline - 300., snowline - 1500., h);
-            let debris = (1. - snow) * smoothstep(0.55, 0.75, n(350., 0.6) + 0.35 * low - 0.1);
+            // Debris: in moraines carried along the flow (streaks down the glacier), and
+            // spreading towards the snout, but most of the ice bare. (It grew with the depth
+            // below the snowline until a tongue far below it was all rubble, beige from afar.)
+            let downhill = normal - up * flat;
+            let medial = if downhill.norm() > 1e-6 {
+                let across = q.dot(&up.cross(&downhill.normalize()));
+                1. - smoothstep(0.03, 0.09, (self.noise.fbm(across / 250. + 3.1, 0.7, 1.9, 2, 0.5, 2.) - 0.5).abs())
+            } else { 0. };
+            let debris = (1. - snow) * (0.8 * medial * smoothstep(0.3, 0.6, n(500., 0.13)) + smoothstep(0.62, 0.8, n(350., 0.6) + 0.12 * low)).min(1.);
             let stone = self.stone(&d, h) * (0.7 + 0.6 * n(250., 0.7)) * grain;
             let ground = mix(stone, colour(GRAVEL) * (0.8 + 0.4 * n(40., 0.65)), held);
             // Crevasses: where the ice steepens it speeds up and stretches, and opens in
@@ -1772,7 +1786,9 @@ impl Ground {
             self.noise.fbm(c / 30. + 5.3, a / 240. + 2.9, 0.37, 3, 0.5, 2.) - 0.5
         } else { n(120., 0.3) - 0.5 };
         let held = flat + 0.12 * hollow + 0.3 * streaks + 0.05 * (n(60., 0.3) - 0.5);
-        let snow = smoothstep(line - 150., line + 150., h + 150. * hollow) * smoothstep(0.72, 0.88, held);
+        // (Crisp edges: snow lies or it doesn't. A wide blend left a band where samples chose
+        // between snow and rough grey rock, a grey speckle like dirty snow.)
+        let snow = smoothstep(line - 80., line + 80., h + 150. * hollow) * smoothstep(0.785, 0.815, held);
         if let Some((colour, kinds, bare)) = lava {
             ground = mix(ground, colour * grain, bare);
             shares.mix(kinds, bare);
@@ -1922,7 +1938,12 @@ impl MaterialModel for Land {
                 };
                 if weathered > 0. {
                     // (Its light sampled at the vertex is in `emit`, through the same albedo.)
-                    let f = 1. + weathered * (g.weathering(&i.point) - 1.);
+                    // Weathered faces are rarely brighter than about a third from afar: lichen
+                    // and weathering rinds grey even quartzite and limestone, which drawn as
+                    // pale as fresh stone looked like dirty snow on the mountains.
+                    let lum = sr.attenuate.rgb.x * 0.2126 + sr.attenuate.rgb.y * 0.7152 + sr.attenuate.rgb.z * 0.0722;
+                    let dim = if lum > PALEST_ROCK { PALEST_ROCK / lum } else { 1. };
+                    let f = (1. + weathered * (g.weathering(&i.point) - 1.)) * (1. + weathered * (dim - 1.));
                     sr.attenuate = sr.attenuate * f;
                     sr.emit = sr.emit * f;
                 }

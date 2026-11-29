@@ -1018,6 +1018,9 @@ pub struct Spray {
     step: f64,
     /// Each section's crest (y, z).
     crests: Vec<(f64, f64)>,
+    /// Each section's tube: its middle (y, z), its lip's tip (y, z), and its stage (beyond 1
+    /// where it has landed).
+    tubes: Vec<(f64, f64, f64, f64, f64)>,
     height: f64,
     noise: crate::noise::PerlinNoise,
 }
@@ -1034,7 +1037,11 @@ impl Spray {
             let crest = section.iter().fold(Vector2::new(0., f64::MIN), |a, p| if p.y > a.y { *p } else { a });
             (breaker.center.y + crest.y, breaker.center.z + crest.x + bend)
         }).collect();
-        Spray { start, step, crests, height: breaker.height, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x5b7a)) }
+        let tubes = (0..n).map(|i| {
+            let (centre, tip, stage) = breaker.tube(start + i as f64 * step - breaker.center.x);
+            (centre.y, centre.z, tip.y, tip.z, stage)
+        }).collect();
+        Spray { start, step, crests, tubes, height: breaker.height, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x5b7a)) }
     }
 }
 
@@ -1047,14 +1054,41 @@ impl crate::volume::DensityField for Spray {
         let (y1, z1) = self.crests[i + 1];
         let (cy, cz) = (y0 + (y1 - y0) * a, z0 + (z1 - z0) * a);
         let h = self.height;
-        let up = (p.y - cy) / (0.4 * h);
-        if !(-0.15..=1.).contains(&up) { return 0.; }
-        // Blown back: the higher, the further seaward.
-        let back = (p.z - cz - 0.4 * h * up.max(0.)) / (0.35 * h);
-        let sheet = (-back * back).exp() * (1. - up.max(0.)).powi(2) * (1. - crate::math::smoothstep(-0.15, 0., -up));
         let n = |s: f64, o: f64| self.noise.noise(p.x / s + o, p.y / s, p.z / s);
-        let wisps = 0.5 + 0.5 * n(0.3, 0.) + 0.35 * n(0.1, 7.7);
-        (sheet * (2. * wisps - 0.6)).clamp(0., 1.)
+        let up = (p.y - cy) / (0.4 * h);
+        let crest = if (-0.15..=1.).contains(&up) {
+            // Blown back: the higher, the further seaward.
+            let back = (p.z - cz - 0.4 * h * up.max(0.)) / (0.35 * h);
+            let sheet = (-back * back).exp() * (1. - up.max(0.)).powi(2) * (1. - crate::math::smoothstep(-0.15, 0., -up));
+            let wisps = 0.5 + 0.5 * n(0.3, 0.) + 0.35 * n(0.1, 7.7);
+            // (Half: the volume's extinction is set for the tube's denser droplets.)
+            0.5 * (sheet * (2. * wisps - 0.6)).clamp(0., 1.)
+        } else { 0. };
+        // In the tube: droplets shed from the lip's edge, falling from its tip in a thin
+        // curtain of streaks, and a mist filling the tube, thickening towards where it closes
+        // (the air it traps blown out along it as the spit), none on the shoulder, where there
+        // is no tube yet, nor long after it has collapsed.
+        let (t0, t1) = (self.tubes[i], self.tubes[i + 1]);
+        let mix = |u: f64, v: f64| u + (v - u) * a;
+        let (my, mz, ty, tz, stage) = (mix(t0.0, t1.0), mix(t0.1, t1.1), mix(t0.2, t1.2), mix(t0.3, t1.3), mix(t0.4, t1.4));
+        let thrown = crate::math::smoothstep(0.45, 0.7, stage) * (1. - crate::math::smoothstep(1.05, 1.2, stage));
+        let tube = if thrown > 0. {
+            // (Streaks: noise drawn out down the fall, fine across it.)
+            let streaks = 0.5 + 0.5 * self.noise.noise(p.x / 0.04 + 3.1, p.y / 0.5, p.z / 0.04 + 1.7);
+            let below = ((ty - p.y) / (0.7 * h)).clamp(0., 1.);
+            let fall = if p.y < ty + 0.03 * h {
+                let dz = (p.z - tz + 0.1 * h * below) / (0.1 * h * (1. + 1.5 * below));
+                (-dz * dz).exp() * (1. - below).powi(2) * crate::math::smoothstep(0.25, 0.7, streaks)
+            } else { 0. };
+            let r = ((p.y - my).powi(2) + (p.z - mz).powi(2)).sqrt() / (0.4 * h);
+            let swirl = 0.5 + 0.5 * n(0.25, 13.3) + 0.3 * n(0.08, 21.7);
+            // (Carried along the tube towards its opening by the spit, not only where it closes.)
+            let closing = 0.25 + 0.75 * crate::math::smoothstep(0.85, 1.0, stage);
+            // (In wisps with clear air between: as a haze it fogged the whole view along the tube.)
+            let mist = (-r * r).exp() * closing * 0.4 * (2.5 * swirl - 1.4).max(0.);
+            thrown * fall.max(mist)
+        } else { 0. };
+        crest.max(tube).clamp(0., 1.)
     }
 
     fn majorant(&self) -> f64 { 1. }
@@ -1321,3 +1355,4 @@ mod along_probe {
         std::fs::write(std::env::var("RAYS_SECTIONS").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
     }
 }
+

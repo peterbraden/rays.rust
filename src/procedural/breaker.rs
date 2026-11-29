@@ -86,6 +86,9 @@ pub struct Breaker {
     pub finger: f64,
     /// How far this section has collapsed into a broken bore's turbulent roller (0 to 1).
     pub churn: f64,
+    /// How far beyond its landing this section of a simulated wave is (stage beyond 1, as
+    /// time): its tube filling and its crest sinking into a bore.
+    pub landed: f64,
     /// How many points across a section and sections along the crest.
     pub resolution: (usize, usize),
     /// Whether its sections are the wave tank's (`"model": "simulated"`: a breaker followed
@@ -140,6 +143,7 @@ impl Breaker {
             throw: 1.,
             finger: 0.,
             churn: 0.,
+            landed: 0.,
             resolution: (resolution.0.max(60), resolution.1.max(2)),
             simulated,
             seed: SceneFile::parse_int(&o["seed"], 0) as u64,
@@ -383,7 +387,27 @@ impl Breaker {
         let h = self.height;
         let bed = -self.depth - 0.05 * h;
         let (front, back) = (-12. * h, 8. * h);
-        let (surface, tip, crest) = self.simulated_surface(stage);
+        let (mut surface, tip, crest) = self.simulated_surface(stage);
+        if self.landed > 0. {
+            // Beyond the landing: the tube filling with churned water over half a second or
+            // so (its underside and the face below it drawn onto the line from the lip's tip
+            // down to the face's foot), and the crest sinking to a bore's over a second or two.
+            let since = self.landed * simulated().1 * (h / 9.81).sqrt();
+            let fill = 1. - (-since / 0.5).exp();
+            let sink = 1. - 0.4 * (1. - (-since / 1.5).exp());
+            let low = 0.15 * surface[crest].y;
+            let foot = (0..tip).rev().find(|&k| surface[k].y < low && surface[k].x > surface[tip].x + 0.05 * h);
+            if let Some(k) = foot {
+                let (a, b) = (surface[k], surface[tip]);
+                for j in k + 1..tip {
+                    let u = (j - k) as f64 / (tip - k) as f64;
+                    let chord = a + (b - a) * u;
+                    let p = surface[j];
+                    surface[j] = p + (chord - p) * fill;
+                }
+            }
+            for p in surface.iter_mut() { p.y *= sink; }
+        }
         let corners = 2;
         let n_front = (count - corners) / 10;
         let n_fall = (count - corners) / 12;
@@ -513,7 +537,11 @@ impl Breaker {
         let raw = self.stage + self.peel * t + 0.08 * v * wander(7., 2.3);
         // The shape's stage: the raw one up to the lip's landing, then running back down as
         // the tube closes and collapses into a broken bore (over another 0.3 of it).
-        let stage = if raw <= 1. { raw.max(0.) } else { (1. - (raw - 1.) / 0.3).max(0.) };
+        // (A simulated wave holds its landing's shape beyond it and collapses from there, by
+        // `landed`: run back, its crest rose again as its jet withdrew, folding sharply at the
+        // landing where the break runs along the crest slowly.)
+        let stage = if self.simulated { raw.clamp(0., 1.) }
+            else if raw <= 1. { raw.max(0.) } else { (1. - (raw - 1.) / 0.3).max(0.) };
         let varied = Breaker {
             // Highest at the pocket, where the lip is throwing (the stage about 1), lower along
             // the shoulder still standing and where it has landed.
@@ -529,6 +557,7 @@ impl Breaker {
             // Past the landing, the turbulent roller of the broken bore, settling as it ages.
             // (From once the lip has mostly folded: on a lip still standing, a few centimetres
             // thick, lumps a tenth of the height drove its surfaces through each other.)
+            landed: if self.simulated { (raw - 1.).max(0.) } else { 0. },
             churn: crate::math::smoothstep(1.08, 1.25, raw) * (0.4 + 0.6 * (-((raw - 1.25).max(0.)) / 0.3).exp()),
             ..self.clone()
         };
@@ -547,7 +576,10 @@ impl Breaker {
         let c = if self.simulated { varied.simulated_cavity(shape) } else { varied.cavity().0 };
         let (_, top) = varied.extremes();
         let tip = if self.simulated {
-            let (surface, tip, _) = varied.simulated_surface(shape);
+            // (Where it landed, past the landing, as the drawn wave's: the shape there is the
+            // simulation run back, its tip retreating up the face, and the white water
+            // following it there left the broken bore glassy.)
+            let (surface, tip, _) = varied.simulated_surface(stage.min(1.));
             surface[tip]
         } else {
             varied.on_cavity(top + varied.reach(stage.min(1.))).0
@@ -866,7 +898,12 @@ impl crate::volume::DensityField for Whitewater {
         let (y0, z0, s0) = self.tips[i];
         let (y1, z1, s1) = self.tips[i + 1];
         let (ty, tz, stage) = (y0 + (y1 - y0) * a, z0 + (z1 - z0) * a, s0 + (s1 - s0) * a);
-        let landed = crate::math::smoothstep(0.96, 1.0, stage);
+        // (On a simulated wave from a tenth of a second before the landing to a seventh after:
+        // over 0.04 of the stage, its edge stood as a wall along the crest.)
+        let landed = match self.seconds {
+            Some(seconds) => crate::math::smoothstep(-0.1, 0.15, (stage - 1.) * seconds),
+            None => crate::math::smoothstep(0.96, 1.0, stage),
+        };
         if landed <= 0. { return 0.; }
         let h = self.height;
         // How long ago it landed, by how far the stage has run beyond 1: fresh, the churned mass
@@ -891,9 +928,13 @@ impl crate::volume::DensityField for Whitewater {
         // The plume: spray the landing lip throws up, to twice the wave's height, most just
         // after it lands; widening as it rises and blown back seaward (+z) over the wave by the
         // wind off the land; densest at its foot, feathered to wisps at its top; in billows.
-        let tall = ((p.y - ty) / (2. * h)).clamp(0., 1.);
+        // (On a simulated wave, timed in seconds, to 1.3 heights, rising for 0.3 s and gone in
+        // a second: at twice the height and lasting two seconds it stood as a wall of spray
+        // along all the broken water.)
+        let (top, peak, lasting) = if self.seconds.is_some() { (1.3, 0.3, 0.45) } else { (2., 0.5, 0.9) };
+        let tall = ((p.y - ty) / (top * h)).clamp(0., 1.);
         let plume = if p.y > ty - 0.1 * h {
-            let when = (-((age - 0.5) / 0.9).powi(2)).exp();
+            let when = (-((age - peak) / lasting).powi(2)).exp();
             let lean = 0.15 * h + 0.9 * h * tall.powf(1.5);
             let width = 0.3 * h + 0.6 * h * tall;
             let n = |s: f64, o: f64| self.noise.noise(p.x / s + o, p.y / s, p.z / s);
@@ -1222,6 +1263,21 @@ mod tests {
             // Its crest the wave's height above the water before it, as the face overturns.
             let crest = s.iter().map(|p| p.y).fold(f64::MIN, f64::max);
             assert!(crest > 0.6 * h && crest < 1.2 * h, "stage {}: {}", stage, crest);
+        }
+        // Beyond the landing, filling and sinking into a bore, still simple loops, lower.
+        for landed in [0.05, 0.2, 0.6, 2.] {
+            let b = Breaker { landed, ..w.clone() };
+            let s = b.section(1., 300);
+            let n = s.len();
+            for i in 0..n {
+                for j in i + 2..n {
+                    if (j + 1) % n == i { continue; }
+                    assert!(!crosses(s[i], s[(i + 1) % n], s[j], s[(j + 1) % n]), "landed {}: edges {} and {} cross", landed, i, j);
+                }
+            }
+            let crest = s.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+            let before = w.section(1., 300).iter().map(|p| p.y).fold(f64::MIN, f64::max);
+            assert!(crest < before, "landed {}: {} vs {}", landed, crest, before);
         }
         // Overturned at the end, the lip's tip shoreward of the face below it, and not at
         // the start.

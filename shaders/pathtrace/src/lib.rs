@@ -2975,7 +2975,7 @@ fn finish(p: &PathState, o: Vec3, d: Vec3, beta: Vec3, l: Vec3, rays: u32, rng: 
 /// light (asking the sky for its light sample), and the next ray, or the end. Returns the path
 /// and its two sky queries.
 pub fn bounce(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQuery, SkyQuery) {
-    shade::<WithMedia>(s, &intersect::<WithMedia>(s, p), pixel)
+    shade::<WithMedia, WithRock>(s, &intersect::<WithMedia>(s, p), pixel)
 }
 
 /// Whether a kernel has the media's code. A scene without media runs kernels compiled
@@ -2995,6 +2995,25 @@ impl Media for WithMedia {
 }
 
 impl Media for NoMedia {
+    const ON: bool = false;
+}
+
+/// Whether a kernel has the code of the procedural ground (`MAT_GROUND`) and rock
+/// (`MAT_ROCK`), as `Media` for the media: a scene with neither runs kernels compiled without
+/// them. That code (the rock's layers, bumps and film, the ground's covers) tripled the size
+/// of `bounce_paths`, and so the time every device took to compile it, for every scene.
+pub trait Rock {
+    const ON: bool;
+}
+
+pub struct WithRock;
+pub struct NoRock;
+
+impl Rock for WithRock {
+    const ON: bool = true;
+}
+
+impl Rock for NoRock {
     const ON: bool = false;
 }
 
@@ -3402,7 +3421,7 @@ fn probe_sunlight(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, 
 
 /// The second stage, at what `intersect` found: haze, emission, direct light (its shadow rays
 /// traced here, and the sky asked for its light sample), and the next ray, or the end.
-pub fn shade<M: Media>(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQuery, SkyQuery) {
+pub fn shade<M: Media, R: Rock>(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQuery, SkyQuery) {
     let (ro, rd, prev_pdf) = (p.o.xyz(), p.d.xyz(), p.d.w);
     let mut beta = p.beta.xyz();
     let depth = p.beta.w as u32;
@@ -3461,10 +3480,10 @@ pub fn shade<M: Media>(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQ
         let prim = whole_prim(s, hit.prim);
         let m = resolve_material(s, prim.info.y, point);
         mat = at(s.materials, m);
-        if mat.kind == MAT_GROUND {
+        if R::ON && mat.kind == MAT_GROUND {
             mat = ground_material(s, &mat, hit.prim, p.hit, &mut rng);
         }
-        if mat.kind == MAT_ROCK {
+        if R::ON && mat.kind == MAT_ROCK {
             let (albedo, n, wet) = rock_at(s, mat.a, point, rd, hit_ns);
             hit_ns = n;
             rock = true;
@@ -4726,6 +4745,30 @@ pub fn intersect_paths(
 /// sky queries in its pixel's two slots; those still alive are queued for the next round. A
 /// pass runs `max_depth` + 1 rounds, each over the paths the last left alive: `intersect_paths`,
 /// this, `answer_sky`; then `add_paths`.
+/// The rest of a vertex of each queued path (`shade`, at what `intersect_paths` found), its
+/// sky queries in its pixel's two slots; those still alive are queued for the next round. A
+/// pass runs `max_depth` + 1 rounds, each over the paths the last left alive: `intersect_paths`,
+/// this, `answer_sky`; then `add_paths`. Four kernels, with and without the media's code and
+/// the ground's and rock's (`Media`, `Rock`), of which the host compiles the one its scene needs.
+#[cfg(target_arch = "spirv")]
+#[inline(always)]
+fn bounce_queued<M: Media, R: Rock>(s: &Scene, gid: UVec3, paths: &mut [PathState], queue: &mut [u32], queries: &mut [SkyQuery]) {
+    let params = s.params;
+    let Some(pixel) = queue::take(queue, gid, params) else { return };
+    let index = pixel as usize;
+    let p = paths[index];
+    let (next, q0, q1) = shade::<M, R>(s, &p, pixel % (params.dims.x * params.dims.y));
+    paths[index] = next;
+    queries[2 * index] = q0;
+    queries[2 * index + 1] = q1;
+    if next.state.y & PATH_ACTIVE != 0 {
+        queue::push(queue, pixel, params);
+    }
+    if next.state.y & PATH_HOST != 0 {
+        queue::push_host(queue, pixel, params);
+    }
+}
+
 #[cfg(target_arch = "spirv")]
 #[spirv(compute(threads(64)))]
 pub fn bounce_paths(
@@ -4742,20 +4785,68 @@ pub fn bounce_paths(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let Some(pixel) = queue::take(queue, gid, params) else { return };
-    let index = pixel as usize;
-    let p = paths[index];
     let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    let (next, q0, q1) = shade::<NoMedia>(&s, &p, pixel % (params.dims.x * params.dims.y));
-    paths[index] = next;
-    queries[2 * index] = q0;
-    queries[2 * index + 1] = q1;
-    if next.state.y & PATH_ACTIVE != 0 {
-        queue::push(queue, pixel, params);
-    }
-    if next.state.y & PATH_HOST != 0 {
-        queue::push_host(queue, pixel, params);
-    }
+    bounce_queued::<NoMedia, NoRock>(&s, gid, paths, queue, queries);
+}
+
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn bounce_paths_rock(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
+) {
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    bounce_queued::<NoMedia, WithRock>(&s, gid, paths, queue, queries);
+}
+
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn bounce_paths_media(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
+) {
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    bounce_queued::<WithMedia, NoRock>(&s, gid, paths, queue, queries);
+}
+
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn bounce_paths_media_rock(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
+) {
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    bounce_queued::<WithMedia, WithRock>(&s, gid, paths, queue, queries);
 }
 
 /// `intersect_paths` for a scene with media (`WithMedia`): the walk through them too.
@@ -4787,38 +4878,6 @@ pub fn intersect_paths_media(
 /// sky queries in its pixel's two slots; those still alive are queued for the next round. A
 /// pass runs `max_depth` + 1 rounds, each over the paths the last left alive: `intersect_paths`,
 /// this, `answer_sky`; then `add_paths`.
-#[cfg(target_arch = "spirv")]
-#[spirv(compute(threads(64)))]
-pub fn bounce_paths_media(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
-    #[cfg(feature = "ray_query")]
-    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
-) {
-    let Some(pixel) = queue::take(queue, gid, params) else { return };
-    let index = pixel as usize;
-    let p = paths[index];
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    let (next, q0, q1) = shade::<WithMedia>(&s, &p, pixel % (params.dims.x * params.dims.y));
-    paths[index] = next;
-    queries[2 * index] = q0;
-    queries[2 * index + 1] = q1;
-    if next.state.y & PATH_ACTIVE != 0 {
-        queue::push(queue, pixel, params);
-    }
-    if next.state.y & PATH_HOST != 0 {
-        queue::push_host(queue, pixel, params);
-    }
-}
-
 /// The light the sky queries of the paths just advanced find (`sky_light`), added to each
 /// path's: the sky, space and the air's haze, in a kernel of their own, as they are most of
 /// the shader's code. Dispatched over the same queue as the `bounce_paths` before it.

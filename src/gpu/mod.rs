@@ -441,7 +441,14 @@ impl GpuRenderer {
         // (shading, the sky) for a good part of a second: all at once, on threads, where there
         // are threads.
         // A scene with media takes the kernels that have their code (`pathtrace::Media`).
-        let (intersect, bounce) = if params.media.y > 0 { ("intersect_paths_media", "bounce_paths_media") } else { ("intersect_paths", "bounce_paths") };
+        // And one with the ground's and rock's (`pathtrace::Rock`) only if some material is one.
+        let rock = materials.iter().any(|m| m.kind == pathtrace::MAT_GROUND || m.kind == pathtrace::MAT_ROCK);
+        let (intersect, bounce) = match (params.media.y > 0, rock) {
+            (false, false) => ("intersect_paths", "bounce_paths"),
+            (false, true) => ("intersect_paths", "bounce_paths_rock"),
+            (true, false) => ("intersect_paths_media", "bounce_paths_media"),
+            (true, true) => ("intersect_paths_media", "bounce_paths_media_rock"),
+        };
         let wanted = [(intersect, &layout), (bounce, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {

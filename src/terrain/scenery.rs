@@ -1380,6 +1380,19 @@ impl Ground {
         (normal - (t1 * dx + t2 * dz) * amount).normalize()
     }
 
+    /// The landform at `d`, at the scale of the finest simulation there: the cosine of its
+    /// surface's slope, and its convexity (metres above its neighbours: ridges and ribs
+    /// positive, gullies and hollows negative).
+    fn landform(&self, d: &Vector3<f64>) -> (f64, f64) {
+        let Some(l) = self.layer_at(d) else { return (1., 0.) };
+        let (t1, t2) = Relief::tangents(d);
+        let e = l.spacing;
+        let at = |a: f64, b: f64| l.simulated(&(d + (t1 * a + t2 * b) / self.frame.radius).normalize());
+        let (gx, gz) = ((at(e, 0.) - at(-e, 0.)) / (2. * e), (at(0., e) - at(0., -e)) / (2. * e));
+        let convex = l.fields.at(&l.domain, crate::graph::Field::Convexity, d, 0.).unwrap_or(0.);
+        (1. / (1. + gx * gx + gz * gz).sqrt(), convex)
+    }
+
     /// How weathering marks bare rock at scene point `p`, as a factor on its albedo about 1: at
     /// the scales of the faces of its crags, tens of metres, which are what a mountainside
     /// shows from afar (finer, they average away in a pixel). Joints and cracks, dark lines
@@ -1679,7 +1692,13 @@ impl Ground {
         // soil.)
         let bare = self.bareness(&d, h);
         let rock = (1. - smoothstep(0.7 + bare, 0.85 + bare, flat)).max(high * (1. - 0.6 * smoothstep(0.92, 0.99, flat)));
-        let loose = smoothstep(0.85, 0.95, flat);
+        // Scree by the mountain's forms, not each facet's: in its gullies and hollows and on the
+        // gentler slopes below its faces (the simulated surface's slope and convexity), rock on
+        // its ribs, crests and steep faces; and none on a cliff, facet by facet. (Decided facet
+        // by facet, rock and scree alternated at the crags' scale, in blotches.)
+        let (big_flat, convex) = self.landform(&d);
+        let loose = (smoothstep(0.75, 0.92, big_flat) + smoothstep(0., 15., -convex) - smoothstep(0., 15., convex)).clamp(0., 1.)
+            * smoothstep(0.55, 0.75, flat);
         // Rock varies at the scales of crags, faces and whole mountainsides (weathering,
         // lichen, the beds and intrusions that make them), warmer and cooler from face to face.
         let warm = 0.25 * (2. * n(500., 0.27) - 1.);
@@ -1705,15 +1724,18 @@ impl Ground {
                     if dry { bare.mix(Shares::of(Bare::Crust), 0.7 * (1. - cliff)); }
                     bare.mix(Shares::of(Bare::Bedded), cliff);
                 }
-                // Schist's and gneiss's foliation, in faces here and there.
-                Rock::Schist | Rock::Gneiss => bare.mix(Shares::of(Bare::Foliated), smoothstep(0.45, 0.6, n(60., 0.33))),
+                // Schist's and gneiss's foliation, in their steeper faces, along stretches of a
+                // mountainside. (In patches tens of metres across it mottled the rock with two
+                // tones, at the crags' own scale.)
+                Rock::Schist | Rock::Gneiss => bare.mix(Shares::of(Bare::Foliated), (1. - smoothstep(0.5, 0.75, flat)) * smoothstep(0.4, 0.6, n(400., 0.33))),
                 _ => {}
             }
             if wooded && r != Rock::Sediment {
                 // In woods, rock grows lichen and, where it lies at a slant rather than stands
                 // as a cliff, moss.
                 let below = 1. - smoothstep(tree - 200., tree + 100., h);
-                let patches = smoothstep(0.4, 0.6, n(40., 0.71));
+                // (By stretches of slope, not in blotches.)
+                let patches = smoothstep(0.4, 0.6, n(250., 0.71));
                 if matches!(r, Rock::Basalt | Rock::Shale | Rock::Schist | Rock::Gneiss) {
                     bare.mix(Shares::of(Bare::Lichened), 0.4 * below * (1. - patches));
                 }
@@ -1735,9 +1757,22 @@ impl Ground {
             shares.mix(Shares::of(Bare::Floor), hold);
         }
         // Snow lies above the snowline where slopes are gentle enough to hold it, and drifts
-        // lower in sheltered places.
+        // lower in sheltered places. It follows the ground: blown off ridges and gathered in
+        // hollows (the simulation's convexity, metres above its neighbours), and lying in
+        // streaks down the fall line, in the gullies and couloirs avalanches and drift fill,
+        // rather than in blobs.
         let line = snowline + (n(900., 0.1) - 0.5) * 500.;
-        let snow = smoothstep(line - 150., line + 150., h) * smoothstep(0.72, 0.88, flat + 0.15 * (n(120., 0.3) - 0.5));
+        let convexity = crate::graph::Fields::field(self, crate::graph::Field::Convexity, p).unwrap_or(0.);
+        let hollow = -(convexity / 25.).clamp(-1., 1.);
+        let downhill = normal - up * flat;
+        let streaks = if downhill.norm() > 1e-3 {
+            let along = downhill.normalize();
+            let across = up.cross(&along);
+            let (a, c) = (q.dot(&along), q.dot(&across));
+            self.noise.fbm(c / 30. + 5.3, a / 240. + 2.9, 0.37, 3, 0.5, 2.) - 0.5
+        } else { n(120., 0.3) - 0.5 };
+        let held = flat + 0.12 * hollow + 0.3 * streaks + 0.05 * (n(60., 0.3) - 0.5);
+        let snow = smoothstep(line - 150., line + 150., h + 150. * hollow) * smoothstep(0.72, 0.88, held);
         if let Some((colour, kinds, bare)) = lava {
             ground = mix(ground, colour * grain, bare);
             shares.mix(kinds, bare);

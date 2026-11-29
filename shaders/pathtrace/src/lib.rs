@@ -59,6 +59,10 @@ pub struct Params {
     /// Only what is tabulated by where it is in the world (the waves' tiles, the foam's and
     /// the clouds' noise) adds it back (`world`).
     pub origin: Vec4,
+    /// How many shadow rays a vertex may leave (`SHADOW_*`, `trace_shadows`): one for each
+    /// point light, each octave of the sun (the Oz approximation's, or one), an area light and
+    /// the sky.
+    pub shadows: UVec4,
 }
 
 #[derive(Copy, Clone)]
@@ -2708,6 +2712,28 @@ pub fn float_as_bits(f: f32) -> u32 {
     (b & 0x1fff_ffff) | ((b >> 31) << 29)
 }
 
+/// A shadow ray a vertex leaves for `trace_shadows`, in the shape of a sky query, after the
+/// path's two of those in the queries' buffer (`shadow_slot`): from `o.xyz`, `o.w` long, along
+/// `d.xyz`, through the media thinned by `d.w`; the light it brings if nothing blocks it in
+/// `weight.xyz`; and in `weight.w` (`bits_as_float`, never 0 but for no ray) the path's flags
+/// at the vertex, for the media it crosses, and these. The light of one that ends the sky's
+/// sample is the sky query's weight, which becomes the path's second if the ray is clear.
+pub const SHADOW_SKY: u32 = 1 << 27;
+/// The same ray as the last, another octave of the sun's (the Oz approximation): blocked if it
+/// was, without tracing it again.
+pub const SHADOW_SAME: u32 = 1 << 28;
+const SHADOW_FLAGS: u32 = (1 << 27) - 1;
+
+/// Where path slot `index`'s shadow rays begin in the queries' buffer: after every slot's two
+/// sky queries, `Params::shadows.x` a slot.
+pub fn shadow_slot(params: &Params, index: u32) -> usize {
+    (2 * slots(params) + index * params.shadows.x) as usize
+}
+
+fn shadow_record(o: Vec3, d: Vec3, distance: f32, thinned: f32, light: Vec3, flags: u32) -> SkyQuery {
+    SkyQuery { o: o.extend(distance), d: d.extend(thinned), weight: light.extend(bits_as_float(flags)) }
+}
+
 /// A unit vector folded (`fold`) to 15 bits a coordinate: within 2e-4 radians.
 pub fn pack_direction(v: Vec3) -> u32 {
     let e = fold(v);
@@ -2974,8 +3000,13 @@ fn finish(p: &PathState, o: Vec3, d: Vec3, beta: Vec3, l: Vec3, rays: u32, rng: 
 /// One vertex of a path (`PathState`): trace its ray; at what it hits, haze, emission, direct
 /// light (asking the sky for its light sample), and the next ray, or the end. Returns the path
 /// and its two sky queries.
+#[cfg(not(target_arch = "spirv"))]
 pub fn bounce(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQuery, SkyQuery) {
-    shade::<WithMedia, AllClasses>(s, &intersect::<WithMedia>(s, p), pixel)
+    let mut shadows = [SkyQuery::NONE; 16];
+    assert!(s.params.shadows.x as usize <= shadows.len(), "more shadow rays a vertex than `bounce` holds");
+    let (shaded, q0, mut q1) = shade::<WithMedia, AllClasses>(s, &intersect::<WithMedia>(s, p), pixel, &mut shadows, 0);
+    let next = trace_shadows::<WithMedia>(s, &shaded, &shadows, 0, &mut q1);
+    (next, q0, q1)
 }
 
 /// Whether a kernel has the media's code. A scene without media runs kernels compiled
@@ -3497,7 +3528,12 @@ fn probe_sunlight(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, 
 
 /// The second stage, at what `intersect` found: haze, emission, direct light (its shadow rays
 /// traced here, and the sky asked for its light sample), and the next ray, or the end.
-pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQuery, SkyQuery) {
+///
+/// Its shadow rays it leaves in `shadows` from `base` (at most `Params::shadows.x`, followed by
+/// none), for `trace_shadows`, which adds their light; so a shading kernel has no traversal or
+/// walk through media of its own.
+pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: &mut [SkyQuery], base: usize) -> (PathState, SkyQuery, SkyQuery) {
+    shadows[base] = SkyQuery::NONE;
     let (ro, rd, prev_pdf) = (p.o.xyz(), p.d.xyz(), p.d.w);
     let mut beta = p.beta.xyz();
     let depth = p.beta.w as u32;
@@ -3510,7 +3546,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32) -> (PathS
     let flags_p = p.state.y & !PATH_SUN_SHARED;
     let specular = flags_p & PATH_SPECULAR != 0;
     let counted = flags_p & PATH_LIGHTS_COUNTED != 0;
-    let (mut q0, mut q1) = (SkyQuery::NONE, SkyQuery::NONE);
+    let (mut q0, q1) = (SkyQuery::NONE, SkyQuery::NONE);
     let max_depth = s.params.dims.w;
     let flags = s.params.offs2.w;
     let n_emitters = s.params.counts.z;
@@ -3738,6 +3774,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32) -> (PathS
     // the light arriving if nothing is in the way, and its density (0 for a delta light, so
     // no MIS weight).
     let n_lights = s.params.counts.w;
+    let mut written = 0usize;
     let mut k = 0;
     while k < n_lights + 3 {
         let mut wi = Vec3::ZERO;
@@ -3826,35 +3863,30 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32) -> (PathS
                 }
             }
             if f.dot(f) > 0.0 {
-                rays += 1;
-                if !occluded(s, above, wi, dist) {
-                    // Past the media in the way; the sun, with Oz, an octave at a time.
-                    if M::ON {
-                        let octaves = if k == n_lights && oz > 0 { oz } else { 1 };
-                        let (mut thinned, mut share) = (1.0, 1.0);
-                        let mut g = oz_by.w;
-                        let mut sum = Vec3::ZERO;
-                        let mut octave = 0;
-                        while octave < octaves {
-                            let through = media_transmittance(s, above, wi, dist, flags_p, true, thinned, &mut rng);
-                            let fi = if octave == 0 { f } else { medium_albedo * shared::phase::henyey_greenstein(rd.dot(wi), g) };
-                            sum += fi * (share * through);
-                            thinned *= oz_by.x;
-                            share *= oz_by.y;
-                            g *= oz_by.z;
-                            octave += 1;
-                        }
-                        f = sum;
-                    }
-                    if k == n_lights + 2 {
-                        q1 = SkyQuery::sky(above, wi, beta * f * w);
-                    } else {
-                        l += beta * f * li * w;
-                    }
+                // Left for `trace_shadows`, which finds whether it arrives: past the media in
+                // the way too, and the sun, with Oz, an octave at a time, each its own ray.
+                let octaves = if M::ON && k == n_lights && oz > 0 { oz } else { 1 };
+                let (mut thinned, mut share) = (1.0, 1.0);
+                let mut g = oz_by.w;
+                let sky = if k == n_lights + 2 { SHADOW_SKY } else { 0 };
+                let mut octave = 0;
+                while octave < octaves && written < s.params.shadows.x as usize {
+                    let fi = if octave == 0 { f } else { medium_albedo * shared::phase::henyey_greenstein(rd.dot(wi), g) };
+                    let light = if sky != 0 { beta * fi * (share * w) } else { beta * fi * li * (share * w) };
+                    let same = if octave > 0 { SHADOW_SAME } else { 0 };
+                    shadows[base + written] = shadow_record(above, wi, dist, thinned, light, (flags_p & SHADOW_FLAGS) | sky | same);
+                    written += 1;
+                    thinned *= oz_by.x;
+                    share *= oz_by.y;
+                    g *= oz_by.z;
+                    octave += 1;
                 }
             }
         }
         k += 1;
+    }
+    if written < s.params.shadows.x as usize {
+        shadows[base + written] = SkyQuery::NONE;
     }
     // The next ray.
     if depth >= max_depth {
@@ -3947,6 +3979,47 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32) -> (PathS
     beta *= weight;
     let side = if wi.dot(ng) < 0.0 { -ng } else { ng };
     carry_on(p, point + side * eps, wi, beta, l, rays, rng, flags_p, pdf, depth + 1, q0, q1)
+}
+
+/// The shadow rays `shade` left for path `p` (in `shadows` from `base`): whether each arrives,
+/// past what blocks it (`occluded`) and the media in its way (`media_transmittance`), and the
+/// light of those that do, added to the path; the sky's sample's ray, if clear, becomes the
+/// path's second sky query (`q1`). The third of a round's stages, between the shading kernels
+/// and the sky's: what holds a traversal and the walks, so the shading kernels needn't.
+pub fn trace_shadows<M: Media>(s: &Scene, p: &PathState, shadows: &[SkyQuery], base: usize, q1: &mut SkyQuery) -> PathState {
+    let mut next = *p;
+    let mut l = p.l.xyz();
+    let mut rays = p.l.w as u32;
+    let mut rng = p.state.x;
+    let mut blocked = false;
+    let mut j = 0;
+    while j < s.params.shadows.x as usize {
+        let r = shadows[base + j];
+        if r.weight.w == 0.0 {
+            break;
+        }
+        let bits = float_as_bits(r.weight.w);
+        let (from, distance, wi) = (r.o.xyz(), r.o.w, r.d.xyz());
+        if bits & SHADOW_SAME == 0 {
+            rays += 1;
+            blocked = occluded(s, from, wi, distance);
+        }
+        if !blocked {
+            let mut light = r.weight.xyz();
+            if M::ON {
+                light *= media_transmittance(s, from, wi, distance, bits & SHADOW_FLAGS, true, r.d.w, &mut rng);
+            }
+            if bits & SHADOW_SKY != 0 {
+                *q1 = SkyQuery::sky(from, wi, light);
+            } else {
+                l += light;
+            }
+        }
+        j += 1;
+    }
+    next.l = l.extend(rays as f32);
+    next.state.x = rng;
+    next
 }
 
 /// The radiance along one camera ray, a vertex at a time as on the GPU (`bounce`, then its sky
@@ -4840,8 +4913,8 @@ pub fn intersect_paths(
 /// found), its sky queries in its pixel's two slots; those still alive are queued for the next
 /// round. A pass runs `max_depth` + 1 rounds, each over the paths the last left alive:
 /// `intersect_paths`, these (one for each class the scene has), `answer_sky`; then
-/// `add_paths`. Each class's kernel with and without the media's code (`Media`), but for the
-/// medium's own, which is only ever with it.
+/// `add_paths`. Only the medium's own kernel has the media's code (`Media`): the others'
+/// shadow rays, which cross them, are `trace_shadows`'s.
 #[cfg(target_arch = "spirv")]
 #[inline(always)]
 fn shade_queued<M: Media, C: Class>(s: &Scene, class: u32, gid: UVec3, paths: &mut [PathState], queue: &mut [u32], queries: &mut [SkyQuery]) {
@@ -4849,7 +4922,7 @@ fn shade_queued<M: Media, C: Class>(s: &Scene, class: u32, gid: UVec3, paths: &m
     let Some(pixel) = queue::take_class(queue, class, gid, params) else { return };
     let index = pixel as usize;
     let p = paths[index];
-    let (next, q0, q1) = shade::<M, C>(s, &p, pixel % (params.dims.x * params.dims.y));
+    let (next, q0, q1) = shade::<M, C>(s, &p, pixel % (params.dims.x * params.dims.y), queries, shadow_slot(params, pixel));
     paths[index] = next;
     queries[2 * index] = q0;
     queries[2 * index + 1] = q1;
@@ -4923,66 +4996,6 @@ pub fn shade_rocks(
 
 #[cfg(target_arch = "spirv")]
 #[spirv(compute(threads(64)))]
-pub fn shade_surfaces_media(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
-    #[cfg(feature = "ray_query")]
-    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
-) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    shade_queued::<WithMedia, Surfaces>(&s, CLASS_SURFACE, gid, paths, queue, queries);
-}
-
-#[cfg(target_arch = "spirv")]
-#[spirv(compute(threads(64)))]
-pub fn shade_water_media(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
-    #[cfg(feature = "ray_query")]
-    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
-) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    shade_queued::<WithMedia, Water>(&s, CLASS_WATER, gid, paths, queue, queries);
-}
-
-#[cfg(target_arch = "spirv")]
-#[spirv(compute(threads(64)))]
-pub fn shade_rocks_media(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
-    #[cfg(feature = "ray_query")]
-    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
-) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    shade_queued::<WithMedia, Rocks>(&s, CLASS_ROCK, gid, paths, queue, queries);
-}
-
-#[cfg(target_arch = "spirv")]
-#[spirv(compute(threads(64)))]
 pub fn shade_collisions(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
@@ -5023,6 +5036,60 @@ pub fn intersect_paths_media(
     let found = intersect::<WithMedia>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
+}
+
+/// The shadow rays the round's vertices left (`trace_shadows`): over the round's own queue (the
+/// side `intersect_paths` read), after the shading kernels, before the sky's.
+#[cfg(target_arch = "spirv")]
+#[inline(always)]
+fn trace_queued<M: Media>(s: &Scene, gid: UVec3, paths: &mut [PathState], queue: &mut [u32], queries: &mut [SkyQuery]) {
+    let params = s.params;
+    let Some(pixel) = queue::take(queue, gid, params) else { return };
+    let index = pixel as usize;
+    let mut q1 = queries[2 * index + 1];
+    let next = trace_shadows::<M>(s, &paths[index], queries, shadow_slot(params, pixel), &mut q1);
+    paths[index] = next;
+    queries[2 * index + 1] = q1;
+}
+
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn trace_shadow_rays(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
+) {
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    trace_queued::<NoMedia>(&s, gid, paths, queue, queries);
+}
+
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn trace_shadow_rays_media(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
+) {
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    trace_queued::<WithMedia>(&s, gid, paths, queue, queries);
 }
 
 /// The light the sky queries of the paths just advanced find (`sky_light`), added to each

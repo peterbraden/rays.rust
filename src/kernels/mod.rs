@@ -823,6 +823,9 @@ impl Buffers {
                 _ => 0,
             }, sobol_off),
             origin: v4(origin, 0.),
+            // A vertex's shadow rays (`pathtrace::trace_shadows`): every point light, the sun's
+            // octaves (the Oz approximation's in a medium that takes it), an area light, the sky.
+            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, 0, 0, 0),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }

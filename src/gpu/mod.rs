@@ -119,6 +119,8 @@ pub struct GpuRenderer {
     /// (`add_paths`).
     intersect_pipeline: wgpu::ComputePipeline,
     shade_pipelines: Vec<(u32, wgpu::ComputePipeline)>,
+    /// The shadow rays the round's vertices left (`pathtrace::trace_shadows`), over the round's queue.
+    trace_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::ComputePipeline,
     add_pipeline: wgpu::ComputePipeline,
     /// The paths started from their camera rays, and the first round's queue
@@ -311,21 +313,23 @@ impl GpuRenderer {
         let available = adapter.limits();
         // Refuse (and fall back) rather than let wgpu panic on a buffer the device can't bind.
         let pixels = (s.image.width * s.image.height) as u64;
+        // Each slot's two sky queries, then the shadow rays its vertex leaves (`pathtrace::shadow_slot`).
+        let queries_a_slot = 2 + params.shadows.x as u64;
         let largest = available.max_storage_buffer_binding_size.min(available.max_buffer_size);
         for (what, bytes) in [("primitives", std::mem::size_of_val(prims.as_slice()) as u64),
                               ("BVH nodes", std::mem::size_of_val(nodes.as_slice()) as u64),
                               ("tables", std::mem::size_of_val(tables.as_slice()) as u64),
                               ("paths", pixels * std::mem::size_of::<PathState>() as u64),
-                              ("sky queries", 2 * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
+                              ("sky queries and shadow rays", queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
             if bytes > largest {
                 return Err(format!("its {} need {} MB, more than the GPU's largest buffer ({} MB)", what, bytes >> 20, largest >> 20));
             }
         }
         // The wavefront's width (`pathtrace::slots`): as many lanes as the budget and the
         // device's largest buffer have room for.
-        let slot_bytes = std::mem::size_of::<PathState>() as u64 + 2 * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 12;
+        let slot_bytes = std::mem::size_of::<PathState>() as u64 + queries_a_slot * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 4 * (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64;
         let lanes = (WAVEFRONT_BUDGET / (pixels * slot_bytes).max(1))
-            .min(largest / (2 * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
+            .min(largest / (queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
             .clamp(1, PASSES_PER_READ as u64);
         let slots = lanes * pixels;
         limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
@@ -447,13 +451,14 @@ impl GpuRenderer {
         let media = params.media.y > 0;
         let has = |kinds: &[u32]| materials.iter().any(|m| kinds.contains(&m.kind));
         let classes: Vec<(u32, &str)> = [
-            (pathtrace::CLASS_SURFACE, true, if media { "shade_surfaces_media" } else { "shade_surfaces" }),
-            (pathtrace::CLASS_WATER, has(&[pathtrace::MAT_WATER]), if media { "shade_water_media" } else { "shade_water" }),
-            (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), if media { "shade_rocks_media" } else { "shade_rocks" }),
+            (pathtrace::CLASS_SURFACE, true, "shade_surfaces"),
+            (pathtrace::CLASS_WATER, has(&[pathtrace::MAT_WATER]), "shade_water"),
+            (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), "shade_rocks"),
             (pathtrace::CLASS_MEDIUM, media, "shade_collisions"),
         ].into_iter().filter(|c| c.1).map(|(class, _, name)| (class, name)).collect();
         let intersect = if media { "intersect_paths_media" } else { "intersect_paths" };
-        let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
+        let trace = if media { "trace_shadow_rays_media" } else { "trace_shadow_rays" };
+        let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout), (trace, &layout)];
         wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {
@@ -464,7 +469,7 @@ impl GpuRenderer {
         let made: Vec<wgpu::ComputePipeline> = wanted.iter().map(|&(name, layout)| kernel(name, layout)).collect();
         let mut made = made.into_iter();
         let mut next = || made.next().expect("a pipeline for each kernel asked for");
-        let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline) = (next(), next(), next(), next());
+        let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline, trace_pipeline) = (next(), next(), next(), next(), next());
         let shade_pipelines: Vec<(u32, wgpu::ComputePipeline)> = classes.iter().map(|&(class, _)| (class, next())).collect();
         lap(&mut setup, "the kernels");
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -489,7 +494,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let queries_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sky queries"), size: 2 * slots * std::mem::size_of::<SkyQuery>() as u64,
+            label: Some("sky queries and shadow rays"), size: queries_a_slot * slots * std::mem::size_of::<SkyQuery>() as u64,
             usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -592,7 +597,7 @@ impl GpuRenderer {
             let n = halves.len() as u64;
             buffers.extend([("host gathered", n * h.gathered.size()), ("host readback", n * h.readback.size())]);
         }
-        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
+        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, trace_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
             add_group, params, halves, host_kernels,
             empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name,
             #[cfg(not(target_arch = "wasm32"))]
@@ -912,6 +917,7 @@ impl GpuRenderer {
                 kernel(encoder, Stage::Shade, pipeline, arguments);
                 encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, header, 16);
             }
+            kernel(encoder, Stage::Shadow, &self.trace_pipeline, 0);
             kernel(encoder, Stage::Sky, &self.sky_pipeline, 0);
             // The next round reads the side this one filled, and fills the side it read.
             encoder.copy_buffer_to_buffer(&half.queue_buffer, 16 * (1 - side as u64), &half.dispatch_buffer, 0, 16);

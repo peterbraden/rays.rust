@@ -273,6 +273,7 @@ impl<'a> Kernels<'a> {
         lap(&mut stats, Stage::Generate, paths.len());
         let mut done = Vec::with_capacity(paths.len());
         let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::new();
+        let mut shadows: Vec<SkyQuery> = Vec::new();
         let mut round = 0;
         while !paths.is_empty() {
             stats.round(round, paths.len() as u64);
@@ -289,16 +290,26 @@ impl<'a> Kernels<'a> {
                 *p = crate::shapes::leaving::with(*vertex, || pathtrace::find_all(&scene, p, &finder));
             }
             lap(&mut stats, Stage::Intersect, paths.len());
-            // 2. Shade.
+            // 2. Shade, leaving each vertex's shadow rays; then trace them (`trace_shadows`),
+            // in the same order as the GPU's kernels, so the same random numbers.
             queries.clear();
+            let k = self.buffers.params.shadows.x as usize;
+            shadows.clear();
+            shadows.resize(paths.len() * k, SkyQuery::NONE);
+            let mut sky = Vec::with_capacity(paths.len());
             for (i, ((_, pixel, _), p)) in paths.iter_mut().enumerate() {
-                let (next, q0, q1) = pathtrace::shade::<M, pathtrace::AllClasses>(&scene, p, *pixel);
+                let (next, q0, q1) = pathtrace::shade::<M, pathtrace::AllClasses>(&scene, p, *pixel, &mut shadows, i * k);
                 *p = next;
-                if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
-                    queries.push((i, q0, q1));
-                }
+                sky.push((q0, q1));
             }
             lap(&mut stats, Stage::Shade, paths.len());
+            for (i, ((_, p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
+                *p = pathtrace::trace_shadows::<M>(&scene, p, &shadows, i * k, q1);
+                if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
+                    queries.push((i, *q0, *q1));
+                }
+            }
+            lap(&mut stats, Stage::Shadow, paths.len());
             // 3. The sky's answers: a vertex's two summed, then added, as `answer_sky` adds
             // them on the GPU (in any other order the sums differ in their last bits).
             for (i, q0, q1) in &queries {

@@ -76,11 +76,11 @@ def plot(args):
         return None if f is None else f[0]
 
     def value(r):
-        v, s = num(r, args.metric), scale(r)
+        v, s = analysis.metric(r, args.metric), scale(r)
         return None if r["status"] != "ok" or not v or v <= 0 or s is None else v * s
 
     def spread(r):
-        e, s = num(r, std), scale(r)
+        e, s = analysis.metric(r, std), scale(r)
         return (e or 0) * (s or 0)
 
     fig, ax = plt.subplots(figsize=(max(10, 0.9 * len(labels) + 6), 9))
@@ -96,7 +96,9 @@ def plot(args):
     ax.set_xticks(range(len(labels)), list(labels.values()), rotation=45, ha="right")
     ax.set_xlim(-0.5, len(labels) - 0.5)
     ax.set_xlabel("renderer version (first commit; commits changing only scripts or statistics share one; * dirty)")
-    what = {"render_s": "render time", "wall_s": "wall time", "build_s": "build time"}[args.metric]
+    what = {"trace_s": "render time less the GPU's setup", "render_s": "render time",
+            "device_s": "time in the GPU's stages", "setup_s": "GPU setup", "shader_s": "shader compilation",
+            "wall_s": "wall time", "build_s": "build time"}[args.metric]
     ax.set_ylabel(f"{what}, s" + (f" (on {ref}'s scale)" if args.normalise else "") + "; bars: ±1 s.d. of the runs")
     ax.grid(True, which="major", alpha=0.3)
     ax.set_title(f"{args.kind if args.kind != 'any' else 'all'} measurements: {what} by commit, "

@@ -140,6 +140,31 @@ class Logs(unittest.TestCase):
         r = common.parse_log("Rays Cast: 42\nElapsed Time: 759.29ms\n")
         self.assertEqual((r["rays"], r["render_s"], r["integrator"]), ("42", "0.759", "path-tracer"))
 
+    def test_the_gpus_setup_is_counted_apart(self):
+        r = common.parse_log(
+            "- GPU: Apple M1 Pro (Metal), tracing by ray queries\n"
+            "- GPU set up in 839 ms: the scene's buffers 9 ms, the device 3 ms, the shader 752 ms, "
+            "the kernels 39 ms, the acceleration structure 36 ms\n"
+            "- Integrator: the kernels on the GPU\n"
+            "| Elapsed Time: 1.077037333s\n"
+            "|   on the device, stages together: 0.205 s\n")
+        self.assertEqual((r["setup_s"], r["shader_s"], r["device_s"]), ("0.839", "0.752", "0.205"))
+        self.assertEqual((r["render_s"], r["trace_s"]), ("1.077", "0.238"))
+
+    def test_without_a_gpu_the_render_is_the_trace(self):
+        self.assertEqual(common.parse_log(LOG)["trace_s"], "2.500")
+
+    def test_a_gpu_log_without_its_setup_has_no_trace(self):
+        """Commits before the set-up was printed: unknown, rather than the render's time."""
+        r = common.parse_log("- Integrator: the kernels on the GPU\n| Elapsed Time: 1.5s\n")
+        self.assertNotIn("trace_s", r)
+
+    def test_rows_without_a_trace_fall_back_to_the_render(self):
+        old = {"render_s": "3.0", "trace_s": "", "render_std_s": "0.5", "trace_std_s": ""}
+        self.assertEqual((analysis.metric(old, "trace_s"), analysis.metric(old, "trace_std_s")), (3.0, 0.5))
+        self.assertIsNone(analysis.metric(old, "device_s"))
+        self.assertEqual(analysis.metric(dict(old, trace_s="2.0"), "trace_s"), 2.0)
+
     def test_time_on_macos_and_linux(self):
         mac = common.parse_time("  12.00 real  70.5 user  1.5 sys\n  1048576  maximum resident set size\n"
                                 "  7  page faults\n  2097152  peak memory footprint\n")
@@ -293,10 +318,11 @@ class ImageDiffs(unittest.TestCase):
 
     def test_each_commit_is_diffed_against_the_last_and_kept(self):
         """The first picture of a scene has nothing to compare with; the next commit's is
-        compared with it; a failed render neither compares nor replaces the last picture."""
+        compared with it; a failed render neither compares nor replaces the last picture; a
+        picture of the scene with other overrides is compared only with its own kind."""
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        shades = iter([50, 50, 60, 60, None])
+        shades = iter([50, 50, 60, 60, None, 90])
         rows = []
 
         def render(cmd, log, timing, timeout=None, cwd=None):
@@ -319,11 +345,14 @@ class ImageDiffs(unittest.TestCase):
             suite.measure("rays", "aaaaaaaaaaa", "0", [entry], 2, 60)
             suite.measure("rays", "bbbbbbbbbbb", "0", [entry], 2, 60)
             suite.measure("rays", "ccccccccccc", "0", [entry], 1, 60)
+            suite.measure("rays", "ddddddddddd", "0", [dict(entry, overrides={"width": 64})], 1, 60)
+        # The last, at another size, is another scene: nothing of it to compare with.
         self.assertEqual([(r["status"], r["diff_bias"]) for r in rows],
-                         [("ok", ""), ("ok", "10.000"), ("failed", "")])
-        kept = os.path.join(d.name, "images", "teapot-sky")
+                         [("ok", ""), ("ok", "10.000"), ("failed", ""), ("ok", "")])
+        h = common.file_hash(os.path.join(common.ROOT, entry["scene"]))
+        kept = os.path.join(d.name, "images", "teapot-sky", h)
         self.assertEqual(sorted(os.listdir(kept)), ["aaaaaaaaa.png", "bbbbbbbbb.png"])
-        with open(os.path.join(d.name, "images", "teapot-sky.png"), "rb") as f:
+        with open(os.path.join(d.name, "images", f"teapot-sky.{h}.png"), "rb") as f:
             self.assertEqual(common.image_diff(f.read(), png(60))["diff_rmse"], "0.000")
 
 

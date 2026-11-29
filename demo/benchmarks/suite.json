@@ -10,6 +10,6 @@
     {"scene": "demo/scenes/block-terrain.json", "width": 1080, "height": 480, "supersamples": 32, "why": "terrain, a host shape for the wavefront"},
     {"scene": "demo/scenes/cumulus.json", "supersamples": 8, "why": "media on the path tracer"},
     {"scene": "demo/scenes/forest-aerial.json", "width": 600, "height": 350, "supersamples": 8, "why": "a forest's levels of detail"},
-    {"scene": "demo/scenes/ocean-boat.json", "width": 600, "height": 600, "supersamples": 32, "why": "the ocean"}
+    {"scene": "demo/scenes/ocean-boat.json", "why": "the ocean and a mesh at full size: a long render mostly on the GPU, so its setup barely counts"}
   ]
 }

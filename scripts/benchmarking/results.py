@@ -11,8 +11,12 @@
                        overrides. Times only compare between rows of the same hash
   status, note         ok or failed (note: the log's last line); for ok rows, why the GPU or
                        the wavefront integrator passed the scene over
-  runs                 renders measured; wall_s, build_s and render_s are their means and the
-                       *_std_s columns their standard deviations
+  runs                 renders measured; wall_s, build_s, render_s, trace_s and device_s are
+                       their means and the *_std_s columns their standard deviations
+  render_s             the render's elapsed time, which includes setting up the GPU
+  trace_s              render_s less setup_s: the comparable figure across integrators
+  setup_s, shader_s    setting up the GPU, and compiling its shader within that
+  device_s             the GPU's kernels, stages together
   integrator, width, height, samples, rays, mrays_per_s, primitives, peak_build_mib
                        from the render's log
   peak_rss_mib, peak_footprint_mib, major_faults, cpu_s
@@ -33,7 +37,8 @@ PREVIEW_CSV = os.path.join(common.OUT, "previews.csv")
 LOGS = os.path.join(common.BENCH, "logs")
 FIELDS = [
     "kind", *common.MACHINE_FIELDS, "preview_samples", "scene", "scene_hash", "status", "runs",
-    "wall_s", "wall_std_s", "build_s", "build_std_s", "render_s", "render_std_s", "integrator",
+    "wall_s", "wall_std_s", "build_s", "build_std_s", "render_s", "render_std_s", "trace_s", "trace_std_s", "setup_s",
+    "shader_s", "device_s", "device_std_s", "integrator",
     "width", "height", "samples", "rays", "mrays_per_s", "primitives", "peak_build_mib",
     "peak_rss_mib", "peak_footprint_mib", "major_faults", "cpu_s", *common.DIFF_FIELDS, "note",
 ]
@@ -61,11 +66,14 @@ def combine(renders):
         row["note"] = next(r.get("last_line", "") for r in renders if r.get("status") != "ok")
         return row
     row["status"] = "ok"
-    for key in ["wall_s", "build_s", "render_s"]:
+    for key in ["wall_s", "build_s", "render_s", "trace_s", "device_s"]:
         values = [common.num(r, key) for r in ok]
         values = [v for v in values if v is not None]
         row[key] = f"{statistics.mean(values):.3f}" if values else ""
         row[key.replace("_s", "_std_s")] = f"{statistics.stdev(values):.3f}" if len(values) > 1 else ""
+    for key in ["setup_s", "shader_s"]:
+        values = [common.num(r, key) for r in ok if common.num(r, key) is not None]
+        row[key] = f"{statistics.mean(values):.3f}" if values else ""
     for key in ["peak_rss_mib", "peak_footprint_mib", "major_faults", "peak_build_mib"]:
         values = [common.num(r, key) for r in ok if common.num(r, key) is not None]
         row[key] = f"{max(values):.0f}" if values else ""

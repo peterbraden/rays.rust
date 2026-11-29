@@ -37,7 +37,10 @@ from benchmarking import allscenes, analysis, common, integrators, plot, suite, 
 
 def comparison_options(p):
     p.add_argument("--preview", action="store_true", help="previews (all --samples)")
-    p.add_argument("--metric", default="render_s", choices=["render_s", "wall_s", "build_s"])
+    p.add_argument("--metric", default="trace_s",
+                   choices=["trace_s", "render_s", "device_s", "setup_s", "shader_s", "wall_s", "build_s"],
+                   help="trace_s: the render less the GPU's set-up (default); device_s: the GPU's "
+                        "stages; setup_s and shader_s: setting up the GPU and compiling its shader")
     p.add_argument("--reference", help="the machine others are scaled to (default: the one with the most rows)")
     p.add_argument("--min-seconds", type=float, default=1.0,
                    help="times shorter than this don't count towards machines' factors (timer noise)")
@@ -76,7 +79,8 @@ def main():
     p.add_argument("--preview", action="store_true", help="previews")
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--threshold", type=float, default=0.1, help="the change in render time worth listing")
-    p.add_argument("--min-seconds", type=float, default=5, help="ignore scenes quicker than this")
+    p.add_argument("--min-seconds", type=float,
+                   help="ignore scenes quicker than this (default: 0.5 for suite, 5 for all)")
     p.add_argument("--diff", type=float, default=2, help="RMS difference of block averages, in levels, worth listing")
 
     p = sub.add_parser("machines", help="each machine's speed against the reference")

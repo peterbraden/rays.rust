@@ -56,18 +56,27 @@ def work(row, keys):
     return (renderer(row, keys), row["scene"], row["scene_hash"], row["integrator"])
 
 
-def timings(rows, keys, metric, min_seconds):
+def metric(row, name):
+    """A row's figure; trace_s, the render less the GPU's set-up, is render_s for rows measured
+    before it was recorded whose logs are gone."""
+    v = num(row, name)
+    if v is None and name in ("trace_s", "trace_std_s"):
+        v = num(row, name.replace("trace", "render"))
+    return v
+
+
+def timings(rows, keys, metric_name, min_seconds):
     """{work: {machine: median metric}} over the rows that rendered."""
     out = {}
     for r in rows:
-        v = num(r, metric)
+        v = metric(r, metric_name)
         if r["status"] != "ok" or v is None or v < min_seconds:
             continue
         out.setdefault(work(r, keys), {}).setdefault(machine_key(r), []).append(v)
     return {w: {m: median(vs) for m, vs in ms.items()} for w, ms in out.items()}
 
 
-def machine_factors(rows, keys, metric="render_s", reference=None, min_seconds=1.0):
+def machine_factors(rows, keys, metric="trace_s", reference=None, min_seconds=1.0):
     """Each (machine, device)'s factor onto the reference machine's times.
 
     A time on machine M times its factor is the time the reference would take. Factors are
@@ -186,20 +195,25 @@ def report(args):
         if p is None or p["status"] != "ok":
             continue
         (same if p["scene_hash"] == r["scene_hash"] else changed).append((r, p))
-    for key, label in [("render_s", "render"), ("build_s", "build"), ("wall_s", "wall")]:
-        a = sum(num(p, key) or 0 for _, p in same)
-        b = sum(num(r, key) or 0 for r, _ in same)
+    for key, label in [("trace_s", "render"), ("setup_s", "GPU setup"), ("build_s", "build"),
+                       ("wall_s", "wall")]:
+        a = sum(metric(p, key) or 0 for _, p in same)
+        b = sum(metric(r, key) or 0 for r, _ in same)
         if a:
-            print(f"  {label:<7} {hours(a):>8} -> {hours(b):>8} ({(b / a - 1) * 100:+.0f}%) over {len(same)} unchanged scenes")
-    moves = []
-    for r, p in same:
-        a, b = num(p, "render_s"), num(r, "render_s")
-        if a and b and max(a, b) >= args.min_seconds and abs(b / a - 1) >= args.threshold:
-            moves.append((b / a, r, a, b))
-    if moves:
-        print(f"\n  Render time changed by {args.threshold:.0%} or more:")
-        for ratio, r, a, b in sorted(moves, key=lambda m: m[0]):
-            print(f"    {r['scene']:<28} {hours(a):>8} -> {hours(b):>8}  x{ratio:.2f}")
+            print(f"  {label:<9} {hours(a):>8} -> {hours(b):>8} ({(b / a - 1) * 100:+.0f}%) over {len(same)} unchanged scenes")
+    print("  (render: less the GPU's setup, which is counted apart)")
+    min_seconds = args.min_seconds if args.min_seconds is not None else 0.5 if kind == "suite" else 5
+    for key, what in [("trace_s", "Render time, less the GPU's setup,"), ("setup_s", "GPU setup")]:
+        moves = []
+        for r, p in same:
+            a, b = metric(p, key), metric(r, key)
+            if a and b and max(a, b) >= (min_seconds if key == "trace_s" else 0.1) \
+                    and abs(b / a - 1) >= args.threshold:
+                moves.append((b / a, r, a, b))
+        if moves:
+            print(f"\n  {what} changed by {args.threshold:.0%} or more:")
+            for ratio, r, a, b in sorted(moves, key=lambda m: m[0]):
+                print(f"    {r['scene']:<28} {hours(a):>8} -> {hours(b):>8}  x{ratio:.2f}")
     switched = [(r, p) for r, p in same + changed if r["integrator"] != p["integrator"]]
     if switched:
         print("\n  Rendered differently:")

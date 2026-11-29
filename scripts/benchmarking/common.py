@@ -215,6 +215,11 @@ def parse_log(text):
                                  if "wavefront" in m.group(1) else "path-tracer")
         elif m := re.match(r"- GPU: (.+)", l):
             row["gpu"] = m.group(1)
+        elif m := re.match(r"- GPU set up in ([0-9.]+) ms(?::.*?the shader ([0-9.]+) ms)?", l):
+            row["setup_s"] = f"{float(m.group(1)) / 1e3:.3f}"
+            row["shader_s"] = f"{float(m.group(2)) / 1e3:.3f}" if m.group(2) else ""
+        elif m := re.match(r"\|\s*on the device, stages together: ([0-9.]+) s", l):
+            row["device_s"] = m.group(1)
         elif m := re.match(r"- The GPU can't render this scene \((.*)\); rendering with", l):
             gpu_refused = m.group(1)
         elif m := re.match(r"- The wavefront integrator (?:can't render this scene \((.*)\)|doesn't sample adaptively); rendering with the path tracer", l):
@@ -238,6 +243,11 @@ def parse_log(text):
         row["integrator"] = "wavefront"
     elif "render_s" in row:
         row["integrator"] = "path-tracer"
+    if row.get("render_s"):
+        # The render's clock starts before the GPU is set up: its own time is the rest.
+        setup = float(row["setup_s"]) if row.get("setup_s") else 0.0
+        if setup or row.get("integrator") != "gpu":
+            row["trace_s"] = f"{max(float(row['render_s']) - setup, 0.0):.3f}"
     row["note"] = "; ".join(r for r in [gpu_refused, wavefront_refused] if r)
     row["last_line"] = lines[-1] if lines else ""
     return row
@@ -356,7 +366,9 @@ def num(row, key):
 
 
 def hours(s):
-    return f"{int(s // 3600)}h {int(s % 3600 // 60):02d}m" if s >= 3600 else f"{s:.0f}s" if s < 120 else f"{s / 60:.0f}m"
+    if s >= 3600:
+        return f"{int(s // 3600)}h {int(s % 3600 // 60):02d}m"
+    return f"{s / 60:.0f}m" if s >= 120 else f"{s:.0f}s" if s >= 10 else f"{s:.2f}s"
 
 
 def relative(path):

@@ -158,7 +158,8 @@ def measure(binary, commit, dirty, entries, runs, timeout):
         row.update(results.combine(renders))
         row.update({"kind": "suite", "scene": entry["name"], "scene_hash": scene_hash})
         row["gpu"] = renders[-1].get("gpu", "")
-        last = os.path.join(IMAGES, entry["name"] + ".png")
+        # The last picture of this scene as rendered now (its hash: the file and its overrides).
+        last = os.path.join(IMAGES, f"{entry['name']}.{scene_hash}.png")
         if row["status"] == "ok" and os.path.exists(image):
             # Against the last picture this machine took of the scene: the commit before,
             # when backfilling oldest first.
@@ -167,7 +168,8 @@ def measure(binary, commit, dirty, entries, runs, timeout):
                     row.update(common.image_diff(a.read(), b.read()))
             shutil.copy(image, last)
             # Every commit's picture, to look at where the differences say something changed.
-            kept = os.path.join(IMAGES, entry["name"], f"{commit[:9]}{'+dirty' if dirty == '1' else ''}.png")
+            kept = os.path.join(IMAGES, entry["name"], scene_hash,
+                                f"{commit[:9]}{'+dirty' if dirty == '1' else ''}.png")
             os.makedirs(os.path.dirname(kept), exist_ok=True)
             shutil.copy(image, kept)
         results.append(row)

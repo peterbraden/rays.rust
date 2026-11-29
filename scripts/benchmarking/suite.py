@@ -135,8 +135,9 @@ def measure(binary, commit, dirty, entries, runs, timeout):
     for entry in entries:
         path, scene_hash = prepare(entry)
         image = os.path.splitext(path)[0] + ".png"
-        renders = []
-        for i in range(runs):
+        renders, attempt, warmed = [], 0, False
+        while len(renders) < runs:
+            i, attempt = attempt, attempt + 1
             for stale in [image, image + ".accum", path + ".accum"]:
                 if os.path.exists(stale):
                     os.remove(stale)
@@ -144,7 +145,12 @@ def measure(binary, commit, dirty, entries, runs, timeout):
             timing = os.path.join(logs, f"{entry['name']}.{i}.time")
             status, wall = common.timed([binary, os.path.relpath(path, common.ROOT)], log, timing,
                                         timeout=timeout)
-            renders.append(results.render_figures(log, timing, wall, status))
+            figures = results.render_figures(log, timing, wall, status)
+            if status == 0 and figures.get("integrator") == "gpu" and not warmed:
+                # The first render on the GPU pays for compiling its pipelines; render again.
+                warmed = True
+                continue
+            renders.append(figures)
             if status != 0:
                 break
         row = {k: "" for k in results.FIELDS}
@@ -158,8 +164,12 @@ def measure(binary, commit, dirty, entries, runs, timeout):
             # when backfilling oldest first.
             if os.path.exists(last):
                 with open(image, "rb") as a, open(last, "rb") as b:
-                    row["diff_mean"], row["diff_rmse"] = common.image_diff(a.read(), b.read())
+                    row.update(common.image_diff(a.read(), b.read()))
             shutil.copy(image, last)
+            # Every commit's picture, to look at where the differences say something changed.
+            kept = os.path.join(IMAGES, entry["name"], f"{commit[:9]}{'+dirty' if dirty == '1' else ''}.png")
+            os.makedirs(os.path.dirname(kept), exist_ok=True)
+            shutil.copy(image, kept)
         results.append(row)
         spread = f" ± {row['render_std_s']}" if row.get("render_std_s") else ""
         print(f"  {entry['name']:<20} {row['status']:<6} render {row.get('render_s') or '-':>8}{spread} s"

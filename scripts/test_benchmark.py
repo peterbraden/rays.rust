@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of scripts/benchmark.py's parsing, combining and comparing.
 
-  python3 scripts/test_benchmark.py
+  uv run --with pillow --with numpy scripts/test_benchmark.py  # without them, image diffs are skipped
 """
 import json
 import os
@@ -239,6 +239,123 @@ class Files(unittest.TestCase):
             common.append_row(path, {"a": 1}, ["a"])
             common.append_row(path, {"a": 2, "b": 3}, ["a", "b"])
             self.assertEqual(common.read_rows(path), [{"a": "1", "b": ""}, {"a": "2", "b": "3"}])
+
+
+def png(value, size=(4, 4)):
+    """A grey PNG's bytes."""
+    import io
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new("RGB", size, (value,) * 3).save(out, format="PNG")
+    return out.getvalue()
+
+
+def grey(levels):
+    """A PNG's bytes from a 2-D array of levels."""
+    import io
+    import numpy as np
+    from PIL import Image
+    out = io.BytesIO()
+    Image.fromarray(np.repeat(levels[:, :, None], 3, axis=2).astype(np.uint8)).save(out, format="PNG")
+    return out.getvalue()
+
+
+@unittest.skipIf(common.can_diff_images(), "needs Pillow and numpy")
+class ImageDiffs(unittest.TestCase):
+    def test_the_difference_is_in_8_bit_levels(self):
+        d = common.image_diff(png(13, (8, 8)), png(10, (8, 8)))
+        self.assertEqual(d, {"diff_mean": "3.000", "diff_rmse": "3.000", "diff_bias": "3.000",
+                             "diff_coarse": "3.000"})
+        self.assertEqual(common.image_diff(png(10), png(13))["diff_bias"], "-3.000")
+        self.assertEqual(set(common.image_diff(png(10), png(10, (4, 5))).values()), {"size"})
+
+    def test_blocks_average_noise_away_but_not_a_shift(self):
+        """Noise alone: a large RMS difference, a small one in blocks. A shifted picture: large
+        in both, though its brightness is the same."""
+        import numpy as np
+        rng = np.random.default_rng(1)
+        scene = np.kron(np.indices((8, 8)).sum(axis=0) % 2, np.ones((16, 16))) * 200 + 20
+        noisy = lambda: np.clip(scene + rng.normal(0, 30, scene.shape), 0, 255)
+        noise = common.image_diff(grey(noisy()), grey(noisy()))
+        self.assertGreater(float(noise["diff_rmse"]), 30)
+        self.assertLess(float(noise["diff_coarse"]), 6)
+        shifted = common.image_diff(grey(np.roll(scene, 5, axis=1)), grey(scene))
+        self.assertGreater(float(shifted["diff_coarse"]), 30)
+        self.assertLess(abs(float(shifted["diff_bias"])), 1)
+
+    def test_each_commit_is_diffed_against_the_last_and_kept(self):
+        """The first picture of a scene has nothing to compare with; the next commit's is
+        compared with it; a failed render neither compares nor replaces the last picture."""
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        shades = iter([50, 50, 60, 60, None])
+        rows = []
+
+        def render(cmd, log, timing, timeout=None, cwd=None):
+            open(log, "w").close()
+            shade = next(shades)
+            if shade is None:
+                return 1, 1.0
+            image = os.path.splitext(os.path.join(common.ROOT, cmd[1]))[0] + ".png"
+            with open(image, "wb") as f:
+                f.write(png(shade))
+            return 0, 1.0
+
+        entry = {"name": "teapot-sky", "scene": "demo/benchmarks/teapot-sky.json", "overrides": {}}
+        with mock.patch.object(common, "OUT", d.name), \
+                mock.patch.object(suite, "SCENES", os.path.join(d.name, "suite")), \
+                mock.patch.object(suite, "IMAGES", os.path.join(d.name, "images")), \
+                mock.patch.object(common, "timed", render), \
+                mock.patch.object(common, "machine_columns", lambda run, c, dirty: {"commit": c}), \
+                mock.patch.object(results, "append", rows.append):
+            suite.measure("rays", "aaaaaaaaaaa", "0", [entry], 2, 60)
+            suite.measure("rays", "bbbbbbbbbbb", "0", [entry], 2, 60)
+            suite.measure("rays", "ccccccccccc", "0", [entry], 1, 60)
+        self.assertEqual([(r["status"], r["diff_bias"]) for r in rows],
+                         [("ok", ""), ("ok", "10.000"), ("failed", "")])
+        kept = os.path.join(d.name, "images", "teapot-sky")
+        self.assertEqual(sorted(os.listdir(kept)), ["aaaaaaaaa.png", "bbbbbbbbb.png"])
+        with open(os.path.join(d.name, "images", "teapot-sky.png"), "rb") as f:
+            self.assertEqual(common.image_diff(f.read(), png(60))["diff_rmse"], "0.000")
+
+
+class Warmup(unittest.TestCase):
+    def measure(self, integrator, statuses):
+        """The render times measure keeps of renders by this integrator, failing as told."""
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        statuses, seconds, rows = iter(statuses), iter(range(1, 10)), []
+
+        def render(cmd, log, timing, timeout=None, cwd=None):
+            with open(log, "w") as f:
+                f.write(f"- Integrator: {integrator}\n")
+            return next(statuses), float(next(seconds))
+
+        entry = {"name": "teapot-sky", "scene": "demo/benchmarks/teapot-sky.json", "overrides": {}}
+        figures = lambda log, timing, wall, status: {"integrator": integrator, "wall_s": f"{wall:.2f}",
+                                                     "render_s": f"{wall:.2f}",
+                                                     "status": "ok" if status == 0 else "failed"}
+        with mock.patch.object(common, "OUT", d.name), \
+                mock.patch.object(suite, "SCENES", os.path.join(d.name, "suite")), \
+                mock.patch.object(suite, "IMAGES", os.path.join(d.name, "images")), \
+                mock.patch.object(common, "timed", render), \
+                mock.patch.object(results, "render_figures", figures), \
+                mock.patch.object(common, "machine_columns", lambda run, c, dirty: {"commit": c}), \
+                mock.patch.object(results, "append", rows.append):
+            suite.measure("rays", "aaaaaaaaaaa", "0", [entry], 2, 60)
+        return rows[0]
+
+    def test_the_first_gpu_render_is_dropped(self):
+        row = self.measure("gpu", [0, 0, 0])
+        self.assertEqual((row["status"], row["runs"], row["render_s"]), ("ok", 2, "2.500"))
+
+    def test_cpu_renders_are_all_kept(self):
+        row = self.measure("wavefront", [0, 0])
+        self.assertEqual((row["runs"], row["render_s"]), (2, "1.500"))
+
+    def test_a_failed_first_render_is_not_taken_for_a_warm_up(self):
+        row = self.measure("gpu", [1])
+        self.assertEqual(row["status"], "failed")
 
 
 if __name__ == "__main__":

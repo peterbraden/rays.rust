@@ -110,7 +110,7 @@ Rays.rust is a raytracer written in Rust with the following features:
   season) by `scripts/lod-suite.py` (FLIP, brightness near and far, memory, time; results in
   `target/lod-suite/`, docs/research/learned-lod/suite.md)
 - Benchmarks: `scripts/benchmark.py` (code in `scripts/benchmarking/`, tests
-  `python3 scripts/test_benchmark.py`). `suite` renders the key scenes (`demo/benchmarks/suite.json`,
+  `uv run --with pillow --with numpy scripts/test_benchmark.py`). `suite` renders the key scenes (`demo/benchmarks/suite.json`,
   with size and sample overrides) several times each, on the working tree or at commits built in a
   scratch worktree (`--history N --every K` backfills master, skipping renderers this machine has
   measured); `all` renders every demo scene at full settings (refreshing their images, hours);
@@ -119,7 +119,11 @@ Rays.rust is a raytracer written in Rust with the following features:
   from work both measured: the same scene, the same trees of src/ and shaders/) and `plot`
   (`uv run --with matplotlib`: time by commit, a colour a scene, a marker a machine, error bars);
   `compare` (the integrators' time and FLIP) and `variance` (noise efficiency) append to their own
-  CSVs beside it. On a Mac it keeps the machine awake while it runs
+  CSVs beside it. `suite` and `all` diff each picture against the last (`diff_coarse`: RMS of 8-pixel block
+  averages, which noise barely moves, so above about 2 levels the picture changed; `diff_bias`: brightness;
+  `suite` keeps each commit's in `target/benchmark/images/<scene>/`, and drops the first GPU render, which
+  compiles pipelines), so need Pillow: `uv run --with pillow --with numpy`.
+  On a Mac it keeps the machine awake while it runs
 
 ## Development Best Practices
 - Make small, incremental changes focused on a single concern

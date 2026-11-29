@@ -91,7 +91,7 @@ def run_all(args):
                 old = head_image(image)
                 if old:
                     with open(image, "rb") as f:
-                        row["diff_mean"], row["diff_rmse"] = common.image_diff(f.read(), old)
+                        row.update(common.image_diff(f.read(), old))
             if args.commit:
                 subprocess.run(["git", "commit", "-q", "-m", f"Render the {name} scene", "--", image],
                                cwd=common.ROOT)

@@ -77,7 +77,7 @@ def main():
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--threshold", type=float, default=0.1, help="the change in render time worth listing")
     p.add_argument("--min-seconds", type=float, default=5, help="ignore scenes quicker than this")
-    p.add_argument("--diff", type=float, default=8, help="RMS difference in levels worth listing")
+    p.add_argument("--diff", type=float, default=2, help="RMS difference of block averages, in levels, worth listing")
 
     p = sub.add_parser("machines", help="each machine's speed against the reference")
     comparison_options(p)
@@ -85,7 +85,7 @@ def main():
     p = sub.add_parser("plot", help="chart every scene's time by commit")
     comparison_options(p)
     p.add_argument("scene", nargs="*", help="only these scenes")
-    p.add_argument("--kind", default="suite", choices=["suite", "all", "any"])
+    p.add_argument("--kind", default="any", choices=["suite", "all", "any"])
     p.add_argument("--normalise", action="store_true", help="each machine's times on the reference's scale")
     p.add_argument("-o", "--output", help="the image (.png, .svg, .pdf; default target/benchmark/history.png)")
 
@@ -102,6 +102,10 @@ def main():
     p.add_argument("--no-build", action="store_true")
 
     args = ap.parse_args()
+    if args.command in ["suite", "all"] and not getattr(args, "list", False):
+        missing = common.can_diff_images()
+        if missing:
+            raise SystemExit(f"Can't compare images: {missing}")
     if args.command in ["suite", "all", "compare", "variance"] and not getattr(args, "list", False):
         common.keep_awake()
         common.stop_with_children()

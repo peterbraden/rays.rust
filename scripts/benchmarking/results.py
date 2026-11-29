@@ -17,8 +17,11 @@
                        from the render's log
   peak_rss_mib, peak_footprint_mib, major_faults, cpu_s
                        from /usr/bin/time (the most of any run, CPU seconds their mean)
-  diff_mean, diff_rmse the picture against the last one this machine measured of the scene
-                       (all: HEAD's image), in 8-bit levels; needs Pillow and numpy
+  diff_mean, diff_rmse, diff_bias, diff_coarse
+                       the picture against the last one this machine measured of the scene
+                       (all: HEAD's image), in 8-bit levels: mean and RMS difference (mostly
+                       noise at few samples), mean signed difference (brightness), RMS
+                       difference of 8-pixel blocks (what changed); needs Pillow and numpy
 """
 import os
 import statistics
@@ -32,7 +35,7 @@ FIELDS = [
     "kind", *common.MACHINE_FIELDS, "preview_samples", "scene", "scene_hash", "status", "runs",
     "wall_s", "wall_std_s", "build_s", "build_std_s", "render_s", "render_std_s", "integrator",
     "width", "height", "samples", "rays", "mrays_per_s", "primitives", "peak_build_mib",
-    "peak_rss_mib", "peak_footprint_mib", "major_faults", "cpu_s", "diff_mean", "diff_rmse", "note",
+    "peak_rss_mib", "peak_footprint_mib", "major_faults", "cpu_s", *common.DIFF_FIELDS, "note",
 ]
 
 

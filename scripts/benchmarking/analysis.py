@@ -210,8 +210,9 @@ def report(args):
     newly_failed = [r["scene"] for r in this if r["status"] != "ok" and prev.get(r["scene"], {}).get("status") == "ok"]
     if newly_failed:
         print(f"\n  Failed this time only: {', '.join(newly_failed)}")
-    differ = [r for r in ok if (num(r, "diff_rmse") or 0) >= args.diff]
+    differ = [r for r in ok if (num(r, "diff_coarse") or 0) >= args.diff]
     if differ:
-        print(f"\n  Pictures differing from the last by {args.diff} levels RMS or more:")
+        print(f"\n  Pictures differing from the last by {args.diff} levels RMS in "
+              f"{common.COARSE}-pixel blocks or more (brightness change in brackets):")
         for r in differ:
-            print(f"    {r['scene']:<28} {r['diff_rmse']}")
+            print(f"    {r['scene']:<28} {r['diff_coarse']:>8}  ({r['diff_bias']})")

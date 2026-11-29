@@ -272,17 +272,35 @@ def png_pixels(data):
     return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"), dtype=np.float64)
 
 
-def image_diff(a, b):
-    """Mean and RMS difference of two PNGs (bytes), in 8-bit levels; blank without Pillow."""
+def can_diff_images():
+    """Why images can't be compared here (Pillow or numpy missing), or None."""
     try:
-        import numpy as np
-        x, y = png_pixels(a), png_pixels(b)
-    except ImportError:
-        return "", ""
+        import numpy  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError as e:
+        return f"{e.name} is missing: run with `uv run --with pillow --with numpy scripts/benchmark.py ...`"
+    return None
+
+
+DIFF_FIELDS = ["diff_mean", "diff_rmse", "diff_bias", "diff_coarse"]
+COARSE = 8  # pixels a side of the blocks diff_coarse averages
+
+
+def image_diff(a, b):
+    """Two PNGs (bytes), `a` the newer, compared in 8-bit levels: their mean and RMS difference,
+    which noise alone makes large at a few samples; the mean signed difference (a change in
+    brightness); and the RMS difference of COARSE-pixel block averages, which averages most
+    noise away and leaves what changed in the picture."""
+    import numpy as np
+    x, y = png_pixels(a), png_pixels(b)
     if x.shape != y.shape:
-        return "size", "size"
+        return {k: "size" for k in DIFF_FIELDS}
     d = x - y
-    return f"{np.abs(d).mean():.3f}", f"{np.sqrt((d * d).mean()):.3f}"
+    n = COARSE if min(d.shape[:2]) >= COARSE else 1
+    h, w = d.shape[0] // n * n, d.shape[1] // n * n
+    blocks = d[:h, :w].reshape(h // n, n, w // n, n, -1).mean(axis=(1, 3))
+    return {"diff_mean": f"{np.abs(d).mean():.3f}", "diff_rmse": f"{np.sqrt((d * d).mean()):.3f}",
+            "diff_bias": f"{d.mean():.3f}", "diff_coarse": f"{np.sqrt((blocks * blocks).mean()):.3f}"}
 
 
 def file_hash(path):

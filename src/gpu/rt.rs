@@ -12,7 +12,9 @@
 //! the BVH's traversal would. A table in `tables` maps each structure's primitives back to
 //! `prims` (`map_table`).
 //!
-//! `RAYS_GPU_BVH=1` keeps to the BVH where ray queries are available, to compare them.
+//! `RAYS_GPU_BVH=1` keeps to the BVH where ray queries are available, to compare them. A
+//! software driver keeps to it too: lavapipe offers ray queries, but its process faults in
+//! the GPU tests with them (CI from 07331ab8 on), and its traversal is the CPU's either way.
 
 use pathtrace::glam::Vec4;
 use crate::kernels::GpuPrim;
@@ -28,7 +30,13 @@ pub(super) struct Acceleration {
 
 /// Whether to trace by ray queries on this adapter.
 pub(super) fn wanted(adapter: &wgpu::Adapter) -> bool {
-    adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("RAYS_GPU_BVH").is_none()
+    wanted_on(adapter.features(), adapter.get_info().device_type, std::env::var_os("RAYS_GPU_BVH").is_some())
+}
+
+/// Whether to trace by ray queries on a device with `features` of `kind`, unless the BVH is
+/// asked for: only on hardware.
+fn wanted_on(features: wgpu::Features, kind: wgpu::DeviceType, bvh: bool) -> bool {
+    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && kind != wgpu::DeviceType::Cpu && !bvh
 }
 
 /// The bounded primitives' indices in `prims`: the triangles, then the rest (spheres).
@@ -159,6 +167,17 @@ pub(super) fn build(device: &wgpu::Device, queue: &wgpu::Queue, prims: &[GpuPrim
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
+
+    #[test]
+    fn test_ray_queries_only_on_hardware() {
+        let rq = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        assert!(wanted_on(rq, wgpu::DeviceType::DiscreteGpu, false));
+        assert!(wanted_on(rq, wgpu::DeviceType::IntegratedGpu, false));
+        // lavapipe and other software drivers keep to the BVH.
+        assert!(!wanted_on(rq, wgpu::DeviceType::Cpu, false));
+        assert!(!wanted_on(rq, wgpu::DeviceType::IntegratedGpu, true));
+        assert!(!wanted_on(wgpu::Features::empty(), wgpu::DeviceType::DiscreteGpu, false));
+    }
 
     #[test]
     fn test_the_map_lists_triangles_then_spheres() {

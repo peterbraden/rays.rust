@@ -399,6 +399,11 @@ const CRAG_GULLIES: f64 = 3.;
 const CRAG_HEIGHT: f64 = 0.25;
 const CRAG_LONGEST: f64 = 600.;
 
+/// The longest wavelength of bare rock's shading relief (`Ground::rough_rock`), metres, and how
+/// much of it tilts the normal.
+const ROUGH_ROCK: f64 = 32.;
+const ROUGH_ROCK_AMOUNT: f64 = 0.8;
+
 impl Relief {
     /// `finest`: the spacing below which detail is synthetic; layers coarser than it have the
     /// planet's own relief down to it put back.
@@ -1025,6 +1030,16 @@ impl Bare {
         if k < Bare::LOOSE.len() { Bare::LOOSE[k] } else { Bare::Rock(Rock::from_index(k - Bare::LOOSE.len())) }
     }
 
+    /// How much it is bare rock, weathered at the scales a mountainside shows from afar
+    /// (`Ground::weathering`): rock in full, loose rock half.
+    fn rocky(self) -> f64 {
+        match self {
+            Bare::Rock(_) | Bare::Bedded | Bare::Foliated | Bare::Lichened | Bare::Crust => 1.,
+            Bare::Scree | Bare::Rubble => 0.5,
+            _ => 0.,
+        }
+    }
+
     /// The library's material for it: rocks by their lithology (slate for shale), the rest by
     /// what they are, many of them presets fitted to photographs (`scripts/fit-material.py`).
     fn library(self) -> Option<&'static str> {
@@ -1170,6 +1185,25 @@ fn lava_material(kind: Bare, seed: u64) -> serde_json::Value {
         }
     }
 }
+/// A library material made matte, as rock and soil out on a landscape are: its glossy layers
+/// (`plastic`, for polished or freshly broken stone) made `lambertian`, keeping their colours
+/// and bumps. Weathered rock is rough at every scale down to its grains, which scatter what a
+/// smooth surface would reflect as a sheen; drawn glossy, a mountainside looked like plastic.
+fn weathered(m: &mut serde_json::Value) {
+    match m {
+        serde_json::Value::Object(o) => {
+            if o.get("type").and_then(|t| t.as_str()) == Some("plastic") {
+                o.insert("type".into(), serde_json::json!("lambertian"));
+                o.remove("roughness");
+                o.remove("refractive_index");
+            }
+            for v in o.values_mut() { weathered(v); }
+        }
+        serde_json::Value::Array(a) => for v in a.iter_mut() { weathered(v); },
+        _ => {}
+    }
+}
+
 /// Open ground of albedo `g` (grass, meadow, tundra, steppe) on ground whose normal is `flat`
 /// (its cosine to the vertical) made patchy, by noise `n(scale, offset)` in [0, 1]: drier and
 /// paler on steep, well-drained ground and in patches hundreds of metres across, lusher in
@@ -1221,7 +1255,13 @@ impl Ground {
                     Bare::Woods => (canopy_material(8., [0.017, 0.028, 0.011], [0.042, 0.07, 0.028], [0.105, 0.17, 0.056], salt), "woods"),
                     Bare::Conifers => (canopy_material(5., [0.011, 0.017, 0.01], [0.028, 0.045, 0.022], [0.063, 0.1, 0.05], salt), "conifers"),
                     Bare::Pahoehoe | Bare::Aa | Bare::OldLava => (lava_material(s, salt), "lava"),
-                    s => { let name = s.library()?; (serde_json::json!({"type": "library", "name": name, "seed": salt}), name) },
+                    // (Matte: `weathered`.)
+                    s => {
+                        let name = s.library()?;
+                        let mut m = crate::material::library::expand(&serde_json::json!({"type": "library", "name": name, "seed": salt})).ok()?;
+                        weathered(&mut m);
+                        (m, name)
+                    }
                 };
                 Some(crate::scenefile::SceneFile::parse_material_definition(&definition, name, &serde_json::Map::new()))
             }).collect(),
@@ -1306,6 +1346,53 @@ impl Ground {
         };
         let shade = 1. + light;
         Color::new(base.rgb.x * tint[0] * shade, base.rgb.y * tint[1] * shade, base.rgb.z * tint[2] * shade)
+    }
+
+    /// The normal to shade bare rock with at scene point `p`, whose surface's normal is
+    /// `normal`: tilted by the slope of a rough relief of ridged noise from `ROUGH_ROCK` metres
+    /// down to a few, `amount` of it (0 to 1). Rock is broken at every scale into faces the sun
+    /// lights differently, which from afar are the grain of a mountainside.
+    pub fn rough_rock(&self, p: &Vector3<f64>, normal: &Vector3<f64>, amount: f64) -> Vector3<f64> {
+        let a = if normal.y.abs() < 0.9 { Vector3::y() } else { Vector3::x() };
+        let t1 = normal.cross(&a).normalize();
+        let t2 = normal.cross(&t1);
+        // Ridged octaves, each as tall as a third of its wavelength: sharp crests, cracks between.
+        let relief = |q: Vector3<f64>| {
+            let (mut sum, mut s) = (0., ROUGH_ROCK);
+            while s >= 4. {
+                let n = self.noise.noise(q.x / s + 3.7, q.y / s + 1.3, q.z / s + 8.1) - 0.5;
+                sum += 0.33 * s * (1. - 4. * n.abs()).max(-1.);
+                s /= 2.;
+            }
+            sum
+        };
+        let e = 1.;
+        let dx = (relief(p + t1 * e) - relief(p - t1 * e)) / (2. * e);
+        let dz = (relief(p + t2 * e) - relief(p - t2 * e)) / (2. * e);
+        (normal - (t1 * dx + t2 * dz) * amount).normalize()
+    }
+
+    /// How weathering marks bare rock at scene point `p`, as a factor on its albedo about 1: at
+    /// the scales of the faces of its crags, tens of metres, which are what a mountainside
+    /// shows from afar (finer, they average away in a pixel). Joints and cracks, dark lines
+    /// tens of metres apart where the faces are broken; ledges along the beds, 15 to 35 m
+    /// apart, shadowed beneath, their spacing wandering; streaks down the faces where water runs
+    /// and lichen grows; and lighter and darker patches. Without them each face of a crag was
+    /// one smooth colour, shaded as smoothly as moulded plastic.
+    pub fn weathering(&self, p: &Vector3<f64>) -> f64 {
+        let (d, h) = self.frame.on_planet(p);
+        let q = d * self.frame.radius;
+        // Noise roughly in [-1/2, 1/2] at scale `s` metres, stretched `v` times vertically.
+        // (Stretched: Perlin noise's values hug its middle.)
+        let n = |s: f64, v: f64, o: f64| (3. * (self.noise.fbm(q.x / s + o * 13., h / (s * v) + o * 7., q.z / s, 3, 0.5, 2.) - 0.5)).clamp(-0.5, 0.5);
+        let crack = |s: f64, o: f64| 1. - smoothstep(0., 0.06, n(s, 1., o).abs());
+        let cracks = 0.5 * crack(25., 0.17).max(0.8 * crack(70., 0.41));
+        let period = 15. + 20. * (n(300., 1., 0.63) + 0.5);
+        let bed = (h / period + 2. * n(120., 0.3, 0.29)).rem_euclid(1.);
+        let ledge = 0.4 * (1. - smoothstep(0., 0.2, bed)) * smoothstep(-0.1, 0.15, n(80., 1., 0.77));
+        let streak = 0.3 * (n(15., 8., 0.53) + 0.12).max(0.) * 2.;
+        let patches = 0.5 * n(45., 1., 0.91) + 0.25 * n(12., 1., 0.37);
+        ((1. - cracks) * (1. - ledge) * (1. - streak) * (1. + patches)).max(0.2)
     }
 
     /// How readily the rock at `d`, `h` metres up goes bare, in steepness: positive for rock
@@ -1771,11 +1858,33 @@ impl MaterialModel for Land {
         match crate::material::snow::pick(&[1. - c.snow - c.ice, c.snow, c.ice]) {
             1 => scatter_bsdf(&g.snow[(rand() < c.snow_age) as usize].bsdf(&i.point, &i.normal, Some(s)), r, &i.point, s),
             2 => scatter_bsdf(&g.ice[(rand() < c.blue) as usize].bsdf(&i.normal, Some(s)), r, &i.point, s),
-            // Bare ground: its library material, or its colour.
-            _ => match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
-                Some(m) => m.scatter(r, intersection, s),
-                None => scatter_bsdf(&LambertianBSDF { albedo: c.ground.as_reflectance(), normal: i.normal }, r, &i.point, s),
-            },
+            // Bare ground: its library material, or its colour; bare rock weathered at the
+            // scales between the relief's and the material's own (`Ground::weathering`).
+            _ => {
+                // Bare rock shaded as broken into facets below what the mesh carries
+                // (`Ground::rough_rock`): a face of a crag, smooth to the mesh's spacing and
+                // shaded smoothly, looked moulded. (What covers the ground is chosen by the
+                // surface's own normal, so snow and rock keep the crags' forms.)
+                let weathered = c.surface.rocky();
+                let rough;
+                let at = if weathered > 0. {
+                    let n = g.rough_rock(&i.point, &i.normal, ROUGH_ROCK_AMOUNT * weathered);
+                    // (Not tilted past the ray's side of the surface.)
+                    rough = if n.dot(&r.rd) < 0. { Intersection { normal: n, ..*intersection } } else { *intersection };
+                    &rough
+                } else { intersection };
+                let mut sr = match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
+                    Some(m) => m.scatter(r, at, s),
+                    None => scatter_bsdf(&LambertianBSDF { albedo: c.ground.as_reflectance(), normal: at.normal }, r, &i.point, s),
+                };
+                if weathered > 0. {
+                    // (Its light sampled at the vertex is in `emit`, through the same albedo.)
+                    let f = 1. + weathered * (g.weathering(&i.point) - 1.);
+                    sr.attenuate = sr.attenuate * f;
+                    sr.emit = sr.emit * f;
+                }
+                sr
+            }
         }
     }
 }

@@ -1938,6 +1938,9 @@
       "group": "Terrain",
       "doc": "Ground whose height comes from a heightmap: flat, fractal noise or an image.",
       "fields": [
+        {"name": "displacement", "kind": "json", "default": null, "doc": "A function graph moving the surface along its normal at render time, diced to the camera's pixel size (see docs/displacement.md): rock, stones, footprints."},
+        {"name": "vector_displacement", "kind": "json", "default": null, "doc": "Graphs of x, y, z and outward, displacing the surface sideways too, for overhangs (docs/displacement.md)."},
+        {"name": "displacement_falloff", "kind": "number", "default": 0, "doc": "Distance over which the displacement fades out towards the grid's edges."},
         {
           "name": "heightmap",
           "kind": "object",
@@ -2241,7 +2244,7 @@
               "kind": "enum",
               "default": "mountains",
               "doc": "Patch without lat/lon: centre it on the most such place.",
-              "options": ["mountains", "volcanoes", "coast", "plateau", "rift"]
+              "options": ["mountains", "volcanoes", "coast", "plateau", "rift", "hotspot", "atoll"]
             }
           ]
         },
@@ -2327,6 +2330,7 @@
         },
         {"name": "rift_rate", "kind": "number", "default": 0.0004, "doc": "How fast tilted fault blocks' crests rise relative to their basins in stretched provinces (basin and range), m/yr."},
         {"name": "rift_relief", "kind": "number", "default": 1200, "doc": "How far the fault blocks' crests stand above their basins at time zero, m."},
+        {"name": "hotspot_volcanoes", "kind": "boolean", "default": true, "doc": "Whether hotspots build chains of shield volcanoes, ageing into eroded islands, atolls and seamounts along the plate's motion."},
         {"name": "rift_spacing", "kind": "number", "default": 25000, "doc": "Spacing of the normal faults, m: a range and a basin."},
         {
           "name": "tectonics",
@@ -2784,6 +2788,12 @@
           ]
         },
         {
+          "name": "eruption",
+          "kind": "boolean",
+          "default": false,
+          "doc": "Show the active volcanoes erupting: each young hotspot shield still building holds a lava lake at its summit, with glowing channels running down from it and a rift zone (best seen at dusk or night)."
+        },
+        {
           "name": "close_level",
           "kind": "boolean",
           "default": true,
@@ -2843,7 +2853,7 @@
           "name": "ground_materials",
           "kind": "boolean",
           "default": true,
-          "doc": "Full scale, with the default ground cover: shade bare rock (by its lithology), scree, sand and gravel with the library's natural materials; false for plain colours."
+          "doc": "Full scale, with the default ground cover: shade bare rock (by its lithology and the climate), scree, sand, gravel, shingle, till and bare soil with the library's natural materials, those fitted to photographs among them; false for plain colours."
         },
         {
           "name": "height_map",
@@ -3146,6 +3156,18 @@
           "kind": "boolean",
           "default": true,
           "doc": "Look the sky up in a precomputed table; false integrates every ray exactly."
+        },
+        {
+          "name": "lut_size",
+          "kind": "vec2",
+          "default": [256, 128],
+          "doc": "The table's columns and rows: smaller is quicker to build and a little less exact (the scene builder's preview uses a quarter of each, within 0.4%)."
+        },
+        {
+          "name": "cache",
+          "kind": "path",
+          "default": null,
+          "doc": "Directory where the sky's tables are kept (sky-<key>.bin, about 19 MB) and reused. By default the scene's landscape's cache, if it has one."
         },
         {
           "name": "moonlight",
@@ -5960,6 +5982,12 @@
           "doc": "Truncate a Henyey-Greenstein medium's forward peak where the camera doesn't see the medium directly (faster); false traces it exactly."
         },
         {
+          "name": "equiangular",
+          "kind": "boolean",
+          "default": false,
+          "doc": "Sample the area and point lights' glow along each camera ray by equi-angular sampling, combined with the medium's collisions by MIS (Kulla and Fajardo 2012): far less noise about lamps in fog. Path tracer only; not for chromatic media or the diffusion approximation."
+        },
+        {
           "name": "diffraction",
           "kind": "object",
           "default": null,
@@ -6333,7 +6361,11 @@
                 "red_clover",
                 "heather",
                 "bracken",
-                "litter"
+                "litter",
+                "sedge",
+                "cottongrass",
+                "poppy",
+                "fireweed"
               ]
             },
             {"name": "weight", "kind": "number", "default": 1, "doc": "Relative abundance.", "min": 0},
@@ -7021,7 +7053,27 @@
             "barrel-cactus",
             "prickly-pear",
             "agave",
-            "ocotillo"
+            "ocotillo",
+            "silver-birch",
+            "european-beech",
+            "english-oak",
+            "sugar-maple",
+            "european-larch",
+            "grey-alder",
+            "mountain-pine",
+            "dwarf-birch",
+            "pinyon-pine",
+            "ponderosa-pine",
+            "olive",
+            "mesquite",
+            "acacia",
+            "baobab",
+            "eucalyptus",
+            "kapok",
+            "tree-fern",
+            "thornbush",
+            "dipterocarp",
+            "rain-tree"
           ]
         },
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Chooses this individual tree."},
@@ -7383,7 +7435,27 @@
                 "barrel-cactus",
                 "prickly-pear",
                 "agave",
-                "ocotillo"
+                "ocotillo",
+            "silver-birch",
+            "european-beech",
+            "english-oak",
+            "sugar-maple",
+            "european-larch",
+            "grey-alder",
+            "mountain-pine",
+            "dwarf-birch",
+            "pinyon-pine",
+            "ponderosa-pine",
+            "olive",
+            "mesquite",
+            "acacia",
+            "baobab",
+            "eucalyptus",
+            "kapok",
+            "tree-fern",
+            "thornbush",
+            "dipterocarp",
+            "rain-tree"
               ]
             },
             {"name": "weight", "kind": "number", "default": 1, "doc": "Relative abundance."},
@@ -7770,10 +7842,23 @@
           "doc": "0 for trees spread evenly, up to 1 for clumps with open ground between."
         },
         {
+          "name": "placement",
+          "kind": "enum",
+          "default": "darts",
+          "options": ["darts", "grid"],
+          "doc": "darts: each tree kept its spacing from the rest; grid: one candidate per cell of the closest spacing, as thick but thirty times cheaper, for trees far off."
+        },
+        {
           "name": "max_slope",
           "kind": "number",
           "default": 35,
           "doc": "Steepest ground trees stand on, degrees."
+        },
+        {
+          "name": "where",
+          "kind": "json",
+          "default": null,
+          "doc": "A graph from 0 to 1 of where trees grow and how thickly, read on the ground (slope, altitude, aspect, noise, an expression of x, y and z; on a landscape its fields and biome); everywhere by default."
         },
         {
           "name": "favour",
@@ -8343,6 +8428,36 @@
         {"name": "style", "kind": "enum", "default": "floes", "doc": "Slabs of sea ice, or brash: lumps of glacier ice.", "options": ["floes", "brash"]},
         {"name": "clumping", "kind": "number", "default": 0.5, "doc": "How much the floes gather in clumps.", "min": 0, "max": 1},
         {"name": "sea_level", "kind": "number", "default": 0, "doc": "Height of the sea they float on."},
+        {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
+      ]
+    },
+    "cottage": {
+      "label": "Cottage",
+      "group": "Buildings",
+      "doc": "A log cottage standing on the ground, its door facing +z: walls of logs crossing at the corners, a stone plinth and chimney, lit windows, a wreath on the door, snow on the roof and icicles along the eaves. Each part takes its own material from \"materials\".",
+      "example": {"type": "cottage", "location": [0, 0, 0], "yaw": -20, "snow": 0.3},
+      "fields": [
+        {"name": "style", "kind": "enum", "default": "log", "doc": "What its walls are built of: logs on a stone plinth, or rubble stone with a slate roof and gable chimneys (which changes the defaults below).", "options": ["log", "stone"]},
+        {"name": "location", "kind": "vec3", "default": [0, 0, 0], "doc": "The middle of its footprint, on the ground."},
+        {"name": "yaw", "kind": "number", "default": 0, "doc": "Its heading, degrees about the vertical."},
+        {"name": "width", "kind": "number", "default": 7, "doc": "Along the ridge, between the walls' centres, m.", "min": 2},
+        {"name": "depth", "kind": "number", "default": 5, "doc": "Across the ridge, between the walls' centres, m.", "min": 2},
+        {"name": "wall_height", "kind": "number", "default": 2.5, "doc": "The walls' height above the plinth, to the eaves, m.", "min": 1},
+        {"name": "pitch", "kind": "number", "default": 38, "doc": "The roof's pitch, degrees.", "min": 5, "max": 70},
+        {"name": "overhang", "kind": "number", "default": 0.6, "doc": "How far the roof reaches past the walls at the eaves, m.", "min": 0},
+        {"name": "gable_overhang", "kind": "number", "default": 0.5, "doc": "How far the roof reaches past the gable walls, m.", "min": 0},
+        {"name": "log_radius", "kind": "number", "default": 0.13, "doc": "The logs' radius, m.", "min": 0.05, "max": 0.4},
+        {"name": "wall_thickness", "kind": "number", "default": 0.55, "doc": "The thickness of stone walls, m.", "min": 0.2, "max": 1.2},
+        {"name": "plinth", "kind": "number", "default": 0.4, "doc": "How high the stone plinth stands out of the ground, m.", "min": 0},
+        {"name": "snow", "kind": "number", "default": 0.3, "doc": "The depth of snow on the roof, m (0 for none).", "min": 0},
+        {"name": "icicles", "kind": "number", "default": 0.5, "doc": "Icicles along the eaves, from 0 (none) to 1 (many).", "min": 0, "max": 1},
+        {"name": "melt", "kind": "number", "default": 0.2, "doc": "How far the house's warmth has melted the snow on its roof, in patches near the ridge and about the chimneys, from 0 (none) to 1.", "min": 0, "max": 1},
+        {"name": "chimney", "kind": "enum", "default": "both", "doc": "Its chimneys: a stone cottage's stand on its gables (one with a stack has no window), a log cottage's goes through its roof. Also true (both) or false (none).", "options": ["both", "left", "right", "none"]},
+        {"name": "wreath", "kind": "boolean", "default": true, "doc": "A wreath on the door."},
+        {"name": "lit", "kind": "boolean", "default": true, "doc": "Whether the windows are lit from within; dark glass otherwise."},
+        {"name": "light", "kind": "number", "default": 4, "doc": "How bright the rooms are behind the windows.", "min": 0},
+        {"name": "light_temperature", "kind": "number", "default": 2700, "doc": "The colour temperature of the rooms' lamps, K.", "min": 1000},
+        {"name": "materials", "kind": "json", "default": {}, "doc": "Materials for its parts, by name or definition: logs, log_ends, chinking, stone (and stone_2, stone_3 for rubble), dressed_stone, mortar, pots, roof, trim, door, iron, snow, icicles, wreath, ribbon, and window (in place of glass over a lit room)."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },

@@ -341,6 +341,55 @@ impl Layer {
     }
 }
 
+/// How a mountainside is exposed at a point, at the scale of the simulation (`exposure`).
+pub(crate) struct Exposure {
+    /// How much of the ground is bare rock, 0 to 1.
+    pub bare: f64,
+    /// The bedrock there, read at the simulated surface's height (so a bed's outcrop traces
+    /// cleanly across a slope, not raggedly over each crag).
+    pub rock: Rock,
+    /// The simulated surface's height, metres, the cosine of its slope, and the way up it (a
+    /// unit tangent, zero on the flat).
+    pub surface: f64,
+    pub cos: f64,
+    pub uphill: Vector3<f64>,
+}
+
+/// Where rock is bare, from the mountain's own forms at the scale of the finest simulation at
+/// `d` (on a planet of `radius`), not from each crag's facets (which scattered rock and grass
+/// over every slope at the scale of tens of metres):
+///
+/// - steep ground, steepness by the bed's hardness: hard beds (quartzite, granite, limestone,
+///   sandstone) bare from about 25° up, standing as continuous cliff bands along their outcrop,
+///   soft ones (shale, schist) holding soil and grass to about 45°;
+/// - ridges and crests, where soil is shed (the simulation's convexity), and not hollows;
+/// - well above the `treeline`, where frost shatters rock and little holds a soil;
+/// - not where sediment lies metres thick, nor under ice.
+pub(crate) fn exposure(layers: &[Layer], radius: f64, d: &Vector3<f64>, treeline: Option<f64>) -> Option<Exposure> {
+    let l = layers.iter().find(|l| l.contains(d))?;
+    let (t1, t2) = Relief::tangents(d);
+    let e = l.spacing;
+    let at = |a: f64, b: f64| l.simulated(&(d + (t1 * a + t2 * b) / radius).normalize());
+    let (gx, gz) = ((at(e, 0.) - at(-e, 0.)) / (2. * e), (at(0., e) - at(0., -e)) / (2. * e));
+    let cos = 1. / (1. + gx * gx + gz * gz).sqrt();
+    let up = t1 * gx + t2 * gz;
+    let uphill = if up.norm() > 1e-6 { up.normalize() } else { Vector3::zeros() };
+    let surface = l.simulated(d);
+    let field = |f: crate::graph::Field| l.fields.at(&l.domain, f, d, surface).unwrap_or(0.);
+    let (sediment, ice, convex) = (field(crate::graph::Field::Sediment), field(crate::graph::Field::Ice), field(crate::graph::Field::Convexity));
+    let rock = l.fields.bedrock(&l.domain, d, surface);
+    let hard = (-rock.scores().0).clamp(-1., 1.);
+    // (Cosines: 0.92 is 23°, 0.83 is 34°, 0.74 is 42°.)
+    let threshold = 0.83 + 0.09 * hard;
+    let steep = 1. - smoothstep(threshold - 0.05, threshold + 0.03, cos);
+    let ridge = smoothstep(4., 20., convex) * (1. - smoothstep(0.96, 0.995, cos));
+    let hollow = smoothstep(4., 20., -convex);
+    let alpine = treeline.map_or(0., |t| smoothstep(150., 700., surface - t)) * (1. - smoothstep(0.96, 0.995, cos));
+    let soil = smoothstep(1., 6., sediment) * smoothstep(0.6, 0.75, cos);
+    let bare = (steep.max(0.6 * ridge).max(alpine) - 0.6 * hollow).clamp(0., 1.) * (1. - soil) * (1. - smoothstep(2., 20., ice));
+    Some(Exposure { bare, rock, surface, cos, uphill })
+}
+
 /// A number from -1 to 1 for scene point `p`, as if random, but the same for the same point.
 fn point_dither(p: &Vector3<f64>) -> f64 {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
@@ -531,29 +580,10 @@ impl Relief {
         sum
     }
 
-    /// How much of the ground at `d` (of slope `slope`) is bare, steep rock, 0 to 1: steep for
-    /// the simulation's cells (which smooth the slopes they hold), or less steep well above the
-    /// treeline, its sediment thin and no ice on it, blended between the layers as their
-    /// surfaces are. (Without a climate or a fixed treeline, none counts as alpine.)
-    fn rocky(&self, d: &Vector3<f64>, slope: &Slope) -> f64 {
-        // Steep, or (above the trees, where frost shatters it and little holds a soil) less so.
-        if slope.steepness < 0.15 { return 0.; }
-        let (mut rest, mut sediment, mut ice, mut surface) = (1., 0., 0., 0.);
-        for l in self.layers.iter() {
-            let w = l.weight(d) * rest;
-            if w > 0. {
-                let at = |f: crate::graph::Field, h: f64| l.fields.at(&l.domain, f, d, h).unwrap_or(0.);
-                sediment += w * at(crate::graph::Field::Sediment, 0.);
-                ice += w * at(crate::graph::Field::Ice, 0.);
-                surface += w * l.simulated(d);
-                rest -= w;
-            }
-            if rest <= 0. { break; }
-        }
-        let above = self.treeline(d).map_or(f64::NEG_INFINITY, |t| surface - t);
-        let alpine = smoothstep(100., 700., above) * smoothstep(0.15, 0.45, slope.steepness);
-        let steep = smoothstep(0.45, 1.0, slope.steepness).max(alpine);
-        steep * (1. - smoothstep(0.5, 3., sediment)) * (1. - smoothstep(2., 20., ice))
+    /// How much of the ground at `d` is bare rock, 0 to 1 (`exposure`), where crags are drawn.
+    /// (Without a climate or a fixed treeline, none counts as alpine.)
+    fn rocky(&self, d: &Vector3<f64>, _slope: &Slope) -> f64 {
+        exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare)
     }
 
     /// Gullies `wavelength` apart running down a surface of slope `gradient` (uphill, metres per
@@ -1417,21 +1447,14 @@ impl Ground {
         let period = 15. + 20. * (n(300., 1., 0.63) + 0.5);
         let bed = (h / period + 2. * n(120., 0.3, 0.29)).rem_euclid(1.);
         let ledge = 0.4 * (1. - smoothstep(0., 0.2, bed)) * smoothstep(-0.1, 0.15, n(80., 1., 0.77));
-        let streak = 0.3 * (n(15., 8., 0.53) + 0.12).max(0.) * 2.;
+        // Streaks down the faces, where water runs off the ledges and lichen and algae follow it:
+        // noise across the face a few metres wide, stretched a hundred metres down it, so they
+        // run unbroken over the crags' faces, darker in bands.
+        let (t1, t2) = Relief::tangents(&d);
+        let across = self.noise.fbm(q.dot(&t1) / 7. + 4.1, q.dot(&t2) / 7. + 0.9, h / 140. + 2.3, 3, 0.5, 2.);
+        let streak = 0.45 * smoothstep(0.52, 0.68, across) * (0.6 + 0.4 * smoothstep(0.3, 0.6, self.noise.fbm(q.dot(&t1) / 300., q.dot(&t2) / 300., 0.5, 2, 0.5, 2.)));
         let patches = 0.5 * n(45., 1., 0.91) + 0.25 * n(12., 1., 0.37);
         ((1. - cracks) * (1. - ledge) * (1. - streak) * (1. + patches)).max(0.2)
-    }
-
-    /// How readily the rock at `d`, `h` metres up goes bare, in steepness: positive for rock
-    /// that keeps thin soils (quartzite, granite, limestone), bare on gentler slopes; negative
-    /// for rock that weathers to soil (shale, schist), mantled until steeper.
-    fn bareness(&self, d: &Vector3<f64>, h: f64) -> f64 {
-        match self.rock(d, h) {
-            Some(Rock::Quartzite) | Some(Rock::Granite) => 0.06,
-            Some(Rock::Limestone) | Some(Rock::Gneiss) | Some(Rock::Basalt) => 0.03,
-            Some(Rock::Shale) | Some(Rock::Schist) => -0.04,
-            _ => 0.,
-        }
     }
 
     /// Whether scene point `p` is in a river or lake.
@@ -1700,28 +1723,43 @@ impl Ground {
         let mut shore = Shares::of(Bare::Sand);
         shore.mix(Shares::of(Bare::Shingle), smoothstep(0.5, 0.6, n(400., 0.15)));
         shares.mix(shore, beach);
-        // Bare rock on steep slopes (about 40°), and scree and rock above the meadows.
-        let high = smoothstep(tree + 300., tree + 900., h + (n(600., 0.6) - 0.5) * 300.);
-        // (Bare at gentler slopes on rock that keeps thin soils, steeper on rock that weathers to
-        // soil.)
-        let bare = self.bareness(&d, h);
-        let rock = (1. - smoothstep(0.7 + bare, 0.85 + bare, flat)).max(high * (1. - 0.6 * smoothstep(0.92, 0.99, flat)));
-        // Scree by the mountain's forms, not each facet's: in its gullies and hollows and on the
-        // gentler slopes below its faces (the simulated surface's slope and convexity), rock on
-        // its ribs, crests and steep faces; and none on a cliff, facet by facet. (Decided facet
-        // by facet, rock and scree alternated at the crags' scale, in blotches.)
-        let (big_flat, convex) = self.landform(&d);
-        let loose = (smoothstep(0.75, 0.92, big_flat) + smoothstep(0., 15., -convex) - smoothstep(0., 15., convex)).clamp(0., 1.)
-            * smoothstep(0.55, 0.75, flat);
+        // Bare rock where the mountain's forms leave it (`exposure`: steep ground by the bed's
+        // hardness, so hard beds stand as cliff bands; ridges; high above the trees), its edges
+        // ragged; and on any facet steep enough to be a cliff.
+        let ex = exposure(&self.layers, r, &d, Some(tree));
+        let exposed = ex.as_ref().map_or(0., |e| smoothstep(0.35, 0.65, e.bare + 0.6 * (n(90., 0.57) - 0.5)));
+        let bare_rock = exposed.max(1. - smoothstep(0.4, 0.55, flat));
+        // Scree below the rock that sheds it: aprons at the foot of cliff bands and cones below
+        // gullies, wherever bare rock lies upslope within a few hundred metres, on ground steep
+        // enough for it to rest on as it falls.
+        let scree = match &ex {
+            Some(e) if e.uphill.norm() > 0. => {
+                let (t1, t2) = Relief::tangents(&d);
+                let up = e.uphill;
+                let mut above: f64 = 0.;
+                for (dist, w) in [(40., 1.), (100., 0.85), (200., 0.6), (350., 0.35)] {
+                    let jitter = 25. * (n(70., 0.11 + dist / 1000.) - 0.5);
+                    let side = t1 * up.dot(&t2) - t2 * up.dot(&t1);
+                    let u = (d + (up * dist + side * jitter) / r).normalize();
+                    if let Some(x) = exposure(&self.layers, r, &u, Some(tree)) { above = above.max(w * x.bare); }
+                }
+                smoothstep(0.3, 0.7, above + 0.4 * (n(60., 0.93) - 0.5)) * (1. - smoothstep(0.9, 0.985, e.cos))
+            }
+            _ => 0.,
+        };
+        let rock = bare_rock.max(scree);
+        let loose = if rock > 0. { ((rock - bare_rock) / rock).clamp(0., 1.) } else { 0. };
+        // The rock's own kind at the simulated surface's height (so beds trace cleanly).
+        let hs = ex.as_ref().map_or(h, |e| e.surface);
         // Rock varies at the scales of crags, faces and whole mountainsides (weathering,
         // lichen, the beds and intrusions that make them), warmer and cooler from face to face.
         let warm = 0.25 * (2. * n(500., 0.27) - 1.);
         let shade = 0.55 + 0.35 * n(250., 0.7) + 0.3 * n(60., 0.37) + 0.25 * n(1200., 0.53);
-        let stone = mix(self.stone(&d, h), colour(SCREE), loose);
+        let stone = mix(self.stone(&d, hs), colour(SCREE), loose);
         let stone = Color::new(stone.rgb.x * (1. + warm), stone.rgb.y, stone.rgb.z * (1. - warm)) * shade;
         ground = mix(ground, stone, rock) * grain;
         if rock > 0. {
-            let r = self.rock(&d, h).filter(|&r| r != Rock::Sediment).unwrap_or(Rock::Sediment);
+            let r = self.rock(&d, hs).filter(|&r| r != Rock::Sediment).unwrap_or(Rock::Sediment);
             let mut bare = Shares::of(Bare::Rock(r));
             if r == Rock::Sediment && !dry {
                 // Bare sediment is scree on steep ground and high up, and soil below the

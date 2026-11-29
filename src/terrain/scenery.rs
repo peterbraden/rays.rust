@@ -582,8 +582,11 @@ impl Relief {
 
     /// How much of the ground at `d` is bare rock, 0 to 1 (`exposure`), where crags are drawn.
     /// (Without a climate or a fixed treeline, none counts as alpine.)
-    fn rocky(&self, d: &Vector3<f64>, _slope: &Slope) -> f64 {
-        exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare)
+    fn rocky(&self, d: &Vector3<f64>, slope: &Slope) -> f64 {
+        // (Crags rise from slopes: on a gentle ridge, bare or not, the rock lies in slabs.)
+        let steep = smoothstep(0.1, 0.4, slope.steepness);
+        if steep <= 0. { return 0.; }
+        steep * exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare)
     }
 
     /// Gullies `wavelength` apart running down a surface of slope `gradient` (uphill, metres per

@@ -116,6 +116,10 @@ pub struct Kernels<'a> {
     s: &'a Scene,
     flat: &'a FlatScene,
     pub buffers: Buffers,
+    /// Whether the host's vertices leave their shadow rays to the kernels' next round
+    /// (`kernels::host::shade`), as the GPU's do: here no faster, the kernels being on the
+    /// same processor, but the same picture, which tests compare.
+    pub defer_shadows: bool,
 }
 
 /// A kernel's ray (in the frame about `origin`), as the scene's own code takes one.
@@ -129,7 +133,16 @@ impl pathtrace::HostShapes for Kernels<'_> {
         let r = host_ray(ro, rd, &self.buffers.origin);
         // (From a vertex the kernels shaded: none of the host's surfaces.)
         crate::shapes::leaving::with(None, || {
-            self.buffers.host_shapes.iter().any(|&k| self.flat.shapes[k].0.geometry.occludes(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64))
+            self.buffers.host_shapes.iter().any(|&k| {
+                let began = web_time::Instant::now();
+                let occluded = self.flat.shapes[k].0.geometry.occludes_rest(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64);
+                let seconds = began.elapsed().as_secs_f64();
+                crate::scheduler::count_object(crate::kernels::host::shape_key(self.flat, k), |o| {
+                    o.shadow_rays += 1;
+                    o.shadow_seconds += seconds;
+                });
+                occluded
+            })
         })
     }
 }
@@ -151,12 +164,24 @@ impl<M: pathtrace::Media> pathtrace::Finder for WithHost<'_, M> {
         if !self.host_shapes.is_empty() {
             let r = host_ray(p.o.truncate(), p.d.truncate(), &self.kernels.buffers.origin);
             let mut reach = if found.state.z == u32::MAX { f64::INFINITY } else { found.hit.x as f64 };
+            let mut nearest = None;
             for &shape in self.host_shapes {
-                if let Some(x) = self.kernels.flat.shapes[shape].0.geometry.intersects_range(&r, crate::wavefront::flat::MIN_SHAPE, reach) {
+                let began = web_time::Instant::now();
+                let x = self.kernels.flat.shapes[shape].0.geometry.intersects_rest(&r, crate::wavefront::flat::MIN_SHAPE, reach);
+                let seconds = began.elapsed().as_secs_f64();
+                crate::scheduler::count_object(crate::kernels::host::shape_key(self.kernels.flat, shape), |o| {
+                    o.rays += 1;
+                    o.intersect_seconds += seconds;
+                });
+                if let Some(x) = x {
                     reach = x.dist;
+                    nearest = Some(shape);
                     found.state.z = (self.listed + shape) as u32;
                     found.hit = Vec4::new(x.dist as f32, 0., 0., 1.);
                 }
+            }
+            if let Some(shape) = nearest {
+                crate::scheduler::count_object(crate::kernels::host::shape_key(self.kernels.flat, shape), |o| o.hits += 1);
             }
         }
         pathtrace::intersect_media::<M>(scene, &found)
@@ -171,7 +196,7 @@ impl<'a> Kernels<'a> {
 
     /// As `new`, with the scene's buffers already laid out (`Buffers::build`).
     pub fn with(s: &'a Scene, flat: &'a FlatScene, buffers: Buffers) -> Kernels<'a> {
-        Kernels { s, flat, buffers }
+        Kernels { s, flat, buffers, defer_shadows: false }
     }
 
     /// Render sample `k` of every pixel: each pixel's radiance (times its weight), the number
@@ -286,7 +311,14 @@ impl<'a> Kernels<'a> {
             // 4. The host's vertices.
             let mut waiting = 0;
             for (((_, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices).filter(|((_, p), _)| p.state.y & PATH_HOST != 0) {
-                *p = crate::kernels::host::shade(s, flat, &self.buffers.origin, p, *pixel, *k, *vertex);
+                let (began, key) = (web_time::Instant::now(), crate::kernels::host::object_key(flat, p.state.z));
+                *p = crate::kernels::host::shade(s, flat, &self.buffers.origin, p, *pixel, *k, *vertex, self.defer_shadows);
+                if let Some(key) = key {
+                    let seconds = began.elapsed().as_secs_f64();
+                    stats.object(key).vertices += 1;
+                    stats.object(key).shade_seconds += seconds;
+                    stats.object(key).deferred += crate::kernels::host::deferred_rays(p);
+                }
                 waiting += 1;
             }
             if waiting > 0 {
@@ -303,6 +335,8 @@ impl<'a> Kernels<'a> {
             });
         }
         lap(&mut stats, Stage::Accumulate, done.len());
+        // The host's shapes' work, counted on this thread as the rounds went.
+        stats.merge_objects(&crate::scheduler::take_objects());
         (done, crate::time_map::thread_time() - began, stats)
     }
 }
@@ -335,7 +369,15 @@ pub fn sky_radiance(r: &Ray, s: &Scene, flat: &FlatScene) -> Color {
 /// code for, done one path at a time by code that has. It is why such paths sort last in the
 /// shading stage and are counted apart (`Stage::Host`): what they cost is what porting their
 /// material would save.
-fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, h: &Hit) {
+fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, h: &Hit, covered: Option<&crate::material::model::Covered>) {
+    host_bounce_deferring(p, s, o, h, covered, false);
+}
+
+/// `host_bounce`, keeping the vertex's sun's and sky's shadow rays if `defer` and its material
+/// allows (`MaterialModel::direct_emit`; not from covers, whose water doesn't): returns them,
+/// their light times the throughput.
+fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, h: &Hit,
+                         covered: Option<&crate::material::model::Covered>, defer: bool) -> Vec<crate::material::functions::Deferred> {
     let found = Intersection { dist: h.dist, point: h.point, normal: h.shading, face: h.face, object: o, part: h.part };
     // Off the surface, on the side the ray arrived from (`trace::trace_intersection`).
     let bias = s.render.shadow_bias.max(found.spawn_offset());
@@ -351,7 +393,7 @@ fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::S
         };
         if w == 0. {
             p.done = true;
-            return;
+            return Vec::new();
         }
         p.beta = p.beta * w;
     }
@@ -361,7 +403,24 @@ fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::S
     crate::volume::resume_path(p.volume.0, p.volume.1, p.scattered);
     crate::volume::at_vertex();
     crate::geometry::begin_sampler(crate::sampler::SampleState::Sobol(p.sampler.clone()));
-    let interaction = o.medium.material_at(hit.point).scatter(&p.ray, &shaded, s);
+    // Shaded from its vertices' covers if it has them (a landscape's ground), else by its material.
+    let mut deferred = Vec::new();
+    let from_covers = covered.and_then(|c| o.medium.scatter_covered(&p.ray, &shaded, c, s));
+    let interaction = match from_covers {
+        Some(x) => x,
+        None => {
+            let material = o.medium.material_at(hit.point);
+            if defer && material.direct_emit() {
+                crate::material::functions::defer();
+            }
+            let x = material.scatter(&p.ray, &shaded, s);
+            deferred = crate::material::functions::take_deferred();
+            x
+        }
+    };
+    for d in &mut deferred {
+        d.light = p.beta * d.light;
+    }
     if let Some(crate::sampler::SampleState::Sobol(sampler)) = crate::geometry::take_sampler() {
         p.sampler = sampler;
     }
@@ -371,11 +430,11 @@ fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::S
         // No ray: the weight is the vertex's own colour.
         p.l = p.l + p.beta * interaction.attenuate;
         p.done = true;
-        return;
+        return deferred;
     };
     if p.depth >= s.render.max_depth as u32 || !continue_with(p, s, &interaction.attenuate) {
         p.done = true;
-        return;
+        return deferred;
     }
     p.beta = p.beta * interaction.attenuate;
     // What the next vertex counts of a light it finds (`trace::light_weight`).
@@ -387,6 +446,7 @@ fn host_bounce(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::sceneobject::S
     p.directional = interaction.light_sampling == LightSampling::Directional;
     p.ray = Ray { ro: ray.ro, rd: ray.rd.normalize() };
     p.depth += 1;
+    deferred
 }
 
 /// A vertex of a path kept elsewhere (the GPU's: `gpu::host`), for `host_vertex`: the ray that
@@ -406,6 +466,11 @@ pub struct HostVertex {
     /// densities for its segments (`volume::resume_path`); (0, 1) before any.
     pub volume: (u32, f64),
     pub done: bool,
+    /// Whether to keep its sun's and sky's shadow rays for the device to trace, where its
+    /// material allows (`functions::defer`); and after it, those kept, their light times the
+    /// throughput, already in `l` unshadowed, also if the path ended here.
+    pub defer: bool,
+    pub deferred: Vec<crate::material::functions::Deferred>,
 }
 
 /// `host_bounce` for a path kept elsewhere, at `hit`, drawing its numbers from `sampler`.
@@ -425,10 +490,19 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
         scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
     };
-    host_bounce(&mut p, s, o, hit);
+    let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
+    let mut deferred = host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer);
+    if p.done && !v.defer {
+        // No next round to trace them: here, taking back what is blocked. (Deferring, the
+        // caller gives the path a round for them alone: `kernels::host::shade`.)
+        for d in deferred.drain(..) {
+            let through = s.objects.transmittance(&d.ray, d.distance, f64::MIN_POSITIVE);
+            p.l = p.l - d.light * (Color::white() - through);
+        }
+    }
     *v = HostVertex {
         ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, prev_pdf: p.prev_pdf,
-        scattered: p.scattered, done: p.done, volume: p.volume,
+        scattered: p.scattered, done: p.done, volume: p.volume, defer: v.defer, deferred,
     };
 }
 
@@ -717,6 +791,64 @@ pub mod tests {
         }
     }
 
+    /// The procedural rock in the kernels (`pathtrace::MAT_ROCK`, by `shared::rock`), a floor
+    /// and a wet sphere of it (its film reflecting) beside a diffuse one, under a sun, a point light and a sky: none of it
+    /// the host's, and the picture the path tracer's (whose rock samples its lights by
+    /// `functions::direct_lighting`, the kernels' as diffuse, so alike in expectation).
+    #[test]
+    fn test_rock_in_the_kernels_agrees_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0.2, 0.25, 0.3], "max_depth": 6, "path_termination": "russian_roulette",
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "lights": [ { "location": [1, 2, -1], "intensity": 3 } ],
+            "camera": { "location": [0, 1.5, -4], "lookat": [0, 0.4, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": {
+                "R": { "type": "rock", "preset": "sandstone", "scale": 0.3, "bump": 0.6, "seed": 4, "pits": 0.5, "fractal": 0.4 },
+                "G": { "type": "rock", "preset": "granite", "scale": 0.5, "seed": 2, "lichen": 0.3, "wetness": 0.8 },
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "R" },
+                { "type": "sphere", "location": [-0.7, 0.45, 0], "radius": 0.45, "material": "G" },
+                { "type": "sphere", "location": [0.7, 0.4, 0.2], "radius": 0.4, "material": "F" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty() && flat.materials.iter().filter(|m| matches!(m, FlatMaterial::Rock { .. })).count() == 2);
+        let n = 256;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// A wet rock's film in the kernels (`pathtrace::MAT_ROCK`): a floor of wet basalt seen at a
+    /// glance, where its film reflects most of a bright sky and the dark stone little, gives
+    /// the path tracer's picture; without the film it would be dark.
+    #[test]
+    fn test_a_wet_rocks_film_in_the_kernels_agrees_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0.9, 0.95, 1.0], "max_depth": 6, "path_termination": "russian_roulette",
+            "camera": { "location": [0, 0.15, -4], "lookat": [0, 0, 4], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "B": { "type": "rock", "preset": "basalt", "scale": 0.3, "seed": 6, "wetness": 1 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "B" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty(), "a wet rock is the kernels'");
+        let n = 256;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        // (The floor is the lower tiles, the first three; their light most of it the film's.)
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// Media beside vertices the host shades (a layered floor, a torus of its own code): the
     /// host's shadow rays cross the medium by the scene's own code with the path's state
     /// there (`kernels::host::volume_state`: truncated once the path has left a vertex, and as
@@ -828,7 +960,104 @@ pub mod tests {
     /// shadow and are shadowed as the rest.
     #[test]
     fn test_shapes_their_own_code_intersects_agree_with_the_path_tracer() {
+        let s = shapes_scene();
+        let flat = FlatScene::build(&s).unwrap();
+        assert_eq!((flat.shapes.len(), flat.hosts.len()), (2, 1));
+        let n = 256;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_the_host_counts_its_work_by_object() {
+        let s = shapes_scene();
+        let flat = FlatScene::build(&s).unwrap();
+        let (_, _, stats) = Kernels::new(&s, &flat).unwrap().pass(0);
+        // Every vertex the host shaded is some object's.
+        let vertices: u64 = stats.objects.iter().map(|o| o.vertices).sum();
+        assert!(vertices > 0);
+        assert_eq!(vertices, stats.stage(Stage::Host).items);
+        // Each shape the host intersects was tested against the paths' rays, and nearest for
+        // some; and against shadow rays from the vertices the kernels shaded (the floor's).
+        for k in 0..flat.shapes.len() {
+            let o = &stats.objects[crate::kernels::host::shape_key(&flat, k)];
+            assert!(o.rays > 0 && o.hits > 0 && o.hits <= o.rays && o.shadow_rays > 0, "shape {}: {:?}", k, o);
+        }
+        // And named for the report, the shapes after the materials.
+        let names = crate::kernels::host::object_names(&s, &flat);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), vec!["material", "shape", "shape"]);
+        assert!(names[1].0.starts_with("objects[1] ") && names[2].0.starts_with("objects[2] "), "{:?}", names);
+    }
+
+    /// A host's vertices' shadow rays left to the kernels' next round (as the GPU's are) give
+    /// the picture traced on the host does, but for the light's packing: on a floor of crackled
+    /// rock (a material the host shades, others being the kernels', whose light may be deferred) shadowed from a sun and a
+    /// point light by a sphere and a box the kernels shade, and a rock ball of its own. Were
+    /// the kernels to ignore the kept rays, the shadows would be lit; were they to trace the
+    /// point light's past the light, the box behind it would shadow the floor. And with paths
+    /// that end at their first vertex, whose kept rays take a round of their own
+    /// (`PATH_SHADOWS_ONLY`).
+    #[test]
+    fn test_shadow_rays_traced_by_the_kernels_are_the_hosts() {
+        for depth in [4, 0] {
+            shadow_rays_traced_by_the_kernels_are_the_hosts(depth);
+        }
+    }
+
+    fn shadow_rays_traced_by_the_kernels_are_the_hosts(max_depth: u32) {
         let s = SceneFile::from_string(r#"{
+            "width": 32, "height": 24, "background": [0.2, 0.25, 0.3], "max_depth": MAX_DEPTH,
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "lights": [ { "location": [1, 1.5, 0.5], "intensity": 3 } ],
+            "camera": { "location": [0, 2.5, -5], "lookat": [0, 0.3, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": {
+                "R": { "type": "rock", "preset": "granite", "scale": 0.2, "seed": 3, "crackle": 0.3 },
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "R" },
+                { "type": "sphere", "location": [0.3, 0.5, -0.3], "radius": 0.4, "material": "F" },
+                { "type": "sphere", "location": [-1.2, 0.35, 0.2], "radius": 0.35, "material": "R" },
+                { "type": "box", "min": [1.8, 2.2, 1.1], "max": [2.6, 2.6, 1.7], "material": "F" }
+            ]
+        }"#.replace("MAX_DEPTH", &max_depth.to_string()));
+        let flat = FlatScene::build(&s).unwrap();
+        let render = |defer: bool| {
+            let mut kernels = Kernels::new(&s, &flat).unwrap();
+            kernels.defer_shadows = defer;
+            let mut sum = vec![Color::black(); s.image.width * s.image.height];
+            let mut deferred = 0;
+            for k in 0..64 {
+                let (img, _, stats) = kernels.pass(k);
+                deferred += stats.objects.iter().map(|o| o.deferred).sum::<u64>();
+                for (a, b) in sum.iter_mut().zip(img) {
+                    *a = *a + b;
+                }
+            }
+            (sum, deferred)
+        };
+        let (traced, none) = render(false);
+        let (kept, deferred) = render(true);
+        assert_eq!(none, 0);
+        let vertices = s.image.width * s.image.height * 64;
+        assert!(deferred as usize > vertices / 2, "depth {}: {} rays deferred", max_depth, deferred);
+        // The same paths, so pixel by pixel: to the packing (a part in 256 of a ray's light).
+        let mean: f64 = traced.iter().map(|c| c.rgb.sum()).sum::<f64>() / traced.len() as f64;
+        for (k, (a, b)) in traced.iter().zip(&kept).enumerate() {
+            let d = (a.rgb - b.rgb).abs().max();
+            assert!(d <= 0.01 * mean + 0.005 * a.rgb.max(), "depth {}, pixel {}: {:?} against {:?}", max_depth, k, b, a);
+        }
+    }
+
+    /// A torus and a cone, which the host intersects, on a floor the kernels shade, under a sun
+    /// and a point light.
+    fn shapes_scene() -> Scene {
+        SceneFile::from_string(r#"{
             "width": 24, "height": 16, "background": [0.2, 0.25, 0.3], "max_depth": 6, "path_termination": "russian_roulette",
             "sun": { "direction": [-1, 2, -1], "intensity": 2 },
             "lights": [ { "location": [1, 3, -1], "intensity": 4 } ],
@@ -844,17 +1073,7 @@ pub mod tests {
                 { "type": "cone", "base": [1, 0, 0], "cap": [1, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "P" },
                 { "type": "sphere", "location": [0, 0.3, -1.2], "radius": 0.3, "material": "F" }
             ]
-        }"#.to_string());
-        let flat = FlatScene::build(&s).unwrap();
-        assert_eq!((flat.shapes.len(), flat.hosts.len()), (2, 1));
-        let n = 256;
-        let (w, h) = (s.image.width, s.image.height);
-        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
-        for t in 0..6 {
-            for ch in 0..3 {
-                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
-            }
-        }
+        }"#.to_string())
     }
 
     /// Three host materials (a texture, a layered one, rough glass) among two the stages

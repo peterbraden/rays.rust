@@ -187,6 +187,12 @@
           "doc": "With a full-scale landscape: location's and lookat's y are heights above the ground under each (best with the landscape's focus given)."
         },
         {
+          "name": "feature",
+          "kind": "json",
+          "default": null,
+          "doc": "With a landscape: look at one of its features from the best view a survey of it found (terrain::features), replacing location and lookat. true for the best view of any; a kind (peak, volcano, pass, cliff, glacier, lake, confluence, gorge, headland); or {\"kind\", \"rank\" (0 the most salient of the kind; of \"any\", by its best view), \"view\" (0 the best)}. A full-scale landscape keeps its patches where they were surveyed."
+        },
+        {
           "name": "aperture",
           "kind": "number",
           "default": 0.2,
@@ -885,6 +891,26 @@
         }
       ],
       "example": {"type": "disc", "center": [0, 1, 0], "normal": [0, 0.5, 1], "radius": 1.5, "material": "M"}
+    },
+    "breaker": {
+      "label": "Breaking wave",
+      "group": "Shapes",
+      "doc": "A plunging breaker close up: a wave at a shore throwing its lip forward over a tube of air (procedural::breaker), travelling towards -z with its crest along x, a closed body of water. As an object, its surface is water's dielectric and lets shadow rays through; give a volume the same shape for the water inside.",
+      "fields": [
+        {"name": "center", "kind": "vec3", "default": [0, 0, 0], "doc": "The still water's level under the middle of the crest."},
+        {"name": "height", "kind": "number", "default": 2, "doc": "Trough to crest, m.", "min": 0.05},
+        {"name": "depth", "kind": "number", "default": 2, "doc": "Still water to the bed under the crest, m.", "min": 0.05},
+        {"name": "width", "kind": "number", "default": 40, "doc": "The crest's length along x, m.", "min": 0.1},
+        {"name": "stage", "kind": "number", "default": 0.9, "doc": "How far the lip has thrown at the crest's middle, 0 (a steep face) to 1 (about to land).", "min": 0, "max": 1},
+        {"name": "peel", "kind": "number", "default": 0.8, "doc": "How much the stage changes from one end of the crest to the other (the wave peeling)."},
+        {"name": "lace", "kind": "number", "default": 1, "doc": "How much foam earlier waves left on the water before it, 0 (glassy, the first of a set) to 1.", "min": 0, "max": 1},
+        {"name": "variation", "kind": "number", "default": 1, "doc": "How much the wave varies along its crest: its height, its lip's thickness and throw, and the crest's line bending in plan (0 for none).", "min": 0},
+        {"name": "peel_angle", "kind": "number", "default": null, "doc": "For a simulated wave, its peel in degrees, in place of peel: the angle between the crest and the line along which it breaks, from which the break's speed along the crest follows (the wave's speed over its tangent); surfable breaks peel at about 30 to 90.", "min": 1, "max": 89},
+        {"name": "model", "kind": "enum", "options": ["drawn", "simulated"], "default": "drawn", "doc": "How its sections are shaped: drawn (New's elliptical cavity under a thrown lip) or simulated (a breaker followed in a numerical wave tank by potential flow, from before its face overturns to its jet's touchdown)."},
+        {"name": "resolution", "kind": "vec2", "default": [360, 600], "doc": "Points around a cross-section, and sections along the crest (fine enough for the cross waves' relief: 10 cm apart on a 60 m wave)."},
+        {"name": "seed", "kind": "integer", "default": 0, "doc": "Varies the height along the crest."}
+      ],
+      "example": {"type": "breaker", "height": 2, "depth": 2, "width": 40, "stage": 0.9}
     },
     "torus": {
       "label": "Torus",
@@ -1938,6 +1964,9 @@
       "group": "Terrain",
       "doc": "Ground whose height comes from a heightmap: flat, fractal noise or an image.",
       "fields": [
+        {"name": "displacement", "kind": "json", "default": null, "doc": "A function graph moving the surface along its normal at render time, diced to the camera's pixel size (see docs/displacement.md): rock, stones, footprints."},
+        {"name": "vector_displacement", "kind": "json", "default": null, "doc": "Graphs of x, y, z and outward, displacing the surface sideways too, for overhangs (docs/displacement.md)."},
+        {"name": "displacement_falloff", "kind": "number", "default": 0, "doc": "Distance over which the displacement fades out towards the grid's edges."},
         {
           "name": "heightmap",
           "kind": "object",
@@ -2263,6 +2292,19 @@
           "kind": "number",
           "default": 0,
           "doc": "Draw rivers at least this wide, m."
+        },
+        {
+          "name": "river_flow",
+          "kind": "number",
+          "default": 1,
+          "doc": "Full scale: the rivers' discharge, as a multiple of their mean annual flow (10 fills their channels).",
+          "min": 0
+        },
+        {
+          "name": "wind",
+          "kind": "vec2",
+          "default": [4, 0],
+          "doc": "Full scale: the wind over the lakes (scene x and z, m/s), raising waves by their fetch along it (JONSWAP, as the ocean's)."
         },
         {
           "name": "map",
@@ -2785,6 +2827,12 @@
           ]
         },
         {
+          "name": "features",
+          "kind": "json",
+          "default": null,
+          "doc": "List its features (peaks, passes, cliffs, glaciers, lakes, confluences, gorges, headlands; terrain::features): true prints the most salient of each kind and where it is seen best from; a file name (.json) also writes them all there, each with its best views as cameras."
+        },
+        {
           "name": "eruption",
           "kind": "boolean",
           "default": false,
@@ -2987,6 +3035,12 @@
       "doc": "A sea of Tessendorf waves on the planet's surface, physically lit (sun glitter, Fresnel sky reflection), displaced near detail_center and shaded by its slopes beyond. A material or medium given replaces the ocean's own.",
       "fields": [
         {"name": "wind", "kind": "vec2", "default": [7, 2], "doc": "Wind velocity [x, z], m/s."},
+        {
+          "name": "swell",
+          "kind": "object",
+          "default": null,
+          "doc": "Swell from a distant storm: long-crested waves on the sea's surface, and breaking with the wind's sea on the shore of a landscape before it: {\"height\" (significant, m, default 1), \"period\" (s, default 10), \"direction\" ([x, z] it travels, default [-1, 0])}. A sea with swell is rendered on the CPU."
+        },
         {"name": "time", "kind": "number", "default": 0, "doc": "Time of the wave animation, s."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random realisation of the waves."},
         {
@@ -3033,6 +3087,13 @@
           "default": 300,
           "doc": "Distance from detail_center over which waves are displaced, m.",
           "min": 1
+        },
+        {
+          "name": "surf_grid",
+          "kind": "number",
+          "default": 1,
+          "doc": "Over a landscape, the spacing (m) of the grid on which the surf is found about detail_center, where breaking waves are drawn in relief.",
+          "min": 0.05
         },
         {"name": "debug", "kind": "boolean", "default": false, "doc": "Shade by surface normal."}
       ],
@@ -5915,6 +5976,30 @@
           "doc": "The medium fills only the inside of this shape (eg. the same as a glass object's)."
         },
         {
+          "name": "whitewater",
+          "kind": "json",
+          "default": null,
+          "doc": "Density from the white water a breaker's lip throws up where it lands: a breaker's fields (procedural::breaker::Whitewater); give min and max."
+        },
+        {
+          "name": "aeration",
+          "kind": "json",
+          "default": null,
+          "doc": "Density from the air a breaker's thrown lip carries, most towards its tip: a breaker's fields (procedural::breaker::Aeration); give it the breaker's shape."
+        },
+        {
+          "name": "spray",
+          "kind": "json",
+          "default": null,
+          "doc": "Density from the spray a breaker throws off its crest, following the crest: a breaker's fields (procedural::breaker::Spray); give min and max."
+        },
+        {
+          "name": "droplets",
+          "kind": "json",
+          "default": null,
+          "doc": "Density from the drops a breaker sheds from its lip, each a centimetre or so across (0 or 1; give the volume a scattering of some tens per metre to see them): a breaker's fields (procedural::breaker::Droplets); give min and max."
+        },
+        {
           "name": "albedo",
           "kind": "color",
           "default": [1, 1, 1],
@@ -8425,6 +8510,36 @@
         {"name": "style", "kind": "enum", "default": "floes", "doc": "Slabs of sea ice, or brash: lumps of glacier ice.", "options": ["floes", "brash"]},
         {"name": "clumping", "kind": "number", "default": 0.5, "doc": "How much the floes gather in clumps.", "min": 0, "max": 1},
         {"name": "sea_level", "kind": "number", "default": 0, "doc": "Height of the sea they float on."},
+        {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
+      ]
+    },
+    "cottage": {
+      "label": "Cottage",
+      "group": "Buildings",
+      "doc": "A log cottage standing on the ground, its door facing +z: walls of logs crossing at the corners, a stone plinth and chimney, lit windows, a wreath on the door, snow on the roof and icicles along the eaves. Each part takes its own material from \"materials\".",
+      "example": {"type": "cottage", "location": [0, 0, 0], "yaw": -20, "snow": 0.3},
+      "fields": [
+        {"name": "style", "kind": "enum", "default": "log", "doc": "What its walls are built of: logs on a stone plinth, or rubble stone with a slate roof and gable chimneys (which changes the defaults below).", "options": ["log", "stone"]},
+        {"name": "location", "kind": "vec3", "default": [0, 0, 0], "doc": "The middle of its footprint, on the ground."},
+        {"name": "yaw", "kind": "number", "default": 0, "doc": "Its heading, degrees about the vertical."},
+        {"name": "width", "kind": "number", "default": 7, "doc": "Along the ridge, between the walls' centres, m.", "min": 2},
+        {"name": "depth", "kind": "number", "default": 5, "doc": "Across the ridge, between the walls' centres, m.", "min": 2},
+        {"name": "wall_height", "kind": "number", "default": 2.5, "doc": "The walls' height above the plinth, to the eaves, m.", "min": 1},
+        {"name": "pitch", "kind": "number", "default": 38, "doc": "The roof's pitch, degrees.", "min": 5, "max": 70},
+        {"name": "overhang", "kind": "number", "default": 0.6, "doc": "How far the roof reaches past the walls at the eaves, m.", "min": 0},
+        {"name": "gable_overhang", "kind": "number", "default": 0.5, "doc": "How far the roof reaches past the gable walls, m.", "min": 0},
+        {"name": "log_radius", "kind": "number", "default": 0.13, "doc": "The logs' radius, m.", "min": 0.05, "max": 0.4},
+        {"name": "wall_thickness", "kind": "number", "default": 0.55, "doc": "The thickness of stone walls, m.", "min": 0.2, "max": 1.2},
+        {"name": "plinth", "kind": "number", "default": 0.4, "doc": "How high the stone plinth stands out of the ground, m.", "min": 0},
+        {"name": "snow", "kind": "number", "default": 0.3, "doc": "The depth of snow on the roof, m (0 for none).", "min": 0},
+        {"name": "icicles", "kind": "number", "default": 0.5, "doc": "Icicles along the eaves, from 0 (none) to 1 (many).", "min": 0, "max": 1},
+        {"name": "melt", "kind": "number", "default": 0.2, "doc": "How far the house's warmth has melted the snow on its roof, in patches near the ridge and about the chimneys, from 0 (none) to 1.", "min": 0, "max": 1},
+        {"name": "chimney", "kind": "enum", "default": "both", "doc": "Its chimneys: a stone cottage's stand on its gables (one with a stack has no window), a log cottage's goes through its roof. Also true (both) or false (none).", "options": ["both", "left", "right", "none"]},
+        {"name": "wreath", "kind": "boolean", "default": true, "doc": "A wreath on the door."},
+        {"name": "lit", "kind": "boolean", "default": true, "doc": "Whether the windows are lit from within; dark glass otherwise."},
+        {"name": "light", "kind": "number", "default": 4, "doc": "How bright the rooms are behind the windows.", "min": 0},
+        {"name": "light_temperature", "kind": "number", "default": 2700, "doc": "The colour temperature of the rooms' lamps, K.", "min": 1000},
+        {"name": "materials", "kind": "json", "default": {}, "doc": "Materials for its parts, by name or definition: logs, log_ends, chinking, stone (and stone_2, stone_3 for rubble), dressed_stone, mortar, pots, roof, trim, door, iron, snow, icicles, wreath, ribbon, and window (in place of glass over a lit room)."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },

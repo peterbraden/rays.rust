@@ -177,6 +177,10 @@ pub(crate) mod tests {
         let d = Preview::new(SCENE);
         assert_ne!(address(&c, 1), address(&d, 1), "the plane kept its old material");
         assert_eq!(address(&c, 2), address(&d, 2), "the sphere was rebuilt");
+        // A scene built on another thread in between leaves this thread's objects alone.
+        std::thread::spawn(|| { Preview::new(&SCENE.replace(r#""albedo": [0.8, 0.8, 0.8]"#, r#""albedo": [0.8, 0.1, 0.8]"#)); }).join().unwrap();
+        let e = Preview::new(SCENE);
+        assert_eq!(address(&d, 1), address(&e, 1), "another thread's build replaced the plane");
     }
 
     #[test]

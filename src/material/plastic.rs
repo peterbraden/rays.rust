@@ -69,11 +69,18 @@ impl BSDF for PlasticBSDF {
 }
 
 impl MaterialModel for Plastic {
+    fn direct_emit(&self) -> bool { true }
+
     fn flat(&self) -> Option<crate::wavefront::flat::FlatMaterial> {
         match self.albedo {
             crate::textures::ColorTexture::Constant(albedo) if self.roughness_map.is_none() => Some(crate::wavefront::flat::FlatMaterial::Plastic { albedo, refractive_index: self.refractive_index, roughness: self.roughness }),
             _ => None,
         }
+    }
+
+    fn bake(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Baked> {
+        let roughness = self.roughness_map.as_ref().map_or(self.roughness, |m| crate::color::luminance(&m.eval(i, s)).max(0.));
+        Some(crate::material::model::Baked { albedo: self.albedo.eval(i, s), refractive_index: self.refractive_index, roughness, coat: 1. })
     }
 
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay{

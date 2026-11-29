@@ -5,9 +5,9 @@ from what we are assuming, and the questions that need answering before work sta
 
 Status: a working document. Sections 1 to 8 are the original workstreams, several since
 built (the wavefront integrator, flare, spectral rendering and more: `CLAUDE.md` lists what
-exists); sections 12 to 16 are current (the GPU path, the scheduler, the world from one
-seed, one renderer on either device, water), each saying what is done, with measurements,
-and what is next.
+exists); sections 12 onwards are current (the GPU path, the scheduler, the world from one
+seed, one renderer on either device, render reports, and water in section 24), each saying
+what is done, with measurements, and what is next.
 
 
 ## Process
@@ -2667,7 +2667,492 @@ paths that only it uses (step 5). What stays, on purpose: `MaterialModel`, `Geom
 - Whether `trace` is kept, frozen, as the tests' reference after step 5, or the references
   become stored images.
 
-## 16. Water: rivers, waterfalls and coasts from hydraulics
+
+## 16. A render report: what was computed where, kept with the render
+
+The motive (November 2026): finding why the GPU's ray queries lost to its BVH on
+`pebble-beach` took a day of measurements made by hand, because what a render did is printed
+and then lost. The stage table, the GPU's set-up laps, the integrator's reasons and the peak
+memory go to the terminal; `scripts/render-all-stats.py` scrapes them back out of logs; memory
+over time, paging, and which materials and shapes sent work to the host aren't recorded at
+all. The answer, in the end, was memory: 1.3 GB held for the whole render and a 2.4 GB
+transient while the acceleration structures were built, on an 8 GB machine, so the time went
+to swap, not to tracing. A report written by every render would have shown it at once.
+
+### Decisions (taken)
+
+- Contents: all four kinds below (phases and memory; memory over time; where the work ran;
+  decisions and context).
+- Kept in the render's saved state (`<output>.accum`), not beside it: a render's report
+  travels with its samples, and a resumed render adds its run to the report of the runs
+  before, so the state says how every sample in it was made.
+- Built on the BVH branch, so the acceleration structures are reported from the start.
+
+### What we know
+
+- The state is `RAYSACC3`: a 32-byte header (magic, key, width, height), then 56 bytes a
+  pixel; `load_state` refuses any other length (`rendercontext.rs`). A report must come after
+  the pixels, under a new magic, `RAYSACC4`.
+- Collected now, but printed and dropped: `scheduler::Stats` (stages: batches, items,
+  seconds; live paths by round; device seconds), `GpuRenderer::setup` (set-up laps),
+  `gpu::Timers` (kernels by the device's clock), the integrator chosen and the reasons the
+  others refused (`main.rs`), `peak_memory` (`getrusage`, after the build), each object's
+  build time ("Built pebbles in 1.78 s"), and the world builder's progress events
+  (`world::report`, `world::set_reporter`).
+- The CLI alone may read process and system memory: the library must build for wasm32 with
+  no C dependencies (`CLAUDE.md`). So the report's types and recording are the library's; the
+  probes that read the operating system are `main.rs`'s, passed in.
+- What a footprint is on macOS: `phys_footprint` counts the GPU's allocations
+  (`IOAccelerator (graphics)`), as `footprint` showed (1.89 GB of 4.82 GB on
+  `pebble-beach`), so one number covers both devices on unified memory.
+- Run-to-run timing drifts by up to 14% on this M2 (thermal), and paging depends on what
+  else is running; the report must carry the machine's state, or its numbers can't be compared.
+
+### Assumptions (to check before relying on them)
+
+- That `proc_pid_rusage` (`ri_phys_footprint`) is cheap enough to sample every 250 ms from a
+  thread without disturbing the render: `footprint` itself took about half a second a call.
+- That counting per material and per shape on the host costs nothing measurable: a counter
+  in thread-local arrays, merged like `scheduler::Stats`. To be measured on `forest-dense`,
+  whose host stage is the largest.
+- That wgpu tells us the acceleration structures' sizes. It doesn't expose them directly
+  (`Blas` has no size; `compact_blas` discards the compacted size internally); the backend's
+  `size_info` may need a patch to the vendored wgpu, or the sizes estimated from footprints
+  before and after the build.
+- That a report of a few kilobytes a run is small beside the pixels (56 bytes each: 32 MB for
+  a 960x600 render), so keeping every run's is fine.
+
+### What it records
+
+A run (one invocation that added samples), as JSON, appended to the state's list of runs:
+
+1. Decisions and context: the renderer's commit and whether its sources were dirty
+   (`build.rs` can embed them); the machine (CPU, cores, RAM, GPU adapter, ray queries or
+   BVH, lanes); free memory and swap used at the start; the arguments and the samples
+   before and after; the integrator chosen and each refusal's reason.
+2. Phases: each part of set-up (each object's build, the BVH, flattening, the scene's
+   buffers, the device, the shader, the kernels, the acceleration structures) and of the
+   render, with wall and CPU seconds and the footprint before and after; the GPU's buffers by
+   name and size, and the acceleration structures' sizes (see assumptions).
+3. Memory over time: a sample every 250 ms of the footprint, the process's page faults, and
+   the machine's free memory, swap-ins and swap-outs, with the phase it fell in. Kept as a
+   series bounded in length (the full series for a short render, decimated for a long one).
+4. Where the work ran: the stage table, now per device, and below it per material and per
+   shape: vertices shaded and rays intersected by the kernels and by the host, with the
+   host's seconds; per medium, collisions and walks. Names as the scene file gives them
+   (`objects[3] (Stand)`, the material's name), so a report reads against the scene.
+
+### Steps
+
+Status (November 2026): steps 1 to 5 done, but for `render-all-stats.py`, which is on its
+own branch (`render-all-stats`) and reads the report once the branches meet. Not yet: the
+world builder's own stages, media's collisions and walks, the path tracer's materials, and
+the acceleration structures' sizes beyond what the footprint shows.
+
+1. The report's types and the state's new section (`RAYSACC4`; a `RAYSACC3` state loads,
+   with no runs). Test: a state saved and loaded keeps its runs, and a resumed render appends
+   one; an old state still resumes.
+2. Context, decisions and phases, from what is collected already (`Stats`, `setup`, the
+   integrator's reasons, each object's build). Printing reads from the report, so the
+   terminal and the state agree.
+3. The memory sampler (`main.rs`: macOS through `proc_pid_rusage` and `host_statistics64`,
+   Linux through `/proc`), and the GPU's buffer sizes.
+4. Per material and per shape counts on the host, and the cost measured.
+5. `rays --report <output>` prints a state's runs; `scripts/render-all-stats.py` reads the
+   report instead of the logs.
+
+### Open questions
+
+- Whether a report should also be written when a render isn't saved (a preview in the
+  browser builder has no state file): the library could hand the report to the page instead.
+- How much of a world build (`world::Progress`, already keyed and timed in its manifest) to
+  copy into a render's report, or only reference by key.
+- Whether to keep a per-pixel time map in the state too (`--time-map` computes one per run,
+  and it is 8 bytes a pixel).
+
+
+## 17. What the reports show: where the time and memory go (November 2026)
+
+From the reports (section 16) of thirteen scenes rendered fresh on an 8 GB Apple M2 at 2 to 16
+samples (`rays report`), cross-checked against the full-quality runs in
+`demo/benchmarks/render-all.csv` (the `render-all-stats` branch), since few samples weigh set-up
+heavily. Ranked by what fixing each would recover. Each item separates what was measured from
+what is supposed.
+
+### 1. Landscapes: rendered right only on the CPU's side
+
+Measured, and a correction. On 22 November (render-all run B) `terrain-alpine` and `landscape`
+rendered on the GPU in 8 s and 7 s at 64 samples, with no host stage; but as water. The
+kernels took a host material for their water if it was water at the scene's origin
+(`host_kernels`: `material_at(Vector3::zeros()).water()`), and a landscape's medium is water
+where its origin is in a river or a lake, ground elsewhere: run B's `terrain-alpine` is a
+dark, glinting sea between its mountains (`target/render-all/terrain-alpine-before-master.png`,
+main checkout). Fixed: only a medium that is one material throughout (`Medium::uniform`,
+`Solid`) can be the kernels' water. So those times were of the wrong picture, and the cost of
+landscapes now is their real cost:
+
+- `terrain-alpine`'s ground is a `Group`, the clipmap's mesh and the displaced patches about the
+  camera (`terrain::object`, its own detail within 2 km of the ground); the kernels can't
+  intersect it, so it renders with the wavefront on the CPU (13.4 s at 8 samples), its ground
+  intersected (3.3 us a ray) and shaded (20 us a vertex) by the host. `alpine-layers`,
+  `terrain-coast`, `terrain-volcanic` and `moonlit-alpine` likewise.
+- `landscape` (no displacement: its camera is high) stays on the GPU, but 89% of its stages'
+  time is the host shading the ground (`LandscapeMedium`: snow, ice and the library's natural
+  materials on bare ground, `scenery::Bare`, at 15 us a vertex) while the device waits.
+
+Supposed: the clipmap's mesh is triangles the kernels could take if a `Group` gave up its
+flat parts (`Geometry::flatten` is all or nothing), leaving the displaced patches to the host
+on the CPU; on the GPU those patches would have to become triangles too (diced for the
+camera, as they are lazily now), since a kernel can't stop for the host mid shadow-ray. The
+ground's shading would need a kernel of its own: the ground cover's choice of snow, ice or
+bare ground is data, the library's materials are graphs.
+
+### 2. The atmosphere on the CPU
+
+Measured. Where landscapes render on the CPU, the sky stage costs 6.1 to 6.4 us a query (on the
+GPU, 0.01 to 0.04), 36% of `terrain-alpine`'s stages. A profile of its render: `exp` and
+`expf` 17,600 samples, `pathtrace::sky_light` 5,000, `skysphere` 5,000, `multiple_at` and
+`span_sample` 2,200: about 40% of the busy time.
+
+Supposed: transmittance tabulated rather than integrated per query would remove most of the
+`exp`s. Worth it while item 1 keeps these scenes on the CPU.
+
+### 3. Forests: the leaf cards
+
+Measured. A forest's `Stand` costs 4.7 to 9.0 us a ray to intersect and 6 to 9 us a vertex to
+shade (`forest-dense`: 111 s of intersection and 92 s of shading of 232 s of stages). A profile
+(November): about 60% of that in `shapes::lod`'s cards (`CardSet::intersects_range` 26%,
+`leaving_own` 12%, `occludes` 9%, `Card::crossing` 6%, `Clusters::choose` 6%), not the BVH. Each
+render builds its forests afresh: 60 s of `forest-dense`'s, which no forest scene's `"cache"`
+saves.
+
+Supposed: `leaving_own` can skip, by bounds, the trees a ray doesn't start in; `Card::crossing`
+converts each card to f64 on every test; `Clusters::choose` decodes each normal twice.
+
+### 4. Media on the GPU: a long tail of rounds
+
+Measured. `altocumulus-castellanus`: 65 rounds a pass, under 6% of the paths alive after the
+tenth; intersection (the walks through cloud) 4.3 us a path-round, two thirds of the device's
+time. `crepuscular-rays`: likewise, 1.1 us.
+
+Supposed: what the rounds cost apart from their paths (dispatches, idle lanes) matters across
+the tail; the report doesn't give each round's time yet.
+
+### 5. Memory: the scene held more than once
+
+Measured (`pebble-beach`, 7 million triangles): flattening adds 2.0 GB in 6.5 s; the GPU's
+set-up 1.6 GB (its primitives buffer 0.9 GB); the acceleration structures 2.1 GB more while
+built, 0.75 GB of it given back once compacted; a peak of 8.9 GB with 3.2 GB free at the start.
+`forest-dense`'s build adds 2.9 GB. A run that swapped heavily (`forest-dense`, 483,476 pages)
+took 286 s to exit against 113 s of run; with memory free, exiting takes about 1 s.
+
+Supposed: the flat scene could be dropped, or share its geometry with the buffers, once
+uploaded; the slow exit is the scene's teardown paging back what was swapped, which exiting
+without dropping it would avoid.
+
+### 6. Set-up outweighs rendering in short renders
+
+Measured, at full quality: building is 31% of `forest-dense`, 43 to 52% of `landscape`,
+`terrain-alpine` and `alpine-closeup`, 42% of `demo` (of 1.5 s, 0.4 s the skysphere's tables and
+0.35 s the shader). A landscape's patches, built cold, took 408 s (`alpine-meadow`), against
+seconds from the world's cache.
+
+### What the reports don't show yet
+
+- Each round's time on the device (for item 4).
+- Time in each medium, and the path tracer's work by object: `cumulus`, `altostratus` and
+  `alpine-closeup` render with the path tracer and have no breakdown.
+
+### Next
+
+Item 1, reframed: what the landscape scenes cost is their own (the host's intersection and
+shading), not a regression; the first step is a `Group` giving its mesh to the kernels on the
+CPU, measured on `terrain-alpine`.
+
+
+## 18. The ground's shading in the kernels (November 2026)
+
+Why: with a landscape's displaced patches flattened (section 17, item 1), `terrain-alpine` renders
+on the GPU, and the host shading its ground is 5.3 s of its 6.3 s (8 samples); `landscape` and
+`pebble-beach` likewise wait on the host. A host vertex costs 15 to 20 us on the CPU.
+
+### What the ground's shading is (known, from `terrain::scenery`)
+
+- `Ground::cover(p, normal)`: the simulation's class there (looked up half a cell off at random,
+  so classes blend over samples), the climate's biome with its edges wandering (noise in
+  temperature and rain), forest clearings, till, alluvium, playas (their crust and cracks), sand,
+  beaches, bare rock on steep slopes coloured and textured by its lithology (`stone`: bands,
+  streaks, joints, rust), scree, snow by the snowline and the slope, and on glaciers snow, white
+  and blue ice, debris and crevasses: some 30 calls of 2 to 4 octave Perlin `fbm`, the layers'
+  fields (`class_at`, `rock`, `playa`, `sand`), the climate's `local`.
+- `Land::scatter`: one of snow (two ages, `material::snow`, Kokhanovsky and Breon's reflectance),
+  glacier ice (white or blue, a Fresnel surface over diffused light) or bare ground, chosen by
+  their shares; bare ground either the cover's colour (Lambertian) or one of 13 library
+  materials by kind (`Bare`: scree, dune sand, river gravel, and a rock per lithology), which are
+  procedural graphs (`patterns`, `graph`), many with bump.
+- `LandscapeMedium`: rivers and lakes are `PhysicalOcean` water, terminal lakes brine.
+- Each host vertex also traces its own shadow rays through the scene's own geometry (meshes and
+  displaced patches on the CPU), and evaluates aerial perspective.
+
+Profile (terrain-alpine on the CPU, after the sky's table fix): of the host's work, noise
+(`perlin`) and the fields (`scenery::sample`) about a quarter, shadow rays through the meshes and
+patches about a third, the rest the atmosphere and the BSDFs.
+
+### Options
+
+A. Port it all to `shaders/shared` and the kernels: the cover, the fields (as tables uploaded per
+   layer), the climate, snow and ice BSDFs, and the graph evaluator for the library materials.
+   Exact (but f32), and the only option that also serves a moving camera; weeks of work, and the
+   graph evaluator is open-ended (every node a kernel must hold).
+
+B. Shade at the vertices (REYES, Cook, Carpenter and Catmull 1987): the patches are diced about a
+   pixel apart for the camera (`displaced`), and the clipmap's mesh is spaced by distance, so a
+   vertex's cover is nearly a pixel's. At flattening, evaluate the cover and the library
+   material's parameters at each vertex (albedo, roughness, the shares of snow and ice, the
+   surface kind), store them per vertex, and let a kernel material interpolate them across the
+   triangle and shade: Lambertian or rough (GGX) bare ground, snow and ice by kernel BSDFs.
+   The host then has no part in the landscape: its shadow rays go to the hardware too.
+
+C. Keep the cover on the host but only its colour: a texture of the cover per triangle baked at
+   flattening, the BSDFs ported. Between A and B; no simpler than B in practice.
+
+### Assumptions (unverified)
+
+- That vertex spacing is near enough a pixel for the cover's detail: true of the patches by
+  construction; the clipmap's rings are coarser further out (`scenery::Clipmap`), where pixels are
+  wide too. To measure: the image against the host's shading by FLIP, near and far.
+- That the cover's random jitter (classes blending over samples) can be replaced by averaging
+  several jittered evaluations per vertex, or by the interpolation itself.
+- That snow's angular behaviour (forward scattering, glints) can be had from a kernel BSDF of a
+  few parameters; Kokhanovsky's model is closed-form, so likely.
+- That bump in the library materials matters little at a pixel's scale from a vertex's normal
+  (the dicing's normals already carry the displacement); fine bump would be lost.
+- Memory: a few floats per vertex, on millions of vertices: tens of MB.
+
+### Open questions
+
+- Option B changes the pictures (bump, the jitter, interpolation between vertices): within what
+  FLIP of the host's shading is acceptable?
+- Whether to start with bare ground and the cover's colour (most pixels in most scenes) and leave
+  snow, ice and the library materials on the host for now, as `FlatMaterial` can mix kernel and
+  host materials by point?
+
+### Decision and steps (option B, chosen)
+
+The riskiest assumption is that shading at vertices reproduces the picture; so it is tested
+first, on the CPU, before anything is ported:
+
+1. `MaterialModel::bake(context)`: a material's parameters at a point, as a plastic's (albedo,
+   refractive index, roughness; Lambertian as no coat), for `lambertian`, `plastic` and
+   `surface_layers` (the library's ground presets use only these). `Ground::bake(p, normal)`:
+   the cover averaged over several jittered evaluations (it picks the class and the kind of bare
+   ground at random): the shares of snow, ice and water, the snow's age, the ice's blueness, and
+   the bare ground's baked parameters.
+2. Flattening keeps, for the triangles of an object whose medium bakes, its three vertices'
+   values (a side table by primitive).
+3. On the CPU, the host shades such a triangle from its vertices' values, interpolated, with the
+   existing BSDFs: the picture against today's by FLIP, near and far, is the test of the
+   assumption.
+4. Then the kernels: a ground material reading the same values (`tables`), plastic as now, snow
+   and ice ported to `shaders/shared`, water as `MAT_WATER`; the landscape leaves the host.
+
+
+## 19. Blended renders: the GPU's stages and the CPU's together (November 2026)
+
+The question: the GPU runs the stages it can, and the CPU the rest, rather than a scene the GPU
+refuses rendering wholly on the CPU. Host materials do this already (`GpuRenderer::serve_host`);
+what makes the GPU refuse a scene is a shape only its own code intersects (a kernel can't stop
+mid shadow ray for the host) or a medium the kernels have no code for (then the path tracer).
+
+### Measured: what a blend could gain
+
+Its bound: the stages' time over the CPU-only part (the host's shading, its intersection of its
+shapes, its shadow rays past them), taking the kernels' share as free on the GPU and perfectly
+overlapped. From the reports (section 16) of renders on the CPU's wavefront:
+
+| scene | stages, s | CPU-only | bound | what the CPU does |
+|---|---|---|---|---|
+| desert-noon | 27.3 | 34% | 2.9x | Terrain 8 s, Stand 1 s; the rest the kernels, mostly media |
+| forest-sunlit | 55.0 | 80% | 1.25x | Stands 42 s |
+| terrain-alpine (undiced) | 107.2 | 61% | 1.6x | Group 66 s (diced now: on the GPU, section 17) |
+| alpine-meadow | 192.8 | 88% | 1.1x | Group 164 s |
+| forest-aerial | 135.8 | 93% | 1.1x | Stand 108 s |
+| forest-dense | 232.0 | 95% | 1.1x | Stand 203 s |
+| displaced-terrain | 790.7 | 100% | 1.0x | DisplacedTerrain's intersection 752 s |
+| overhangs | 926.8 | 100% | 1.0x | DisplacedTerrain's intersection 869 s |
+
+And where media send a scene to the path tracer, a profile of the render: `cumulus` 95% the
+cloud's density (`cauliflower` and Perlin noise), `altostratus` about 70% (`overcast`, Perlin and
+Worley noise). A blend leaves the density, which is the walk's work, on the CPU: little gain.
+
+So: a blend pays where the kernels' share is large, which is media they have code for beside
+shapes they haven't (the desert scenes: `desert-butte`, 9,585 s in render-all, the slowest,
+`desert-overlook`, `desert-mesas`, `desert-noon`). Elsewhere the CPU's own work is the render:
+what pays there is porting it (the forests' `Stand`, the clouds' densities) or making it cheaper
+(a displaced terrain's lazy dicing, 752 s of displaced-terrain's 791).
+
+(Run B's reason for the desert scenes, "participating media beside objects whose materials the
+renderer's own code shades", is gone: they render on the CPU's wavefront now, refused by the GPU
+only for their shapes.)
+
+### What a blend needs (not started)
+
+1. The host's shapes as a stage between the GPU's rounds: a kernel marks the paths whose ray
+   crosses a host shape's bounds; the host intersects those and writes back a nearer hit. On
+   Apple's shared memory the buffers needn't be copied; the cost is the synchronisation.
+2. Shadow rays out of the shading kernel, into a queue: traced by the GPU through its own, and by
+   the host through its shapes for those crossing their bounds.
+3. Overlap: the host works on one block of passes while the device runs the next (the lanes,
+   double-buffered), so neither waits.
+
+### Next
+
+Measure `desert-butte` the same way (its memory makes it slow here: run it alone), then decide.
+Independently: why a displaced terrain's intersection costs what it does (751 thread-seconds for
+displaced-terrain at 1 sample).
+
+
+## 20. Done since sections 17 to 19, and what is left (November 2026)
+
+Measured on the 8 GB M2, each against the build before it:
+
+- Displaced terrains keep their diced tiles in half the memory (f32 positions in the terrain's
+  own frame, octahedral normals: 16 bytes a vertex rather than 36), and no longer allocate for
+  each cell a ray meets (a third of the render was the allocator). displaced-terrain at 4
+  samples: 145.8 s to 105.5 s, the same image; at 1 sample a peak of 5.54 GB to 2.74.
+- Heightmap terrains walk only the stretch of the ray asked about (their range searches and
+  shadow rays walked the whole grid): desert-noon 3.47 s to 3.08.
+- Together, desert-butte at 1 sample: 519.6 s to 176.3 s, a peak of 13.45 GB to 6.96, its
+  heightmap terrains 70 and 27 us a ray to 10.2 and 2.9 (mostly the swapping gone). The terrain
+  pyramid of maximum heights (Tevs, Ihrke and Seidel 2008) is no longer worth it: the heightmaps
+  are 56 of its 1,300 thread-seconds.
+- The ground shaded at its vertices, on the CPU and in the kernels (section 18, steps 1 to 4):
+  the same picture where triangles are within 2 pixels; but the patches are diced 4 to 16
+  pixels apart, so only 5% of terrain-alpine's ground hits are. To 8 pixels: mean FLIP 0.0067,
+  render 10.7 s to 6.9; to 16: 0.0153, 3.4 s.
+
+Left, by what they would recover:
+
+1. desert-butte's displaced terrain: 1,103 of its 1,300 thread-seconds at 1 sample, most of it
+   dicing (about 600 thread-seconds once, at the 4-sample split of displaced-terrain); at 96
+   samples its traversal, some 88 us a ray, would dominate. Where that goes is the next profile.
+2. The ground's pixel limit (BAKE_PIXELS), or sharper edges: the cover's edge-defining parts
+   (snowline and slope thresholds, their noise in `shared`) evaluated per hit in the kernel, the
+   slow parts baked.
+3. Blending (section 19) only for kernel media beside host shapes (desert-noon: 2.9x bound).
+
+### Measured since (option B, larger triangles)
+
+- Baking triangles up to 8 or 16 pixels: terrain-alpine at 16 samples on the GPU renders in
+  6.9 or 3.4 s against 10.7 at 2 pixels, at a mean FLIP of 0.0067 or 0.0153 against shading every
+  hit.
+- Lattices of their own for triangles a cover's edge crosses (snow, ice, water, rock against
+  soil): 3.26 million points, 28 s to bake, and the same 0.0151. So the blur isn't at the
+  cover's edges but in its colour's fine detail: the grain (noise 7 m across), the rocks'
+  textures and the library materials' patterns, finer than the vertices. Judging edges by colour
+  too made a lattice of nearly every triangle: 46 million points, 18 GB. Reverted.
+- Next measurement: how much of the 0.015 is the cover's grain, which a kernel could apply at
+  each hit from `shared::noise` over the baked colour, and how much the library materials'
+  patterns, which would need the graph evaluator in the kernels.
+- Where the rest comes from (terrain-alpine, 16 samples, mean FLIP against shading every hit;
+  baking up to 16 pixels): 0.0153 with everything; 0.0152 without the cover's grain; 0.0101
+  without the library materials; 0.0096 without both, and without snow too. A change of seed is
+  0.0080. With neither, by the baking limit: 0.0005 at 2 pixels, 0.0013 at 4, 0.0052 at 8. So it
+  is the cover's own colour, finer than the vertices, not a fault in the kernels' shading.
+- The whole scene by the limit: 0.0008 at 2 pixels, 0.0022 at 4, 0.0047 at 6; the host's
+  vertices 4.20, 3.78 and 3.02 million of 4.40, the renders 10.7, 10.8 and 12.2 s (the timings
+  noisy under memory pressure). Below 8 pixels too few triangles leave the host to show; at 8 to
+  16 the error is a bias, which more samples don't remove. The limit stays at 2 pixels.
+- So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
+  and the library materials' patterns in the kernels (the graph evaluator in `shared`).
+
+## 21. Host vertices' shadow rays traced on the device
+
+Known (profiles of the GPU's host queue, 10 s samples): shadow rays are 32% of the host's
+shading on pebble-beach, 17% on terrain-alpine, 22% on landscape. All the scene's shadow tests
+go through `s.objects.transmittance`; the sun's and the sky's from `functions::direct_lighting`,
+`sun_light_mis` and `sky_light_mis`, each multiplied into the vertex's `emit`, which the host
+adds to the path's light times its throughput (`integrator::host_bounce`). The kernels already
+trace two shadow rays after a path's own in the next round (`find_all`'s jobs 1 and 2, for
+crepuscular rays, only for camera rays), on the model of light added unshadowed and taken back
+if blocked (`shadowed`).
+
+Design:
+1. While a GPU host vertex is shaded, the sun's and sky's shadow rays (to infinity: not a moon's,
+   whose rays stop short of it) are recorded, two at most, instead of traced: each returns its
+   light unshadowed and keeps it (`functions::defer`). More, or other lights' rays, are traced.
+2. Only for a material that declares its `emit` is the lighting functions' sum, unscaled
+   (`MaterialModel::direct_emit`: Lambertian, plastic, dry rock, snow and ice's BSDFs; mix, bump
+   and surface layers when all their materials are; the landscape's `Land`). Others scale or
+   build their emit (noise, layered, leaf, subsurface); for them deferral would be wrong, so
+   they trace as now.
+3. The host multiplies each kept light by the throughput, packs it (RGB9E5) and adds to the
+   path's light the packed value, so that what the kernel takes back cancels exactly; and puts
+   the two rays in `hit` (a direction, octahedral, or the sun's exactly, and the light) under
+   `PATH_DEFERRED`. A path that ends at the vertex traces its kept rays on the host.
+4. `find_all` reads them in place of crepuscular samples (which a host path never has: it isn't
+   a camera ray) and traces them as jobs 1 and 2, from the path's next origin.
+
+Assumed, to measure: the device's extra traversal costs less than the host's; the picture
+changes only by the packing (0.1% of a ray's brightest channel) and the kernels' f32.
+
+Measured (instructions retired, the difference between 24 and 8 samples, so the render alone;
+wall times too disturbed by other load on the machine): pebble-beach 283.5 G with the rays
+deferred against 401.6 G without, 29% fewer; terrain-alpine 288.1 G against 338.4 G, 15% fewer
+(11.6 million rays from 6.3 million vertices). Nearly all of pebble-beach's shadow rays are
+deferred: a vertex keeps none mostly where it faces away from the light (half of every pebble),
+and a path that ends at its vertex (1%) traces its own.
+
+## 22. The GPU and the host at once: two halves of a block in flight
+
+Known: a block with host materials alternates, the device running its rounds while the host
+waits, then the host shading the waiting paths while the device idles (`block_with_host_rays`,
+`serve_host`); pebble-beach at 24 samples: 16.6 s, of which the host's shading 9.2 s and the
+device 6.7 s. Overlapping them could save up to the smaller of the two.
+
+Design:
+1. A block's pixels in two halves by row (even, odd: alike in their work), each with its own
+   queues, dispatch, parameters and host buffers (`Half`); the paths, sky queries, camera rays
+   and image shared, as their slots are disjoint. `start_paths` starts only its half's slots
+   (`FLAG_ROWS_EVEN`, `FLAG_ROWS_ODD`; neither: all); `add_paths` runs once, after both, so the
+   sums are as before.
+2. The submissions ordered so that each half's readback of its host queue follows its own
+   rounds but precedes the other half's: half 0's rounds and gather, half 1's rounds and
+   gather; then while the device runs half 1's rounds the host shades half 0's paths, queues
+   half 0's next rounds and gather, and shades half 1's while the device runs those.
+3. A read waits for its own submission (`PollType::Wait` with its index), not for all.
+4. Only where the scene has host materials (natively); `RAYS_GPU_HALVES=1` keeps one, to compare.
+
+Assumed, to measure: the halves' rounds each cost about half (dispatches per round double, but
+each is half the paths); the picture is the same pixel for pixel, the halves' paths being the
+same paths in other queues.
+
+## 23. The rock material in the kernels
+
+Known (profiles of the GPU's host queue): on pebble-beach the procedural `rock` material is 39%
+of the host's shading, finding a hit's pebble 10%; after sections 21 and 22 the host's shading
+is what such a render waits on.
+
+Steps:
+1. `shared::rock`: the rock's noise (its seed's offset and octave rotation), cracks, pits,
+   flutes, the fractal and crackle relief, the bump's gradient, and its albedo before and after
+   the cross-bedding (layers and beds read from its tables), generic over the float. The
+   renderer's `Rock` calls it; checked bit for bit against the code it replaces at many points
+   before that is deleted. Cross-bedding stays the renderer's (`cross_beds` is the terrain's
+   too), between the two halves of the albedo.
+2. `Rock::flat`: a record for the kernels (`FlatMaterial::Rock`), for a rock without
+   cross-bedding, wetness (a film reflecting as a mirror) or crackle (hashed by the sine of large
+   arguments, which f32 can't follow): those stay the host's.
+3. `pathtrace::MAT_ROCK`: at the hit, the rock's albedo and bumped normal (its fractal detail
+   to the pixel's footprint, as the renderer's), shaded as Lambertian.
+4. A medium of several rocks by place (`procedural::rock::Assorted`: the pebbles) flattened
+   triangle by triangle, each its pebble's rock.
+
+Assumed, to measure: the kernels' f32 noise matches the renderer's to well within what the eye
+sees (the clouds' tests set the tolerance); pebble-beach leaves the host but for its wet
+pebbles, if any.
+
+## 24. Water: rivers, waterfalls and coasts from hydraulics
 
 Status: steps 1 to 3 built, step 4 in part (November 2026: `src/terrain/hydraulics.rs`,
 `rivers.rs`, `river_water.rs`; see "Done" below); the rest is a plan. Goal: water on a landscape whose look follows from its physics.

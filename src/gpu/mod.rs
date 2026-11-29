@@ -111,12 +111,14 @@ struct BlockRays {
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// A round's three kernels, each over the queue of paths still alive: what each path's ray
-    /// hits, the rest of its vertex there, then the light its sky queries find
-    /// (`pathtrace::intersect_paths`, `bounce_paths`, `answer_sky`); and the one that ends a
-    /// pass, adding every path to the image (`add_paths`).
+    /// A round's kernels: what each live path's ray hits, which queues it by its vertex's class
+    /// (`pathtrace::intersect_paths`, `class_of`); the rest of its vertex there, by the kernel
+    /// of each class the scene has, over that class's queue (`shade_surfaces` and the others,
+    /// with the class); then the light its sky queries find, over the round's queue
+    /// (`answer_sky`); and the one that ends a pass, adding every path to the image
+    /// (`add_paths`).
     intersect_pipeline: wgpu::ComputePipeline,
-    bounce_pipeline: wgpu::ComputePipeline,
+    shade_pipelines: Vec<(u32, wgpu::ComputePipeline)>,
     sky_pipeline: wgpu::ComputePipeline,
     add_pipeline: wgpu::ComputePipeline,
     /// The paths started from their camera rays, and the first round's queue
@@ -440,16 +442,19 @@ impl GpuRenderer {
         // Each kernel is compiled by the driver when its pipeline is made, the large ones
         // (shading, the sky) for a good part of a second: all at once, on threads, where there
         // are threads.
-        // A scene with media takes the kernels that have their code (`pathtrace::Media`).
-        // And one with the ground's and rock's (`pathtrace::Rock`) only if some material is one.
-        let rock = materials.iter().any(|m| m.kind == pathtrace::MAT_GROUND || m.kind == pathtrace::MAT_ROCK);
-        let (intersect, bounce) = match (params.media.y > 0, rock) {
-            (false, false) => ("intersect_paths", "bounce_paths"),
-            (false, true) => ("intersect_paths", "bounce_paths_rock"),
-            (true, false) => ("intersect_paths_media", "bounce_paths_media"),
-            (true, true) => ("intersect_paths_media", "bounce_paths_media_rock"),
-        };
-        let wanted = [(intersect, &layout), (bounce, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
+        // A scene with media takes the kernels that have their code (`pathtrace::Media`), and
+        // the shading kernels of the classes of vertex it can have (`pathtrace::Class`).
+        let media = params.media.y > 0;
+        let has = |kinds: &[u32]| materials.iter().any(|m| kinds.contains(&m.kind));
+        let classes: Vec<(u32, &str)> = [
+            (pathtrace::CLASS_SURFACE, true, if media { "shade_surfaces_media" } else { "shade_surfaces" }),
+            (pathtrace::CLASS_WATER, has(&[pathtrace::MAT_WATER]), if media { "shade_water_media" } else { "shade_water" }),
+            (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), if media { "shade_rocks_media" } else { "shade_rocks" }),
+            (pathtrace::CLASS_MEDIUM, media, "shade_collisions"),
+        ].into_iter().filter(|c| c.1).map(|(class, _, name)| (class, name)).collect();
+        let intersect = if media { "intersect_paths_media" } else { "intersect_paths" };
+        let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
+        wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {
             let threads: Vec<_> = wanted.iter().map(|&(name, layout)| { let kernel = &kernel; scope.spawn(move || kernel(name, layout)) }).collect();
@@ -457,9 +462,10 @@ impl GpuRenderer {
         });
         #[cfg(target_arch = "wasm32")]
         let made: Vec<wgpu::ComputePipeline> = wanted.iter().map(|&(name, layout)| kernel(name, layout)).collect();
-        let Ok([intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline]) = <[wgpu::ComputePipeline; 5]>::try_from(made) else {
-            unreachable!("five kernels were asked for")
-        };
+        let mut made = made.into_iter();
+        let mut next = || made.next().expect("a pipeline for each kernel asked for");
+        let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline) = (next(), next(), next(), next());
+        let shade_pipelines: Vec<(u32, wgpu::ComputePipeline)> = classes.iter().map(|&(class, _)| (class, next())).collect();
         lap(&mut setup, "the kernels");
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE,
@@ -525,11 +531,11 @@ impl GpuRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }));
             let queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + 3 * slots) * 4,
+                label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64 * slots) * 4,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             let dispatch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("dispatch"), size: 16,
+                label: Some("dispatch"), size: 16 * (1 + pathtrace::CLASSES as u64),
                 usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             let round_groups = [0, 1].map(|side| {
@@ -586,7 +592,7 @@ impl GpuRenderer {
             let n = halves.len() as u64;
             buffers.extend([("host gathered", n * h.gathered.size()), ("host readback", n * h.readback.size())]);
         }
-        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
+        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
             add_group, params, halves, host_kernels,
             empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name,
             #[cfg(not(target_arch = "wasm32"))]
@@ -815,7 +821,7 @@ impl GpuRenderer {
         self.params.seed.w = lanes as u32;
         // Every queue starts empty: the kernel fills side 0, and the first round's dispatch is
         // copied from it.
-        let empty: Vec<u32> = (0..3).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
+        let empty: Vec<u32> = (0..pathtrace::CLASS_QUEUE + pathtrace::CLASSES).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
         for half in &self.halves {
             let mut own = self.params;
             own.offs2.w |= half.rows;
@@ -890,12 +896,23 @@ impl GpuRenderer {
             let side = (round % 2) as usize;
             // A compute pass a kernel, so that each can be timed (`Timers`).
             use crate::scheduler::Stage;
-            for (stage, pipeline) in [(Stage::Intersect, &self.intersect_pipeline), (Stage::Shade, &self.bounce_pipeline), (Stage::Sky, &self.sky_pipeline)] {
+            let kernel = |encoder: &mut wgpu::CommandEncoder, stage: Stage, pipeline: &wgpu::ComputePipeline, arguments: u64| {
                 let mut pass = self.timed_pass(encoder, stage);
                 pass.set_bind_group(0, &half.round_groups[side], &[]);
                 pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, 0);
+                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, arguments);
+            };
+            kernel(encoder, Stage::Intersect, &self.intersect_pipeline, 0);
+            // Each class's kernel over its queue, which the intersection filled: its header
+            // copied to the dispatch's arguments, then emptied for the next round.
+            for (class, pipeline) in &self.shade_pipelines {
+                let header = 16 * (pathtrace::CLASS_QUEUE + class) as u64;
+                let arguments = 16 * (1 + *class as u64);
+                encoder.copy_buffer_to_buffer(&half.queue_buffer, header, &half.dispatch_buffer, arguments, 16);
+                kernel(encoder, Stage::Shade, pipeline, arguments);
+                encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, header, 16);
             }
+            kernel(encoder, Stage::Sky, &self.sky_pipeline, 0);
             // The next round reads the side this one filled, and fills the side it read.
             encoder.copy_buffer_to_buffer(&half.queue_buffer, 16 * (1 - side as u64), &half.dispatch_buffer, 0, 16);
             if let Some(slot) = slot.filter(|_| round < self.params.dims.w) {

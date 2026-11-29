@@ -292,7 +292,7 @@ impl<'a> Kernels<'a> {
             // 2. Shade.
             queries.clear();
             for (i, ((_, pixel, _), p)) in paths.iter_mut().enumerate() {
-                let (next, q0, q1) = pathtrace::shade::<M, pathtrace::WithRock>(&scene, p, *pixel);
+                let (next, q0, q1) = pathtrace::shade::<M, pathtrace::AllClasses>(&scene, p, *pixel);
                 *p = next;
                 if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
                     queries.push((i, q0, q1));

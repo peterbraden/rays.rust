@@ -22,15 +22,17 @@ def versions(rows, keys, dates):
 
 
 def series(rows, keys, xi, value, spread):
-    """{(scene, machine): [[(x, y, error)...] a line per unchanged scene file]}."""
+    """{(scene, machine): [[(x, y, error)...] a line per unchanged scene file]}. A version a
+    machine measured more than once is shown by its newest measurement."""
     out = {}
     groups = {}
-    for r in rows:
+    for r in sorted(rows, key=lambda r: r["run"]):
         y = value(r)
         if y is not None:
-            groups.setdefault((r["scene"], machine_key(r)), []).append((xi[analysis.renderer(r, keys)], y, spread(r), r["scene_hash"]))
-    for key, pts in groups.items():
-        pts.sort(key=lambda p: p[0])
+            x = xi[analysis.renderer(r, keys)]
+            groups.setdefault((r["scene"], machine_key(r)), {})[(x, r["scene_hash"])] = (x, y, spread(r), r["scene_hash"])
+    for key, newest in groups.items():
+        pts = sorted(newest.values(), key=lambda p: p[0])
         lines, line = [], []
         for p in pts:
             if line and p[3] != line[-1][3]:

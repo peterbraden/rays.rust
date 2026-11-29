@@ -231,6 +231,14 @@ class Plot(unittest.TestCase):
         self.assertEqual(lines[("s", "A")], [[(0, 1.0, 0.5)], [(1, 2.0, 0)]])
         self.assertEqual(lines[("s", "B")], [[(0, 4.0, 0)]])
 
+    def test_a_version_measured_again_shows_its_newest_measurement(self):
+        """c1 and c1b are one version: the later run replaces the earlier, whatever the order of
+        the rows; c2 is another version and keeps its own point."""
+        rows = [row("3", "A", "s", 3, commit="c1b"), row("1", "A", "s", 1, commit="c1"),
+                row("2", "A", "s", 2, commit="c2")]
+        lines = plot.series(rows, KEYS, {"r1": 0, "r2": 1}, lambda r: float(r["render_s"]), lambda r: 0)
+        self.assertEqual(lines[("s", "A")], [[(0, 3.0, 0), (1, 2.0, 0)]])
+
 
 class Files(unittest.TestCase):
     def test_new_columns_rewrite_the_file(self):

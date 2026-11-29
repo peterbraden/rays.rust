@@ -838,6 +838,9 @@ pub struct Whitewater {
     step: f64,
     tips: Vec<(f64, f64, f64)>,
     height: f64,
+    /// How long after the lip lands (s) the stage has run one beyond 1, for a simulated wave,
+    /// whose stage is its time.
+    seconds: Option<f64>,
     noise: crate::noise::PerlinNoise,
 }
 
@@ -850,7 +853,8 @@ impl Whitewater {
             let (_, tip, stage) = breaker.tube(start + i as f64 * step - breaker.center.x);
             (tip.y, tip.z, stage)
         }).collect();
-        Whitewater { start, step, tips, height: breaker.height, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x3a11)) }
+        let seconds = breaker.simulated.then(|| simulated().1 * (breaker.height / 9.81).sqrt());
+        Whitewater { start, step, tips, height: breaker.height, seconds, noise: crate::noise::PerlinNoise::shuffled(breaker.seed.wrapping_add(0x3a11)) }
     }
 }
 
@@ -868,7 +872,13 @@ impl crate::volume::DensityField for Whitewater {
         // How long ago it landed, by how far the stage has run beyond 1: fresh, the churned mass
         // about the tip and the splash it throws up ahead; then settling into a lower bore of
         // foam at the trough's level, thinning.
-        let age = ((stage - 1.) / 0.08).max(0.);
+        // (On a simulated wave, in seconds: the plume rising for half a second and hanging for a
+        // second or two, over ten metres of a crest peeling at 45 degrees. On a drawn one, in
+        // steps of 0.08 of the stage.)
+        let age = match self.seconds {
+            Some(seconds) => (stage - 1.) * seconds,
+            None => (stage - 1.) / 0.08,
+        }.max(0.);
         let fresh = (-age * age).exp();
         let settle = (age * 0.35 * h).min(0.3 * h);
         let (dy, dz) = (p.y - ty + settle, p.z - tz);

@@ -334,10 +334,12 @@ impl Layer {
     fn class_at(&self, d: &Vector3<f64>) -> u8 { self.class[self.domain.cell_at(d)] }
 
     /// The class at `d` from the fields interpolated there (ice, sediment, till), as `new`
-    /// classes cells; the sea floor and fresh lava by the cell's own class.
+    /// classes cells; the sea floor by the cell's own class. (Not fresh lava: `Ground::lava`
+    /// draws it, from its age interpolated; by the cells' own class, a close level's lava
+    /// cells, grown over long since, stood as squares among the alluvium about them.)
     fn class_smooth(&self, d: &Vector3<f64>) -> u8 {
         let cell = self.class_at(d);
-        if matches!(cell, SEA_FLOOR | LAVA) { return cell; }
+        if cell == SEA_FLOOR { return cell; }
         let at = |f: crate::graph::Field| self.fields.at(&self.domain, f, d, 0.).unwrap_or(0.);
         if at(crate::graph::Field::Ice) >= ICE_FREE { return ICE; }
         let (sediment, till) = (at(crate::graph::Field::Sediment), at(crate::graph::Field::Till));
@@ -1895,8 +1897,9 @@ impl Ground {
             Some(k) => {
                 let own = read(&self.layers[k]);
                 // A close level's sediment (bare land, alluvium, till) is the patch around it's;
-                // its ice (the patch's glaciers, taken at its own cells), sea and lava its own.
-                let kept = |c: u8| matches!(c, ICE | SEA_FLOOR | LAVA);
+                // its ice (the patch's glaciers, taken at its own cells) and sea its own. (Its
+                // lava is drawn by its age, `Ground::lava`, over whichever.)
+                let kept = |c: u8| matches!(c, ICE | SEA_FLOOR);
                 match self.layers.get(k + 1) {
                     Some(around) if self.layers[k].borrowed_class && !kept(own) => {
                         let theirs = read(around);

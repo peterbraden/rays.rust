@@ -138,7 +138,7 @@ pub struct Material {
 #[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[repr(C)]
 pub struct Light {
-    /// Position, and kind (0 point, 1 spot).
+    /// Position, and kind (0 point, 1 spot, 2 a flat emitter's cosine lobe about `axis`).
     pub pos: Vec4,
     pub intensity: Vec4,
     /// A spot's axis, and the cos at the start of its falloff.
@@ -2561,10 +2561,14 @@ fn sun_disc_pdf(s: &Scene, d: Vec3) -> f32 {
     if sun_angle(s, d) >= s.params.sun_irr.w { 0.0 } else { 1.0 / sun_solid_angle(s) }
 }
 
-/// A spot light's falloff towards `towards` (pbrt's smoothstep); one for a point light.
+/// A spot light's falloff towards `towards` (pbrt's smoothstep); one for a point light; the
+/// cosine from its axis for a flat emitter's (`light::Profile::Cosine`).
 fn spot(light: &Light, towards: Vec3) -> f32 {
     if light.pos.w < 0.5 {
         return 1.0;
+    }
+    if light.pos.w > 1.5 {
+        return light.axis.xyz().dot(towards).max(0.0);
     }
     let (a, b) = (light.extra.x, light.axis.w);
     let x = light.axis.xyz().dot(towards);

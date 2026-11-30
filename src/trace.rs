@@ -165,6 +165,9 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     // Rays leaving here cross media truncated (`volume::Volume::truncated`), unless it turns out
     // to be a mirror or glass, through which the camera sees as directly.
     crate::volume::at_vertex();
+    // Whether the vertex the ray left counted the point lights, which stand in for glowing
+    // lava lakes (`terrain::eruption::ActiveLava::lights`).
+    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive));
     let interaction = material.scatter(r, &shaded, s);
     if matches!(interaction.light_sampling, LightSampling::None) {
         crate::volume::specular_vertex();

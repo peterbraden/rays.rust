@@ -15,7 +15,11 @@
 //!
 //! The lava's material (`ActiveLava`) is the landscape's own ground cover, dark crust, which
 //! also emits: by `Eruption::heat` (0 off the lava, 1 at a channel's core or on a lake), with
-//! a pattern of cracks; it isn't sampled as a light (hits on it count).
+//! a pattern of cracks. A lake is also sampled as a light (`ActiveLava::lights`: a point light
+//! over it with a flat emitter's cosine lobe, as bright as the lake), which lights the
+//! crater and the plume at night without the noise of rays finding it by chance; a ray
+//! leaving a vertex that sampled the lights then counts no lake it finds
+//! (`set_lights_sampled`). Its channels, long and narrow, count where rays find them.
 
 use crate::color::Color;
 use crate::geometry::Pcg32;
@@ -61,6 +65,22 @@ pub struct Eruption {
 }
 
 const CELL: f64 = 100.;
+
+thread_local! {
+    /// Whether the vertex the ray being shaded left sampled the scene's point lights, which
+    /// count the lava lakes' light (`ActiveLava::lights`): set by the integrators before
+    /// shading each hit.
+    static LIGHTS_SAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says whether the vertex the ray about to be shaded left sampled the point lights (all of
+/// them: false for a camera ray, a specular bounce, or one that sampled only distant lights).
+pub fn set_lights_sampled(sampled: bool) { LIGHTS_SAMPLED.with(|l| l.set(sampled)); }
+
+/// How high over a lake's centre its light stands, as a share of its radius: clear of the
+/// ground drawn over the simulation's surface (metres of relief), low enough that the
+/// crater's walls see it where they see the lake.
+const LAKE_LIGHT_HEIGHT: f64 = 0.1;
 
 /// `Eruption::heat`'s place along a channel for a lake.
 pub const LAKE: f64 = -1.;
@@ -174,23 +194,64 @@ pub struct ActiveLava {
     pub per_nit: f64,
 }
 
+/// A lava lake's temperature where it is open, K.
+const LAKE_CORE: f64 = 1_430.;
+
 impl ActiveLava {
+    /// A lake's luminance at `p`, `heat` from its edge, cd/m² (of `LAKE_CORE`'s colour): its
+    /// crust plates metres to tens of metres across, carried on the convecting lava and pulled
+    /// apart at seams that glow at its full heat; open lava where the crust founders against
+    /// the crater's wall.
+    fn lake_glow(&self, p: &Vector3<f64>, heat: f64) -> f64 {
+        let n = |s: f64, o: f64| self.noise.fbm(p.x / s + o * 13., p.y / s, p.z / s, 3, 0.5, 2.);
+        let core = LAKE_CORE;
+        let seams = 1. - smoothstep(0., 0.025, (n(18., 0.53) - 0.5).abs());
+        let fine = 1. - smoothstep(0., 0.03, (n(3., 0.31) - 0.5).abs());
+        let rim = 1. - heat;
+        let open = smoothstep(0.3, 0.9, rim + 0.4 * (n(25., 0.77) - 0.5));
+        let glow = open * luminance(core) + (1. - open) * (seams * luminance(core - 40.) + 0.3 * fine * luminance(core - 180.));
+        glow * heat.max(0.3)
+    }
+
+    /// A light for each lava lake: a point over its centre facing up, its intensity the lake's
+    /// mean luminance times its area (`light::Profile::Cosine`), found on a jittered grid over it.
+    pub fn lights(&self) -> Vec<crate::light::Light> {
+        const N: usize = 192;
+        // (Jittered within each square of the grid: its cracks are as fine as its spacing.)
+        let mut rng = Pcg32::new(0x1a7a, 7);
+        self.eruption.lakes.iter().map(|&(c, r)| {
+            let (mut sum, mut count) = (0., 0);
+            for i in 0..N {
+                for j in 0..N {
+                    let (u, v) = ((i as f64 + rng.next_f64()) / N as f64, (j as f64 + rng.next_f64()) / N as f64);
+                    let (x, z) = (c.x + r * (2. * u - 1.), c.z + r * (2. * v - 1.));
+                    let p = Vector3::new(x, c.y, z);
+                    if let Some((heat, along)) = self.eruption.heat(&p) && along == LAKE {
+                        sum += self.lake_glow(&p, heat);
+                    }
+                    count += 1;
+                }
+            }
+            // The mean over the square about the lake, times the square's area: the lake's.
+            let intensity = sum / count as f64 * (2. * r) * (2. * r) * self.per_nit;
+            crate::light::Light {
+                position: c + Vector3::new(0., LAKE_LIGHT_HEIGHT * r, 0.),
+                emission: crate::spectrum::Emission::blackbody(LAKE_CORE),
+                intensity,
+                profile: crate::light::Profile::Cosine { axis: Vector3::y() },
+            }
+        }).collect()
+    }
+
     /// The lava's radiance at `p`: crust with glowing cracks, and open lava in a channel's
     /// core and between a lake's plates, hottest by the vent.
     pub fn glow(&self, p: &Vector3<f64>) -> Color {
         let Some((heat, along)) = self.eruption.heat(p) else { return Color::black() };
         let n = |s: f64, o: f64| self.noise.fbm(p.x / s + o * 13., p.y / s, p.z / s, 3, 0.5, 2.);
         if along == LAKE {
-            // A lake's crust: plates metres to tens of metres across, carried on the
-            // convecting lava and pulled apart at seams that glow at its full heat; open
-            // lava where the crust founders against the crater's wall.
-            let core = 1_430.;
-            let seams = 1. - smoothstep(0., 0.025, (n(18., 0.53) - 0.5).abs());
-            let fine = 1. - smoothstep(0., 0.03, (n(3., 0.31) - 0.5).abs());
-            let rim = 1. - heat;
-            let open = smoothstep(0.3, 0.9, rim + 0.4 * (n(25., 0.77) - 0.5));
-            let glow = open * luminance(core) + (1. - open) * (seams * luminance(core - 40.) + 0.3 * fine * luminance(core - 180.));
-            return crate::spectrum::Emission::blackbody(core).radiance() * (glow * heat.max(0.3) * self.per_nit);
+            // Counted by its light where the lights were sampled.
+            if LIGHTS_SAMPLED.with(|l| l.get()) { return Color::black(); }
+            return crate::spectrum::Emission::blackbody(LAKE_CORE).radiance() * (self.lake_glow(p, heat) * self.per_nit);
         }
         // Cracks in the crust: the noise's narrow valleys, metres apart, a decimetre wide.
         let cracks = 1. - smoothstep(0., 0.04, (n(2.5, 0.31) - 0.5).abs());
@@ -237,6 +298,42 @@ mod tests {
         assert!(h > 0.9 && (along - 0.5).abs() < 0.05, "{} {}", h, along);
         assert!(e.heat(&(mid + Vector3::new(500., 0., 500.))).is_none());
         assert_eq!(e.heat(&Vector3::new(0., 2000., 0.)).unwrap().1, LAKE);
+    }
+
+    #[test]
+    fn test_a_lake_is_a_light_as_bright_as_it() {
+        // A lake's light emits what the lake does: its intensity straight up, over its area,
+        // its mean radiance (of `LAKE_CORE`'s colour); and a ray from a vertex that sampled it
+        // counts the lake's glow no more, nor does that change a channel's.
+        let e = Eruption::new(vec![(Vector3::new(0., 2000., 0.), 100.)], vec![]);
+        let lava = ActiveLava {
+            eruption: std::sync::Arc::new(e),
+            crust: Box::new(crate::material::lambertian::Lambertian { albedo: Color::black().into() }),
+            noise: crate::noise::PerlinNoise::shuffled(3), per_nit: 1e-4,
+        };
+        let lights = lava.lights();
+        assert_eq!(lights.len(), 1);
+        let l = &lights[0];
+        assert!(l.position.y > 2000.);
+        // The mean radiance over the disc, by many points within it.
+        let mut rng = Pcg32::new(1, 1);
+        let (mut sum, mut n) = (0., 0);
+        while n < 200_000 {
+            let (x, z) = (200. * rng.next_f64() - 100., 200. * rng.next_f64() - 100.);
+            if x.hypot(z) >= 100. { continue; }
+            let p = Vector3::new(x, 2000., z);
+            sum += lava.lake_glow(&p, lava.eruption.heat(&p).unwrap().0);
+            n += 1;
+        }
+        let expected = sum / n as f64 * std::f64::consts::PI * 100. * 100. * 1e-4;
+        assert!((l.intensity / expected - 1.).abs() < 0.03, "{} vs {}", l.intensity, expected);
+        assert_eq!(l.radiant_intensity(&-Vector3::y()).rgb, Vector3::zeros());
+        let glow = || (0..200).map(|k| lava.glow(&Vector3::new(-95. + k as f64 * 0.95, 2000., 3.)).rgb.max()).sum::<f64>();
+        set_lights_sampled(false);
+        assert!(glow() > 0.);
+        set_lights_sampled(true);
+        assert_eq!(glow(), 0.);
+        set_lights_sampled(false);
     }
 
     #[test]

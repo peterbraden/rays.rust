@@ -77,8 +77,10 @@ impl Plume {
             line.push(source + Vector3::new(wind.x * x, h, wind.y * x));
             // Half its rise as it climbs, entraining air; then the wind's turbulence spreads it,
             // sideways as Pasquill-Gifford's stable classes do, hardly at all up and down.
-            widths.push(radius + 0.4 * h + 0.06 * x);
-            depths.push(radius + 0.4 * h + 0.008 * x);
+            // (Narrower than the lake where it leaves it: the gas rises from its hottest part,
+            // and the rising column necks in as it accelerates.)
+            widths.push(0.5 * radius + 0.35 * h + 0.06 * x);
+            depths.push(0.5 * radius + 0.35 * h + 0.008 * x);
         }
         let mut along = vec![0.];
         for k in 1..POINTS { along.push(along[k - 1] + (line[k] - line[k - 1]).norm()); }

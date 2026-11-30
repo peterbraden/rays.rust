@@ -1033,9 +1033,17 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let low = (ground(summit.x, summit.z), summit.x, summit.z);
         // (A shield still beneath the sea erupts there, unseen.)
         if low.0 <= 0. { continue; }
-        let crater = Vector3::new(low.1, low.0, low.2);
-        lakes.push((crater, 150.));
-        channels.push(eruption::channel(crater, &ground, 6000., 25., i as u64));
+        // (At the highest ground within it: the lake's surface follows the ground, which over
+        // its breadth rises and falls tens of metres, and its light (`ActiveLava::lights`),
+        // over the centre, stood below parts of it, which shadowed it.)
+        let r = 150.;
+        let top = (0..9).flat_map(|i| (0..9).map(move |j| (i as f64 / 4. - 1., j as f64 / 4. - 1.)))
+            .filter(|(u, v)| u.hypot(*v) <= 1.)
+            .map(|(u, v)| ground(low.1 + r * u, low.2 + r * v))
+            .fold(low.0, f64::max);
+        let crater = Vector3::new(low.1, top, low.2);
+        lakes.push((crater, r));
+        channels.push(eruption::channel(Vector3::new(low.1, low.0, low.2), &ground, 6000., 25., i as u64));
         if let Some(rift) = s.rift_points(radius).get(2) {
             let r = frame.to_scene(rift, 0.);
             channels.push(eruption::channel(Vector3::new(r.x, 0., r.z), &ground, 8000., 35., i as u64 + 7));

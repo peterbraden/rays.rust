@@ -580,6 +580,7 @@ impl Buffers {
             let (kind, axis, start, end) = match &l.profile {
                 Profile::Isotropic => (0., Vector3::z(), 1., 1.),
                 Profile::Spot { axis, cos_falloff_start, cos_total } => (1., *axis, *cos_falloff_start, *cos_total),
+                Profile::Cosine { axis } => (2., *axis, 0., 0.),
                 _ => return Err("goniometric and projection lights".into()),
             };
             lights.push(GpuLight { pos: v4(&(l.position - origin), kind), intensity: c4(&i), axis: v4(&axis, start as f32), extra: Vec4::new(end as f32, 0., 0., 0.) });

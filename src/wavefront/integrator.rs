@@ -402,6 +402,8 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // leave a vertex (`trace::trace_sample`).
     crate::volume::resume_path(p.volume.0, p.volume.1, p.scattered);
     crate::volume::at_vertex();
+    // (Whether the vertex the ray left counted the point lights, as `trace::trace_sample`.)
+    crate::terrain::eruption::set_lights_sampled(!p.specular && !p.directional);
     crate::geometry::begin_sampler(crate::sampler::SampleState::Sobol(p.sampler.clone()));
     // Shaded from its vertices' covers if it has them (a landscape's ground), else by its material.
     let mut deferred = Vec::new();

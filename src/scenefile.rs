@@ -5110,7 +5110,9 @@ impl SceneFile {
             },
             footprint,
             camera: SceneFile::parse_camera(s.camera, width as u32, height as u32),
-            lights: SceneFile::parse_lights(&s.lights),
+            // The scene's lights, and those standing in for what glows on its surfaces (lava
+            // lakes, `Medium::lights`).
+            lights: SceneFile::parse_lights(&s.lights).into_iter().chain(o.items().iter().chain(o.infinite_items.iter()).flat_map(|x| x.medium.lights())).collect(),
             objects: o,
             max_bounding,
             black_threshold: SceneFile::parse_number(&s.black_threshold, 1e-7f64),
@@ -5196,6 +5198,7 @@ impl SceneFile {
             let phi = 4. * std::f64::consts::PI * luminance(light.emission.srgb()) * light.intensity * image;
             bounds.push(match &light.profile {
                 Profile::Spot { axis, cos_total, .. } => LightBounds { cos_theta_o: *cos_total, cos_theta_e: beam_spread, w: *axis, ..LightBounds::point(light.position, phi) },
+                Profile::Cosine { axis } => LightBounds { cos_theta_o: 1., cos_theta_e: 0., w: *axis, ..LightBounds::point(light.position, phi) },
                 Profile::Projection { frame, half, .. } => {
                     let w = Vector3::new(frame[(2, 0)], frame[(2, 1)], frame[(2, 2)]);
                     LightBounds { cos_theta_o: half.norm().atan().cos(), cos_theta_e: beam_spread, w, ..LightBounds::point(light.position, phi) }

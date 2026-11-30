@@ -86,6 +86,10 @@ const LAKE_LIGHT_HEIGHT: f64 = 0.02;
 /// `Eruption::heat`'s place along a channel for a lake.
 pub const LAKE: f64 = -1.;
 
+/// How wide the margin of a lava lake is where its crust founders against the wall, metres:
+/// a lake's `heat` falls from 1 to 0 across it.
+const LAKE_MARGIN: f64 = 6.;
+
 fn key(x: f64, z: f64) -> (i64, i64) { ((x / CELL).floor() as i64, (z / CELL).floor() as i64) }
 
 impl Eruption {
@@ -125,7 +129,7 @@ impl Eruption {
     pub fn heat(&self, p: &Vector3<f64>) -> Option<(f64, f64)> {
         for &(c, r) in &self.lakes {
             let d = (p.x - c.x).hypot(p.z - c.z);
-            if d < r { return Some((1. - smoothstep(0.85 * r, r, d), LAKE)); }
+            if d < r { return Some((1. - smoothstep(r - LAKE_MARGIN, r, d), LAKE)); }
         }
         let mut best: Option<(f64, f64)> = None;
         for &(c, k) in self.cells.get(&key(p.x, p.z)).into_iter().flatten() {
@@ -206,18 +210,18 @@ impl ActiveLava {
     }
 
     /// A lake's luminance at `p`, `heat` from its edge, cd/m² (of `LAKE_CORE`'s colour): its
-    /// crust plates metres to tens of metres across, carried on the convecting lava and pulled
-    /// apart at seams that glow at its full heat; open lava where the crust founders against
-    /// the crater's wall.
+    /// crust black plates metres to tens of metres across, carried on the convecting lava and
+    /// pulled apart at seams that glow at its full heat, finer cracks duller; and open lava in
+    /// a broken line a few metres wide where the crust founders against the crater's wall
+    /// (`LAKE_MARGIN`), in places only.
     fn lake_glow(&self, p: &Vector3<f64>, heat: f64) -> f64 {
         let n = |s: f64, o: f64| self.noise.fbm(p.x / s + o * 13., p.y / s, p.z / s, 3, 0.5, 2.);
         let core = LAKE_CORE;
         let seams = 1. - smoothstep(0., 0.025, (n(18., 0.53) - 0.5).abs());
         let fine = 1. - smoothstep(0., 0.03, (n(3., 0.31) - 0.5).abs());
         let rim = 1. - heat;
-        let open = smoothstep(0.3, 0.9, rim + 0.4 * (n(25., 0.77) - 0.5));
-        let glow = open * luminance(core) + (1. - open) * (seams * luminance(core - 40.) + 0.3 * fine * luminance(core - 180.));
-        glow * heat.max(0.3)
+        let open = smoothstep(0.5, 1., rim) * smoothstep(0.45, 0.6, n(8., 0.77));
+        open * luminance(core) + (1. - open) * (seams * luminance(core - 40.) + 0.3 * fine * luminance(core - 180.))
     }
 
     /// A light for each lava lake: a point over its centre facing up, its intensity the lake's

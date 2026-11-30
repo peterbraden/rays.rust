@@ -59,7 +59,7 @@ def main():
     p.add_argument("--scene", action="append", help="only this scene of the suite (repeatable)")
     p.add_argument("--suite", default=suite.SUITE, help="the suite file")
     p.add_argument("--force", action="store_true", help="measure commits this machine has measured")
-    p.add_argument("--cpu", action="store_true", help="build the working tree without the GPU")
+    p.add_argument("--cpu", action="store_true", help="build without the GPU (the working tree or the commits)")
     p.add_argument("--timeout", type=float, default=1800, help="seconds a render may take")
 
     p = sub.add_parser("all", help="render every demo scene at full settings")

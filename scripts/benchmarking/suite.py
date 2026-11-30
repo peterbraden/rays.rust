@@ -89,11 +89,14 @@ def worktree():
     return WORKTREE
 
 
-def build_commit(sha, log):
-    """Build a commit in the worktree; with the GPU where the commit has it. The binary, or None."""
+def build_commit(sha, log, gpu=True):
+    """Build a commit in the worktree; with the GPU where the commit has it, unless asked not to.
+    The binary, or None."""
     src = worktree()
     common.git("checkout", "--detach", "--force", sha, cwd=src)
     common.git("clean", "-fdq", cwd=src)
+    if not gpu:
+        return os.path.join(TARGET, "release/rays") if common.build(log, gpu=False, cwd=src, target_dir=TARGET) else None
     if not common.build(log, gpu=True, cwd=src, target_dir=TARGET):
         if "does not have" not in common.read_text(log) and "feature" not in common.read_text(log):
             return None
@@ -228,7 +231,7 @@ def suite(args):
         missing = "" if len(todo) == len(hashed) else f" ({len(todo)} of {len(hashed)} scenes)"
         print(f"{sha[:9]} {subject[:70]}{missing}: building...", flush=True)
         log = os.path.join(common.OUT, "logs", f"build-{sha[:12]}.log")
-        binary = build_commit(sha, log)
+        binary = build_commit(sha, log, gpu=not args.cpu)
         if binary is None:
             print(f"  build failed: see {common.relative(log)}", flush=True)
             continue

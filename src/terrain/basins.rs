@@ -158,6 +158,19 @@ impl Basins {
         filled.into_iter().map(|f| f as f32).collect()
     }
 
+    /// Drop the lakes any of whose samples `dry` says can hold no lake (a closed basin's,
+    /// whose water evaporates: `rivers::Rivers::terminal`), leaving their ground dry.
+    pub fn drop_lakes(&mut self, dry: impl Fn(Point) -> bool) {
+        let n = self.n;
+        let point = |k: u32| [self.origin[0] + (k as usize % n) as f64 * self.step, self.origin[1] + (k as usize / n) as f64 * self.step];
+        let kept: Vec<Vec<u32>> = std::mem::take(&mut self.lakes).into_iter().filter(|l| !l.iter().any(|&k| dry(point(k)))).collect();
+        self.lake = vec![NONE; n * n];
+        for (i, l) in kept.iter().enumerate() {
+            for &k in l { self.lake[k as usize] = i as u32; }
+        }
+        self.lakes = kept;
+    }
+
     /// The grid position of `q`, in cells (fractional).
     fn at(&self, q: Point) -> Option<(f64, f64)> {
         let (u, v) = ((q[0] - self.origin[0]) / self.step, (q[1] - self.origin[1]) / self.step);
@@ -291,5 +304,16 @@ mod tests {
         let drained = Basins::build(1000., 20., 0., ground, &channel);
         assert!((drained.lake([0., 0.]).unwrap() - 100.).abs() < 0.1, "{:?}", drained.lake([0., 0.]));
         assert!(tilted.water(|_| true).is_empty());
+    }
+
+    #[test]
+    fn test_lakes_where_water_cannot_stand_are_dropped() {
+        // Two bowls; the one on the right a closed basin's, whose water evaporates.
+        let ground = |q: Point| 10. - 8. * (-((q[0] + 400.).powi(2) + q[1] * q[1]) / 40000.).exp() - 8. * (-((q[0] - 400.).powi(2) + q[1] * q[1]) / 40000.).exp();
+        let mut b = Basins::build(1000., 20., 0., ground, &[]);
+        assert!(b.lake([-400., 0.]).is_some() && b.lake([400., 0.]).is_some());
+        b.drop_lakes(|q| q[0] > 200.);
+        assert!(b.lake([-400., 0.]).is_some(), "the other lake stays");
+        assert!(b.lake([400., 0.]).is_none() && b.count() == 1);
     }
 }

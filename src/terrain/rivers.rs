@@ -925,6 +925,12 @@ pub struct Rivers {
     /// drawn ground's basins (`basins::Basins::build`), so the drawn ground's smoothing, which
     /// closes small valleys off, doesn't make lakes the simulation drains.
     paths: Vec<(Point, f64)>,
+    /// The simulation's closed basins (`Terrain::basins`): their cells, by their centres on a
+    /// grid of the simulation's spacing. Their water evaporates before it can spill, leaving a
+    /// playa or a shallow salt lake, drawn as such; the drawn ground's filling would flood them
+    /// to their rims, so lakes there are dropped (`level`).
+    terminal: std::collections::HashSet<(i64, i64)>,
+    spacing: f64,
 }
 
 pub use crate::terrain::basins::LAKE_DEPTH;
@@ -957,7 +963,15 @@ impl Rivers {
             Layout::Sphere { .. } => (0., 1.),
         };
         let paths = if extent > 0. { flow_paths(t, step / 2.) } else { vec![] };
-        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths }
+        let spacing = 8. * step;
+        let terminal = if extent > 0. {
+            let b = t.basins();
+            (0..t.domain.len()).filter(|&i| b.closed[i]).map(|i| {
+                let q = cell_point(&t.domain, i);
+                ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64)
+            }).collect()
+        } else { Default::default() };
+        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, spacing }
     }
 
     /// Level the courses over `ground` (patch point, spacing → height, metres, as drawn),
@@ -997,7 +1011,12 @@ impl Rivers {
             .flat_map(|((c, l), k)| c.nodes.iter().zip(l).zip(k).filter(|x| !*x.1).map(|((n, &l), _)| (n.p, l - 1.5 * n.depth)))
             .chain(self.paths.iter().copied())
             .collect();
-        let basins = self.basins.get_or_init(|| crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), &channels));
+        let basins = self.basins.get_or_init(|| {
+            let mut b = crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), &channels);
+            let s = self.spacing;
+            b.drop_lakes(|q| self.terminal.contains(&((q[0] / s).round() as i64, (q[1] / s).round() as i64)));
+            b
+        });
         // The rivers' levels again, through the lakes the basins hold at the lakes' levels.
         let lake_levels: Vec<Vec<Option<f64>>> = self.courses.iter().map(|c| c.nodes.iter().map(|n| basins.lake(n.p)).collect()).collect();
         let mut lv = levels(&self.courses, &raw, &lake_levels);

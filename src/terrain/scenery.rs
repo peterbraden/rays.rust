@@ -585,6 +585,22 @@ pub struct Relief {
     /// (`Relief::rocky`; as the ground cover's, `Ground::treeline`).
     climate: Option<Arc<Climate>>,
     treeline: Option<f64>,
+    /// Pit craters cut into the surface (`Relief::with_pits`).
+    pits: Vec<Pit>,
+}
+
+/// A pit crater: a flat floor `floor` metres above the sea, `radius` metres across its foot
+/// from the direction `centre`, walled by a cone rising `wall` metres per metre out from there
+/// until it meets the ground. An eruption's lava lake fills one (`object::eruption`).
+#[derive(Clone, Copy, Debug)]
+pub struct Pit { pub centre: Vector3<f64>, pub radius: f64, pub floor: f64, pub wall: f64 }
+
+impl Pit {
+    /// The height `h` at `along` metres from the pit's centre (the chord, which over a pit is
+    /// the distance over the planet to well under a millimetre) with the pit cut into it.
+    fn cut(&self, along: f64, h: f64) -> f64 {
+        h.min(self.floor + self.wall * (along - self.radius).max(0.))
+    }
 }
 
 /// The longest wavelength of synthetic detail is a power of two metres, so the octaves are the
@@ -638,6 +654,7 @@ impl Relief {
             noise: SeededNoise::new(seed.wrapping_add(0x5ce7e)),
             climate: None,
             treeline: None,
+            pits: vec![],
         };
         // The rivers' levels follow the uncarved ground (`rivers`).
         for l in relief.layers.iter() {
@@ -656,6 +673,12 @@ impl Relief {
     pub fn with_climate(mut self, climate: Option<Arc<Climate>>, treeline: Option<f64>) -> Relief {
         self.climate = climate;
         self.treeline = treeline;
+        self
+    }
+
+    /// With `pits` cut into its surface (`Relief::height`).
+    pub fn with_pits(mut self, pits: Vec<Pit>) -> Relief {
+        self.pits = pits;
         self
     }
 
@@ -905,9 +928,11 @@ impl Relief {
     pub fn height(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
         let g = self.uncarved(d, slope, local);
         let g = shoreface(g, slope.steepness);
-        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return g };
-        let Some((q, carve)) = l.carve(d) else { return g };
-        carve.carved(q, g, local)
+        let g = match self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) {
+            Some((q, carve)) => carve.carved(q, g, local),
+            None => g,
+        };
+        self.pits.iter().fold(g, |g, pit| pit.cut(self.radius * (d - pit.centre).norm(), g))
     }
 
     /// The river at direction `d`, if `d` is on a river's surface: the flow there, and its
@@ -2522,10 +2547,7 @@ impl LandscapeMedium {
 
     /// With `eruption`'s lava glowing on the ground cover.
     pub fn with_eruption(mut self, eruption: Arc<crate::terrain::eruption::Eruption>, seed: u64, sun_intensity: f64) -> LandscapeMedium {
-        self.active = Some(crate::terrain::eruption::ActiveLava {
-            eruption, crust: Box::new(Land { ground: self.ground.clone() }), noise: PerlinNoise::shuffled(seed.wrapping_add(919)),
-            per_nit: crate::terrain::eruption::radiance_per_nit(sun_intensity),
-        });
+        self.active = Some(crate::terrain::eruption::ActiveLava::new(eruption, Box::new(Land { ground: self.ground.clone() }), seed, sun_intensity));
         self
     }
 

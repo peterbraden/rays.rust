@@ -1,7 +1,8 @@
 //! # An eruption in progress
 //!
 //! A landscape with `"eruption": true` shows its active volcanoes erupting: each hotspot shield
-//! still building (`hotspot::activity`) holds a lava lake in its summit crater, and lava runs
+//! still building (`hotspot::activity`) holds a lava lake in its summit crater (level, ponded
+//! in a pit crater cut into the ground: `object::lava_lakes`, `scenery::Pit`), and lava runs
 //! down from the summit and from a rift zone in open channels, found on the landscape's own
 //! surface by the way down that is steepest (perturbed, as `volcano::erupt`'s flows are).
 //!
@@ -77,10 +78,10 @@ thread_local! {
 /// them: false for a camera ray, a specular bounce, or one that sampled only distant lights).
 pub fn set_lights_sampled(sampled: bool) { LIGHTS_SAMPLED.with(|l| l.set(sampled)); }
 
-/// How high over a lake's centre its light stands, as a share of its radius: clear of the
-/// ground drawn over the simulation's surface (metres of relief), low enough that the
-/// crater's walls see it where they see the lake.
-const LAKE_LIGHT_HEIGHT: f64 = 0.1;
+/// How high over a lake's centre its light stands, as a share of its radius: just clear of the
+/// lake's level surface (`object::lava_lakes`), so that the pit's walls see it where they see
+/// the lake.
+const LAKE_LIGHT_HEIGHT: f64 = 0.02;
 
 /// `Eruption::heat`'s place along a channel for a lake.
 pub const LAKE: f64 = -1.;
@@ -198,6 +199,12 @@ pub struct ActiveLava {
 const LAKE_CORE: f64 = 1_430.;
 
 impl ActiveLava {
+    /// `eruption`'s lava over `crust`, its pattern from the landscape's `seed` (the same for
+    /// every surface the lava is on), on the scale of a sun of `sun_intensity`.
+    pub fn new(eruption: std::sync::Arc<Eruption>, crust: Box<dyn MaterialModel + Sync + Send>, seed: u64, sun_intensity: f64) -> ActiveLava {
+        ActiveLava { eruption, crust, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(919)), per_nit: radiance_per_nit(sun_intensity) }
+    }
+
     /// A lake's luminance at `p`, `heat` from its edge, cd/m² (of `LAKE_CORE`'s colour): its
     /// crust plates metres to tens of metres across, carried on the convecting lava and pulled
     /// apart at seams that glow at its full heat; open lava where the crust founders against

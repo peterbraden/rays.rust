@@ -967,7 +967,14 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let start = web_time::Instant::now();
     if let Some(path) = o["planet_map"].as_str() { crate::terrain::map::write_planet_map(&planet, path, 2048); }
     let layers = Arc::new(built);
-    let relief = Arc::new(Relief::new(layers.clone(), &planet, radius, p.roughness, finest).with_climate(climate.clone(), p.treeline));
+    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest).with_climate(climate.clone(), p.treeline);
+    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
+    let erupting = o["eruption"].as_bool().unwrap_or(false)
+        .then(|| eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default()));
+    let relief = Arc::new(match &erupting {
+        Some((_, pits)) => relief.with_pits(pits.clone()),
+        None => relief,
+    });
     if let Some(features) = features {
         let found = view_features(&features, &relief, radius, finest, lens(o));
         let frame = frame.clone();
@@ -1001,19 +1008,44 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let water = river_water(&relief, &frame, &view, &p, params.planet.seed);
     let falls = waterfalls(&relief, &frame, params.planet.seed);
     let mut medium = LandscapeMedium::with_ground(ground, material);
-    if o["eruption"].as_bool().unwrap_or(false) {
-        let e = eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default());
+    let mut lakes = vec![];
+    if let Some((e, pits)) = erupting {
         let at: Vec<String> = e.lakes.iter().map(|(c, _)| format!("[{:.0}, {:.0}, {:.0}]", c.x, c.y, c.z)).collect();
         say(format!("Landscape: erupting, {} lava lakes (at {}) and {} channels", e.lakes.len(), at.join(", "), e.channels.len()));
-        medium = medium.with_eruption(Arc::new(e), params.planet.seed, o["sun_intensity"].as_f64().unwrap_or(1.));
+        let (e, seed, sun) = (Arc::new(e), params.planet.seed, o["sun_intensity"].as_f64().unwrap_or(1.));
+        lakes = lava_lakes(&e, &pits, &frame, seed, sun);
+        medium = medium.with_eruption(e, seed, sun);
     }
-    (SceneObject { geometry, medium: Box::new(medium) }, water.into_iter().chain(falls).collect())
+    (SceneObject { geometry, medium: Box::new(medium) }, water.into_iter().chain(falls).chain(lakes).collect())
+}
+
+/// How far a lava lake stands below the lowest of its crater's rim, and its pit's floor below
+/// the lake, metres; and the steepness of the pit's walls (rise over run).
+const LAKE_BELOW_RIM: f64 = 25.;
+const LAKE_DEPTH: f64 = 5.;
+const PIT_WALL: f64 = 3.;
+
+/// The surface of each of `eruption`'s lava lakes, level over the floor of its pit (`pits`,
+/// in the same order): a disc reaching into the pit's walls, its crust black glass glowing as
+/// the lava does on the ground (`ActiveLava`, from the landscape's `seed`, with the sun's
+/// intensity `sun`).
+fn lava_lakes(eruption: &Arc<crate::terrain::eruption::Eruption>, pits: &[crate::terrain::scenery::Pit], frame: &Frame, seed: u64, sun: f64) -> Vec<SceneObject> {
+    use crate::terrain::eruption::ActiveLava;
+    eruption.lakes.iter().zip(pits).map(|(&(c, r), pit)| {
+        let up = (frame.to_scene(&pit.centre, 0.) - frame.centre()).normalize();
+        let centre = frame.to_scene(&pit.centre, c.y);
+        // Out to where the wall stands as high above the lake as the floor is below it.
+        let disc = crate::shapes::disc::Disc::new(centre, up, r + LAKE_DEPTH / PIT_WALL, 0.);
+        let crust = crate::material::lambertian::Lambertian { albedo: crate::textures::ColorTexture::Constant(Color::new(0.05, 0.05, 0.05)) };
+        let lava = ActiveLava::new(eruption.clone(), Box::new(crust), seed, sun);
+        SceneObject { geometry: Box::new(disc), medium: Box::new(crate::material::texture::Solid { m: Box::new(lava) }) }
+    }).collect()
 }
 
 /// The eruption in progress about the scene (`terrain::eruption`): each young shield still
 /// building within 200 km (`hotspot::activity` over a fifth), a lava lake in its summit crater
 /// and channels from there and from a rift zone.
-fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &crate::terrain::scenery::Frame, climate: &crate::terrain::climate::ClimateParams) -> crate::terrain::eruption::Eruption {
+fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &crate::terrain::scenery::Frame, climate: &crate::terrain::climate::ClimateParams) -> (crate::terrain::eruption::Eruption, Vec<crate::terrain::scenery::Pit>) {
     use crate::terrain::{eruption, hotspot};
     let radius = planet.params.radius;
     // (Heights above the sea: the channels and lakes are read in plan, and stop at the sea.)
@@ -1021,7 +1053,7 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let d = frame.dir(x, z);
         relief.height(&d, &relief.slope(&d), 10.)
     };
-    let (mut lakes, mut channels) = (vec![], vec![]);
+    let (mut lakes, mut channels, mut pits) = (vec![], vec![], vec![]);
     let shields = &planet.shields().list;
     let origin = frame.dir(0., 0.);
     for (i, s) in shields.iter().enumerate() {
@@ -1033,16 +1065,21 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let low = (ground(summit.x, summit.z), summit.x, summit.z);
         // (A shield still beneath the sea erupts there, unseen.)
         if low.0 <= 0. { continue; }
-        // (At the highest ground within it: the lake's surface follows the ground, which over
-        // its breadth rises and falls tens of metres, and its light (`ActiveLava::lights`),
-        // over the centre, stood below parts of it, which shadowed it.)
+        // The lake is level, ponded in a pit crater (as Halemaʻumaʻu's and Nyiragongo's are)
+        // whose rim is the ground about it (which over the lake's breadth rises and falls tens
+        // of metres): `LAKE_BELOW_RIM` under the lowest of the rim, the pit's floor under the
+        // lake, its walls steep from the lake's edge out to the ground.
         let r = 150.;
-        let top = (0..9).flat_map(|i| (0..9).map(move |j| (i as f64 / 4. - 1., j as f64 / 4. - 1.)))
-            .filter(|(u, v)| u.hypot(*v) <= 1.)
-            .map(|(u, v)| ground(low.1 + r * u, low.2 + r * v))
-            .fold(low.0, f64::max);
-        let crater = Vector3::new(low.1, top, low.2);
-        lakes.push((crater, r));
+        let rim = (0..3).flat_map(|k| (0..32).map(move |a| (r * (1. + 0.15 * k as f64), a as f64 * std::f64::consts::TAU / 32.)))
+            .map(|(s, a)| ground(low.1 + s * a.cos(), low.2 + s * a.sin()))
+            .fold(f64::INFINITY, f64::min);
+        let level = rim - LAKE_BELOW_RIM;
+        let floor = level - LAKE_DEPTH;
+        // (None where the crater's rim is breached by the sea.)
+        if level > 1. {
+            pits.push(crate::terrain::scenery::Pit { centre: frame.dir(low.1, low.2), radius: r - LAKE_DEPTH / PIT_WALL, floor, wall: PIT_WALL });
+            lakes.push((Vector3::new(low.1, level, low.2), r));
+        }
         channels.push(eruption::channel(Vector3::new(low.1, low.0, low.2), &ground, 6000., 25., i as u64));
         if let Some(rift) = s.rift_points(radius).get(2) {
             let r = frame.to_scene(rift, 0.);
@@ -1054,7 +1091,7 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
     let lat = origin.y.clamp(-1., 1.).asin();
     let (east, north) = crate::terrain::climate::wind(climate, lat);
     let strength = east.hypot(north);
-    eruption::Eruption::new(lakes, channels).with_wind(crate::na::Vector2::new(east, -north), 1. + 6. * strength)
+    (eruption::Eruption::new(lakes, channels).with_wind(crate::na::Vector2::new(east, -north), 1. + 6. * strength), pits)
 }
 
 /// The rivers' water near the camera, where the mesh is fine enough to carve their channels

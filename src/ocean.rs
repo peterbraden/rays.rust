@@ -2418,13 +2418,20 @@ impl MaterialModel for PhysicalOcean {
             // Deep water: its own colour, and the reflection.
             None => (glitter + body, Color::white() * if reflects { f } else { 0. }, reflects.then_some(mirror)),
             // The deep water's colour only from the water in front of what is seen; then
-            // reflect, or go down to it, by Fresnel's odds.
+            // reflect, or go down to it, chosen by the share of light each path carries:
+            // Fresnel's reflectance against what gets in and back out of the water. (By
+            // Fresnel's odds alone, a lake's few reflected rays of a bright sky stood as white
+            // speckle over its dark depths, which most rays went down to and found nothing.)
             Some((down, through)) => {
                 let emit = glitter + body * (Color::white() - through);
-                if reflects && geometry::rand() < f {
-                    (emit, Color::white(), Some(mirror))
+                let (by_mirror, by_bed) = if reflects { (f, (1. - f) * crate::color::luminance(&through)) } else { (0., 1. - f) };
+                let p = if by_mirror + by_bed > 0. { by_mirror / (by_mirror + by_bed) } else { 0. };
+                if p > 0. && geometry::rand() < p {
+                    (emit, Color::white() * (f / p), Some(mirror))
+                } else if p < 1. {
+                    (emit, through * ((1. - f) / (1. - p)), Some(down))
                 } else {
-                    (emit, through * if reflects { 1. } else { 1. - f }, Some(down))
+                    (emit, Color::black(), None)
                 }
             }
         };

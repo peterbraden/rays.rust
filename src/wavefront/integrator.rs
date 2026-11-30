@@ -348,6 +348,9 @@ impl<'a> Kernels<'a> {
     // (Never inlined: a profiler collects inside it, `--toggle-collect=*Kernels*batch*`.)
     #[inline(never)]
     fn batch<M: pathtrace::Media>(&self, wanted: &[(u32, u32, u32)]) -> (Vec<(u32, Color, u64)>, f64, Stats) {
+        if self.flat.all_host {
+            return self.batch_host(wanted);
+        }
         let began = crate::time_map::thread_time();
         let (s, flat) = (self.s, self.flat);
         let host_shapes = &self.buffers.host_shapes;
@@ -480,8 +483,182 @@ impl<'a> Kernels<'a> {
 }
 
 /// As `trace`: segments shorter than this cross too little air to matter.
-#[allow(dead_code)]
 const AERIAL_PERSPECTIVE_FROM: f64 = 100.;
+
+/// A path the host shades throughout (`Kernels::batch_host`), beside its state as the kernels
+/// keep it: its place, pixel and sample, its wavelengths in spectral mode (the hero alone, once
+/// it has passed dispersive glass), and its hero channel and ratios in chromatic media.
+struct HostPath {
+    place: u32,
+    pixel: u32,
+    sample: u32,
+    p: PathState,
+    wavelengths: Option<crate::spectrum::Wavelengths>,
+    chroma: (Option<usize>, [f64; 3]),
+}
+
+impl Kernels<'_> {
+    /// `batch` for a scene the host shades throughout (`FlatScene::all_host`: spectral, or with
+    /// media sampled equi-angularly): each round the kernels find what the paths' rays hit
+    /// (`pathtrace::find_all`, with the host's shapes and media), and the host does the rest as
+    /// the path tracer does (`trace::trace_from`): what a ray that escapes sees, the air before
+    /// a hit, the glow of the lights in media along the way, and the vertex
+    /// (`kernels::host::shade`), each path at its own wavelengths, time and state in media.
+    fn batch_host(&self, wanted: &[(u32, u32, u32)]) -> (Vec<(u32, Color, u64)>, f64, Stats) {
+        let began = crate::time_map::thread_time();
+        let (s, flat) = (self.s, self.flat);
+        let origin = self.buffers.origin;
+        let scene = self.buffers.scene(Some(self));
+        let listed = flat.prims.len() + flat.planes.len();
+        let mut stats = Stats::default();
+        let mut clock = web_time::Instant::now();
+        let mut lap = |stats: &mut Stats, stage: Stage, items: usize| {
+            let now = web_time::Instant::now();
+            stats.record(stage, items as u64, (now - clock).as_secs_f64());
+            clock = now;
+        };
+        let at = |pixel: u32, k: u32| {
+            if s.render.motion {
+                crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, k as usize));
+            }
+        };
+        let mut paths: Vec<HostPath> = wanted.iter().filter_map(|&(place, pixel, k)| {
+            let wavelengths = s.render.spectral.then(|| crate::kernels::sample_wavelengths(s, pixel as usize, k as usize));
+            match wavelengths {
+                Some(w) => crate::spectrum::begin_sample(w),
+                None => { crate::spectrum::end_sample(); },
+            }
+            let ray = crate::kernels::camera_ray(s, pixel as usize, k as usize, &origin);
+            (ray.d.w >= 0.5).then(|| HostPath { place, pixel, sample: k, p: PathState::start(pixel, k, self.buffers.params.seed.x, &ray), wavelengths, chroma: (None, [1.; 3]) })
+        }).collect();
+        lap(&mut stats, Stage::Generate, paths.len());
+        let finder = WithHost::<pathtrace::NoMedia> { kernels: self, host_shapes: &self.buffers.host_shapes, listed, media: std::marker::PhantomData, own: std::cell::Cell::new(false) };
+        let mut done = Vec::with_capacity(paths.len());
+        let mut round = 0;
+        while !paths.is_empty() {
+            stats.round(round, paths.len() as u64);
+            for h in paths.iter_mut() {
+                let vertex = crate::kernels::host::leaving(&h.p, &origin);
+                at(h.pixel, h.sample);
+                match h.wavelengths {
+                    Some(w) => crate::spectrum::begin_sample(w),
+                    None => { crate::spectrum::end_sample(); },
+                }
+                self.host_path(&h.p, h.pixel, h.sample, round, false);
+                crate::volume::chromatic::resume(h.chroma.0, h.chroma.1);
+                finder.own.set(true);
+                let ray = host_ray(h.p.o.truncate(), h.p.d.truncate(), &origin);
+                let found = crate::shapes::leaving::with(vertex, || pathtrace::find_all(&scene, &h.p, &finder));
+                // A chromatic walk's ratios' weight, into the throughput (as `batch`).
+                let (hero, ratios) = crate::volume::chromatic::state();
+                let mut p = found;
+                if ratios != h.chroma.1 {
+                    let (w0, w1) = (crate::volume::chromatic::weight_of(h.chroma.1), crate::volume::chromatic::weight_of(ratios));
+                    let by = |k: usize| if w0.rgb[k] > 0. { (w1.rgb[k] / w0.rgb[k]) as f32 } else { 0. };
+                    p.beta = Vec4::new(p.beta.x * by(0), p.beta.y * by(1), p.beta.z * by(2), p.beta.w);
+                }
+                h.chroma = (hero, ratios);
+                h.p = self.host_step(&p, &ray, h.pixel, h.sample, vertex);
+                // (Dispersive glass may have left the hero wavelength alone.)
+                if h.wavelengths.is_some() {
+                    h.wavelengths = crate::spectrum::current();
+                }
+            }
+            round += 1;
+            lap(&mut stats, Stage::Host, paths.len());
+            paths.retain(|h| {
+                if h.p.state.y & PATH_ACTIVE != 0 {
+                    return true;
+                }
+                let sum = pathtrace::path_sum(&h.p);
+                let c = Color::new(sum.x as f64, sum.y as f64, sum.z as f64);
+                // A spectral sample's radiance becomes a colour (`rendercontext`'s pixels).
+                let c = match h.wavelengths {
+                    Some(w) => w.to_srgb(&c),
+                    None => c,
+                };
+                done.push((h.place, c, sum.w as u64));
+                false
+            });
+        }
+        crate::spectrum::end_sample();
+        crate::motion::end_sample();
+        lap(&mut stats, Stage::Accumulate, done.len());
+        stats.merge_objects(&crate::scheduler::take_objects());
+        (done, crate::time_map::thread_time() - began, stats)
+    }
+
+    /// One round of a path the host shades throughout, after the kernels found what its `ray`
+    /// hits (`p`), as `trace::trace_from` goes on from there.
+    fn host_step(&self, p: &PathState, ray: &Ray, pixel: u32, sample: u32, vertex: Option<crate::shapes::leaving::Leaving>) -> PathState {
+        let (s, flat) = (self.s, self.flat);
+        let mut next = *p;
+        let f32s = |c: &Color| Vec3::new(c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32);
+        let beta = Color::new(p.beta.x as f64, p.beta.y as f64, p.beta.z as f64);
+        let depth = p.beta.w as u32;
+        let listed = flat.prims.len() + flat.planes.len();
+        let miss = p.state.z == u32::MAX;
+        let dist = if miss { f64::INFINITY } else { p.hit.x as f64 };
+        let reaches_sky = dist >= crate::light::SUN_SHADOW_DISTANCE;
+        // How the vertex the ray left sampled the lights (`trace`'s `prior`).
+        let flags = p.state.y;
+        let prior = if flags & pathtrace::PATH_SPECULAR != 0 {
+            LightSampling::None
+        } else if flags & pathtrace::PATH_LIGHTS_COUNTED != 0 {
+            if flags & pathtrace::PATH_DIRECTIONAL != 0 { LightSampling::Directional } else { LightSampling::Exclusive }
+        } else {
+            LightSampling::MIS { bsdf_pdf: p.d.w as f64 }
+        };
+        let mut light = Color::black();
+        // Crepuscular rays, from the camera: the air in shadow along the way.
+        if let (Some(sky), Some(sun)) = (&s.atmosphere, &s.sun)
+            && depth == 0 && sky.crepuscular_rays && dist > AERIAL_PERSPECTIVE_FROM {
+            let shadowed = sky.shadowed_loss(&ray.ro, &ray.rd, dist, 2, |q| sun.transmittance_from(q, s).rgb.mean());
+            light = light - Color { rgb: shadowed };
+        }
+        // The lights' glow in media sampled equi-angularly, up to the surface the ray reaches
+        // (past a collision): before the collision's vertex, which finds its stretch of the ray
+        // by the walk this leaves (`volume::EQUIANGULAR_RAY`).
+        if crate::volume::any_equiangular(s) {
+            let collision = !miss && (p.state.z as usize) >= listed && flat.shapes[p.state.z as usize - listed].0.geometry.is_stochastic();
+            let surface = if collision { s.objects.nearest_surface(ray, dist) } else { dist };
+            light = light + crate::volume::equiangular_inscattering(ray, surface, s);
+        }
+        if miss {
+            // The sky, the background, or the sun's disc.
+            let mut color = sky_radiance(ray, s, flat);
+            if let (Some(env), LightSampling::MIS { bsdf_pdf }) = (&s.environment, prior) {
+                color = color * power_heuristic(bsdf_pdf, env.pdf(&ray.rd));
+            }
+            if let Some(sun) = &s.sun {
+                let w = match prior {
+                    LightSampling::None => 1.,
+                    LightSampling::Exclusive | LightSampling::Directional => 0.,
+                    LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, sun.disc_pdf(&ray.rd)),
+                };
+                if w > 0. {
+                    color = color + sun.disc_radiance(&ray.ro, &ray.rd) * w;
+                }
+            }
+            next.l += f32s(&(beta * (light + color))).extend(0.);
+            next.state.y &= !PATH_ACTIVE;
+            return next;
+        }
+        // The air before the hit: its haze, and what it lets through to the vertex.
+        let mut beta = beta;
+        if let Some(sky) = &s.atmosphere && dist > AERIAL_PERSPECTIVE_FROM && !reaches_sky {
+            let (transmittance, inscattered) = sky.segment(&ray.ro, &ray.rd, dist);
+            light = light + Color { rgb: inscattered };
+            next.l += f32s(&(beta * light)).extend(0.);
+            beta = beta * Color { rgb: transmittance };
+        } else {
+            next.l += f32s(&(beta * light)).extend(0.);
+        }
+        next.beta = f32s(&beta).extend(p.beta.w);
+        next.state.y |= PATH_HOST;
+        crate::kernels::host::shade(s, flat, &self.buffers.origin, &next, pixel, sample, vertex, false)
+    }
+}
 
 /// What a ray that escaped the flattened scene sees: the skysphere, by its material, or the
 /// background.
@@ -644,6 +821,21 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
             return;
         }
         v.beta = v.beta * w;
+    } else if flat.all_host && s.is_sampled_light(o) {
+        // Where the host shades every vertex, its lights are the scene's, sampled by its own
+        // code: counted as the path tracer counts them (`trace::trace_sample`).
+        let w = if v.specular || v.directional {
+            1.
+        } else if v.lights_counted {
+            0.
+        } else {
+            power_heuristic(v.prev_pdf, crate::material::functions::area_light_pdf(&v.ray.ro, &hit.point, &hit.geometric, o, s))
+        };
+        if w == 0. {
+            v.done = true;
+            return;
+        }
+        v.beta = v.beta * w;
     }
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
@@ -653,8 +845,10 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
     // (Its next vertex may be the kernels', which wouldn't take a probe's share of its
     // sunlight: `volume::without_probes`.)
-    // (And it chooses lights as they do: `scene::without_light_bvh`.)
-    let mut deferred = crate::scene::without_light_bvh(|| crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer)));
+    // (And it chooses lights as they do: `scene::without_light_bvh`; unless every vertex is
+    // the host's, which counts the lights it hits by the scene's own choice.)
+    let mut bounce = || crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer));
+    let mut deferred = if flat.all_host { bounce() } else { crate::scene::without_light_bvh(bounce) };
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
         // caller gives the path a round for them alone: `kernels::host::shade`.)
@@ -926,8 +1120,20 @@ pub mod tests {
             for k in 0..n {
                 crate::geometry::seed_rand(9, (k * w * h + index) as u64);
                 let (u, v) = (crate::geometry::rand(), crate::geometry::rand());
+                // (A time and wavelengths for each sample, as `rendercontext` draws them.)
+                if s.render.motion {
+                    crate::motion::begin_sample(s.render.shutter.time(crate::geometry::rand()));
+                }
+                if s.render.spectral {
+                    crate::spectrum::begin_sample(crate::spectrum::Wavelengths::sample_visible(crate::geometry::rand()));
+                }
                 let (ray, weight) = s.camera.get_ray_weighted(x as f64 / w as f64, y as f64 / h as f64, u / w as f64, v / h as f64).unwrap();
-                *p = *p + crate::trace::trace(&ray, 0, s).1 * (weight / n as f64);
+                let c = crate::trace::trace(&ray, 0, s).1;
+                let c = match crate::spectrum::end_sample() {
+                    Some(w) => w.to_srgb(&c),
+                    None => c,
+                };
+                *p = *p + c * (weight / n as f64);
             }
         }
         path
@@ -1254,6 +1460,43 @@ pub mod tests {
         for t in 0..6 {
             for ch in 0..3 {
                 assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Spectral rendering, and media sampled equi-angularly, are the host's throughout
+    /// (`FlatScene::all_host`, `Kernels::batch_host`): the kernels find the hits, the host does
+    /// the rest as the path tracer does, so the picture is the path tracer's, tile by tile: under
+    /// a sky with its sun, a dispersive glass sphere, a lamp and a bulb in fog.
+    #[test]
+    fn test_the_host_throughout_agrees_with_the_path_tracer() {
+        for extra in [r#""spectral": false"#, r#""spectral": true"#] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "max_depth": 8, "path_termination": "russian_roulette", {extra},
+                "camera": {{ "location": [0, 1.2, -4], "lookat": [0, 0.6, 0], "up": [0, 1, 0], "angle": 0.7 }},
+                "lights": [ {{ "location": [0.8, 1.4, -0.5], "intensity": 3, "color": [1, 0.8, 0.6] }} ],
+                "materials": {{
+                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.5, 0.4] }},
+                    "G": {{ "type": "dielectric", "refractive_index": "SF11" }},
+                    "E": {{ "type": "diffuse-light", "color": [0.4, 0.7, 1], "intensity": 4 }}
+                }},
+                "objects": [
+                    {{ "type": "skysphere", "sun_direction": [0.5, 0.6, -0.6] }},
+                    {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "sphere", "location": [-0.5, 0.5, 0.3], "radius": 0.5, "material": "G" }},
+                    {{ "type": "sphere", "location": [1, 1.2, 1], "radius": 0.2, "material": "E" }},
+                    {{ "type": "volume", "min": [-3, 0, -2], "max": [3, 2.5, 3], "density": 0.15, "albedo": [0.9, 0.9, 0.9], "g": 0.3, "equiangular": true }}
+                ]
+            }}"#, extra = extra));
+            let flat = FlatScene::build(&s).unwrap();
+            assert!(flat.all_host && flat.emitters.is_empty());
+            let n = 1024;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+            for t in 0..6 {
+                for ch in 0..3 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", extra, t, ch, a[t][ch], b[t][ch]);
+                }
             }
         }
     }

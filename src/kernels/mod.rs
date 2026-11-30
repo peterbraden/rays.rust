@@ -580,6 +580,8 @@ impl Buffers {
             let (kind, axis, start, end) = match &l.profile {
                 Profile::Isotropic => (0., Vector3::z(), 1., 1.),
                 Profile::Spot { axis, cos_falloff_start, cos_total } => (1., *axis, *cos_falloff_start, *cos_total),
+                // (Where the host shades every vertex, it samples the lights: the kernels never do.)
+                _ if flat.all_host => (0., Vector3::z(), 1., 1.),
                 _ => return Err("goniometric and projection lights".into()),
             };
             lights.push(GpuLight { pos: v4(&(l.position - origin), kind), intensity: c4(&i), axis: v4(&axis, start as f32), extra: Vec4::new(end as f32, 0., 0., 0.) });
@@ -854,6 +856,16 @@ pub fn sample_time(s: &Scene, index: usize, k: usize) -> f64 {
     sampler.next();
     sampler.next();
     s.render.shutter.time(sampler.next())
+}
+
+/// In spectral mode, the wavelengths of pixel `index`'s sample `k` (`spectrum`): from the
+/// fourth dimension of its camera ray's Sobol' point, after the filter's and the time's.
+pub fn sample_wavelengths(s: &Scene, index: usize, k: usize) -> crate::spectrum::Wavelengths {
+    let mut sampler = crate::sobol::SampleState::new(crate::sobol::hash(s.render.seed, index as u64), k as u32);
+    for _ in 0..3 {
+        sampler.next();
+    }
+    crate::spectrum::Wavelengths::sample_visible(sampler.next())
 }
 
 /// Pixel `index`'s camera ray for its sample `k` (zero if the lens stops it).

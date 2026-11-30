@@ -85,7 +85,11 @@ pub fn begin_path() {
 /// left their densities scaled by `scale` for its segments, and has or hasn't `left` a vertex
 /// that isn't a mirror's or glass's.
 pub fn resume_path(scatterings: u32, scale: f64, left: bool) {
+    // (Keeping the ray whose glow was just sampled equi-angularly, which the vertex it reaches
+    // weighs its lights against: the wavefront's host samples it, then shades the vertex.)
+    let glowing = EQUIANGULAR_RAY.with(|e| e.get());
     begin_path();
+    EQUIANGULAR_RAY.with(|e| e.set(glowing));
     PATH.with(|p| p.set((scatterings, scale)));
     VERTICES.with(|v| v.set(left as u32));
 }

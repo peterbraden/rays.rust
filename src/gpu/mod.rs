@@ -295,6 +295,11 @@ impl GpuRenderer {
         if !unported.is_empty() {
             return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
         }
+        // A scene the host shades throughout (spectral, or media sampled equi-angularly) has
+        // nothing for the device to do but find hits.
+        if flat.all_host {
+            return Err("spectral rendering or media sampled equi-angularly: the host shades every vertex".into());
+        }
         // Nor in the midst of sampling a light for the light the host gives it.
         if flat.host_emitters > 0 {
             return Err("lights whose light the host gives (textured lights)".into());

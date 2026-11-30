@@ -437,15 +437,21 @@ pub struct FlatScene {
     /// How many objects are lights the host shades (textured lights): primitives among
     /// `emitters`, whose light the host gives (`HostShapes::emitted`), which the GPU can't ask.
     pub host_emitters: usize,
+    /// Whether the host shades every vertex and every escape (spectral rendering, media
+    /// sampled equi-angularly), the kernels only finding the hits (`Kernels::batch_host`);
+    /// every material is then the host's, and the kernels sample no lights.
+    pub all_host: bool,
 }
 
 impl FlatScene {
     /// Flatten a parsed scene, or say why it can't be.
     pub fn build(s: &Scene) -> Result<FlatScene, String> {
         let mut problems = Vec::new();
-        if s.render.spectral {
-            problems.push("spectral rendering".to_string());
-        }
+        // Spectral rendering, and media sampled equi-angularly along every ray, the kernels
+        // have no code for: the host shades every vertex and every escape, as the path tracer
+        // does (`FlatScene::all_host`; `integrator::Kernels::batch_host`), the kernels finding
+        // the hits.
+        let all_host = s.render.spectral || crate::volume::any_equiangular(s);
         // (With motion blur, what moves is the host's: a moving transform doesn't flatten. The
         // host sets each sample's time for what it does for the sample's path.)
         let mut sky = None;
@@ -485,6 +491,29 @@ impl FlatScene {
                 None => format!("flatten: {}", o.geometry.kind()),
             } };
             shapes_seen += 1;
+            if all_host {
+                // Every object's material the host's, its shape primitives where it flattens
+                // (lights too: the host samples them by their own shapes, as it does all
+                // lights), the rest its own code's, media included.
+                let prims = if o.geometry.is_stochastic() { None } else { o.geometry.flatten_faces() };
+                if prims.is_none() && !o.geometry.is_stochastic() && o.medium.material_at(Vector3::zeros()).is_sky() {
+                    sky = Some(o.clone());
+                    continue;
+                }
+                hosts.push(o.clone());
+                let index = materials.len() as u32;
+                materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                match prims {
+                    Some(prims) => for (p, face) in prims {
+                        match p {
+                            Prim::Plane { .. } => planes.push((p, index)),
+                            _ => bounded.push((p, index, face, [NO_COVER; 3])),
+                        }
+                    },
+                    None => shapes.push((o.clone(), index)),
+                }
+                continue;
+            }
             if o.geometry.is_stochastic() {
                 let material = o.medium.material_at(Vector3::zeros());
                 let why = match (o.geometry.medium(), material.medium()) {
@@ -650,7 +679,8 @@ impl FlatScene {
         let mut emitters = Vec::new();
         let mut powers = Vec::new();
         let mut emitter_index = vec![None; prims.len()];
-        for (i, p) in prims.iter().enumerate() {
+        // (With the host shading everything, the kernels sample no lights.)
+        for (i, p) in prims.iter().enumerate().filter(|_| !all_host) {
             let power = match &materials[prim_material[i] as usize] {
                 FlatMaterial::Emitter { radiance, two_sided } => crate::color::luminance(radiance).max(0.) * p.area() * if *two_sided { 2. } else { 1. },
                 // A light the host shades: by its mean (`MaterialModel::emitted`) each way.
@@ -688,7 +718,7 @@ impl FlatScene {
             }
         }
         let emitter_choice = Distribution1D::new(if powers.is_empty() { vec![1.] } else { powers });
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, covers, prim_cover, media, host_emitters })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, covers, prim_cover, media, host_emitters, all_host })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -889,15 +919,21 @@ mod tests {
     fn test_scenes_that_cant_be_flattened_say_why() {
         let s = SceneFile::from_string(r#"{
             "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
-            "materials": { "N": { "type": "noise" }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "materials": { "E": { "type": "diffuse-light", "color": [1, 1, 1] }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
             "objects": [ { "type": "torus", "center": [0, 0, 0], "major": 1, "minor": 0.2, "material": "L" },
                          { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "L" },
-                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": 0.5, "equiangular": true } ]
+                         { "type": "torus", "center": [0, 2, 0], "major": 0.2, "minor": 0.3, "material": "E" } ]
         }"#.to_string());
         let e = FlatScene::build(&s).err().unwrap();
-        // The torus is kept, for its own code to intersect; the medium is what is in the way:
-        // one sampled equi-angularly, which neither the kernels nor the host walk.
-        assert!(e.contains("participating media") && e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
+        // The torus is kept, for its own code to intersect; the light is what is in the way: a
+        // self-intersecting torus, which neither flattens nor samples itself.
+        assert!(e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
+        // A medium sampled equi-angularly makes the scene the host's throughout.
+        let glow = SceneFile::from_string(r#"{
+            "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "objects": [ { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": 0.5, "equiangular": true } ]
+        }"#.to_string());
+        assert!(FlatScene::build(&glow).unwrap().all_host);
         // One of noise, which no kernel has the code for, the host walks by its own.
         let noise = SceneFile::from_string(r#"{
             "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },

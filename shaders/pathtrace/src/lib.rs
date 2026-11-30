@@ -3370,7 +3370,9 @@ fn probe_glitter(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, V
         return none;
     }
     let h = (sun + wo).normalize();
-    let glint = water_fresnel(h.dot(wo)) * ripple_density(n, h, mat.p.y) / (4.0 * n.dot(wo));
+    // (Regularised as `PhysicalOcean::glint` is: the probe's path has scattered.)
+    let floor = if p.state.y & PATH_SCATTERED != 0 { s.params.misc.x } else { 0.0 };
+    let glint = water_fresnel(h.dot(wo)) * ripple_density(n, h, mat.p.y.max(floor * floor)) / (4.0 * n.dot(wo));
     if glint <= 1e-6 {
         return none;
     }
@@ -3728,7 +3730,9 @@ pub fn shade<M: Media>(s: &Scene, p: &PathState, pixel: u32) -> (PathState, SkyQ
                 // With the sun, its glitter: F D / (4 cos θv).
                 if k == n_lights && wi.dot(water_up) > 0.0 && water_n.dot(wi) > 0.0 {
                     let h = (wi + wo).normalize();
-                    let glint = water_fresnel(h.dot(wo)) * ripple_density(water_n, h, mat.p.y) / (4.0 * water_n.dot(wo));
+                    // (Regularised after the path has scattered, as `PhysicalOcean::glint` is.)
+                    let roughness = mat.p.y.max(floor_alpha * floor_alpha);
+                    let glint = water_fresnel(h.dot(wo)) * ripple_density(water_n, h, roughness) / (4.0 * water_n.dot(wo));
                     if glint > 1e-6 {
                         f += Vec3::splat(glint * glint_share);
                     }

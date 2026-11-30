@@ -2128,14 +2128,15 @@ impl PhysicalOcean {
         (n - a * (r * phi.cos()) - b * (r * phi.sin())).normalize()
     }
 
-    /// Beckmann's distribution of microfacet normals `m` about `n`, per steradian of `m`.
-    fn ripple_density(&self, n: &Vector3<f64>, m: &Vector3<f64>) -> f64 {
+    /// Beckmann's distribution of microfacet normals `m` about `n`, per steradian of `m`, for
+    /// a mean square slope `roughness`.
+    fn ripple_density(n: &Vector3<f64>, m: &Vector3<f64>, roughness: f64) -> f64 {
         let c = n.dot(m);
         if c <= 0. {
             return 0.;
         }
         let tan2 = (1. - c * c) / (c * c);
-        (-tan2 / self.roughness).exp() / (std::f64::consts::PI * self.roughness * c.powi(4))
+        (-tan2 / roughness).exp() / (std::f64::consts::PI * roughness * c.powi(4))
     }
 }
 
@@ -2150,7 +2151,11 @@ impl PhysicalOcean {
 
     /// The glitter of `sun` (the sun, or moonlight) through the ripples seen along `rd`:
     /// F D / (4 cos θv) per unit irradiance, Smith's shadowing left out (it matters only at
-    /// grazing angles).
+    /// grazing angles). After the path has scattered, regularised as a GGX vertex is
+    /// (`ggx::regularised`): the ripples' mean square slope at least the scene's floor squared
+    /// (a Beckmann α's square is its mean square slope). The glitter that sunlit ground or
+    /// cloud gets from calm water is a caustic, which a bounce off the ground otherwise finds
+    /// rarely and brightly, as fireflies.
     fn glint(&self, rd: &Vector3<f64>, intersection: &Intersection, s: &Scene, sun: &crate::light::Sun) -> Color {
         let (up, n) = self.shading_frame(rd, intersection);
         let (v, l) = (-rd.normalize(), sun.direction);
@@ -2158,7 +2163,8 @@ impl PhysicalOcean {
             return Color::black();
         }
         let h = (l + v).normalize();
-        let glint = fresnel(h.dot(&v)) * self.ripple_density(&n, &h) / (4. * n.dot(&v));
+        let roughness = if crate::material::ggx::has_scattered() { self.roughness.max(s.render.regularise * s.render.regularise) } else { self.roughness };
+        let glint = fresnel(h.dot(&v)) * PhysicalOcean::ripple_density(&n, &h, roughness) / (4. * n.dot(&v));
         if glint <= 1e-6 {
             return Color::black();
         }

@@ -296,11 +296,11 @@ pub struct Terrain {
     /// edge, and the finest patch, a few kilometres wide, drew none of its largest rivers.
     pub inflow: Vec<(u32, u32, f64)>,
     /// The courses of the rivers of the simulation a patch is nested in, across the patch: runs
-    /// of its cells, each downstream of the one before, upstream runs first, kept falling at
-    /// every step (`keep_courses`). With none, a patch's rivers took their own ways over gentle
+    /// of cross-sections of a corridor (sets of its cells), each downstream of the one before,
+    /// upstream runs first, kept falling at every step (`keep_courses`). With none, a patch's rivers took their own ways over gentle
     /// ground within a few thousand years, hundreds of metres from the coarser simulation's,
     /// and differently wherever the patch was placed.
-    pub courses: Vec<Vec<u32>>,
+    pub courses: Vec<Vec<Vec<u32>>>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -394,47 +394,86 @@ impl Terrain {
         t
     }
 
-    /// Keep the rivers of the simulation around a patch on their courses (`courses`): along
-    /// each, every cell's ground below the one before it, falling to it more steeply than to
-    /// that one's other neighbours by a gentle fall (`COURSE_FALL`), cut down through whatever
-    /// has risen across it, the sediment first. As an
-    /// antecedent river keeps its course through ground that rises across it, the patch's own
-    /// rivers keep the coarser simulation's large ones where they are; about them they make
-    /// their own detail.
+    /// Keep the rivers of the simulation around a patch in their corridors (`courses`): a path
+    /// is walked down each corridor, from the lowest cell of its first cross-section, each step
+    /// to the lowest neighbour in the next cross-section, and each cell on it kept below the one
+    /// before by a gentle fall (`COURSE_FALL`), and falling to it more steeply than out of the
+    /// corridor, cut down through whatever has risen across it, the sediment first. So the
+    /// patch's river always has a way down the corridor and doesn't leave it, as an antecedent
+    /// river keeps its course through ground that rises across it, but its way within the
+    /// corridor is the patch's own lowest ground, at the patch's scale. Not into the sea (where
+    /// a course reaches it, it ends), but through the patch's edge where it leaves, which, held
+    /// where the simulation around has its ground, stood hundreds of metres above the river
+    /// and dammed it.
     pub fn keep_courses(&mut self) {
         if self.courses.is_empty() { return; }
         let outlets = self.outlets();
         let level = self.sea_level();
+        // Where each walk ended, by its last cross-section: the next stretch of the river (whose
+        // first cross-section that is) walks on from there (from the lowest, where tributaries
+        // join), or a gap between the two dammed it.
+        let mut ends: std::collections::HashMap<&[u32], usize> = std::collections::HashMap::new();
         for course in &self.courses {
-            for (k, w) in course.windows(2).enumerate() {
-                let (a, b) = (w[0] as usize, w[1] as usize);
-                // (Not into the sea, nor beside it: a neighbour on the sea floor dragged the
-                // course down to its depth, and every cell after it. But through the patch's
-                // edge where it leaves, which, held where the simulation around has its ground,
-                // stood hundreds of metres above the course and dammed it.)
-                let leaving = self.domain.boundary[b] && self.bed[b] >= level;
-                if outlets[a] || (outlets[b] && !leaving) { continue; }
+            let mut previous: Option<usize> = course.first().and_then(|first| ends.get(first.as_slice()).copied());
+            let mut visited: Vec<usize> = previous.into_iter().collect();
+            for (k, section) in course.iter().enumerate() {
+                // (The sea's cells aren't the corridor's: a corridor brushing the coast is still
+                // a river's.)
+                let open = |c: usize| !outlets[c] || (self.domain.boundary[c] && self.bed[c] >= level);
+                let lowest = |cells: &mut dyn Iterator<Item = usize>| cells.min_by(|&x, &y| self.bed[x].total_cmp(&self.bed[y]).then(x.cmp(&y)));
+                // (Walking on from the stretch upstream, already in the first.)
+                if k == 0 && previous.is_some() { continue; }
+                let Some(a) = previous else {
+                    // Where water comes in across the patch's edge, from there (from the
+                    // corridor's lowest cell, the water entering beside it ran straight back out
+                    // over the edge; and only for a corridor coming in over the edge: one rising
+                    // inside the patch started from another river's inflow beside it); else from
+                    // the lowest inside the patch (from an edge cell the water leaves it).
+                    let edge = section.iter().any(|&c| self.domain.boundary[c as usize]);
+                    let entering = self.inflow.iter().filter(|e| edge && section.binary_search(&e.0).is_ok())
+                        .max_by(|x, y| x.2.total_cmp(&y.2)).map(|e| e.0 as usize);
+                    previous = entering.or_else(|| lowest(&mut section.iter().map(|&c| c as usize).filter(|&c| !outlets[c])))
+                        .or_else(|| lowest(&mut section.iter().map(|&c| c as usize).filter(|&c| open(c))));
+                    visited.extend(previous);
+                    continue;
+                };
+                let inside = |c: usize| section.binary_search(&(c as u32)).is_ok() || course[k - 1].binary_search(&(c as u32)).is_ok();
+                // Onward: to a neighbour new in this cross-section if there is one, else any of
+                // it, never back to one walked (the cross-sections overlap, and the lowest
+                // neighbour in the next was often behind, the walk going back and forth).
+                let here = |c: usize| section.binary_search(&(c as u32)).is_ok() && !visited.contains(&c);
+                let new = |c: usize| course[k - 1].binary_search(&(c as u32)).is_err();
+                let b = lowest(&mut self.domain.links(a).iter().map(|l| l.to).filter(|&c| here(c) && new(c)))
+                    .or_else(|| lowest(&mut self.domain.links(a).iter().map(|l| l.to).filter(|&c| here(c))));
+                let Some(b) = b else { continue };
+                if b == a { continue; }
+                // Where it reaches the sea, it ends.
+                if !open(b) { break; }
                 let reach = self.domain.links(a).iter().find(|l| l.to == b).map_or_else(
                     || self.domain.dirs[a].angle(&self.domain.dirs[b]) * self.domain.radius, |l| l.dist);
-                // Falling to it more steeply than to any of the cell before's other
-                // neighbours, so the water leaves that way (steepest descent; a diagonal step is
-                // the longer, so lower is not enough), not down a side valley.
-                let previous = if k > 0 { course[k - 1] as usize } else { usize::MAX };
-                let steepest = self.domain.links(a).iter().filter(|l| l.to != b && l.to != previous && !outlets[l.to])
+                // (Out over the patch's edge too: a river entering beside it ran along the edge and
+                // out of the patch at once. Not into the sea, whose floor would drag it down.)
+                let outward = self.domain.links(a).iter().filter(|l| !inside(l.to) && open(l.to))
                     .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
-                let limit = self.bed[a] - reach * (steepest + COURSE_FALL);
+                let limit = self.bed[a] - reach * (outward + COURSE_FALL);
                 if self.bed[b] > limit {
                     let cut = self.bed[b] - limit;
                     self.bed[b] = limit;
                     self.sediment[b] = (self.sediment[b] - cut).max(0.);
                 }
+                previous = Some(b);
+                visited.push(b);
+            }
+            if let (Some(last), Some(end)) = (course.last(), previous) {
+                let e = ends.entry(last.as_slice()).or_insert(end);
+                if self.bed[end] < self.bed[*e] { *e = end; }
             }
         }
     }
 
     /// Set the courses the rivers of the simulation around a patch take across it
     /// (`courses`), and cut them into its first ground.
-    pub fn set_courses(&mut self, courses: Vec<Vec<u32>>) {
+    pub fn set_courses(&mut self, courses: Vec<Vec<Vec<u32>>>) {
         self.courses = courses;
         self.keep_courses();
         for i in 0..self.domain.len() { self.sea[i] = self.bed[i] < 0.; }

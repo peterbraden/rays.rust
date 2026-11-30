@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 16;
+pub const FORMAT: u32 = 17;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -880,15 +880,20 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
 const COURSE_CELLS: f64 = 4.;
 
 /// The courses of the rivers of `around`, the simulation the patch `t` is nested in, across
-/// the patch (`Terrain::courses`): for each of `around`'s river cells, upstream ones first,
-/// the patch's cells along its path to the cell it drains to. The paths of a river's
-/// successive cells meet end to end, so its course is kept falling all the way across.
-fn courses(t: &Terrain, around: &Terrain) -> Vec<Vec<u32>> {
+/// the patch (`Terrain::courses`): for each of `around`'s streams' cells, upstream ones first,
+/// the cross-sections of a corridor along its path to the cell it drains to, each the patch's
+/// cells within half of `around`'s spacing of a point on the path, a cell's spacing apart. The
+/// corridor is as wide as `around` knows where its river runs; within it the patch finds its
+/// own course (the line of `around`'s cell centres, kept exactly, drew a staircase of straight
+/// runs and diagonal turns). The corridors of a river's successive cells meet end to end.
+fn courses(t: &Terrain, around: &Terrain) -> Vec<Vec<Vec<u32>>> {
     let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = t.domain.layout else { return vec![] };
     let half = 0.5 * n as f64 * spacing;
     let within = |p: (f64, f64)| p.0.abs() < half && p.1.abs() < half;
     let at = |d: &Vector3<f64>| (d.dot(&up) > 0.5).then(|| Domain::tangent(up, east, north, t.domain.radius, d));
     let outlets = around.outlets();
+    let radius = (0.5 * around.domain.min_spacing()).max(spacing);
+    let cells = (radius / spacing).ceil() as i64;
     // Its streams down to `COURSE_CELLS` of its cells' drainage, so the patch keeps its
     // network, the tributaries feeding its rivers as they do there (with its rivers alone kept,
     // the patch sent their catchments' water down valleys of its own, and the rivers ran on
@@ -899,16 +904,21 @@ fn courses(t: &Terrain, around: &Terrain) -> Vec<Vec<u32>> {
     order.into_iter().filter_map(|j| {
         let r = around.receiver[j];
         let (a, b) = (at(&around.domain.dirs[j])?, at(&around.domain.dirs[r])?);
-        let steps = ((b.0 - a.0).hypot(b.1 - a.1) / (0.4 * spacing)).ceil().max(1.) as usize;
-        let mut path: Vec<u32> = vec![];
+        let steps = ((b.0 - a.0).hypot(b.1 - a.1) / spacing).ceil().max(1.) as usize;
+        let mut sections: Vec<Vec<u32>> = vec![];
         for k in 0..=steps {
             let s = k as f64 / steps as f64;
             let p = (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
             if !within(p) { continue; }
-            let c = crate::terrain::channel::point_cell(&t.domain, [p.0, p.1]) as u32;
-            if path.last() != Some(&c) { path.push(c); }
+            let mut section: Vec<u32> = (-cells..=cells).flat_map(|x| (-cells..=cells).map(move |z| (x, z)))
+                .map(|(x, z)| (p.0 + x as f64 * spacing, p.1 + z as f64 * spacing))
+                .filter(|&q| within(q) && (q.0 - p.0).hypot(q.1 - p.1) <= radius)
+                .map(|q| crate::terrain::channel::point_cell(&t.domain, [q.0, q.1]) as u32).collect();
+            section.sort_unstable();
+            section.dedup();
+            if !section.is_empty() && sections.last() != Some(&section) { sections.push(section); }
         }
-        (path.len() >= 2).then_some(path)
+        (sections.len() >= 2).then_some(sections)
     }).collect()
 }
 
@@ -1162,7 +1172,7 @@ mod tests {
     #[test]
     fn test_a_patchs_rivers_run_where_the_coarser_patchs_do() {
         // (A seed of its own: the plates of a seed another test builds are shared in memory.)
-        let mut d = tiny(3);
+        let mut d = tiny(21);
         d.levels = vec![Level { cells: 40, spacing: 400. }, Level { cells: 32, spacing: 2000. }];
         if let Some(c) = d.params.climate.as_mut() { c.warming = 0.; }
         let w = quietly(&d, None);

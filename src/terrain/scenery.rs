@@ -1965,10 +1965,13 @@ impl Ground {
         // And whether it is dry, tropical, and wooded (moss and lichen on its rock); and the
         // woods: how much of the ground their crowns cover, and how much of that conifers'.
         // Where trees were planted about the camera (`canopy::Slot::planted`) they are the
-        // woods, and the ground between them is open.
+        // woods, and the ground between them is the woods' floor as far as the woods would
+        // close their canopy there (`shaded`), else open: grass doesn't grow in the shade of a
+        // forest, and between a rainforest's planted trees, fewer than its crowns, it stood as
+        // a lawn.
         let planted = self.canopy.planted(p.x, p.z);
         let below = (1. - smoothstep(tree - 150., tree + 50., h)) * smoothstep(0.7, 0.8, flat);
-        let (mut ground, dry, tropical, wooded, trees, needles) = match &self.climate {
+        let (mut ground, dry, tropical, wooded, trees, needles, shaded) = match &self.climate {
             Some(_) => {
                 let local = self.wandering_climate(&d, h, 2. * rand() - 1.).expect("a climate");
                 let biome = Biome::of(&local);
@@ -1992,18 +1995,20 @@ impl Ground {
                 // camera are planted, thinner and thicker from place to place.
                 let at = crate::graph::Context::new(*p, *normal, 0.).with_fields(Some(self as &dyn crate::graph::Fields));
                 let (woods, needles) = self.regions.woods(biome, &at);
-                let trees = (woods * (0.6 + 0.8 * n(400., 0.5))).clamp(0., 1.) * below * (1. - planted);
+                let closed = (woods * (0.6 + 0.8 * n(400., 0.5))).clamp(0., 1.) * below;
+                let trees = closed * (1. - planted);
                 g = mix(g, mix(colour(BROADLEAF_CANOPY), colour(CONIFER_CANOPY), needles), trees);
                 // And beyond the shrubs planted about the camera, theirs: dark crowns over the
                 // open ground, clumped (else the planted shrubs ended in a disc).
                 let scrub = (self.regions.scrub(biome, &at) * (0.5 + 1.0 * n(150., 0.23))).clamp(0., 1.)
                     * (1. - self.canopy.shrubs_planted(p.x, p.z)) * (1. - smoothstep(snowline - 300., snowline, h)) * (1. - trees);
                 g = mix(g, colour(SCRUB), scrub);
-                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles)
+                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted)
             }
             None => {
-                let forest = smoothstep(0.38, 0.55, n(2500., 0.5) + 0.12 * n(60., 0.55) + 0.25 * (1. - flat)) * below * (1. - planted);
-                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3)
+                let closed = smoothstep(0.38, 0.55, n(2500., 0.5) + 0.12 * n(60., 0.55) + 0.25 * (1. - flat)) * below;
+                let forest = closed * (1. - planted);
+                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3, closed * planted)
             }
         };
         // Alpine meadow from the treeline up, patchy as the open ground below, and broken by
@@ -2182,8 +2187,12 @@ impl Ground {
         }
         // Forest floor under the trees planted on it (`terrain::canopy`): humus and litter,
         // red-brown needles under conifers, browner leaves under broadleaves, and moss where it
-        // isn't dry; soil holds under trees on all but cliffs, which stay bare.
-        let (under, needles) = self.canopy.under(p.x, p.z);
+        // isn't dry; soil holds under trees on all but cliffs, which stay bare. (And between
+        // them, as far as the woods would shade it, `shaded`.)
+        let (under, needles) = match self.canopy.under(p.x, p.z) {
+            (under, _) if shaded > under => (shaded, needles),
+            crowns => crowns,
+        };
         if under > 0. {
             let litter = mix(colour(LEAF_LITTER), colour(NEEDLE_LITTER), needles) * (0.8 + 0.4 * n(2., 0.6));
             let moss = if dry { 0. } else { 0.6 * smoothstep(0.5, 0.7, n(5., 0.8)) };

@@ -368,6 +368,9 @@ pub struct FlatScene {
     /// Participating media, as data (`volume::Volume::flat`). The GPU's kernels track paths
     /// through them; this crate's own stages don't (`FlatScene::needs_kernels`).
     pub media: Vec<crate::volume::FlatMedium>,
+    /// How many objects are lights the host shades (textured lights): primitives among
+    /// `emitters`, whose light the host gives (`HostShapes::emitted`), which the GPU can't ask.
+    pub host_emitters: usize,
 }
 
 impl FlatScene {
@@ -392,6 +395,7 @@ impl FlatScene {
         let mut media = Vec::new();
         // Why each medium the host walks isn't the kernels' (`host_media`).
         let mut host_media: Vec<String> = Vec::new();
+        let mut host_emitters = 0;
         let objects = s.objects.items().iter().chain(s.objects.infinite_items.iter());
         let (mut shapes_seen, mut unflat_shapes, mut unflat_materials) = (0, 0, 0);
         // Which objects are in the way, for whoever wants the scene on the GPU: each by its
@@ -458,8 +462,15 @@ impl FlatScene {
             };
             let m = match o.medium.flat_material() {
                 Some(m) => m,
-                // An emitter must be data: the stages' light sampling has to know it. So must
-                // a medium of several parts' (a combined shape's), as a primitive doesn't
+                // An emitter the host shades (a textured light) is primitives the stages sample
+                // by area, asking the host for its light (`HostShapes::emitted`).
+                None if o.medium.material_at(Vector3::zeros()).is_emitter() && prims.is_some() && o.medium.part(1).is_none() => {
+                    hosts.push(o.clone());
+                    host_emitters += 1;
+                    FlatMaterial::Host { object: hosts.len() as u32 - 1 }
+                },
+                // An emitter must otherwise be data: the stages' light sampling has to know it.
+                // So must a medium of several parts' (a combined shape's), as a primitive doesn't
                 // record its part.
                 None if o.medium.material_at(Vector3::zeros()).is_emitter() || (prims.is_some() && o.medium.part(1).is_some()) => {
                     unflat_materials += 1;
@@ -554,17 +565,30 @@ impl FlatScene {
         let mut powers = Vec::new();
         let mut emitter_index = vec![None; prims.len()];
         for (i, p) in prims.iter().enumerate() {
-            if let FlatMaterial::Emitter { radiance, two_sided } = &materials[prim_material[i] as usize] {
-                let power = crate::color::luminance(radiance).max(0.) * p.area() * if *two_sided { 2. } else { 1. };
-                if power > 0. {
-                    emitter_index[i] = Some(emitters.len() as u32);
-                    emitters.push(i as u32);
-                    powers.push(power);
-                }
+            let power = match &materials[prim_material[i] as usize] {
+                FlatMaterial::Emitter { radiance, two_sided } => crate::color::luminance(radiance).max(0.) * p.area() * if *two_sided { 2. } else { 1. },
+                // A light the host shades: by its mean (`MaterialModel::emitted`) each way.
+                FlatMaterial::Host { object } if host_emitters > 0 => {
+                    let material = hosts[*object as usize].medium.material_at(Vector3::zeros());
+                    match p {
+                        Prim::Triangle { v, .. } if material.is_emitter() => {
+                            let n = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize();
+                            let each = |towards: Vector3<f64>| crate::color::luminance(&material.emitted(&n, &towards)).max(0.);
+                            (each(n) + each(-n)) * p.area()
+                        },
+                        _ => 0.,
+                    }
+                },
+                _ => 0.,
+            };
+            if power > 0. {
+                emitter_index[i] = Some(emitters.len() as u32);
+                emitters.push(i as u32);
+                powers.push(power);
             }
         }
         let emitter_choice = Distribution1D::new(if powers.is_empty() { vec![1.] } else { powers });
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, covers, prim_cover, media })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, covers, prim_cover, media, host_emitters })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -612,6 +636,27 @@ impl FlatScene {
         let x = geometry.intersects_rest(r, (near - slack).max(MIN_SHAPE), near + slack)
             .or_else(|| geometry.intersects_rest(r, MIN_SHAPE, f64::INFINITY))?;
         Some(Hit { dist: x.dist, point: x.point, geometric: x.normal, shading: x.normal, prim, face: x.face, part: x.part })
+    }
+
+    /// The density per solid angle with which the stages' light sampling, from `org`, picks
+    /// the point `y` (normal `n`) of emitting primitive `prim`: the chance of choosing it, by
+    /// power, times its own (by area for a triangle, by the cone it subtends for a sphere).
+    pub fn light_pdf(&self, prim: u32, org: &Vector3<f64>, y: &Vector3<f64>, n: &Vector3<f64>) -> f64 {
+        let Some(Some(e)) = self.emitter_index.get(prim as usize) else { return 0. };
+        let chosen = self.emitter_choice.probability(*e as usize);
+        let own = match &self.prims[prim as usize] {
+            Prim::Sphere { center, radius } => {
+                let v = |a: &Vector3<f64>| pathtrace::glam::Vec3::new(a.x as f32, a.y as f32, a.z as f32);
+                pathtrace::sphere_pdf(v(&(center - org)), *radius as f32, pathtrace::glam::Vec3::ZERO, v(&(y - org)), v(n)) as f64
+            },
+            p => {
+                let w = y - org;
+                let d2 = w.norm_squared();
+                let cos = n.dot(&w).abs() / d2.sqrt();
+                if cos <= 0. { 0. } else { d2 / (cos * p.area()) }
+            },
+        };
+        chosen * own
     }
 
     /// A primitive by a hit's index: bounded, or after those a plane.

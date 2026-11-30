@@ -125,6 +125,11 @@ pub struct Kernels<'a> {
     /// Whether the host walks some of the scene's media by their own code
     /// (`FlatScene::shapes`): its paths' state there is resumed for each (`host_path`).
     host_media: bool,
+    /// The host's shapes (`Buffers::host_shapes`) in a tree by their bounds, each its index in
+    /// `FlatScene::shapes`, and those unbounded, tested by every ray: a scene may have
+    /// thousands (a forest's trees, each a set of instances), which every ray tested in turn.
+    host_tree: (crate::bvh::Bvh, Vec<usize>),
+    host_unbounded: Vec<usize>,
 }
 
 /// A kernel's ray (in the frame about `origin`), as the scene's own code takes one.
@@ -136,15 +141,16 @@ fn host_ray(ro: Vec3, rd: Vec3, origin: &Vector3<f64>) -> Ray {
 impl pathtrace::HostShapes for Kernels<'_> {
     fn transmittance(&self, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
         let r = host_ray(ro, rd, &self.buffers.origin);
+        let (min, max) = (crate::wavefront::flat::MIN_SHAPE, tmax as f64);
         // (From a vertex the kernels shaded: none of the host's surfaces.)
         crate::shapes::leaving::with(None, || {
             let mut through = Color::white();
-            for &k in &self.buffers.host_shapes {
+            // What shape `k` lets through, into `through`; whether that leaves nothing.
+            let mut past = |k: usize| {
                 let began = web_time::Instant::now();
                 let geometry = &self.flat.shapes[k].0.geometry;
                 // Media and transparent water let light through in part, which their own code
                 // says (an estimate, for a medium); the rest are hit or not.
-                let (min, max) = (crate::wavefront::flat::MIN_SHAPE, tmax as f64);
                 let part = if geometry.is_stochastic() || geometry.transmits() {
                     geometry.transmittance_color(&r, min, max)
                 } else if geometry.occludes_rest(&r, min, max) {
@@ -158,12 +164,27 @@ impl pathtrace::HostShapes for Kernels<'_> {
                     o.shadow_rays += 1;
                     o.shadow_seconds += seconds;
                 });
-                if through.rgb.max() <= 0. {
-                    return Vec3::ZERO;
-                }
+                through.rgb.max() <= 0.
+            };
+            let (tree, order) = &self.host_tree;
+            if self.host_unbounded.iter().any(|&k| past(k)) || tree.any_hit(&r, min, max, |i| past(order[i])) {
+                return Vec3::ZERO;
             }
             Vec3::new(through.rgb.x as f32, through.rgb.y as f32, through.rgb.z as f32)
         })
+    }
+
+    fn emitted(&self, prim: u32, y: Vec3, n: Vec3, towards: Vec3) -> Vec3 {
+        let FlatMaterial::Host { object } = self.flat.material(prim) else { return Vec3::ZERO };
+        let light = &self.flat.hosts[*object as usize];
+        let f64s = |v: Vec3| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
+        let (y, n, towards) = (f64s(y) + self.buffers.origin, f64s(n), f64s(towards));
+        // As the path tracer evaluates a sampled point of an area light
+        // (`functions::sample_area_light_from`).
+        let uv = if light.geometry.primitives() == 1 { light.geometry.uv(&y, 0) } else { None };
+        let at = crate::graph::Context::lifted(y, n).with_fields(light.medium.fields());
+        let c = light.medium.material_at(y).emitted_in(&at, &towards, uv);
+        Vec3::new(c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32)
     }
 }
 
@@ -194,27 +215,34 @@ impl<M: pathtrace::Media> pathtrace::Finder for WithHost<'_, M> {
         let mut found = pathtrace::intersect_surface(scene, p);
         if !self.host_shapes.is_empty() {
             let r = host_ray(p.o.truncate(), p.d.truncate(), &self.kernels.buffers.origin);
-            let mut reach = if found.state.z == u32::MAX { f64::INFINITY } else { found.hit.x as f64 };
-            let mut nearest = None;
-            exact = None;
-            for &shape in self.host_shapes {
+            let reach = if found.state.z == u32::MAX { f64::INFINITY } else { found.hit.x as f64 };
+            let flat = self.kernels.flat;
+            let test = |k: usize, reach: f64| {
                 let began = web_time::Instant::now();
-                let x = self.kernels.flat.shapes[shape].0.geometry.intersects_rest(&r, crate::wavefront::flat::MIN_SHAPE, reach);
+                let x = flat.shapes[k].0.geometry.intersects_rest(&r, crate::wavefront::flat::MIN_SHAPE, reach);
                 let seconds = began.elapsed().as_secs_f64();
-                crate::scheduler::count_object(crate::kernels::host::shape_key(self.kernels.flat, shape), |o| {
+                crate::scheduler::count_object(crate::kernels::host::shape_key(flat, k), |o| {
                     o.rays += 1;
                     o.intersect_seconds += seconds;
                 });
-                if let Some(x) = x {
-                    reach = x.dist;
-                    exact = Some(((self.listed + shape) as u32, x.dist));
-                    nearest = Some(shape);
-                    found.state.z = (self.listed + shape) as u32;
-                    found.hit = Vec4::new(x.dist as f32, 0., 0., 1.);
+                x
+            };
+            // The unbounded shapes, then the tree's, each as far as the nearest found yet.
+            let mut nearest: Option<(usize, f64)> = None;
+            for &k in &self.kernels.host_unbounded {
+                if let Some(x) = test(k, nearest.map_or(reach, |n| n.1)) {
+                    nearest = Some((k, x.dist));
                 }
             }
-            if let Some(shape) = nearest {
-                crate::scheduler::count_object(crate::kernels::host::shape_key(self.kernels.flat, shape), |o| o.hits += 1);
+            let (tree, order) = &self.kernels.host_tree;
+            if let Some((i, x)) = tree.nearest(&r, crate::wavefront::flat::MIN_SHAPE, nearest.map_or(reach, |n| n.1), |i, best| test(order[i], best)) {
+                nearest = Some((order[i], x.dist));
+            }
+            if let Some((shape, dist)) = nearest {
+                found.state.z = (self.listed + shape) as u32;
+                found.hit = Vec4::new(dist as f32, 0., 0., 1.);
+                exact = Some(((self.listed + shape) as u32, dist));
+                crate::scheduler::count_object(crate::kernels::host::shape_key(flat, shape), |o| o.hits += 1);
             }
         }
         let (found, weight) = pathtrace::intersect_media::<M>(scene, &found);
@@ -238,7 +266,11 @@ impl<'a> Kernels<'a> {
     /// As `new`, with the scene's buffers already laid out (`Buffers::build`).
     pub fn with(s: &'a Scene, flat: &'a FlatScene, buffers: Buffers) -> Kernels<'a> {
         let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
-        Kernels { s, flat, buffers, defer_shadows: false, host_media }
+        let bounds = |k: usize| flat.shapes[k].0.geometry.bounds();
+        let bounded = |b: &crate::shapes::bbox::BBox| (b.min.coords - b.max.coords).iter().all(|d| d.is_finite() && *d <= 0.);
+        let (finite, host_unbounded): (Vec<usize>, Vec<usize>) = buffers.host_shapes.iter().partition(|&&k| bounded(&bounds(k)));
+        let host_tree = crate::bvh::Bvh::build(finite, |&k| bounds(k));
+        Kernels { s, flat, buffers, defer_shadows: false, host_media, host_tree, host_unbounded }
     }
 
     /// Before the kernels trace a path's rays, where the host walks media by their own code
@@ -307,7 +339,7 @@ impl<'a> Kernels<'a> {
         let began = crate::time_map::thread_time();
         let (s, flat) = (self.s, self.flat);
         let host_shapes = &self.buffers.host_shapes;
-        let scene = self.buffers.scene(if host_shapes.is_empty() { None } else { Some(self) });
+        let scene = self.buffers.scene(if host_shapes.is_empty() && flat.host_emitters == 0 { None } else { Some(self) });
         let listed = flat.prims.len() + flat.planes.len();
         // Each stage's batch is counted and timed (`scheduler::Stats`): two clock readings a
         // stage a round, against thousands of paths.
@@ -579,6 +611,22 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     } else {
         return;
     };
+    // A light the host shades, which the stages sample by area too: counted against that as
+    // the path tracer counts its area lights (`trace::trace_sample`).
+    if (hit.prim as usize) < listed && flat.emitter_index.get(hit.prim as usize).is_some_and(Option::is_some) {
+        let w = if v.specular || v.directional {
+            1.
+        } else if v.lights_counted {
+            0.
+        } else {
+            power_heuristic(v.prev_pdf, flat.light_pdf(hit.prim, &v.ray.ro, &hit.point, &hit.geometric))
+        };
+        if w == 0. {
+            v.done = true;
+            return;
+        }
+        v.beta = v.beta * w;
+    }
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
         scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
@@ -1059,6 +1107,38 @@ pub mod tests {
         for t in 0..6 {
             for ch in 0..3 {
                 assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// A textured light (a checkerboard quad), which the host shades: the stages sample it by
+    /// area as any light, asking the host for its light where they sample
+    /// (`HostShapes::emitted`), and a path that hits it counts it against that
+    /// (`FlatScene::light_pdf`), so the picture is the path tracer's, tile by tile, the light
+    /// seen and the floor it lights.
+    #[test]
+    fn test_textured_lights_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0, 0, 0], "max_depth": 4,
+            "camera": { "location": [0, 1.2, -3], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "L": { "type": "diffuse-light", "color": [1, 0.9, 0.7], "intensity": 2,
+                       "texture": { "texture": "demo/textures/checker.png", "scale": 0.25 } }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "quad", "points": [[-1, 0.2, 1], [1, 0.2, 1], [-1, 1.4, 1.3], [1, 1.4, 1.3]], "material": "L" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.host_emitters == 1 && !flat.emitters.is_empty(), "the light is sampled");
+        let n = 1024;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
             }
         }
     }

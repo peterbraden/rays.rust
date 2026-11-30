@@ -412,6 +412,9 @@ pub trait HostShapes: Sync {
     /// `rd` as far as `tmax`: 0 or 1 for a solid shape, between for those light passes in
     /// part (media, transparent water), perhaps a random estimate of it.
     fn transmittance(&self, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3;
+    /// The light emitted from `y` on primitive `prim` (normal `n`, its geometric) towards
+    /// `towards`, where its material is the host's (`MAT_HOST`, a textured light).
+    fn emitted(&self, prim: u32, y: Vec3, n: Vec3, towards: Vec3) -> Vec3;
 }
 
 /// How much work traversal does, counted on the CPU build only (the shader has nowhere to
@@ -2459,6 +2462,21 @@ fn resolve_material(s: &Scene, m_in: u32, at_point: Vec3) -> u32 {
     m
 }
 
+/// The light a sampled point `y` of emitting primitive `prim` (material `m`) sends towards
+/// `towards`: its material's, or on the CPU the host's for a material that isn't data.
+fn light_emitted(s: &Scene, prim: u32, m: u32, y: Vec3, n: Vec3, towards: Vec3) -> Vec3 {
+    #[cfg(not(target_arch = "spirv"))]
+    if at(s.materials, m).kind == MAT_HOST {
+        return match s.host {
+            Some(host) => host.emitted(prim, y, n, towards),
+            None => Vec3::ZERO,
+        };
+    }
+    #[cfg(target_arch = "spirv")]
+    let _ = (prim, y);
+    emitted(s, m, n, towards)
+}
+
 fn emitted(s: &Scene, m: u32, n: Vec3, towards: Vec3) -> Vec3 {
     let mat = at(s.materials, m);
     if mat.kind == MAT_EMITTER && (mat.a == 1 || towards.dot(n) > 0.0) { mat.c0.xyz() } else { Vec3::ZERO }
@@ -3835,7 +3853,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                 dist = d * (1.0 - 1e-4) - eps;
                 if light_pdf > 0.0 {
                     pdf = pmf * light_pdf;
-                    li = emitted(s, whole_prim(s, pi).info.y, ny, -wi);
+                    li = light_emitted(s, pi, whole_prim(s, pi).info.y, y, ny, -wi);
                 }
             }
         } else if !exclusive && flags & FLAG_SAMPLE_ENV != 0 {

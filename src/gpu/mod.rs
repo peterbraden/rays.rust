@@ -295,6 +295,10 @@ impl GpuRenderer {
         if !unported.is_empty() {
             return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
         }
+        // Nor in the midst of sampling a light for the light the host gives it.
+        if flat.host_emitters > 0 {
+            return Err("lights whose light the host gives (textured lights)".into());
+        }
         // A browser's passes are queued without waiting on the device, which serving the
         // host's queue must (`host`).
         if cfg!(target_arch = "wasm32") && any_host {

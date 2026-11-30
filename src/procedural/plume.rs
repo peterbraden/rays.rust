@@ -16,7 +16,13 @@
 //! The centreline is kept as a polyline from the source up the bend and along the wind; the
 //! density about it falls off as a Gaussian of the plume's radius there, and is broken into
 //! billows by noise carried along the plume (so they ride with it), denser and lumpier near
-//! the source, smoother and more diffuse as it drifts.
+//! the source, smoother and more diffuse as it drifts. It rises from its source, clear just
+//! over the lava where the gas is hot (its steam condenses as it cools, tens of metres up).
+//!
+//! Tracking through it is bounded by a grid of local majorants over its box (`Plume::grid`):
+//! each cell the most any part of the centreline near enough to reach it can give (the plume
+//! is diluted along it), so a walk crosses the thin haze far downwind, and the clear air about
+//! the plume, in long steps.
 
 use crate::na::{Vector2, Vector3};
 use crate::noise::PerlinNoise;
@@ -42,7 +48,25 @@ pub struct Plume {
     /// How far downwind it lasts before it is diluted away (m).
     pub length: f64,
     noise: PerlinNoise,
+    /// Local bounds on `fraction` (`Grid`).
+    grid: Grid,
 }
+
+/// A grid of upper bounds on the plume's `fraction` over its box: `cells` along each axis
+/// from `lo`, each `size` across.
+struct Grid {
+    lo: Vector3<f64>,
+    size: Vector3<f64>,
+    cells: [usize; 3],
+    bounds: Vec<f64>,
+}
+
+/// The most cells of the majorant grid along an axis, and the smallest cell, metres.
+const GRID_CELLS: usize = 64;
+const GRID_SMALLEST: f64 = 40.;
+
+/// How far over the plume's clear base above its source (metres) it thickens.
+const CLEAR_BASE: f64 = 60.;
 
 /// The plume's centreline is sampled this many times.
 const POINTS: usize = 96;
@@ -84,7 +108,59 @@ impl Plume {
         }
         let mut along = vec![0.];
         for k in 1..POINTS { along.push(along[k - 1] + (line[k] - line[k - 1]).norm()); }
-        Plume { source, radius, line, along, widths, depths, wind, density, length, noise: PerlinNoise::shuffled(seed.wrapping_mul(31).wrapping_add(7)) }
+        let empty = Grid { lo: source, size: Vector3::repeat(1.), cells: [1, 1, 1], bounds: vec![1.] };
+        let mut plume = Plume { source, radius, line, along, widths, depths, wind, density, length, noise: PerlinNoise::shuffled(seed.wrapping_mul(31).wrapping_add(7)), grid: empty };
+        plume.grid = plume.grid();
+        plume
+    }
+
+    /// How diluted it is where it is `w` wide and `h` deep, as a share of its density at its
+    /// source (where it is half the lake's radius each way), as it entrains air (and its
+    /// steam evaporates a little faster than the cross-section grows).
+    fn dilution(&self, w: f64, h: f64) -> f64 {
+        let source = 0.5 * self.radius;
+        (source * source / (w * h)).powf(0.6).min(1.)
+    }
+
+    /// The most `fraction` can be about the centreline's segment `k`: its dilution at the
+    /// segment's start (the plume widens and deepens, and drifts further, all along it), and
+    /// how far from the segment it can reach (where blending with the segments about it, as
+    /// `nearest` does, still gives some density).
+    fn segment_bound(&self, k: usize) -> (f64, f64) {
+        let (w, h) = (self.widths[k], self.depths[k]);
+        let dilution = self.dilution(w, h) * (1. - smoothstep(0.3 * self.length, self.length, self.along[k]));
+        (dilution, 4.5 * self.widths[k + 1].max(self.depths[k + 1]))
+    }
+
+    /// The majorant grid over its box: each cell the most of `segment_bound` over the segments
+    /// whose reach comes within the cell.
+    fn grid(&self) -> Grid {
+        let (lo, hi) = self.bounds();
+        let extent = hi - lo;
+        let cells = [0, 1, 2].map(|i| ((extent[i] / GRID_SMALLEST).ceil() as usize).clamp(1, GRID_CELLS));
+        let size = Vector3::new(extent.x / cells[0] as f64, extent.y / cells[1] as f64, extent.z / cells[2] as f64);
+        let mut bounds = vec![0f64; cells[0] * cells[1] * cells[2]];
+        let half = 0.5 * size.norm();
+        let index = |v: f64, i: usize| (((v - lo[i]) / size[i]).floor().max(0.) as usize).min(cells[i] - 1);
+        for k in 0..POINTS - 1 {
+            let (bound, reach) = self.segment_bound(k);
+            if bound <= 0. { continue; }
+            let (a, b) = (self.line[k], self.line[k + 1]);
+            let (from, to) = (a.inf(&b) - Vector3::repeat(reach + half), a.sup(&b) + Vector3::repeat(reach + half));
+            let ab = b - a;
+            for i in index(from.x, 0)..=index(to.x, 0) {
+                for j in index(from.y, 1)..=index(to.y, 1) {
+                    for l in index(from.z, 2)..=index(to.z, 2) {
+                        let c = lo + Vector3::new((i as f64 + 0.5) * size.x, (j as f64 + 0.5) * size.y, (l as f64 + 0.5) * size.z);
+                        let t = ((c - a).dot(&ab) / ab.norm_squared().max(1e-12)).clamp(0., 1.);
+                        if (c - (a + ab * t)).norm() > reach + half { continue; }
+                        let cell = &mut bounds[(l * cells[1] + j) * cells[0] + i];
+                        *cell = cell.max(bound);
+                    }
+                }
+            }
+        }
+        Grid { lo, size, cells, bounds }
     }
 
     /// Its final rise above the source (m).
@@ -101,7 +177,7 @@ impl Plume {
             hi = hi.sup(&(p + r));
         }
         // (It doesn't sink below its source.)
-        lo.y = lo.y.max(self.source.y - 2. * self.radius);
+        lo.y = lo.y.max(self.source.y);
         (lo, hi)
     }
 
@@ -145,20 +221,21 @@ impl Plume {
     /// The fraction of the source's density at `p`, 0 to 1.
     pub fn fraction(&self, p: &Vector3<f64>) -> f64 {
         // (Not below its source: it rises, and the ground is there.)
-        if p.y < self.source.y - 2. * self.radius { return 0.; }
+        if p.y < self.source.y { return 0.; }
         let (s, w, h, across, square) = self.nearest(p);
         let r2 = (across / w).powi(2) + (square / h).powi(2);
         if r2 > 4. { return 0.; }
         // Diluted as it spreads and drifts, the steam evaporating.
-        let dilution = (self.radius * self.radius / (w * h)).powf(0.6) * (1. - smoothstep(0.3 * self.length, self.length, s));
+        let dilution = self.dilution(w, h) * (1. - smoothstep(0.3 * self.length, self.length, s));
         // Billows in the plume's own frame, so they ride along it as it goes, each about its
         // depth across and drawn out along it; lumpy near the source, smoothing as it drifts.
         let scale = 0.7 * h;
         let billows = self.noise.fbm(s / (1.6 * scale), square / scale, across / (1.4 * scale), 5, 0.5, 2.);
         let lumpy = 1. - smoothstep(0., 0.5 * self.length, s);
         let core = (-r2).exp();
-        // (The billows fade out before its edge, and above the ground it doesn't sink below.)
-        let edge = (1. - smoothstep(1., 4., r2)) * smoothstep(0., 100., p.y - (self.source.y - 2. * self.radius));
+        // (The billows fade out before its edge; and it is clear over the lava, where its gas
+        // is hot, thickening as its steam condenses.)
+        let edge = (1. - smoothstep(1., 4., r2)) * smoothstep(0., CLEAR_BASE, p.y - self.source.y);
         let shaped = (core + (0.6 + 0.8 * lumpy) * (billows - 0.5)).clamp(0., 1.) * edge;
         dilution * smoothstep(0.08, 0.6, shaped)
     }
@@ -171,6 +248,29 @@ impl DensityField for Plume {
 
     fn majorant(&self) -> f64 {
         self.density
+    }
+
+    /// The bound of the grid's cell `p` is in (`Plume::grid`), as far as `d` stays in it.
+    fn majorant_from(&self, p: &Vector3<f64>, d: &Vector3<f64>) -> (f64, f64) {
+        const NUDGE: f64 = 0.01;
+        let g = &self.grid;
+        let ahead = p + d * NUDGE;
+        let mut cell = [0usize; 3];
+        let mut exit = f64::INFINITY;
+        for i in 0..3 {
+            let u = (ahead[i] - g.lo[i]) / g.size[i];
+            if u < 0. || u >= g.cells[i] as f64 {
+                // Outside the box (where there is nothing): as far as to its face.
+                let face = if u < 0. { g.lo[i] } else { g.lo[i] + g.size[i] * g.cells[i] as f64 };
+                let to = (face - ahead[i]) / d[i];
+                return (0., if to > 0. { to + NUDGE } else { f64::INFINITY });
+            }
+            cell[i] = u.floor() as usize;
+            let (a, b) = (g.lo[i] + cell[i] as f64 * g.size[i], g.lo[i] + (cell[i] + 1) as f64 * g.size[i]);
+            if d[i] > 0. { exit = exit.min((b - ahead[i]) / d[i]); } else if d[i] < 0. { exit = exit.min((a - ahead[i]) / d[i]); }
+        }
+        let bound = g.bounds[(cell[2] * g.cells[1] + cell[1]) * g.cells[0] + cell[0]];
+        (self.density * bound, exit.max(0.) + NUDGE)
     }
 }
 
@@ -236,10 +336,13 @@ mod tests {
         let p = lake();
         let (lo, hi) = p.bounds();
         let mut rng = crate::geometry::Pcg32::new(1, 1);
-        for _ in 0..20_000 {
+        for _ in 0..400_000 {
             let q = Vector3::new(-16_000. + 20_000. * rng.next_f64(), 500. + 2500. * rng.next_f64(), -4000. + 8000. * rng.next_f64());
             let d = p.density(&q);
             assert!(d <= p.majorant());
+            let dir = crate::geometry::point_on_unit_sphere(rng.next_f64(), rng.next_f64());
+            let (local, length) = p.majorant_from(&q, &dir);
+            assert!(d <= local && length > 0., "{} over its local bound {} at {:?}", d, local, q);
             if d > 0. { assert!((0..3).all(|i| q[i] >= lo[i] && q[i] <= hi[i]), "{:?} outside {:?} {:?}", q, lo, hi); }
         }
     }

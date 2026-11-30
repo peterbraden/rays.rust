@@ -116,11 +116,13 @@ impl Eruption {
 
     /// The gas plume over each lava lake (`procedural::plume`): a lake loses about 15 kW per
     /// square metre of its surface (crust and open lava; Halemaʻumaʻu's lake, about a gigawatt),
-    /// its plume thick with steam and sulphate haze (extinction 0.01 per metre).
+    /// its plume of steam and sulphate haze (extinction 0.004 per metre where it is thickest:
+    /// a white veil, through which the lake is seen from its rim, as Halemaʻumaʻu's and
+    /// Nyiragongo's are).
     pub fn plumes(&self, seed: u64) -> Vec<crate::procedural::plume::Plume> {
         self.lakes.iter().enumerate().map(|(k, &(c, r))| {
             let heat = 15e3 * std::f64::consts::PI * r * r;
-            crate::procedural::plume::Plume::new(c, r, heat, self.wind.0, self.wind.1, 0.01, 15_000., seed.wrapping_add(k as u64))
+            crate::procedural::plume::Plume::new(c, r, heat, self.wind.0, self.wind.1, 0.004, 15_000., seed.wrapping_add(k as u64))
         }).collect()
     }
 

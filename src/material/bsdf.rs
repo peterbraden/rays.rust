@@ -87,6 +87,46 @@ pub fn power_heuristic(p: f64, q: f64) -> f64 {
     if p2 + q2 == 0. { 0. } else { p2 / (p2 + q2) }
 }
 
+/// A surface covered by several others in shares too fine to see (snow lying in patches,
+/// debris on ice): each part's share of the light it scatters, `parts` (share, BSDF) with the
+/// shares adding to one. Directions are sampled from one part chosen by its share, and
+/// weighted by the mixture's density (Veach's one-sample model with the balance heuristic), so
+/// that next-event estimation sees every part at once: choosing one part per sample left the
+/// parts that differ most from the rest (dark debris on bright ice) as speckle.
+pub struct MixBSDF<'a> {
+    pub parts: &'a [(f64, &'a dyn BSDF)],
+}
+
+impl BSDF for MixBSDF<'_> {
+    fn eval(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> Color {
+        self.parts.iter().fold(Color::black(), |sum, &(w, b)| sum + b.eval(wo, wi) * w)
+    }
+
+    fn pdf(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> f64 {
+        self.parts.iter().map(|&(w, b)| w * b.pdf(wo, wi)).sum()
+    }
+
+    fn sample(&self, wo: &Vector3<f64>, u: [f64; 3]) -> Option<BSDFSample> {
+        // The part whose share u[2] falls in, u[2] rescaled within it for the part's own use.
+        let mut x = u[2];
+        let mut chosen = self.parts.len().checked_sub(1)?;
+        for (k, &(w, _)) in self.parts.iter().enumerate() {
+            if x < w || k + 1 == self.parts.len() {
+                chosen = k;
+                x = if w > 0. { (x / w).clamp(0., 1. - f64::EPSILON) } else { 0. };
+                break;
+            }
+            x -= w;
+        }
+        let one = self.parts[chosen].1.sample(wo, [u[0], u[1], x])?;
+        let pdf = self.pdf(wo, &one.wi);
+        if pdf.is_nan() || pdf <= 0. || pdf.is_infinite() {
+            return None;
+        }
+        Some(BSDFSample { wi: one.wi, weight: self.eval(wo, &one.wi) / pdf, pdf })
+    }
+}
+
 /// Ideal diffuse reflection: f = albedo / π on the side the normal faces, nothing through it.
 pub struct LambertianBSDF {
     pub albedo: Color,
@@ -228,6 +268,20 @@ pub(crate) mod tests {
         assert_eq!(power_heuristic(f64::INFINITY, 2.), 1.);
         // Weights for the same point from two techniques sum to one.
         assert!((power_heuristic(0.3, 7.) + power_heuristic(7., 0.3) - 1.).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_a_mixture_is_its_parts_by_their_shares() {
+        let n = Vector3::new(0., 1., 0.);
+        let rough = OrenNayarBSDF { albedo: Color::new(0.3, 0.25, 0.2), normal: n, sigma: 0.5 };
+        let blue = LambertianBSDF { albedo: Color::new(0.1, 0.4, 0.9), normal: n };
+        let parts: [(f64, &dyn BSDF); 2] = [(0.15, &rough), (0.85, &blue)];
+        let mix = MixBSDF { parts: &parts };
+        let wo = Vector3::new(0.3, 0.8, 0.1).normalize();
+        check_bsdf(&mix, &wo, 0.01);
+        let wi = Vector3::new(-0.2, 0.9, 0.3).normalize();
+        let want = rough.eval(&wo, &wi) * 0.15 + blue.eval(&wo, &wi) * 0.85;
+        assert!((mix.eval(&wo, &wi).rgb - want.rgb).norm() < 1e-12);
     }
 
     #[test]

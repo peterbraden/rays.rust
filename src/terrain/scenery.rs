@@ -2408,52 +2408,69 @@ impl MaterialModel for Land {
         let i = &intersection.facing(r);
         let g = &self.ground;
         let c = g.cover(&i.point, &i.normal);
-        // One of the surfaces covering the point, chosen by its share.
-        match crate::material::snow::pick(&[1. - c.snow - c.ice, c.snow, c.ice]) {
-            1 => scatter_bsdf(&g.snow[(rand() < c.snow_age) as usize].bsdf(&i.point, &i.normal, Some(s)), r, &i.point, s),
-            2 => scatter_bsdf(&g.ice[(rand() < c.blue) as usize].bsdf(&i.normal, Some(s)), r, &i.point, s),
-            // Bare ground: its library material, or its colour; bare rock weathered at the
-            // scales between the relief's and the material's own (`Ground::weathering`).
-            _ => {
-                // Bare rock shaded as broken into facets below what the mesh carries
-                // (`Ground::rough_rock`): a face of a crag, smooth to the mesh's spacing and
-                // shaded smoothly, looked moulded. (What covers the ground is chosen by the
-                // surface's own normal, so snow and rock keep the crags' forms.)
-                let weathered = c.surface.rocky();
-                let rough;
-                let at = if weathered > 0. {
-                    let n = g.rough_rock(&i.point, &i.normal, ROUGH_ROCK_AMOUNT * weathered);
-                    // (Not tilted past the ray's side of the surface.)
-                    rough = if n.dot(&r.rd) < 0. { Intersection { normal: n, ..*intersection } } else { *intersection };
-                    &rough
-                } else { intersection };
-                let mut sr = match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
-                    Some(m) => m.scatter(r, at, s),
-                    None => scatter_bsdf(&crate::material::bsdf::OrenNayarBSDF { albedo: c.ground.as_reflectance(), normal: at.normal, sigma: GROUND_ROUGHNESS.to_radians() }, r, &i.point, s),
-                };
-                // (Its light sampled at the vertex is in `emit`, through the same albedo, so both
-                // are scaled.) Lava's flows (`lava_tone`); rock weathered, greyed where pale
-                // (weathered faces are rarely brighter than about a fifth from afar: drawn as
-                // pale as fresh stone they looked like dirty snow), lichened where dark.
-                let tone = g.lava_tone(&i.point, c.surface);
-                if tone != 1. {
-                    sr.attenuate = sr.attenuate * tone;
-                    sr.emit = sr.emit * tone;
-                }
-                if weathered > 0. {
-                    // Rock's hue mostly the cover's for its lithology (`Ground::stone`), its
-                    // preset's pattern of light and dark kept: the presets are fitted to close-up
-                    // scans each with its own colour, and a sandstone cliff's stood orange
-                    // against the grey of the same rock about it.
-                    let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, ROCK_HUE * weathered);
-                    let f = (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
-                        * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface);
-                    sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
-                    sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
-                }
-                sr
-            }
+        // The surfaces covering the point by their shares: snow, ice, and bare ground that is
+        // only its colour, as one BSDF (`MixBSDF`), so every sample sees each of them (chosen
+        // one per sample by its share, a little dark debris on blue ice in shadow, or snow on
+        // a slope of grass, showed as speckle); bare ground shaded by a material of its own
+        // (the library's) chosen by its share.
+        let bare = (1. - c.snow - c.ice).max(0.);
+        let plain = g.materials.get(c.surface.index()).is_none_or(|m| m.is_none())
+            && c.surface.rocky() == 0. && g.lava_tone(&i.point, c.surface) == 1.;
+        let shares = [c.snow * (1. - c.snow_age), c.snow * c.snow_age, c.ice * (1. - c.blue), c.ice * c.blue, if plain { bare } else { 0. }];
+        let total: f64 = shares.iter().sum();
+        if bare < 1. && total > 0. && (plain || rand() >= bare) {
+            let snow = |k: usize| (shares[k] > 0.).then(|| g.snow[k].bsdf(&i.point, &i.normal, Some(s)));
+            let ice = |k: usize| (shares[2 + k] > 0.).then(|| g.ice[k].bsdf(&i.normal, Some(s)));
+            let (snow, ice) = ([snow(0), snow(1)], [ice(0), ice(1)]);
+            let ground = (shares[4] > 0.).then(|| crate::material::bsdf::OrenNayarBSDF { albedo: c.ground.as_reflectance(), normal: i.normal, sigma: GROUND_ROUGHNESS.to_radians() });
+            let mut parts: Vec<(f64, &dyn crate::material::bsdf::BSDF)> = Vec::with_capacity(5);
+            parts.extend(snow.iter().zip(&shares[0..2]).filter_map(|(b, &w)| Some((w / total, b.as_ref()? as &dyn crate::material::bsdf::BSDF))));
+            parts.extend(ice.iter().zip(&shares[2..4]).filter_map(|(b, &w)| Some((w / total, b.as_ref()? as &dyn crate::material::bsdf::BSDF))));
+            if let Some(b) = &ground { parts.push((shares[4] / total, b)); }
+            return match parts.as_slice() {
+                [(_, one)] => scatter_bsdf(*one, r, &i.point, s),
+                _ => scatter_bsdf(&crate::material::bsdf::MixBSDF { parts: &parts }, r, &i.point, s),
+            };
         }
+        // Bare ground: its library material, or its colour; bare rock weathered at the
+        // scales between the relief's and the material's own (`Ground::weathering`).
+        // Bare rock shaded as broken into facets below what the mesh carries
+        // (`Ground::rough_rock`): a face of a crag, smooth to the mesh's spacing and
+        // shaded smoothly, looked moulded. (What covers the ground is chosen by the
+        // surface's own normal, so snow and rock keep the crags' forms.)
+        let weathered = c.surface.rocky();
+        let rough;
+        let at = if weathered > 0. {
+            let n = g.rough_rock(&i.point, &i.normal, ROUGH_ROCK_AMOUNT * weathered);
+            // (Not tilted past the ray's side of the surface.)
+            rough = if n.dot(&r.rd) < 0. { Intersection { normal: n, ..*intersection } } else { *intersection };
+            &rough
+        } else { intersection };
+        let mut sr = match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
+            Some(m) => m.scatter(r, at, s),
+            None => scatter_bsdf(&crate::material::bsdf::OrenNayarBSDF { albedo: c.ground.as_reflectance(), normal: at.normal, sigma: GROUND_ROUGHNESS.to_radians() }, r, &i.point, s),
+        };
+        // (Its light sampled at the vertex is in `emit`, through the same albedo, so both
+        // are scaled.) Lava's flows (`lava_tone`); rock weathered, greyed where pale
+        // (weathered faces are rarely brighter than about a fifth from afar: drawn as
+        // pale as fresh stone they looked like dirty snow), lichened where dark.
+        let tone = g.lava_tone(&i.point, c.surface);
+        if tone != 1. {
+            sr.attenuate = sr.attenuate * tone;
+            sr.emit = sr.emit * tone;
+        }
+        if weathered > 0. {
+            // Rock's hue mostly the cover's for its lithology (`Ground::stone`), its
+            // preset's pattern of light and dark kept: the presets are fitted to close-up
+            // scans each with its own colour, and a sandstone cliff's stood orange
+            // against the grey of the same rock about it.
+            let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, ROCK_HUE * weathered);
+            let f = (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
+                * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface);
+            sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
+            sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
+        }
+        sr
     }
 }
 

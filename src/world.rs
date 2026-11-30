@@ -448,8 +448,8 @@ pub struct Description {
     /// The scene's vertical exaggeration (it places the focus).
     pub exaggeration: f64,
     /// The scene's camera (a `Focus::Camera`), if one close to the ground (`CLOSE_HEIGHT`) is to
-    /// add a patch `CLOSE_FINER` times finer than the finest level about the ground it sees
-    /// (`close_level`).
+    /// add a patch `CLOSE_FINER` times finer than the finest level about the ground it sees, or
+    /// about `focus` if that is a point (`close_level`).
     pub close: Option<Focus>,
 }
 
@@ -848,7 +848,13 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
     let mut close = false;
     if let (Some(l), Some(camera)) = (close_level(d, &frame, built.last()), &d.close) {
         close = true;
-        let centre = camera.centre(&frame, 0.25 * l.cells as f64 * l.spacing);
+        // About the camera; or, where the scene pins its `focus`, about that, as the patches
+        // are (about the camera, a camera moved a few hundred metres drew a different close
+        // level with its rivers elsewhere).
+        let centre = match &d.focus {
+            Focus::Point(_) => d.focus.centre(&frame, 0.),
+            Focus::Camera { .. } => camera.centre(&frame, 0.25 * l.cells as f64 * l.spacing),
+        };
         // Its glaciers are the finest level's: ice moving over cells this fine needs steps
         // too short to run (25 times as many as there for the same cells), and the ice's
         // surface is smooth at a few hundred metres anyway.
@@ -1106,6 +1112,22 @@ mod tests {
         assert!(whole.abs() < 3. && edges.abs() < 0.01, "{} {}", whole, edges);
         // A constant is its own average.
         assert!(box_filter(&vec![2.; 25], 5, 2).iter().all(|&v| (v - 2.).abs() < 1e-12));
+    }
+
+    /// With the focus pinned to a point, the close level is about it, not the camera: cameras
+    /// a kilometre apart near the ground see the same close level.
+    #[test]
+    fn test_a_pinned_focus_pins_the_close_level() {
+        let at = |x: f64| {
+            let mut d = tiny(5);
+            d.focus = Focus::Point(Vector3::new(0., 0., 0.));
+            d.close = Some(Focus::Camera { location: Vector3::new(x, 300., 0.), lookat: Vector3::new(x, 0., -1000.), above_ground: true });
+            quietly(&d, None)
+        };
+        let (a, b) = (at(0.), at(1000.));
+        assert_eq!(a.patches.len(), 3);
+        assert_eq!(a.patches[0].domain.dirs, b.patches[0].domain.dirs);
+        assert_eq!(a.patches[0].bed, b.patches[0].bed);
     }
 
     /// The rivers crossing into a patch from the simulation around it carry their water

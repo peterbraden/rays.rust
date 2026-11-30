@@ -804,6 +804,20 @@ impl Carve {
             .map(|v| (v.node.p, v.level, v.node))
     }
 
+    /// The point `metres` along the course from its vertex nearest `q` (downstream, or upstream
+    /// if negative), following its bends: the point and the water's level there; None past
+    /// the course's end or off its river stretches.
+    pub fn along(&self, q: Point, metres: f64) -> Option<(Point, f64)> {
+        let (c, j) = self.courses.iter().enumerate().flat_map(|(c, vs)| vs.iter().enumerate().map(move |(j, v)| (c, j, v)))
+            .min_by(|a, b| dist(a.2.node.p, q).total_cmp(&dist(b.2.node.p, q))).map(|(c, j, _)| (c, j))?;
+        let course = &self.courses[c];
+        let goal = course[j].along + metres;
+        let k = course.iter().position(|v| v.along >= goal).filter(|_| metres >= 0.)
+            .or_else(|| (metres < 0.).then(|| course.iter().rposition(|v| v.along <= goal)).flatten())?;
+        let v = &course[k];
+        (v.kind == Kind::River).then_some((v.node.p, v.level))
+    }
+
     /// The river node carrying the most water among those `keep` accepts, not in a lake: its
     /// point, level and node.
     pub fn largest(&self, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {

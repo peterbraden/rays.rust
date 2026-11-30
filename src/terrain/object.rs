@@ -1132,17 +1132,20 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         let at = frame.to_scene(&patch_dir(&l.domain, p), level);
         // A place to see it from: on a bank a few metres from the water, eyes 1.7 m above the
         // ground, looking along it 150 m, where the relief doesn't hide the water; or further
-        // back, or higher (a wide river's banks hid it from standing height).
+        // back, or higher (a wide river's banks hid it from standing height); and nearer
+        // along it, where it bends within 150 m.
         let (_, along, _) = carve.water_at(p)?;
         let across = [-along[1], along[0]];
         let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
         let shift = |o: crate::terrain::channel::Point, a: f64, c: f64| [o[0] + along[0] * a + across[0] * c, o[1] + along[1] * a + across[1] * c];
-        let views = [1.7, 6., 20.].into_iter().flat_map(|up| [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter()
-            .flat_map(move |(dir, side)| [4., 10., 25., 60.].map(|off| (up, dir, side * (node.half + off)))));
-        let seen = views.filter_map(|(up, dir, side)| {
+        let views = [150., 80., 40.].into_iter().flat_map(|reach| [1.7, 6., 20.].into_iter().flat_map(move |up| [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter()
+            .flat_map(move |(dir, side)| [4., 10., 25., 60.].map(|off| (reach, up, dir, side * (node.half + off))))));
+        let seen = views.filter_map(|(reach, up, dir, side)| {
             let eye_q = shift(p, 0., side);
             let eye = ground(eye_q) + up;
-            let target = shift(p, 150. * dir, 0.);
+            // (Along the course, round its bends: straight on from a bend, the line met the
+            // bank.)
+            let (target, level) = carve.along(p, reach * dir)?;
             let clear = (1..30).all(|k| {
                 let t = k as f64 / 30.;
                 let q = [eye_q[0] + (target[0] - eye_q[0]) * t, eye_q[1] + (target[1] - eye_q[1]) * t];

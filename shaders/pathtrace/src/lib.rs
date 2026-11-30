@@ -3370,8 +3370,9 @@ fn probe_glitter(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, V
         return none;
     }
     let h = (sun + wo).normalize();
-    // (Regularised as `PhysicalOcean::glint` is: the probe's path has scattered.)
-    let floor = if p.state.y & PATH_SCATTERED != 0 { s.params.misc.x } else { 0.0 };
+    // (Regularised as `PhysicalOcean::glint` is: the probe is sent from a vertex in a medium,
+    // so its path has scattered.)
+    let floor = s.params.misc.x;
     let glint = water_fresnel(h.dot(wo)) * ripple_density(n, h, mat.p.y.max(floor * floor)) / (4.0 * n.dot(wo));
     if glint <= 1e-6 {
         return none;

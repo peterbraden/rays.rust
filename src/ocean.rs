@@ -2156,14 +2156,15 @@ impl PhysicalOcean {
     /// (a Beckmann α's square is its mean square slope). The glitter that sunlit ground or
     /// cloud gets from calm water is a caustic, which a bounce off the ground otherwise finds
     /// rarely and brightly, as fireflies.
-    fn glint(&self, rd: &Vector3<f64>, intersection: &Intersection, s: &Scene, sun: &crate::light::Sun) -> Color {
+    /// `scattered`: whether the path had scattered before this vertex.
+    fn glint(&self, rd: &Vector3<f64>, intersection: &Intersection, s: &Scene, sun: &crate::light::Sun, scattered: bool) -> Color {
         let (up, n) = self.shading_frame(rd, intersection);
         let (v, l) = (-rd.normalize(), sun.direction);
         if l.dot(&up) <= 0. || n.dot(&l) <= 0. {
             return Color::black();
         }
         let h = (l + v).normalize();
-        let roughness = if crate::material::ggx::has_scattered() { self.roughness.max(s.render.regularise * s.render.regularise) } else { self.roughness };
+        let roughness = if scattered { self.roughness.max(s.render.regularise * s.render.regularise) } else { self.roughness };
         let glint = fresnel(h.dot(&v)) * PhysicalOcean::ripple_density(&n, &h, roughness) / (4. * n.dot(&v));
         if glint <= 1e-6 {
             return Color::black();
@@ -2326,11 +2327,13 @@ impl MaterialModel for PhysicalOcean {
     }
 
     fn sun_glint(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> Option<Color> {
-        Some(s.sun.as_ref().map_or(Color::black(), |sun| self.glint(&r.rd, intersection, s, sun)))
+        Some(s.sun.as_ref().map_or(Color::black(), |sun| self.glint(&r.rd, intersection, s, sun, crate::material::ggx::has_scattered())))
     }
 
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let v = -r.rd.normalize();
+        // (Before lighting the water body below marks the path as scattered.)
+        let scattered = crate::material::ggx::has_scattered();
         // A ray from under transparent water, leaving it.
         if let Some(a) = &self.absorption {
             if r.rd.dot(&intersection.normal) > 0. {
@@ -2383,7 +2386,7 @@ impl MaterialModel for PhysicalOcean {
         let mut glitter = Color::black();
         for (k, light) in s.directional_lights().enumerate() {
             let weight = if k == 0 && s.sun.is_some() { crate::volume::glint_weight_for(r) } else { 1. };
-            glitter = glitter + self.glint(&r.rd, intersection, s, light) * weight;
+            glitter = glitter + self.glint(&r.rd, intersection, s, light, scattered) * weight;
         }
         // Everything else reflected from a sampled ripple, weighted by Fresnel's equations.
         // Only ripples facing the viewer are seen: at grazing angles half the slopes drawn face

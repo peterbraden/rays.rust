@@ -152,6 +152,12 @@ pub trait Geometry: Sync{
     // test only them: for a shape without such parts, all of it.
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { None }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { self.intersects_range(r, min, max) }
+
+    // As `flatten_faces`, or failing that triangles within a small fraction of the surface
+    // (`TESSELLATION`): for a light the wavefront's kernels must sample by area, a sphere
+    // stretched by a transform or a cylinder, where flattening needs the exact shape. Its
+    // triangles face outwards and their area is the shape's.
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { self.flatten_faces() }
     fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { self.occludes(r, min, max) }
 
     // Whether a hit's `face` is which of `flatten`'s primitives was hit, as a mesh's is (its
@@ -273,6 +279,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_faces() }
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_parts() }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }
     fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { (**self).occludes_rest(r, min, max) }
     fn kind(&self) -> &'static str { (**self).kind() }
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }

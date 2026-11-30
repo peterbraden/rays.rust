@@ -669,11 +669,10 @@ impl Volume {
     /// out: those change a render's noise, not its mean.
     /// Whether the wavefront's host can walk this medium by its own code, as a shape it
     /// intersects (`wavefront::flat::FlatScene::shapes`), or why not: what needs the path's
-    /// state beyond what the kernels' paths carry (a chromatic medium's hero channel, the glow
-    /// sampled along every ray) or light it emits, which the kernels' paths don't gather.
+    /// state beyond what the kernels' paths carry and the host keeps (the glow sampled along
+    /// every ray), or light it emits, which the kernels' paths don't gather.
     pub fn hostable(&self, material: Option<&VolumeMaterial>) -> Result<(), &'static str> {
         let unhosted = [
-            (self.chromatic.is_some() || material.is_some_and(|m| m.extinction.is_some()), "it is chromatic"),
             (material.is_some_and(|m| m.emission.is_some()), "it emits"),
             (self.equiangular, "equi-angular sampling"),
         ];

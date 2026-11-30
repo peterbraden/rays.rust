@@ -408,7 +408,10 @@ pub struct Scene<'a> {
 /// of a kernel, so the CPU's alone; a device that can't make it refuses such scenes.
 #[cfg(not(target_arch = "spirv"))]
 pub trait HostShapes: Sync {
-    fn occluded(&self, ro: Vec3, rd: Vec3, tmax: f32) -> bool;
+    /// The fraction of light in each channel that gets past the host's shapes from `ro` along
+    /// `rd` as far as `tmax`: 0 or 1 for a solid shape, between for those light passes in
+    /// part (media, transparent water), perhaps a random estimate of it.
+    fn transmittance(&self, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3;
 }
 
 /// How much work traversal does, counted on the CPU build only (the shader has nowhere to
@@ -1238,14 +1241,17 @@ pub fn nearest(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: boo
     (if prim == NONE { tmax } else { h.x }, prim)
 }
 
-fn occluded(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> bool {
+/// The light in each channel that gets past what is in the way of a shadow ray: none if a
+/// primitive is, otherwise what the host's shapes let through.
+fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
+    if trace(s, ro, rd, 0.0, tmax, true).0 != NONE {
+        return Vec3::ZERO;
+    }
     #[cfg(not(target_arch = "spirv"))]
     if let Some(host) = s.host {
-        if host.occluded(ro, rd, tmax) {
-            return true;
-        }
+        return host.transmittance(ro, rd, tmax);
     }
-    trace(s, ro, rd, 0.0, tmax, true).0 != NONE
+    Vec3::ONE
 }
 
 // ---- Tables: emitters, the sky and aerial perspective. ----
@@ -3769,7 +3775,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // point; the sky is found by the path's next ray.
     let exclusive = water || in_medium || rock;
     // Direct light, one shadow ray at a time, with one evaluation of the lobe and one call
-    // of `occluded` (so one copy of each once rust-gpu inlines everything): every point
+    // of `shadow_through` (so one copy of each once rust-gpu inlines everything): every point
     // light, then the sun, one area light and the sky. Each gives a direction, a distance,
     // the light arriving if nothing is in the way, and its density (0 for a delta light, so
     // no MIS weight).
@@ -3982,7 +3988,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
 }
 
 /// The shadow rays `shade` left for path `p` (in `shadows` from `base`): whether each arrives,
-/// past what blocks it (`occluded`) and the media in its way (`media_transmittance`), and the
+/// past what blocks it (`shadow_through`) and the media in its way (`media_transmittance`), and the
 /// light of those that do, added to the path; the sky's sample's ray, if clear, becomes the
 /// path's second sky query (`q1`). The third of a round's stages, between the shading kernels
 /// and the sky's: what holds a traversal and the walks, so the shading kernels needn't.
@@ -3991,7 +3997,7 @@ pub fn trace_shadows<M: Media>(s: &Scene, p: &PathState, shadows: &[SkyQuery], b
     let mut l = p.l.xyz();
     let mut rays = p.l.w as u32;
     let mut rng = p.state.x;
-    let mut blocked = false;
+    let mut through = Vec3::ONE;
     let mut j = 0;
     while j < s.params.shadows.x as usize {
         let r = shadows[base + j];
@@ -4002,10 +4008,10 @@ pub fn trace_shadows<M: Media>(s: &Scene, p: &PathState, shadows: &[SkyQuery], b
         let (from, distance, wi) = (r.o.xyz(), r.o.w, r.d.xyz());
         if bits & SHADOW_SAME == 0 {
             rays += 1;
-            blocked = occluded(s, from, wi, distance);
+            through = shadow_through(s, from, wi, distance);
         }
-        if !blocked {
-            let mut light = r.weight.xyz();
+        if through.max_element() > 0.0 {
+            let mut light = r.weight.xyz() * through;
             if M::ON {
                 light *= media_transmittance(s, from, wi, distance, bits & SHADOW_FLAGS, true, r.d.w, &mut rng);
             }

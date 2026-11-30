@@ -208,6 +208,15 @@ impl Geometry for Transform {
         self.item.flatten_faces()?.iter().map(|(p, face)| Some((p.transformed(&self.transform)?, *face))).collect()
     }
 
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        if let Some(prims) = self.flatten_faces() {
+            return Some(prims);
+        }
+        // Stretched, a sphere's triangles are its ellipsoid's to as small a part (and their
+        // area to a small part of its: the scaling to the sphere's area is close to uniform).
+        self.item.tessellate()?.iter().map(|(p, face)| Some((p.transformed(&self.transform)?, *face))).collect()
+    }
+
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
         // Intersect in object space, then map the hit back into world space.
         self.item.intersects(&self.to_object(r)).map(|i| self.to_world(r, i))

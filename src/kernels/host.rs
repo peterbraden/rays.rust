@@ -213,7 +213,7 @@ pub const HOST_VERTEX: f32 = -2.0;
 /// Whether the host intersects some of the scene's shapes, as `Buffers::build_at` gives it
 /// those the kernels have no code for: all but one sea.
 fn host_shapes(flat: &FlatScene) -> bool {
-    let seas = flat.shapes.iter().filter(|(o, _)| o.geometry.ocean().is_some()).count().min(1);
+    let seas = flat.shapes.iter().filter(|(o, _)| o.geometry.ocean().is_some() && !o.geometry.transmits()).count().min(1);
     flat.shapes.len() > seas
 }
 

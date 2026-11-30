@@ -134,27 +134,35 @@ fn host_ray(ro: Vec3, rd: Vec3, origin: &Vector3<f64>) -> Ray {
 
 /// Shadow rays past the shapes the kernels can't test.
 impl pathtrace::HostShapes for Kernels<'_> {
-    fn occluded(&self, ro: Vec3, rd: Vec3, tmax: f32) -> bool {
+    fn transmittance(&self, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
         let r = host_ray(ro, rd, &self.buffers.origin);
         // (From a vertex the kernels shaded: none of the host's surfaces.)
         crate::shapes::leaving::with(None, || {
-            self.buffers.host_shapes.iter().any(|&k| {
+            let mut through = Color::white();
+            for &k in &self.buffers.host_shapes {
                 let began = web_time::Instant::now();
                 let geometry = &self.flat.shapes[k].0.geometry;
-                // A medium the host walks lets a share of the light through: blocking the ray
-                // with the chance it doesn't, the light that arrives is right on average.
-                let occluded = if geometry.is_stochastic() {
-                    crate::geometry::rand() >= geometry.transmittance(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64)
+                // Media and transparent water let light through in part, which their own code
+                // says (an estimate, for a medium); the rest are hit or not.
+                let (min, max) = (crate::wavefront::flat::MIN_SHAPE, tmax as f64);
+                let part = if geometry.is_stochastic() || geometry.transmits() {
+                    geometry.transmittance_color(&r, min, max)
+                } else if geometry.occludes_rest(&r, min, max) {
+                    Color::black()
                 } else {
-                    geometry.occludes_rest(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64)
+                    Color::white()
                 };
+                through = through * part;
                 let seconds = began.elapsed().as_secs_f64();
                 crate::scheduler::count_object(crate::kernels::host::shape_key(self.flat, k), |o| {
                     o.shadow_rays += 1;
                     o.shadow_seconds += seconds;
                 });
-                occluded
-            })
+                if through.rgb.max() <= 0. {
+                    return Vec3::ZERO;
+                }
+            }
+            Vec3::new(through.rgb.x as f32, through.rgb.y as f32, through.rgb.z as f32)
         })
     }
 }
@@ -166,17 +174,29 @@ struct WithHost<'a, M: pathtrace::Media> {
     host_shapes: &'a [usize],
     listed: usize,
     media: std::marker::PhantomData<M>,
+    /// Set before a path's rays are found, the first of which is its own: where the host
+    /// walks media, chromatic ones' collisions along it change the path's ratios
+    /// (`volume::chromatic::settle`), not those along the rays traced for it.
+    own: std::cell::Cell<bool>,
 }
 
 impl<M: pathtrace::Media> pathtrace::Finder for WithHost<'_, M> {
     const MEDIA: bool = M::ON;
 
     fn find(&self, scene: &pathtrace::Scene, p: &PathState) -> (PathState, f32) {
+        let own = self.own.replace(false);
+        if self.kernels.host_media {
+            crate::volume::chromatic::begin_query();
+        }
+        // The host's hit, if it is the nearest, at its own distance: a chromatic walk's
+        // collision is known by it (`chromatic::settle`), which f32 rounds.
+        let mut exact: Option<(u32, f64)> = None;
         let mut found = pathtrace::intersect_surface(scene, p);
         if !self.host_shapes.is_empty() {
             let r = host_ray(p.o.truncate(), p.d.truncate(), &self.kernels.buffers.origin);
             let mut reach = if found.state.z == u32::MAX { f64::INFINITY } else { found.hit.x as f64 };
             let mut nearest = None;
+            exact = None;
             for &shape in self.host_shapes {
                 let began = web_time::Instant::now();
                 let x = self.kernels.flat.shapes[shape].0.geometry.intersects_rest(&r, crate::wavefront::flat::MIN_SHAPE, reach);
@@ -187,6 +207,7 @@ impl<M: pathtrace::Media> pathtrace::Finder for WithHost<'_, M> {
                 });
                 if let Some(x) = x {
                     reach = x.dist;
+                    exact = Some(((self.listed + shape) as u32, x.dist));
                     nearest = Some(shape);
                     found.state.z = (self.listed + shape) as u32;
                     found.hit = Vec4::new(x.dist as f32, 0., 0., 1.);
@@ -196,7 +217,15 @@ impl<M: pathtrace::Media> pathtrace::Finder for WithHost<'_, M> {
                 crate::scheduler::count_object(crate::kernels::host::shape_key(self.kernels.flat, shape), |o| o.hits += 1);
             }
         }
-        pathtrace::intersect_media::<M>(scene, &found)
+        let (found, weight) = pathtrace::intersect_media::<M>(scene, &found);
+        if own && self.kernels.host_media {
+            let at = match exact {
+                Some((prim, dist)) if found.state.z == prim => Some(dist),
+                _ => (found.state.z != u32::MAX).then_some(found.hit.x as f64),
+            };
+            crate::volume::chromatic::settle(at);
+        }
+        (found, weight)
     }
 }
 
@@ -296,6 +325,9 @@ impl<'a> Kernels<'a> {
         }).collect();
         lap(&mut stats, Stage::Generate, paths.len());
         let mut done = Vec::with_capacity(paths.len());
+        // Where the host walks media, each path's hero channel and ratios for chromatic ones
+        // (`volume::chromatic`), by its place, once it has met one.
+        let mut chroma: std::collections::HashMap<u32, (Option<usize>, [f64; 3])> = std::collections::HashMap::new();
         let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::new();
         let mut shadows: Vec<SkyQuery> = Vec::new();
         let mut round = 0;
@@ -304,17 +336,32 @@ impl<'a> Kernels<'a> {
             round += 1;
             // 1. Intersect: the kernels' surfaces, the host's shapes, then the media; a
             // path's own ray and those traced for it (`pathtrace::find_all`).
-            let finder = WithHost::<M> { kernels: self, host_shapes, listed, media: std::marker::PhantomData };
+            let finder = WithHost::<M> { kernels: self, host_shapes, listed, media: std::marker::PhantomData, own: std::cell::Cell::new(false) };
             // (A path whose ray leaves a vertex the host shaded names it, for the scene's shapes
             // its ray meets: `kernels::host::leaving`, `shapes::leaving`. The rays traced for
             // it start elsewhere, which the shapes see.)
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
-            for (((_, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
+            for (((place, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
                 if self.host_media {
                     self.host_path(p, *pixel, *k, round, false);
+                    let (hero, ratios) = chroma.get(place).copied().unwrap_or((None, [1.; 3]));
+                    crate::volume::chromatic::resume(hero, ratios);
+                    finder.own.set(true);
                 }
                 *p = crate::shapes::leaving::with(*vertex, || pathtrace::find_all(&scene, p, &finder));
+                if self.host_media {
+                    // A chromatic medium's walk changed the path's ratios, and so the weight of
+                    // what it gathers from here on: folded into its throughput, which every
+                    // vertex after, the kernels' or the host's, gathers by.
+                    let (before, (hero, ratios)) = (chroma.get(place).map_or([1.; 3], |c| c.1), crate::volume::chromatic::state());
+                    if ratios != before || hero.is_some() {
+                        let (w0, w1) = (crate::volume::chromatic::weight_of(before), crate::volume::chromatic::weight_of(ratios));
+                        let by = |k: usize| if w0.rgb[k] > 0. { (w1.rgb[k] / w0.rgb[k]) as f32 } else { 0. };
+                        p.beta = Vec4::new(p.beta.x * by(0), p.beta.y * by(1), p.beta.z * by(2), p.beta.w);
+                        chroma.insert(*place, (hero, ratios));
+                    }
+                }
             }
             lap(&mut stats, Stage::Intersect, paths.len());
             // 2. Shade, leaving each vertex's shadow rays; then trace them (`trace_shadows`),
@@ -940,15 +987,17 @@ pub mod tests {
     }
 
     /// Media the kernels have no code for (filling a shape, sunlight diffused through them,
-    /// raindrops' bows) are walked by their own code as shapes the host intersects, their
+    /// raindrops' bows, chromatic) are walked by their own code as shapes the host intersects, their
     /// collisions vertices the host shades: the picture is the path tracer's, tile by tile,
     /// beside a medium the kernels do walk, a surface the host shades and one they shade.
     #[test]
     fn test_media_the_host_walks_agree_with_the_path_tracer() {
         for medium in [
-            r#""shape": { "type": "sphere", "location": [-0.2, 0.8, 0], "radius": 0.7 }, "density": 3"#,
-            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 4, "diffusion": true"#,
-            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 1.5, "rainbow": true"#,
+            r#""shape": { "type": "sphere", "location": [-0.2, 0.8, 0], "radius": 0.7 }, "density": 3, "albedo": [0.9, 0.8, 0.7]"#,
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 4, "diffusion": true, "albedo": [0.9, 0.8, 0.7]"#,
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 1.5, "rainbow": true, "albedo": [0.9, 0.8, 0.7]"#,
+            // Chromatic: the path's ratios kept by the host, their weight in its throughput.
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "sigma_a": [0.2, 0.8, 2], "sigma_s": [1.5, 1.5, 1.5]"#,
         ] {
             let s = SceneFile::from_string(format!(r#"{{
                 "width": 24, "height": 16, "background": [0.2, 0.25, 0.3], "max_depth": 24, "path_termination": "russian_roulette",
@@ -962,7 +1011,7 @@ pub mod tests {
                     {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
                     {{ "type": "torus", "location": [1.5, 0.3, 0], "major": 0.5, "minor": 0.2, "material": "M" }},
                     {{ "type": "volume", "min": [0.9, 0.1, -1], "max": [2.2, 1.2, 1], "density": 1, "albedo": [0.9, 0.9, 0.9], "g": 0.5 }},
-                    {{ "type": "volume", {medium}, "albedo": [0.9, 0.8, 0.7], "g": 0.8 }}
+                    {{ "type": "volume", {medium}, "g": 0.8 }}
                 ]
             }}"#, medium = medium));
             let flat = FlatScene::build(&s).unwrap();
@@ -977,6 +1026,39 @@ pub mod tests {
                 for ch in 0..3 {
                     assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", medium, t, ch, a[t][ch], b[t][ch]);
                 }
+            }
+        }
+    }
+
+    /// Lights that aren't primitives (a sphere stretched by a transform, a star-shaped prism)
+    /// are triangles the stages sample by area (`Geometry::tessellate`, `Prism::flatten`): the
+    /// picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_lights_tessellated_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0, 0, 0], "max_depth": 6,
+            "camera": { "location": [0, 1.5, -5], "lookat": [0, 0.6, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "E": { "type": "diffuse-light", "color": [1, 0.8, 0.5], "intensity": 6 },
+                "S": { "type": "diffuse-light", "color": [0.5, 0.7, 1], "intensity": 3 }
+            },
+            "objects": [
+                { "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" },
+                { "type": "transform", "item": { "type": "sphere", "location": [0, 0, 0], "radius": 1 }, "scale": [0.2, 0.5, 0.2], "translate": [-0.8, 1.2, 0], "material": "E" },
+                { "type": "transform", "item": { "type": "prism", "height1": 0, "height2": 0.1,
+                    "points": [[0.6, 0], [0.18, 0.13], [0.19, 0.57], [-0.07, 0.22], [-0.49, 0.35], [-0.22, 0], [-0.49, -0.35], [-0.07, -0.22], [0.19, -0.57], [0.18, -0.13], [0.6, 0]] },
+                  "rotate": { "pitch": 90 }, "translate": [0.9, 1.0, 0.5], "material": "S" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.emitters.len() > 100);
+        let n = 4096;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
             }
         }
     }

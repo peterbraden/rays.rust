@@ -48,6 +48,50 @@ pub enum Prim {
     Plane { y: f64 },
 }
 
+/// How many segments around a tessellated circle (`Geometry::tessellate`): its chords are
+/// within 0.2% of its radius, and the triangles are scaled to the shape's area.
+pub const TESSELLATION: usize = 48;
+
+/// The triangles of a sphere tessellated in rings (`Geometry::tessellate`), facing outwards,
+/// scaled about its centre so that their area is the sphere's.
+pub fn sphere_triangles(center: &Vector3<f64>, radius: f64) -> Vec<(Prim, u32)> {
+    let (around, rings) = (TESSELLATION, TESSELLATION / 2);
+    let at = |i: usize, j: usize| {
+        let (theta, phi) = (std::f64::consts::PI * j as f64 / rings as f64, 2. * std::f64::consts::PI * i as f64 / around as f64);
+        Vector3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin())
+    };
+    let mut unit = Vec::new();
+    for j in 0..rings {
+        for i in 0..around {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            if j > 0 {
+                unit.push([a, b, d]);
+            }
+            if j + 1 < rings {
+                unit.push([b, c, d]);
+            }
+        }
+    }
+    let area: f64 = unit.iter().map(|v| (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.).sum();
+    let r = radius * (4. * std::f64::consts::PI / area).sqrt();
+    unit.into_iter().map(|v| {
+        // (Wound to face away from the centre.)
+        let mut v = v.map(|p| center + p * r);
+        if (v[1] - v[0]).cross(&(v[2] - v[0])).dot(&(v[0] - center)) < 0. {
+            v.swap(1, 2);
+        }
+        (Prim::Triangle { v, n: None }, 0)
+    }).collect()
+}
+
+/// The area of `prims`' triangles.
+pub fn triangles_area(prims: &[(Prim, u32)]) -> f64 {
+    prims.iter().map(|(p, _)| match p {
+        Prim::Triangle { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
+        _ => 0.,
+    }).sum()
+}
+
 /// The nearest a shape its own code intersects is asked for a hit: such shapes find their
 /// surfaces by marching or iterating, and a ray leaving one starts within that error of it.
 pub(crate) const MIN_SHAPE: f64 = 1e-9;
@@ -392,23 +436,23 @@ impl FlatScene {
                     },
                     Err(unhosted) => {
                         problems.push("participating media the kernels have no code for".to_string());
-                        blocked(o, &format!(", a medium: {}, and {}", why, unhosted));
+                        blocked(o, &if why == unhosted { format!(", a medium: {}", why) } else { format!(", a medium: {}, and {}", why, unhosted) });
                     },
                 }
                 continue;
             }
             let prims = match o.geometry.flatten_faces() {
                 Some(prims) => Some(prims),
+                // A light must be primitives, for the stages to sample by area: within a small
+                // fraction of its surface if not exactly.
+                None if o.medium.material_at(Vector3::zeros()).is_emitter() && o.medium.flat_material().is_some()
+                    && let Some(prims) = o.geometry.tessellate() => Some(prims),
                 None if o.medium.material_at(Vector3::zeros()).is_sky() => {
                     sky = Some(o.clone());
                     continue;
                 },
-                // Light passes it in part, which the stages' shadow rays can't say.
-                None if o.geometry.transmits() => {
-                    unflat_shapes += 1;
-                    blocked(o, ", which light passes through");
-                    continue;
-                },
+                // (Light that passes it in part, the host's shadow rays let through as its own
+                // code says: `HostShapes::transmittance`.)
                 // Kept whole, for its own code to intersect.
                 None => None,
             };
@@ -478,7 +522,7 @@ impl FlatScene {
             }
         }
         if unflat_shapes > 0 {
-            problems.push(format!("{} of {} objects whose shapes can't be flattened (light passes through them in part, or they are lights that aren't spheres, triangles, meshes, boxes or flat quads)", unflat_shapes, shapes_seen));
+            problems.push(format!("{} of {} objects whose shapes can't be flattened (lights that can't be triangles)", unflat_shapes, shapes_seen));
         }
         if unflat_materials > 0 {
             problems.push(format!("{} of {} objects whose materials can't be flattened (textured lights, and combined shapes with a material a part)", unflat_materials, shapes_seen));
@@ -608,6 +652,51 @@ mod tests {
     }
 
     /// Flattened shapes are hit where the shapes themselves are, with the same normals' sides.
+    fn star(sweep: crate::shapes::polygon::Sweep, low: f64, high: f64) -> crate::shapes::polygon::Prism {
+        let points: Vec<crate::na::Vector2<f64>> = (0..10).map(|i| {
+            let (a, r) = (std::f64::consts::PI * i as f64 / 5., if i % 2 == 0 { 0.9 } else { 0.35 });
+            crate::na::Vector2::new(a.cos() * r, a.sin() * r)
+        }).collect();
+        crate::shapes::polygon::Prism::new(crate::shapes::polygon::Outline::new(vec![points]), low, high, sweep, false)
+    }
+
+    /// Lights that don't flatten exactly (a sphere stretched by a transform, a cylinder, a cone)
+    /// are triangles facing out, with the shape's area, within a small fraction of its surface.
+    #[test]
+    fn test_tessellated_lights_keep_their_area() {
+        use crate::shapes::cone::Cone;
+        let sphere = crate::shapes::sphere::Sphere::new(Vector3::new(0.3, 1., -2.), 0.7);
+        let shapes: Vec<(Box<dyn Geometry + Sync + Send>, f64, Vector3<f64>)> = vec![
+            (Box::new(sphere.clone()), 4. * std::f64::consts::PI * 0.49, sphere.center),
+            (Box::new(Cone::cylinder(Vector3::new(0., 0., 0.), Vector3::new(0., 2., 0.5), 0.3, false)), 2. * std::f64::consts::PI * 0.3 * (4.25f64.sqrt() + 0.3), Vector3::new(0., 1., 0.25)),
+            (Box::new(Cone::new(Vector3::new(1., 0., 0.), 0.5, Vector3::new(1., 1., 0.), 0., true)), std::f64::consts::PI * 0.5 * 1.25f64.sqrt(), Vector3::new(1., 0.3, 0.)),
+        ];
+        for (shape, area, inside) in &shapes {
+            let prims = shape.tessellate().unwrap();
+            assert!((triangles_area(&prims) - area).abs() < 1e-6 * area, "{} vs {}", triangles_area(&prims), area);
+            for (p, _) in &prims {
+                let Prim::Triangle { v, .. } = p else { panic!() };
+                let n = (v[1] - v[0]).cross(&(v[2] - v[0]));
+                assert!(n.dot(&((v[0] + v[1] + v[2]) / 3. - inside)) > 0., "a triangle faces in");
+                // On the surface, to within the chords' sag.
+                let mid = (v[0] + v[1] + v[2]) / 3.;
+                let r = crate::ray::Ray { ro: inside + (mid - inside) * 0.5, rd: (mid - inside).normalize() };
+                let x = shape.intersects(&r).unwrap();
+                assert!((x.point - mid).norm() < 0.01, "{:?} vs {:?}", x.point, mid);
+            }
+        }
+        // Stretched, a sphere's triangles are on its ellipsoid.
+        let stretched = crate::shapes::transform::Transform::new(
+            std::sync::Arc::new(sphere.clone()) as std::sync::Arc<dyn Geometry + Sync + Send>,
+            crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_nonuniform_scaling(&Vector3::new(0.5, 1.6, 0.5))));
+        assert!(stretched.flatten().is_none());
+        for (p, _) in stretched.tessellate().unwrap() {
+            let Prim::Triangle { v, .. } = p else { panic!() };
+            let q = v[0].component_div(&Vector3::new(0.5, 1.6, 0.5)) - sphere.center;
+            assert!((q.norm() - 0.7).abs() < 0.01, "{}", q.norm());
+        }
+    }
+
     #[test]
     fn test_flattened_shapes_match_their_originals() {
         seed_rand(1, 0);
@@ -624,6 +713,9 @@ mod tests {
             Box::new(crate::shapes::transform::Transform::new(
                 std::sync::Arc::new(crate::shapes::bilinear::BilinearPatch::new(Vector3::new(-1., 0.2, -1.), Vector3::new(1., 0.2, -1.), Vector3::new(-1., 0.2, 1.), Vector3::new(1., 0.2, 1.))) as std::sync::Arc<dyn Geometry + Sync + Send>,
                 crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_nonuniform_scaling(&Vector3::new(1., -1., 1.))))),
+            // A five-pointed star, concave, swept straight and to an apex.
+            Box::new(star(crate::shapes::polygon::Sweep::Linear, -0.4, 0.5)),
+            Box::new(star(crate::shapes::polygon::Sweep::Conic, 0.3, 1.1)),
         ];
         for shape in &shapes {
             let prims = shape.flatten().unwrap();
@@ -650,11 +742,11 @@ mod tests {
             "materials": { "N": { "type": "noise" }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
             "objects": [ { "type": "torus", "center": [0, 0, 0], "major": 1, "minor": 0.2, "material": "L" },
                          { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "L" },
-                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "sigma_a": [0.1, 0.2, 0.3], "sigma_s": [0.5, 0.5, 0.5] } ]
+                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": 0.5, "equiangular": true } ]
         }"#.to_string());
         let e = FlatScene::build(&s).err().unwrap();
         // The torus is kept, for its own code to intersect; the medium is what is in the way:
-        // a chromatic one, which neither the kernels nor the host walk.
+        // one sampled equi-angularly, which neither the kernels nor the host walk.
         assert!(e.contains("participating media") && e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
         // One of noise, which no kernel has the code for, the host walks by its own.
         let noise = SceneFile::from_string(r#"{

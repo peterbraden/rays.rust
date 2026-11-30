@@ -4564,11 +4564,13 @@ fn medium_span(tables: &[f32], base: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f
 /// mirror's or glass's; and as given for what the camera sees directly.
 fn segment_scale(s: &Scene, flags: u32, left: bool, base: u32) -> f32 {
     let last = (flags >> PATH_MEDIUM_SHIFT) & 0xff;
-    if last > 0 {
+    // (Past the kernels' media: one the host walks, whose scale they don't know. As a path
+    // that has left a vertex: `kernels::host::volume_state`.)
+    if last > 0 && last <= s.params.media.y {
         let it = s.params.media.x + (last - 1) * MEDIUM_SIZE;
         let reduced = ((flags >> PATH_SCATTERINGS_SHIFT) & 0xff) as f32 >= at(s.tables, it + MEDIUM_REDUCED_FROM);
         at(s.tables, it + if reduced { MEDIUM_REDUCED_SCALE } else { MEDIUM_SCALE })
-    } else if left {
+    } else if left || last > 0 {
         at(s.tables, base + MEDIUM_SCALE)
     } else {
         1.0

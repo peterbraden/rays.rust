@@ -87,6 +87,8 @@ struct Path {
     done: bool,
     /// Its scatterings in media and the scale they left on densities (`HostVertex::volume`).
     volume: (u32, f64),
+    /// `HostVertex::diffused`.
+    diffused: bool,
 }
 
 impl Path {
@@ -120,6 +122,9 @@ pub struct Kernels<'a> {
     /// (`kernels::host::shade`), as the GPU's do: here no faster, the kernels being on the
     /// same processor, but the same picture, which tests compare.
     pub defer_shadows: bool,
+    /// Whether the host walks some of the scene's media by their own code
+    /// (`FlatScene::shapes`): its paths' state there is resumed for each (`host_path`).
+    host_media: bool,
 }
 
 /// A kernel's ray (in the frame about `origin`), as the scene's own code takes one.
@@ -135,7 +140,14 @@ impl pathtrace::HostShapes for Kernels<'_> {
         crate::shapes::leaving::with(None, || {
             self.buffers.host_shapes.iter().any(|&k| {
                 let began = web_time::Instant::now();
-                let occluded = self.flat.shapes[k].0.geometry.occludes_rest(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64);
+                let geometry = &self.flat.shapes[k].0.geometry;
+                // A medium the host walks lets a share of the light through: blocking the ray
+                // with the chance it doesn't, the light that arrives is right on average.
+                let occluded = if geometry.is_stochastic() {
+                    crate::geometry::rand() >= geometry.transmittance(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64)
+                } else {
+                    geometry.occludes_rest(&r, crate::wavefront::flat::MIN_SHAPE, tmax as f64)
+                };
                 let seconds = began.elapsed().as_secs_f64();
                 crate::scheduler::count_object(crate::kernels::host::shape_key(self.flat, k), |o| {
                     o.shadow_rays += 1;
@@ -196,7 +208,19 @@ impl<'a> Kernels<'a> {
 
     /// As `new`, with the scene's buffers already laid out (`Buffers::build`).
     pub fn with(s: &'a Scene, flat: &'a FlatScene, buffers: Buffers) -> Kernels<'a> {
-        Kernels { s, flat, buffers, defer_shadows: false }
+        let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
+        Kernels { s, flat, buffers, defer_shadows: false, host_media }
+    }
+
+    /// Before the kernels trace a path's rays, where the host walks media by their own code
+    /// (`host_media`): the thread's path state there as the path left it, and its numbers
+    /// for them its own, keyed by its pixel, sample and round, so the picture is the same
+    /// whichever thread traces it. `shadows` for a vertex's shadow rays, which leave it.
+    fn host_path(&self, p: &PathState, pixel: u32, sample: u32, round: usize, shadows: bool) {
+        let left = shadows || p.state.y & pathtrace::PATH_SCATTERED != 0;
+        crate::kernels::host::resume_path(self.flat, p.state.y, left);
+        let stream = crate::sobol::hash(self.s.render.seed ^ 0x6d65_6469, ((pixel as u64) << 20) | ((sample as u64) << 1) | shadows as u64);
+        crate::geometry::seed_rand(stream, round as u64);
     }
 
     /// Render sample `k` of every pixel: each pixel's radiance (times its weight), the number
@@ -286,7 +310,10 @@ impl<'a> Kernels<'a> {
             // it start elsewhere, which the shapes see.)
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
-            for ((_, p), vertex) in paths.iter_mut().zip(&vertices) {
+            for (((_, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
+                if self.host_media {
+                    self.host_path(p, *pixel, *k, round, false);
+                }
                 *p = crate::shapes::leaving::with(*vertex, || pathtrace::find_all(&scene, p, &finder));
             }
             lap(&mut stats, Stage::Intersect, paths.len());
@@ -303,7 +330,10 @@ impl<'a> Kernels<'a> {
                 sky.push((q0, q1));
             }
             lap(&mut stats, Stage::Shade, paths.len());
-            for (i, ((_, p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
+            for (i, (((_, pixel, sample), p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
+                if self.host_media {
+                    self.host_path(p, *pixel, *sample, round, true);
+                }
                 *p = pathtrace::trace_shadows::<M>(&scene, p, &shadows, i * k, q1);
                 if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
                     queries.push((i, *q0, *q1));
@@ -412,6 +442,7 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // Its shadow rays cross the media as the path's segments do (`Volume::segment_scale`), and
     // leave a vertex (`trace::trace_sample`).
     crate::volume::resume_path(p.volume.0, p.volume.1, p.scattered);
+    crate::volume::set_diffused(p.diffused);
     crate::volume::at_vertex();
     crate::geometry::begin_sampler(crate::sampler::SampleState::Sobol(p.sampler.clone()));
     // Shaded from its vertices' covers if it has them (a landscape's ground), else by its material.
@@ -436,6 +467,8 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
         p.sampler = sampler;
     }
     p.scattered = crate::material::ggx::has_scattered();
+    // (A collision in a medium counts its scattering: `kernels::host::shade` keeps it.)
+    p.volume = crate::volume::path_state();
     p.l = p.l + p.beta * interaction.emit;
     let Some(ray) = interaction.ray else {
         // No ray: the weight is the vertex's own colour.
@@ -476,6 +509,8 @@ pub struct HostVertex {
     /// How many times the path has scattered in media, and the factor that left on their
     /// densities for its segments (`volume::resume_path`); (0, 1) before any.
     pub volume: (u32, f64),
+    /// Whether it has gathered the sunlight diffused through a medium (`volume::set_diffused`).
+    pub diffused: bool,
     pub done: bool,
     /// Whether to keep its sun's and sky's shadow rays for the device to trace, where its
     /// material allows (`functions::defer`); and after it, those kept, their light times the
@@ -500,9 +535,12 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
         scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
+        diffused: v.diffused,
     };
     let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
-    let mut deferred = host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer);
+    // (Its next vertex may be the kernels', which wouldn't take a probe's share of its
+    // sunlight: `volume::without_probes`.)
+    let mut deferred = crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer));
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
         // caller gives the path a round for them alone: `kernels::host::shade`.)
@@ -513,7 +551,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     }
     *v = HostVertex {
         ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, prev_pdf: p.prev_pdf,
-        scattered: p.scattered, done: p.done, volume: p.volume, defer: v.defer, deferred,
+        scattered: p.scattered, done: p.done, volume: p.volume, diffused: p.diffused, defer: v.defer, deferred,
     };
 }
 
@@ -896,6 +934,48 @@ pub mod tests {
             for t in 0..6 {
                 for ch in 0..3 {
                     assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", density, t, ch, a[t][ch], b[t][ch]);
+                }
+            }
+        }
+    }
+
+    /// Media the kernels have no code for (filling a shape, sunlight diffused through them,
+    /// raindrops' bows) are walked by their own code as shapes the host intersects, their
+    /// collisions vertices the host shades: the picture is the path tracer's, tile by tile,
+    /// beside a medium the kernels do walk, a surface the host shades and one they shade.
+    #[test]
+    fn test_media_the_host_walks_agree_with_the_path_tracer() {
+        for medium in [
+            r#""shape": { "type": "sphere", "location": [-0.2, 0.8, 0], "radius": 0.7 }, "density": 3"#,
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 4, "diffusion": true"#,
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 1.5, "rainbow": true"#,
+        ] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "background": [0.2, 0.25, 0.3], "max_depth": 24, "path_termination": "russian_roulette",
+                "sun": {{ "direction": [-1, 2, -1], "intensity": 2 }},
+                "camera": {{ "location": [0, 1.5, -5], "lookat": [0, 0.6, 0], "up": [0, 1, 0], "angle": 0.6 }},
+                "materials": {{
+                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }},
+                    "M": {{ "type": "lambertian", "albedo": [0.7, 0.5, 0.3] }}
+                }},
+                "objects": [
+                    {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
+                    {{ "type": "torus", "location": [1.5, 0.3, 0], "major": 0.5, "minor": 0.2, "material": "M" }},
+                    {{ "type": "volume", "min": [0.9, 0.1, -1], "max": [2.2, 1.2, 1], "density": 1, "albedo": [0.9, 0.9, 0.9], "g": 0.5 }},
+                    {{ "type": "volume", {medium}, "albedo": [0.9, 0.8, 0.7], "g": 0.8 }}
+                ]
+            }}"#, medium = medium));
+            let flat = FlatScene::build(&s).unwrap();
+            assert_eq!(flat.media.len(), 1, "{}", medium);
+            assert!(flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic()), "{}", medium);
+            let (_, _, stats) = Kernels::new(&s, &flat).unwrap().pass(0);
+            assert!(stats.stage(Stage::Host).items > 0);
+            let n = 512;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+            for t in 0..6 {
+                for ch in 0..3 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", medium, t, ch, a[t][ch], b[t][ch]);
                 }
             }
         }

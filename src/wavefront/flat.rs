@@ -346,6 +346,8 @@ impl FlatScene {
         let mut shapes = Vec::new();
         let mut planes: Vec<(Prim, u32)> = Vec::new();
         let mut media = Vec::new();
+        // Why each medium the host walks isn't the kernels' (`host_media`).
+        let mut host_media: Vec<String> = Vec::new();
         let objects = s.objects.items().iter().chain(s.objects.infinite_items.iter());
         let (mut shapes_seen, mut unflat_shapes, mut unflat_materials) = (0, 0, 0);
         // Which objects are in the way, for whoever wants the scene on the GPU: each by its
@@ -364,17 +366,33 @@ impl FlatScene {
             shapes_seen += 1;
             if o.geometry.is_stochastic() {
                 let material = o.medium.material_at(Vector3::zeros());
-                match (o.geometry.medium(), material.medium()) {
+                let why = match (o.geometry.medium(), material.medium()) {
                     (Some(volume), Some(scattering)) => match volume.flat(scattering) {
-                        Ok(m) => media.push(m),
-                        Err(why) => {
-                            problems.push("participating media the kernels have no code for".to_string());
-                            blocked(o, &format!(", a medium: {}", why));
+                        Ok(m) => {
+                            media.push(m);
+                            continue;
                         },
+                        Err(why) => why,
                     },
-                    _ => {
+                    _ => "not a medium the kernels know".to_string(),
+                };
+                // Otherwise walked by its own code, as a shape the host intersects: its
+                // collisions are its vertices, which its material shades (`host_media`).
+                let hostable = match o.geometry.medium() {
+                    Some(volume) => volume.hostable(material.medium()),
+                    None if material.is_emitter() => Err("it emits"),
+                    None => Ok(()),
+                };
+                match hostable {
+                    Ok(()) => {
+                        hosts.push(o.clone());
+                        materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                        shapes.push((o.clone(), materials.len() as u32 - 1));
+                        host_media.push(why);
+                    },
+                    Err(unhosted) => {
                         problems.push("participating media the kernels have no code for".to_string());
-                        blocked(o, ", a medium");
+                        blocked(o, &format!(", a medium: {}, and {}", why, unhosted));
                     },
                 }
                 continue;
@@ -475,6 +493,14 @@ impl FlatScene {
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
+        // A kernel's vertex in a medium sends sun probes whose share of the next vertex's
+        // sunlight that vertex takes (`pathtrace::PATH_SUN_SHARED`); the host's, in a medium
+        // walked by its own code, doesn't, so with any of those the kernels send none.
+        if !host_media.is_empty() {
+            for m in &mut media {
+                m.sun_probes = false;
+            }
+        }
         let (bvh, bounded) = BinaryBvh::build(bounded, |(p, _, _, _)| p.bounds());
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
         let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
@@ -531,6 +557,11 @@ impl FlatScene {
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric, shading, prim, face: self.face(prim), part: 0 });
         }
         let geometry = &self.shapes[prim as usize - listed].0.geometry;
+        // A medium's collision is where its walk found it: found again, it would be another.
+        // (Its "normal" faces back along the ray, as `Volume::intersects`' does.)
+        if geometry.is_stochastic() {
+            return Some(Hit { dist: near, point: r.ro + r.rd * near, geometric: -r.rd, shading: -r.rd, prim, face: 0, part: 0 });
+        }
         // (Well beyond what f32 rounded the distance by, and where it rounded the ray's start.)
         // Of the parts left to its own code: the rest were found as primitives.
         let slack = 1e-4 * near.abs() + 1e-3;
@@ -619,12 +650,19 @@ mod tests {
             "materials": { "N": { "type": "noise" }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
             "objects": [ { "type": "torus", "center": [0, 0, 0], "major": 1, "minor": 0.2, "material": "L" },
                          { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "L" },
-                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "noise": { "scale": 1 } } ]
+                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "sigma_a": [0.1, 0.2, 0.3], "sigma_s": [0.5, 0.5, 0.5] } ]
         }"#.to_string());
         let e = FlatScene::build(&s).err().unwrap();
         // The torus is kept, for its own code to intersect; the medium is what is in the way:
-        // one of noise, which no kernel has the code for (a constant one is carried as data).
+        // a chromatic one, which neither the kernels nor the host walk.
         assert!(e.contains("participating media") && e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
+        // One of noise, which no kernel has the code for, the host walks by its own.
+        let noise = SceneFile::from_string(r#"{
+            "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "objects": [ { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "noise": { "scale": 1 } } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&noise).unwrap();
+        assert!(flat.media.is_empty() && flat.shapes.len() == 1 && flat.shapes[0].0.geometry.is_stochastic());
         let ok = SceneFile::from_string(r#"{
             "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
             "materials": { "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] }, "E": { "type": "diffuse-light", "color": [1, 1, 1] } },

@@ -838,6 +838,12 @@ pub fn camera_rays(s: &Scene, k: usize, origin: &Vector3<f64>) -> Vec<GpuRay> {
     camera_rays_for(s, &vec![Some(k as u32); s.image.width * s.image.height], origin)
 }
 
+/// The image's pixel `index` (as the renderer numbers them, rows up from the bottom) by its
+/// place in the whole frame, which numbers its rays and random streams (`camera_ray`).
+pub fn frame_pixel(s: &Scene, index: usize) -> usize {
+    s.image.in_frame(index % s.image.width, index / s.image.width).2
+}
+
 /// The camera ray of each pixel's sample `samples[pixel]`; a dead ray (as one the lens
 /// stops) for a pixel that takes none.
 pub fn camera_rays_for(s: &Scene, samples: &[Option<u32>], origin: &Vector3<f64>) -> Vec<GpuRay> {
@@ -868,9 +874,11 @@ pub fn sample_wavelengths(s: &Scene, index: usize, k: usize) -> crate::spectrum:
     crate::spectrum::Wavelengths::sample_visible(sampler.next())
 }
 
-/// Pixel `index`'s camera ray for its sample `k` (zero if the lens stops it).
+/// Pixel `index`'s camera ray for its sample `k` (zero if the lens stops it). `index` is the
+/// pixel's place in the whole frame (`ImageOpts::in_frame`), which is the image's unless it is
+/// cropped: a cropped pixel's rays and numbers are the frame's pixel's.
 pub fn camera_ray(s: &Scene, index: usize, k: usize, origin: &Vector3<f64>) -> GpuRay {
-    let (w, h) = (s.image.width, s.image.height);
+    let (w, h) = (s.image.frame.width, s.image.frame.height);
     let (x, y) = (index % w, index / w);
     let stream = k as u64 * (w * h) as u64 + index as u64;
     crate::geometry::seed_rand(s.render.seed ^ 0x5bd1_e995, stream);

@@ -295,6 +295,11 @@ impl GpuRenderer {
         if !unported.is_empty() {
             return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
         }
+        // A crop's pixels are numbered by the frame's (`kernels::frame_pixel`), the device's by
+        // its slots.
+        if (s.image.width, s.image.height) != (s.image.frame.width, s.image.frame.height) {
+            return Err("a crop of the frame".into());
+        }
         // A scene the host shades throughout (spectral, or media sampled equi-angularly) has
         // nothing for the device to do but find hits.
         if flat.all_host {

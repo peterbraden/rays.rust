@@ -426,11 +426,14 @@ fn main() {
     if args.path_tracer {
         s.render.integrator = scene::Integrator::Path;
     } else if args.crop.is_some() {
-        // The kernels and the GPU number their pixels' random streams within the image.
-        if matches!(s.render.integrator, scene::Integrator::Gpu | scene::Integrator::Wavefront) || args.gpu || args.wavefront {
-            println!("- Only the path tracer renders a crop; rendering with it");
+        // The GPU numbers its pixels' random streams within the image; the kernels on the CPU
+        // by the frame's (`kernels::frame_pixel`).
+        if matches!(s.render.integrator, scene::Integrator::Gpu) || args.gpu {
+            println!("- The GPU doesn't render a crop; rendering with the kernels on the CPU");
         }
-        s.render.integrator = scene::Integrator::Path;
+        if s.render.integrator != scene::Integrator::Path {
+            s.render.integrator = scene::Integrator::Wavefront;
+        }
     } else if args.gpu {
         s.render.integrator = scene::Integrator::Gpu;
     } else if args.wavefront {
@@ -445,22 +448,24 @@ fn main() {
     };
     report::enter("flatten");
     let flatten_start = Instant::now();
-    let flat = if s.render.integrator != scene::Integrator::Path {
+    // What the kernels can't shade, the host does, the kernels finding the hits
+    // (`FlatScene::build_host`): the path tracer renders only when asked to.
+    let host_throughout = |s: &scene::Scene, why: &str| {
+        println!("- The kernels can't shade this scene ({}); the host shades every vertex", why);
+        wavefront::flat::FlatScene::build_host(s).map_err(|e| println!("- Nor can the host ({}); rendering with the path tracer", e)).ok()
+    };
+    let mut flat = if s.render.integrator != scene::Integrator::Path {
         match wavefront::flat::FlatScene::build(&s) {
-            Ok(f) => {
-                println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
-                    f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
-                Some(f)
-            },
-            Err(e) => {
-                println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", e);
-                refuse(&mut run, "wavefront", e.to_string());
-                None
-            },
+            Ok(f) => Some(f),
+            Err(e) => host_throughout(&s, &e),
         }
     } else {
         None
     };
+    if let Some(f) = &flat {
+        println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
+            f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
+    }
     if s.render.integrator != scene::Integrator::Path {
         lap(&mut run, "flatten", flatten_start);
         // (And what it reported of itself: objects slow to flatten, ground baked at vertices.)
@@ -521,6 +526,13 @@ fn main() {
     let buffers_start = Instant::now();
     let buffers = match flat.as_ref().filter(|_| !on_gpu).map(|f| kernels::Buffers::build(&s, f)) {
         Some(Ok(b)) => Some(b),
+        Some(Err(why)) if !flat.as_ref().is_some_and(|f| f.all_host) => {
+            flat = host_throughout(&s, &why);
+            flat.as_ref().and_then(|f| kernels::Buffers::build(&s, f).map_err(|e| {
+                println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", e);
+                refuse(&mut run, "wavefront", e.to_string());
+            }).ok())
+        },
         Some(Err(why)) => {
             println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", why);
             refuse(&mut run, "wavefront", why.to_string());

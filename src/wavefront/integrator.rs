@@ -319,8 +319,10 @@ impl<'a> Kernels<'a> {
             .map(|j| {
                 // (Pass by pass: so a pixel's samples are collected in their order.)
                 let (lane, b) = (j / n.div_ceil(BATCH), j % n.div_ceil(BATCH));
+                // (Each pixel by its place in the whole frame, whose rays and numbers a cropped
+                // image's pixel has: `kernels::frame_pixel`.)
                 let paths: Vec<(u32, u32, u32)> = (b * BATCH..((b + 1) * BATCH).min(n)).filter(|&i| lane < count[i])
-                    .map(|i| (i as u32, pixels[i] as u32, (first[i] + lane) as u32)).collect();
+                    .map(|i| (i as u32, crate::kernels::frame_pixel(self.s, pixels[i]) as u32, (first[i] + lane) as u32)).collect();
                 // (A scene without media runs the stages compiled without them, as on the GPU.)
                 if media { self.batch::<pathtrace::WithMedia>(&paths) } else { self.batch::<pathtrace::NoMedia>(&paths) }
             })
@@ -1496,6 +1498,42 @@ pub mod tests {
             for t in 0..6 {
                 for ch in 0..3 {
                     assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", extra, t, ch, a[t][ch], b[t][ch]);
+                }
+            }
+        }
+    }
+
+    /// A crop (`ImageOpts::crop`): each of its pixels is the whole frame's, sample for sample,
+    /// its rays and numbers the frame's pixel's (`kernels::frame_pixel`), also where the host
+    /// shades throughout (spectral).
+    #[test]
+    fn test_a_crop_is_the_frames_pixels() {
+        for spectral in [false, true] {
+            let scene = || SceneFile::from_string(format!(r#"{{
+                "width": 12, "height": 8, "max_depth": 4, "background": [0.3, 0.4, 0.6], "spectral": {spectral},
+                "sun": {{ "direction": [-1, 2, -1], "intensity": 2 }},
+                "camera": {{ "location": [0, 1.5, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.7 }},
+                "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.6, 0.5, 0.4] }} }},
+                "objects": [
+                    {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "torus", "location": [0, 0.4, 0], "major": 0.6, "minor": 0.25, "material": "F" }}
+                ]
+            }}"#, spectral = spectral));
+            let whole = scene();
+            let mut cropped = scene();
+            cropped.image.crop(3, 1, 5, 4).unwrap();
+            let render = |s: &Scene| {
+                let flat = FlatScene::build(s).unwrap();
+                let kernels = Kernels::new(s, &flat).unwrap();
+                let n = s.image.width * s.image.height;
+                kernels.samples(&(0..n).collect::<Vec<_>>(), &vec![0; n], &vec![4; n]).sums
+            };
+            let (a, b) = (render(&whole), render(&cropped));
+            for y in 0..4 {
+                for x in 0..5 {
+                    // (The crop's rows from the top, the renderer's from the bottom.)
+                    let (fx, fy, _) = cropped.image.in_frame(x, y);
+                    assert_eq!(b[y * 5 + x].rgb, a[fy * 12 + fx].rgb, "spectral {}: pixel ({}, {})", spectral, x, y);
                 }
             }
         }

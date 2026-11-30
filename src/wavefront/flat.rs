@@ -446,12 +446,21 @@ pub struct FlatScene {
 impl FlatScene {
     /// Flatten a parsed scene, or say why it can't be.
     pub fn build(s: &Scene) -> Result<FlatScene, String> {
-        let mut problems = Vec::new();
         // Spectral rendering, and media sampled equi-angularly along every ray, the kernels
         // have no code for: the host shades every vertex and every escape, as the path tracer
         // does (`FlatScene::all_host`; `integrator::Kernels::batch_host`), the kernels finding
         // the hits.
-        let all_host = s.render.spectral || crate::volume::any_equiangular(s);
+        FlatScene::build_with(s, s.render.spectral || crate::volume::any_equiangular(s))
+    }
+
+    /// The scene for the host to shade throughout (`all_host`), the kernels finding the hits:
+    /// what a scene the kernels can't shade renders with, as it refuses nothing.
+    pub fn build_host(s: &Scene) -> Result<FlatScene, String> {
+        FlatScene::build_with(s, true)
+    }
+
+    fn build_with(s: &Scene, all_host: bool) -> Result<FlatScene, String> {
+        let mut problems = Vec::new();
         // (With motion blur, what moves is the host's: a moving transform doesn't flatten. The
         // host sets each sample's time for what it does for the sample's path.)
         let mut sky = None;

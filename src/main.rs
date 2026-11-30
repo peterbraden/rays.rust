@@ -797,6 +797,7 @@ fn compare_with(img: &output::LinearImage, reference: &str, output_filename: &st
     println!("{}", style("# Comparison").bold().cyan());
     println!("- Reference: {}", reference);
     println!("- Exposure fit: {:.4} (1 means the same brightness)", c.exposure);
+    println!("- Mean brightness: {:.4} of the reference's", c.mean_ratio);
     println!("- RMSE: {:.5}, after exposure fit: {:.5}", c.rmse, c.rmse_fitted);
     println!("- Mean FLIP error: {:.4} (error map: {})", c.flip_mean, map_path.display());
     println!("- Reference at this size: {}", reference_path);

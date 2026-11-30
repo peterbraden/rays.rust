@@ -5,7 +5,6 @@ use clap::Parser;
 use rayon::prelude::*;
 use rays::*;
 
-use rays::trace::trace;
 use rays::rendercontext::RenderContext;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,7 +37,7 @@ struct Args {
     ///Render only part of the frame: the W by H pixels from column X and row Y, counted from the
     ///top left of the whole (--width by --height) frame. Each pixel is the frame's own, sample
     ///for sample (but where adaptive sampling stops at the edges), so a detail of a large image
-    ///can be checked without rendering it all. Path tracer only
+    ///can be checked without rendering it all. Not on the GPU
     #[arg(long, num_args = 4, value_names = ["X", "Y", "W", "H"])]
     crop: Option<Vec<usize>>,
 
@@ -89,7 +88,7 @@ struct Args {
 
     ///Also write a profile of the render: each pixel's time rendering its samples, as a heatmap
     ///(black through orange to pale yellow at the 99.5th percentile's time); .exr keeps the
-    ///seconds. Path tracer only
+    ///seconds. Not on the GPU
     #[arg(long)]
     time_map: Option<String>,
 
@@ -98,18 +97,20 @@ struct Args {
     fresh: bool,
 
     ///Render with the wavefront integrator (the kernels) on the CPU, not the GPU (as the
-    ///scene's "integrator": "wavefront"); with the path tracer if they can't render the scene
+    ///scene's "integrator": "wavefront"); where they can't shade the scene, the host shades
+    ///every vertex, they still finding the hits
     #[arg(long)]
     wavefront: bool,
 
     ///Render on the GPU even if it is a software one (as "integrator": "gpu"; needs a build
-    ///with `--features gpu`); otherwise with the wavefront integrator or the path tracer.
-    ///Unasked, a scene renders on a hardware GPU if there is one, else with the wavefront
-    ///integrator on the CPU, else with the path tracer: the first that can render it
+    ///with `--features gpu`); otherwise with the wavefront integrator on the CPU. Unasked, a
+    ///scene renders on a hardware GPU if there is one and it can, else with the wavefront
+    ///integrator on the CPU
     #[arg(long)]
     gpu: bool,
 
-    ///Render with the recursive path tracer (as "integrator": "path")
+    ///Render as the path tracer did (as "integrator": "path"): the scene's own code shading every
+    ///vertex, on the CPU, the wavefront's kernels finding the hits
     #[arg(long, conflicts_with_all = ["wavefront", "gpu"])]
     path_tracer: bool,
 
@@ -421,16 +422,19 @@ fn main() {
     if let Some(path) = &args.output {
         rc.output_filename = path.clone();
     }
-    // What renders the scene: the first of the GPU, the kernels on the CPU and the path tracer
+    // What renders the scene: the first of the GPU and the kernels on the CPU
     // that can, unless one was asked for.
     if args.path_tracer {
         s.render.integrator = scene::Integrator::Path;
     } else if args.crop.is_some() {
-        // The kernels and the GPU number their pixels' random streams within the image.
-        if matches!(s.render.integrator, scene::Integrator::Gpu | scene::Integrator::Wavefront) || args.gpu || args.wavefront {
-            println!("- Only the path tracer renders a crop; rendering with it");
+        // The GPU numbers its pixels' random streams within the image; the kernels on the CPU
+        // by the frame's (`kernels::frame_pixel`).
+        if matches!(s.render.integrator, scene::Integrator::Gpu) || args.gpu {
+            println!("- The GPU doesn't render a crop; rendering with the kernels on the CPU");
         }
-        s.render.integrator = scene::Integrator::Path;
+        if s.render.integrator != scene::Integrator::Path {
+            s.render.integrator = scene::Integrator::Wavefront;
+        }
     } else if args.gpu {
         s.render.integrator = scene::Integrator::Gpu;
     } else if args.wavefront {
@@ -445,24 +449,31 @@ fn main() {
     };
     report::enter("flatten");
     let flatten_start = Instant::now();
-    let flat = if s.render.integrator != scene::Integrator::Path {
+    // What the kernels can't shade, the host does, the kernels finding the hits
+    // (`FlatScene::build_host`): the path tracer renders only when asked to.
+    let host_throughout = |s: &scene::Scene, why: &str| {
+        println!("- The kernels can't shade this scene ({}); the host shades every vertex", why);
+        wavefront::flat::FlatScene::build_host(s).map_err(|e| println!("- Nor can the host ({})", e)).ok()
+    };
+    let mut flat = if s.render.integrator != scene::Integrator::Path {
         match wavefront::flat::FlatScene::build(&s) {
-            Ok(f) => {
-                println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
-                    f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
-                Some(f)
-            },
-            Err(e) => {
-                println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", e);
-                refuse(&mut run, "wavefront", e.to_string());
-                None
-            },
+            Ok(f) => Some(f),
+            Err(e) => host_throughout(&s, &e),
         }
     } else {
-        None
+        // The path tracer's way: the scene's own code shades every vertex, the kernels only
+        // finding the hits.
+        println!("- The host shades every vertex, as the path tracer did");
+        wavefront::flat::FlatScene::build_host(&s).map_err(|e| println!("- The host can't shade this scene ({})", e)).ok()
     };
-    if s.render.integrator != scene::Integrator::Path {
+    if let Some(f) = &flat {
+        println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
+            f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
+    }
+    {
         lap(&mut run, "flatten", flatten_start);
+        // (And what it reported of itself: objects slow to flatten, ground baked at vertices.)
+        run.phases.extend(report::take_phases());
     }
     #[cfg(feature = "gpu")]
     let try_gpu = match s.render.integrator {
@@ -519,8 +530,15 @@ fn main() {
     let buffers_start = Instant::now();
     let buffers = match flat.as_ref().filter(|_| !on_gpu).map(|f| kernels::Buffers::build(&s, f)) {
         Some(Ok(b)) => Some(b),
+        Some(Err(why)) if !flat.as_ref().is_some_and(|f| f.all_host) => {
+            flat = host_throughout(&s, &why);
+            flat.as_ref().and_then(|f| kernels::Buffers::build(&s, f).map_err(|e| {
+                println!("- The wavefront integrator can't render this scene ({})", e);
+                refuse(&mut run, "wavefront", e.to_string());
+            }).ok())
+        },
         Some(Err(why)) => {
-            println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", why);
+            println!("- The wavefront integrator can't render this scene ({})", why);
             refuse(&mut run, "wavefront", why.to_string());
             None
         },
@@ -529,8 +547,13 @@ fn main() {
     if flat.is_some() && !on_gpu {
         lap(&mut run, "kernel buffers", buffers_start);
     }
-    println!("- Integrator: {}", if on_gpu { "the kernels on the GPU" } else if buffers.is_some() { "the kernels on the CPU (wavefront)" } else { "the path tracer" });
-    run.decision.integrator = (if on_gpu { "gpu" } else if buffers.is_some() { "wavefront" } else { "path" }).into();
+    if !on_gpu && buffers.is_none() {
+        eprintln!("Nothing can render this scene");
+        std::process::exit(1);
+    }
+    let host_only = flat.as_ref().is_some_and(|f| f.all_host);
+    println!("- Integrator: {}", if on_gpu { "the kernels on the GPU" } else if host_only { "the kernels on the CPU (wavefront), the host shading every vertex" } else { "the kernels on the CPU (wavefront)" });
+    run.decision.integrator = (if on_gpu { "gpu" } else if s.render.integrator == scene::Integrator::Path { "path" } else { "wavefront" }).into();
 
     // Carry on from where an earlier render of the same scene stopped, if there was one.
     let state_path = rendercontext::state_path_for(&rc.output_filename);
@@ -543,7 +566,7 @@ fn main() {
     // Each integrator's samples are its own, so a saved state is one's.
     let key = rendercontext::render_key(&contents, (args.width, args.height, args.seed))
         ^ args.crop.as_ref().map_or(0, |c| c.iter().fold(0x6372_6f70_u64, |h, &v| h.rotate_left(17) ^ (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
-        ^ if on_gpu { 0x6770_7500_0000_0001 } else if buffers.is_some() { 0x7761_7665_6672_6f6e } else { 0 };
+        ^ if on_gpu { 0x6770_7500_0000_0001 } else if s.render.integrator == scene::Integrator::Path { 0x686f_7374_7468_726f } else { 0x7761_7665_6672_6f6e };
     // The objects the host answers for, by name, for what it did for each.
     if let Some(f) = &flat {
         run.object_names = kernels::host::object_names(&s, f);
@@ -635,7 +658,7 @@ fn main() {
         #[cfg(feature = "gpu")]
         gpu.as_mut().unwrap().render(&s, flat.as_ref().unwrap(), &rcmtx, after_pass);
     } else {
-    rendercontext::render(&s, &rcmtx, kernels.as_ref(),
+    rendercontext::render(&s, &rcmtx, kernels.as_ref().expect("the kernels, where not on the GPU"),
         |rc| {
             pb.set_position(rc.progress_percentage(&s) as u64);
             pb.set_message(rc.progress(&s));
@@ -755,7 +778,8 @@ fn measure_variance(s: &mut scene::Scene, runs: usize, output_filename: &str, wr
         s.render.seed = base.wrapping_add(i as u64);
         let rc = Mutex::new(RenderContext::new(s.image.width, s.image.height, false, output_filename));
         let start = Instant::now();
-        rendercontext::render(s, &rc, None, |_| None::<()>, |_| ());
+        let (flat, layout) = wavefront::integrator::lay_out(s).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
+        rendercontext::render(s, &rc, &wavefront::integrator::Kernels::laid_out(s, &flat, layout), |_| None::<()>, |_| ());
         let t = start.elapsed().as_secs_f64();
         seconds += t;
         println!("- Render {} of {} (seed {}): {:.2} s", i + 1, runs, s.render.seed, t);
@@ -797,6 +821,7 @@ fn compare_with(img: &output::LinearImage, reference: &str, output_filename: &st
     println!("{}", style("# Comparison").bold().cyan());
     println!("- Reference: {}", reference);
     println!("- Exposure fit: {:.4} (1 means the same brightness)", c.exposure);
+    println!("- Mean brightness: {:.4} of the reference's", c.mean_ratio);
     println!("- RMSE: {:.5}, after exposure fit: {:.5}", c.rmse, c.rmse_fitted);
     println!("- Mean FLIP error: {:.4} (error map: {})", c.flip_mean, map_path.display());
     println!("- Reference at this size: {}", reference_path);

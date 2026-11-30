@@ -3,6 +3,7 @@ rays-spv-ray-query, as one diff, which scripts/build-shaders.sh applies to the s
 
   - naga: read ray queries from SPIR-V, and write them as WGSL
   - naga: emit a ray query statement's arguments before it, in WGSL
+  - naga: one read of a ray query's intersection for all its getters in a block
 
 diff --git a/naga/src/back/wgsl/writer.rs b/naga/src/back/wgsl/writer.rs
 index 643a8a0..7645e20 100644
@@ -142,7 +143,7 @@ index c0c525d..7700a89 100644
      UnsupportedInstruction(ModuleState, spirv::Op),
      #[error("unsupported capability {0:?}")]
 diff --git a/naga/src/front/spv/mod.rs b/naga/src/front/spv/mod.rs
-index cd3e07b..99d8cf7 100644
+index cd3e07b..248d143 100644
 --- a/naga/src/front/spv/mod.rs
 +++ b/naga/src/front/spv/mod.rs
 @@ -33,6 +33,7 @@ mod function;
@@ -169,7 +170,26 @@ index cd3e07b..99d8cf7 100644
  ];
  
  #[derive(Copy, Clone, Debug)]
-@@ -1765,6 +1768,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
+@@ -636,6 +639,10 @@ pub struct Frontend<I> {
+     lookup_expression: FastHashMap<spirv::Word, LookupExpression>,
+     // Load overrides are used to work around row-major matrices
+     lookup_load_override: FastHashMap<spirv::Word, LookupLoadOverride>,
++    /// The intersections of ray queries already read in the block being parsed, by query and
++    /// whether committed: each getter reads a field of one, so they share it until a statement
++    /// changes the query (`ray_query`).
++    ray_query_reads: FastHashMap<(Handle<crate::Expression>, bool), Handle<crate::Expression>>,
+     lookup_sampled_image: FastHashMap<spirv::Word, image::LookupSampledImage>,
+     lookup_function_type: FastHashMap<spirv::Word, LookupFunctionType>,
+     lookup_function: FastHashMap<spirv::Word, LookupFunction>,
+@@ -697,6 +704,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
+             lookup_variable: FastHashMap::default(),
+             lookup_expression: FastHashMap::default(),
+             lookup_load_override: FastHashMap::default(),
++            ray_query_reads: FastHashMap::default(),
+             lookup_sampled_image: FastHashMap::default(),
+             lookup_function_type: FastHashMap::default(),
+             lookup_function: FastHashMap::default(),
+@@ -1765,6 +1773,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                  Op::TypeImage => self.parse_type_image(inst, &mut module),
                  Op::TypeSampledImage => self.parse_type_sampled_image(inst),
                  Op::TypeSampler => self.parse_type_sampler(inst, &mut module),
@@ -180,10 +200,19 @@ index cd3e07b..99d8cf7 100644
                  Op::ConstantComposite | Op::SpecConstantComposite => {
                      self.parse_composite_constant(inst, &mut module)
 diff --git a/naga/src/front/spv/next_block.rs b/naga/src/front/spv/next_block.rs
-index 698ed37..afc94aa 100644
+index 698ed37..41c0836 100644
 --- a/naga/src/front/spv/next_block.rs
 +++ b/naga/src/front/spv/next_block.rs
-@@ -744,9 +744,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
+@@ -40,6 +40,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
+ 
+         let mut emitter = crate::proc::Emitter::default();
+         emitter.start(ctx.expressions);
++        // (What was read of ray queries in another block isn't in scope here.)
++        self.ray_query_reads.clear();
+ 
+         // Find the `Body` to which this block contributes.
+         //
+@@ -744,9 +746,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                      let base_handle = get_expr_handle!(pointer_id, base_lexp);
                      let type_lookup = self.lookup_type.lookup(base_lexp.type_id)?;
                      let handle = match ctx.module.types[type_lookup.handle].inner {
@@ -196,7 +225,7 @@ index 698ed37..afc94aa 100644
                          _ => match self.lookup_load_override.get(&pointer_id) {
                              Some(&LookupLoadOverride::Loaded(handle)) => handle,
                              //Note: we aren't handling `LookupLoadOverride::Pending` properly here
-@@ -3084,6 +3084,24 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
+@@ -3084,6 +3086,24 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                      },
                  )?,
  
@@ -223,10 +252,10 @@ index 698ed37..afc94aa 100644
                  }
 diff --git a/naga/src/front/spv/ray_query.rs b/naga/src/front/spv/ray_query.rs
 new file mode 100644
-index 0000000..b5e6ab6
+index 0000000..2a8422f
 --- /dev/null
 +++ b/naga/src/front/spv/ray_query.rs
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,382 @@
 +//! Parsing of ray queries (`SPV_KHR_ray_query`): the acceleration structure and ray query
 +//! types, and the `OpRayQuery*KHR` instructions, into Naga's [`RayQuery`] statement and
 +//! [`RayQueryGetIntersection`] expression.
@@ -331,6 +360,25 @@ index 0000000..b5e6ab6
 +            block.push(Statement::RayQuery { query, fun }, span);
 +            emitter.start(ctx.expressions);
 +        };
++
++        // Every instruction but the getters changes the query, so what was read of it is read
++        // again after.
++        if !matches!(
++            inst.op,
++            Op::RayQueryGetIntersectionTypeKHR
++                | Op::RayQueryGetIntersectionTKHR
++                | Op::RayQueryGetIntersectionInstanceCustomIndexKHR
++                | Op::RayQueryGetIntersectionInstanceIdKHR
++                | Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR
++                | Op::RayQueryGetIntersectionGeometryIndexKHR
++                | Op::RayQueryGetIntersectionPrimitiveIndexKHR
++                | Op::RayQueryGetIntersectionBarycentricsKHR
++                | Op::RayQueryGetIntersectionFrontFaceKHR
++                | Op::RayQueryGetIntersectionObjectToWorldKHR
++                | Op::RayQueryGetIntersectionWorldToObjectKHR
++        ) {
++            self.ray_query_reads.clear();
++        }
 +
 +        match inst.op {
 +            Op::RayQueryInitializeKHR => {
@@ -458,10 +506,20 @@ index 0000000..b5e6ab6
 +                    _ => field::WORLD_TO_OBJECT,
 +                };
 +                ctx.module.generate_ray_intersection_type();
-+                let intersection = ctx.expressions.append(
-+                    crate::Expression::RayQueryGetIntersection { query, committed },
-+                    span,
-+                );
++                // One read of the intersection for all its getters in this block, until the
++                // query changes: a backend may read every field at once (Metal's does, the
++                // instance's transforms too), so a read per getter would be several.
++                let intersection = match self.ray_query_reads.get(&(query, committed)) {
++                    Some(&read) => read,
++                    None => {
++                        let read = ctx.expressions.append(
++                            crate::Expression::RayQueryGetIntersection { query, committed },
++                            span,
++                        );
++                        self.ray_query_reads.insert((query, committed), read);
++                        read
++                    }
++                };
 +                let mut value = ctx.expressions.append(
 +                    crate::Expression::AccessIndex {
 +                        base: intersection,
@@ -798,10 +856,10 @@ index eb809b5..950c4d2 100644
  fake_missing_bindings = true
 diff --git a/naga/tests/out/msl/spv-ray-query.metal b/naga/tests/out/msl/spv-ray-query.metal
 new file mode 100644
-index 0000000..11f1503
+index 0000000..2b77d41
 --- /dev/null
 +++ b/naga/tests/out/msl/spv-ray-query.metal
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,178 @@
 +// language: metal2.4
 +#include <metal_stdlib>
 +#include <simd/simd.h>
@@ -950,7 +1008,8 @@ index 0000000..11f1503
 +                }
 +            }
 +        } else {
-+            if ((ray_query_get_intersection_false(local, naga_query_init_tracker_for_local).t < 500.0) && ray_query_get_intersection_false(local, naga_query_init_tracker_for_local).front_face) {
++            RayIntersection _e22 = ray_query_get_intersection_false(local, naga_query_init_tracker_for_local);
++            if ((_e22.t < 500.0) && _e22.front_face) {
 +                if (((naga_query_init_tracker_for_local & 2) == 2) && !((naga_query_init_tracker_for_local & 4) == 4)) {
 +                    if (local.get_candidate_intersection_type() == metal::raytracing::intersection_type::triangle) {
 +                local.commit_triangle_intersection();
@@ -960,12 +1019,13 @@ index 0000000..11f1503
 +        }
 +        continue;
 +    }
-+    global_1.member = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).t;
-+    global_1.member_1 = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).kind;
-+    global_1.member_2 = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).barycentrics;
-+    global_1.member_3 = as_type<int>(ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).instance_custom_data);
-+    global_1.member_4 = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).primitive_index;
-+    global_1.member_5 = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local).geometry_index;
++    RayIntersection _e27 = ray_query_get_intersection_true(local, naga_query_init_tracker_for_local);
++    global_1.member = _e27.t;
++    global_1.member_1 = _e27.kind;
++    global_1.member_2 = _e27.barycentrics;
++    global_1.member_3 = as_type<int>(_e27.instance_custom_data);
++    global_1.member_4 = _e27.primitive_index;
++    global_1.member_5 = _e27.geometry_index;
 +    if (((naga_query_init_tracker_for_local & 2) == 2) && !((naga_query_init_tracker_for_local & 4) == 4)) {
 +        local.abort();
 +    }
@@ -980,10 +1040,10 @@ index 0000000..11f1503
 +}
 diff --git a/naga/tests/out/wgsl/spv-ray-query.wgsl b/naga/tests/out/wgsl/spv-ray-query.wgsl
 new file mode 100644
-index 0000000..aed5eb1
+index 0000000..a35c51a
 --- /dev/null
 +++ b/naga/tests/out/wgsl/spv-ray-query.wgsl
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +enable wgpu_ray_query;
 +
 +struct type_8 {
@@ -1013,18 +1073,20 @@ index 0000000..aed5eb1
 +        if (select(0u, 1u, (rayQueryGetCandidateIntersection((&local)).kind == 3u)) == 1u) {
 +            rayQueryGenerateIntersection((&local), 2f);
 +        } else {
-+            if ((rayQueryGetCandidateIntersection((&local)).t < 500f) && rayQueryGetCandidateIntersection((&local)).front_face) {
++            let _e22 = rayQueryGetCandidateIntersection((&local));
++            if ((_e22.t < 500f) && _e22.front_face) {
 +                rayQueryConfirmIntersection((&local));
 +            }
 +        }
 +        continue;
 +    }
-+    global_1.member = rayQueryGetCommittedIntersection((&local)).t;
-+    global_1.member_1 = rayQueryGetCommittedIntersection((&local)).kind;
-+    global_1.member_2 = rayQueryGetCommittedIntersection((&local)).barycentrics;
-+    global_1.member_3 = bitcast<i32>(rayQueryGetCommittedIntersection((&local)).instance_custom_data);
-+    global_1.member_4 = rayQueryGetCommittedIntersection((&local)).primitive_index;
-+    global_1.member_5 = rayQueryGetCommittedIntersection((&local)).geometry_index;
++    let _e27 = rayQueryGetCommittedIntersection((&local));
++    global_1.member = _e27.t;
++    global_1.member_1 = _e27.kind;
++    global_1.member_2 = _e27.barycentrics;
++    global_1.member_3 = bitcast<i32>(_e27.instance_custom_data);
++    global_1.member_4 = _e27.primitive_index;
++    global_1.member_5 = _e27.geometry_index;
 +    rayQueryTerminate((&local));
 +    return;
 +}

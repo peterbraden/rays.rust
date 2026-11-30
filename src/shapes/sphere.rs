@@ -29,6 +29,10 @@ impl Geometry for Sphere {
         4. * std::f64::consts::PI * self.radius * self.radius
     }
 
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        Some(crate::wavefront::flat::sphere_triangles(&self.center, self.radius))
+    }
+
     fn sample_surface(&self, u: [f64; 3]) -> Option<(Vector3<f64>, Vector3<f64>)> {
         let n = crate::geometry::point_on_unit_sphere(u[0], u[1]);
         Some((self.center + n * self.radius, n))

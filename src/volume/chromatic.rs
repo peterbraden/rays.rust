@@ -53,6 +53,19 @@ pub fn begin_path() {
     PENDING.with(|p| p.borrow_mut().clear());
 }
 
+/// The path's hero channel, if it has one yet, and its ratios: for a path kept elsewhere (the
+/// wavefront's, `wavefront::integrator`), to take up again with `resume`.
+pub fn state() -> (Option<usize>, [f64; 3]) {
+    (HERO.with(|h| h.get()), RATIOS.with(|r| r.get()))
+}
+
+/// Take up a path kept elsewhere, as `state` left it.
+pub fn resume(hero: Option<usize>, ratios: [f64; 3]) {
+    HERO.with(|h| h.set(hero));
+    RATIOS.with(|r| r.set(ratios));
+    PENDING.with(|p| p.borrow_mut().clear());
+}
+
 /// The channel this path tracks chromatic media with, chosen the first time it meets one so
 /// that paths that never do draw no random number for it.
 pub fn hero() -> usize {
@@ -125,7 +138,8 @@ pub fn side_weight(hit: Option<f64>) -> Color {
     weight_of(ratios)
 }
 
-fn weight_of(r: [f64; 3]) -> Color {
+/// The weight of light gathered on a path with ratios `r` (`weight`).
+pub fn weight_of(r: [f64; 3]) -> Color {
     if r == [1.; 3] {
         return Color::white();
     }

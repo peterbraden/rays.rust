@@ -30,7 +30,9 @@ pub(super) struct Acceleration {
 
 /// Whether to trace by ray queries on this adapter.
 pub(super) fn wanted(adapter: &wgpu::Adapter) -> bool {
-    wanted_on(adapter.features(), adapter.get_info().device_type, std::env::var_os("RAYS_GPU_BVH").is_some())
+    // `RAYS_GPU_RAY_QUERY=1` takes ray queries on a software device too, to test them there.
+    let forced = std::env::var_os("RAYS_GPU_RAY_QUERY").is_some() && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+    forced || wanted_on(adapter.features(), adapter.get_info().device_type, std::env::var_os("RAYS_GPU_BVH").is_some())
 }
 
 /// Whether to trace by ray queries on a device with `features` of `kind`, unless the BVH is
@@ -50,7 +52,8 @@ fn split(prims: &[GpuPrim]) -> (Vec<u32>, Vec<u32>) {
 pub(super) fn map_table(prims: &[GpuPrim], tables: &mut Vec<f32>) -> f32 {
     let (triangles, boxes) = split(prims);
     let at = tables.len() as u32;
-    tables.push(f32::from_bits(triangles.len() as u32));
+    // (`pathtrace::ray_query::MAP_HEADER` words: how many of each.)
+    tables.extend([triangles.len() as u32, boxes.len() as u32].map(f32::from_bits));
     tables.extend(triangles.iter().chain(&boxes).map(|&i| f32::from_bits(i)));
     f32::from_bits(at + 1)
 }
@@ -189,7 +192,7 @@ mod tests {
         let w = map_table(&prims, &mut tables);
         assert_eq!(w.to_bits(), 4);
         let read: Vec<u32> = tables[3..].iter().map(|f| f.to_bits()).collect();
-        assert_eq!(read, [3, 0, 2, 4, 1, 3]);
+        assert_eq!(read, [3, 2, 0, 2, 4, 1, 3]);
     }
 
     #[test]

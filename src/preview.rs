@@ -1,4 +1,5 @@
-//! An interactive preview: the same path tracer, driven a few rows at a time by a caller that
+//! An interactive preview: the same renderer as the command line's on the CPU, the wavefront's
+//! kernels (`wavefront::integrator::Kernels`), driven a few rows at a time by a caller that
 //! wants to stay responsive and to restart when the scene is edited.
 //!
 //! `rendercontext::render` runs a whole image to completion on every thread, which suits the
@@ -7,19 +8,21 @@
 //! layer on request. A layer is one pass over the image at `samples_per_chunk`^2 samples per
 //! pixel; the caller adds layers up and divides by their count.
 //!
-//! Each (layer, pixel) has its own random stream (see `rendercontext::render_pixel`), so
+//! Each (layer, pixel) has its own random stream (see `kernels::camera_ray`), so
 //! layers can be rendered in any order, by any number of independent `Preview`s of the same
 //! scene, and add up to the image the command line gives. `web/` uses this for parallelism:
 //! each web worker has its own copy of the scene and renders different layers.
 use crate::output::OutputOpts;
 use crate::raycaster::{Raycaster, Shading};
-use crate::rendercontext::render_pixel;
 use crate::scene::Scene;
 use crate::scenefile::SceneFile;
 use serde_json::Value;
 
 pub struct Preview {
     pub scene: Scene,
+    /// The scene laid out for the kernels (`wavefront::integrator::lay_out`), kept when the
+    /// camera moves, as the GPU's buffers are.
+    wavefront: (crate::wavefront::flat::FlatScene, std::sync::Arc<crate::wavefront::integrator::Layout>),
 }
 
 impl Preview {
@@ -28,7 +31,15 @@ impl Preview {
     pub fn new(json: &str) -> Preview {
         // A preview is rebuilt after every edit: build only what the edit changed.
         SceneFile::keep_objects_between_builds(true);
-        Preview { scene: SceneFile::from_string(json.to_string()) }
+        let scene = SceneFile::from_string(json.to_string());
+        let wavefront = crate::wavefront::integrator::lay_out(&scene).unwrap_or_else(|e| panic!("The scene can't be rendered: {}", e));
+        Preview { scene, wavefront }
+    }
+
+    /// The kernels that render the scene.
+    pub fn kernels(&self) -> crate::wavefront::integrator::Kernels<'_> {
+        let (flat, layout) = &self.wavefront;
+        crate::wavefront::integrator::Kernels::laid_out(&self.scene, flat, layout.clone())
     }
 
     pub fn width(&self) -> usize { self.scene.image.width }
@@ -52,20 +63,17 @@ impl Preview {
         let (w, h) = (self.width(), self.height());
         // Layer n is samples n * per to (n + 1) * per of every pixel, each with a stream of its own.
         let per = self.samples_per_layer();
-        let mut cast = 0;
-        for (row, y) in (y0 .. y1.min(h)).enumerate() {
-            for x in 0 .. w {
-                // The renderer's rows run from the bottom; images' from the top.
-                let (c, _, sum, _) = render_pixel(x, h - 1 - y, layer * per, per, &self.scene);
-                let sum = sum.ignore_nan();
-                let i = (row * w + x) * 3;
-                out[i] = sum.rgb.x as f32;
-                out[i + 1] = sum.rgb.y as f32;
-                out[i + 2] = sum.rgb.z as f32;
-                cast += c;
-            }
+        let kernels = self.kernels();
+        // The renderer's rows run from the bottom; images' from the top.
+        let pixels: Vec<usize> = (y0 .. y1.min(h)).flat_map(|y| (0 .. w).map(move |x| (h - 1 - y) * w + x)).collect();
+        let done = kernels.samples(&pixels, &vec![layer * per; pixels.len()], &vec![per; pixels.len()]);
+        for (i, sum) in done.sums.iter().enumerate() {
+            let sum = sum.ignore_nan();
+            out[i * 3] = sum.rgb.x as f32;
+            out[i * 3 + 1] = sum.rgb.y as f32;
+            out[i * 3 + 2] = sum.rgb.z as f32;
         }
-        cast
+        done.rays.iter().sum()
     }
 
     /// Render a whole layer on every thread, for a caller with threads to use (`render_rows`
@@ -151,7 +159,7 @@ pub(crate) mod tests {
             }
         }
         let rc = Mutex::new(RenderContext::new(w, h, false, "t.json"));
-        render(&p.scene, &rc, None, |_| None::<()>, |_| ());
+        render(&p.scene, &rc, &p.kernels(), |_| None::<()>, |_| ());
         let img = rc.lock().unwrap().snapshot();
         for (i, px) in img.pixels.iter().enumerate() {
             for ch in 0 .. 3 {

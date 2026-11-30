@@ -8,6 +8,22 @@ use crate::participatingmedia::ParticipatingMedium;
 use crate::output::OutputOpts;
 use crate::sceneobject::SceneObject;
 use std::sync::Arc;
+
+thread_local! {
+    /// Whether lights are chosen without the light BVH on this thread (`without_light_bvh`).
+    static WITHOUT_LIGHT_BVH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with lights chosen as though the scene had no light BVH: by power
+/// (`Scene::area_light_choice`), as the wavefront's kernels choose them, for a vertex the host
+/// shades for them, whose next vertex may be theirs and must count a light it finds by the
+/// same chance of choosing it (multiple importance sampling).
+pub fn without_light_bvh<R>(f: impl FnOnce() -> R) -> R {
+    let was = WITHOUT_LIGHT_BVH.with(|w| w.replace(true));
+    let r = f();
+    WITHOUT_LIGHT_BVH.with(|w| w.set(was));
+    r
+}
 use crate::skysphere::SkyMaterial;
 
 /// What a path contributes when it is cut short. Paths always stop at `max_depth`, or when their
@@ -444,7 +460,13 @@ impl Scene {
     /// (a shadow ray each is cheap, and beats choosing one), or there is no light BVH; otherwise
     /// the BVH chooses among them with the area lights.
     pub fn sums_point_lights(&self) -> bool {
-        self.light_bvh.is_none() || self.lights.len() <= BVH_POINT_LIGHTS
+        self.light_bvh().is_none() || self.lights.len() <= BVH_POINT_LIGHTS
+    }
+
+    /// The light BVH lights are chosen by, if there is one and this thread isn't shading for
+    /// the wavefront's kernels (`without_light_bvh`).
+    pub fn light_bvh(&self) -> Option<&crate::light_bvh::LightBvh> {
+        if WITHOUT_LIGHT_BVH.with(|w| w.get()) { None } else { self.light_bvh.as_ref() }
     }
 
     /// How many of the light BVH's lights are area lights (the rest are point lights).

@@ -261,7 +261,7 @@ pub fn sample_lights_through(point: &Vector3<f64>, s: &Scene, response: impl Fn(
 /// by `lobe` (`LightBvh::sample_towards`).
 pub fn sample_lights_towards(point: &Vector3<f64>, s: &Scene, lobe: Option<&crate::light_bvh::Lobe>,
                              response: impl Fn(&Vector3<f64>, f64) -> Color, transmit: &dyn Fn(&Ray, f64) -> Color) -> Color {
-    let bvh = match &s.light_bvh {
+    let bvh = match s.light_bvh() {
         None => {
             if !s.render.sample_lights || s.area_lights.is_empty() {
                 return Color::black();
@@ -336,7 +336,7 @@ pub(crate) fn sample_area_light_from(point: &Vector3<f64>, s: &Scene, i: usize, 
 /// (`Scene::area_light_choice`), times the shape's own density per solid angle
 /// (`Geometry::pdf_from`).
 pub fn area_light_pdf(point: &Vector3<f64>, y: &Vector3<f64>, n_y: &Vector3<f64>, light: &SceneObject, s: &Scene) -> f64 {
-    let chosen = s.area_light_index(light).map_or(0., |i| match &s.light_bvh {
+    let chosen = s.area_light_index(light).map_or(0., |i| match s.light_bvh() {
         Some(bvh) => bvh.pmf(point, i),
         None => s.area_light_choice.probability(i),
     });

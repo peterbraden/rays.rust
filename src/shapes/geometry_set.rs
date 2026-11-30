@@ -90,6 +90,28 @@ impl<T: Geometry + Sync + Send> Geometry for GeometrySet<T> {
         Some(all)
     }
 
+    /// Each item's primitives with the faces they report, as the set's hits report its items'
+    /// (a tree's leaves, `Tagged` with the leaf each triangle is of).
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        let mut all = Vec::new();
+        for item in &self.items {
+            all.extend(item.flatten_faces()?);
+        }
+        Some(all)
+    }
+
+    fn instances(&self) -> Option<Vec<crate::shapes::geometry::Instanced>> {
+        self.items.iter().map(|i| i.instance()).collect()
+    }
+
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        let mut all = Vec::new();
+        for item in &self.items {
+            all.extend(item.flatten_tagged()?);
+        }
+        Some(all)
+    }
+
     /// The primitives of every item: an instanced tree counts all its triangles each time.
     fn primitives(&self) -> u64 {
         self.primitives
@@ -101,6 +123,38 @@ mod tests {
     use super::*;
     use crate::shapes::sphere::Sphere;
     use crate::geometry::Pcg32;
+
+    /// Flattened, a set of tagged triangles (a tree's leaves) is its triangles, each with the
+    /// face its hits report.
+    #[test]
+    fn test_flattened_faces_are_the_hits_faces() {
+        use crate::shapes::geometry::Tagged;
+        use crate::shapes::triangle::Triangle;
+        let mut rng = Pcg32::new(3, 0);
+        let mut u = || rng.next_f64();
+        let leaves: Vec<Arc<Tagged<Arc<Triangle>>>> = (0 .. 200).map(|k| {
+            let c = Vector3::new(u() * 4. - 2., u() * 4. - 2., u() * 4. - 2.);
+            let d = |u: f64| Vector3::new(u - 0.5, u * 0.7 - 0.2, 0.3 - u);
+            Arc::new(Tagged { item: Arc::new(Triangle::new(c, c + d(u()), c + d(u()).yzx())), face: k / 3 })
+        }).collect();
+        let set = GeometrySet::new(&leaves);
+        let prims = set.flatten_faces().unwrap();
+        let mut hits = 0;
+        for _ in 0 .. 3000 {
+            let r = Ray { ro: Vector3::new(u() * 8. - 4., u() * 8. - 4., -6.), rd: Vector3::new(u() * 0.4 - 0.2, u() * 0.4 - 0.2, 1.).normalize() };
+            let flat = prims.iter().filter_map(|(p, f)| p.intersect(&r, 1e-9, f64::INFINITY).map(|h| (h.0, *f))).min_by(|a, b| a.0.total_cmp(&b.0));
+            match (set.intersects(&r), flat) {
+                (None, None) => (),
+                (Some(x), Some((dist, face))) => {
+                    hits += 1;
+                    assert!((x.dist - dist).abs() < 1e-9 * (1. + dist));
+                    assert_eq!(x.face, face);
+                },
+                (x, f) => panic!("{:?} vs {:?}", x.map(|x| x.dist), f),
+            }
+        }
+        assert!(hits > 100, "{}", hits);
+    }
 
     /// Random overlapping spheres, and the nearest hit by testing every one.
     #[test]

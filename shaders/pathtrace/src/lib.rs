@@ -188,6 +188,44 @@ pub const PRIM_OCEAN: u32 = 3;
 /// `intersect_surface` and `intersect_media`, and `HostShapes` for shadow rays), and shades
 /// it (`MAT_HOST`). Only where the host can be asked at each ray: on the CPU.
 pub const PRIM_HOST: u32 = 4;
+/// A copy of a prototype (a scatter's boulder, a set's shared shape): its test record's
+/// `v0.x` is its index among the instances, as bits (`instance_record`), and its box is the
+/// top tree's. The traversal goes into the prototype's own tree, its ray in the prototype's
+/// space (`traverse`); a hit inside one has `hit.w` = 2 + the instance (`hit_instance`).
+pub const PRIM_INSTANCE: u32 = 5;
+
+/// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
+/// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
+pub const INSTANCE_SIZE: u32 = 16;
+
+/// The traversal's stack entry that leaves the instance it went into (`traverse`): no interior
+/// node or leaf is that.
+const INSTANCE_EXIT: u32 = 0x7fff_fffe;
+
+/// The instance a hit is inside, from its `hit.w` (1 outside any; 2 + the instance inside one).
+pub fn hit_instance(h: Vec4) -> u32 {
+    if h.w >= 2.0 { (h.w - 2.0) as u32 } else { NONE }
+}
+
+/// Instance `k`'s map into its prototype's space (three rows of an affine map) and its
+/// prototype's root node.
+fn instance_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, u32) {
+    let base = s.params.shadows.z + k * INSTANCE_SIZE;
+    // (Not a closure over the tables: naga can't take one that holds a slice of a buffer.)
+    (table_vec4(s.tables, base), table_vec4(s.tables, base + 4), table_vec4(s.tables, base + 8), at(s.tables, base + 12).to_bits())
+}
+
+/// Four floats of `tables` from `at`.
+fn table_vec4(tables: &[f32], i: u32) -> Vec4 {
+    Vec4::new(at(tables, i), at(tables, i + 1), at(tables, i + 2), at(tables, i + 3))
+}
+
+/// A direction from a prototype's space back out, as normals go: by the transpose of the map
+/// into it (the inverse transpose of the instance's own map), normalised.
+fn instance_normal(s: &Scene, k: u32, n: Vec3) -> Vec3 {
+    let (r0, r1, r2, _) = instance_record(s, k);
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
+}
 /// The sea's record: the planet's radius (0 for the plane y = 0), where its waves displace the
 /// surface (the centre's x and z, and how far from it), the waves' greatest height and slope,
 /// how many tiles of waves there are and how many of them displace (the rest only tilt the
@@ -601,7 +639,8 @@ pub const MAX_PACKED_INDEX: u32 = 1 << 24;
 /// A primitive whole again, from both parts: for shading, where the test's saving doesn't
 /// matter and the original vertices do (an edge added back to a vertex isn't the vertex).
 fn whole_prim(s: &Scene, i: u32) -> Prim {
-    let count = s.params.counts.x + s.params.counts.y;
+    // (Every primitive: the bounded, the planes and shapes, then the prototypes' triangles.)
+    let count = s.params.counts.x + s.params.counts.y + s.params.shadows.y;
     let v0 = at(s.prims, PRIM_TEST * i);
     let kind = at(s.prims, PRIM_TEST * i + 1).w as u32;
     let at_shading = PRIM_TEST * count + PRIM_SHADING * i;
@@ -1109,6 +1148,11 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
                 n = i.normalize();
             }
         }
+        // A prototype's triangle, in an instance: its normals out of the prototype's space.
+        let k = hit_instance(h);
+        if k != NONE {
+            return (instance_normal(s, k, g), instance_normal(s, k, n));
+        }
         (g, n)
     } else if kind == PRIM_SPHERE {
         let n = (ro + rd * h.x - p.v0.xyz()) / p.v0.w;
@@ -1184,7 +1228,13 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
     // time it comes off.
     let mut j = np;
     let mut end = np + s.params.counts.y;
-    let inv = Vec3::ONE / rd;
+    // The ray as the tree being traversed sees it: the scene's, or inside an instance
+    // (`instance`), its prototype's. Its direction isn't normalised there, so distances along
+    // it are the same in both.
+    let (world_ro, world_rd) = (ro, rd);
+    let (mut ro, mut rd) = (ro, rd);
+    let mut inv = Vec3::ONE / rd;
+    let mut instance = NONE;
     let mut stack = [0u32; STACK];
     let mut entered = [0f32; STACK];
     let mut sp = 0usize;
@@ -1193,11 +1243,37 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
     loop {
         if j < end {
             count_prim();
+            // An instance: into its prototype's tree, the rest of this leaf and the way back
+            // out kept on the stack beneath it (where there is room for both).
+            if instance == NONE && at(s.prims, PRIM_TEST * j + 1).w as u32 == PRIM_INSTANCE {
+                if sp + 2 <= STACK {
+                    let k = at(s.prims, PRIM_TEST * j).x.to_bits();
+                    let (r0, r1, r2, root) = instance_record(s, k);
+                    if j + 1 < end {
+                        stack[sp] = child(j + 1, end - j - 1);
+                        entered[sp] = -INF;
+                        sp += 1;
+                    }
+                    stack[sp] = INSTANCE_EXIT;
+                    entered[sp] = -INF;
+                    sp += 1;
+                    let o = world_ro.extend(1.0);
+                    ro = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+                    rd = Vec3::new(r0.xyz().dot(world_rd), r1.xyz().dot(world_rd), r2.xyz().dot(world_rd));
+                    inv = Vec3::ONE / rd;
+                    instance = k;
+                    node = root;
+                    end = j;
+                    continue;
+                }
+                j += 1;
+                continue;
+            }
             let h = intersect_prim(s, j, ro, rd, tmin, best.t);
             if h.w > 0.0 {
                 best.t = h.x;
                 best.prim = j;
-                best_h = h;
+                best_h = if instance == NONE { h } else { h.truncate().extend(2.0 + instance as f32) };
                 if any_hit {
                     return (best.prim, best_h);
                 }
@@ -1217,6 +1293,14 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
                 continue;
             }
             next = stack[sp];
+        }
+        if next == INSTANCE_EXIT {
+            // Back out of the instance, to the scene's ray.
+            ro = world_ro;
+            rd = world_rd;
+            inv = Vec3::ONE / rd;
+            instance = NONE;
+            continue;
         }
         if next & LEAF != 0 {
             j = next & (MAX_LEAF_ITEMS - 1);

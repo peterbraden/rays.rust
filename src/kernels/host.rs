@@ -75,7 +75,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     // the precision the renderer's materials offset their rays by. (A ray that grazed the
     // primitive in f32 and misses it in f64 ends here: its vertex was an edge's.)
     let prim = p.state.z;
-    let Some(hit) = crate::shapes::leaving::with(from, || flat.refine(prim, &ray, p.hit.x as f64)) else { return next };
+    let Some(hit) = crate::shapes::leaving::with(from, || flat.refine_in(prim, pathtrace::hit_instance(p.hit), &ray, p.hit.x as f64)) else { return next };
     let depth = p.beta.w as u32;
     let mut v = HostVertex {
         ray,
@@ -161,9 +161,8 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
     // (A surface leaves what the path has done in media as it was; a collision in a medium
     // the host walks counts there.)
-    let listed = (flat.prims.len() + flat.planes.len()) as u32;
-    let media = match prim.checked_sub(listed) {
-        Some(k) if flat.shapes[k as usize].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k as usize, v.volume.0),
+    let media = match flat.shape_of(prim) {
+        Some(k) if flat.shapes[k].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k, v.volume.0),
         _ => p.state.y,
     };
     next.state.y = (media & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
@@ -182,9 +181,8 @@ pub fn deferred_rays(p: &PathState) -> u64 {
 /// (`scheduler::ObjectStats`): an object whose material isn't data by its place in
 /// `FlatScene::hosts`; a shape the host intersects after them, by its place in `shapes`.
 pub fn object_key(flat: &FlatScene, prim: u32) -> Option<usize> {
-    let listed = flat.prims.len() + flat.planes.len();
-    if prim as usize >= listed {
-        return Some(shape_key(flat, prim as usize - listed));
+    if let Some(k) = flat.shape_of(prim) {
+        return Some(shape_key(flat, k));
     }
     match flat.hit_material(prim) {
         crate::wavefront::flat::FlatMaterial::Host { object } => Some(*object as usize),

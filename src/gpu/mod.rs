@@ -352,7 +352,8 @@ impl GpuRenderer {
         // With ray queries, the hardware traces the bounded primitives (`rt`), found through a
         // table in `tables`.
         #[cfg(not(target_arch = "wasm32"))]
-        let ray_query = rt::wanted(&adapter) && params.counts.x > 0;
+        // (Not with instances, which the acceleration structures don't hold yet.)
+        let ray_query = rt::wanted(&adapter) && params.counts.x > 0 && flat.instances.is_empty();
         #[cfg(target_arch = "wasm32")]
         let ray_query = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2502,6 +2503,52 @@ mod tests {
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
         crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_instances_on_the_device_are_the_cpus() {
+        // A scatter's boulders as instances of two prototypes (`pathtrace::PRIM_INSTANCE`):
+        // the device's traversal into them gives the CPU's kernels' picture.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 64, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 2.5, -7], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "B": { "type": "lambertian", "albedo": [0.7, 0.4, 0.3] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "scatter", "seed": 4, "area": {"min": [-5, -4], "max": [5, 6]}, "spacing": 1.2,
+                  "items": [ { "boulder": { "angularity": 0.6, "detail": 2 }, "variants": 2, "size": [0.3, 0.7], "material": "B" } ] }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.prototypes.len() == 2 && flat.instances.len() > 10);
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // Pixel by pixel too: an instance missed or its normals turned would show in a few.
+        let mut worst = 0f64;
+        for (g, c) in gpu_image.pixels.iter().zip(&cpu_image.pixels) {
+            worst = worst.max((g.rgb - c.rgb).norm() / (0.05 + c.rgb.norm()));
+        }
+        assert!(worst < 0.25, "a pixel off by {}", worst);
         let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
         let (g, c) = (total(&gpu_image), total(&cpu_image));
         for ch in 0..3 {

@@ -630,6 +630,7 @@ impl Buffers {
                 },
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
+                Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
             }
             g
         };
@@ -653,15 +654,39 @@ impl Buffers {
             };
             prims.push(g);
         }
+        // The prototypes' triangles, in their own space (`pathtrace::PRIM_INSTANCE`).
+        let mut prototype_prims = 0usize;
+        for p in &flat.prototypes {
+            let m = material_index[p.material as usize];
+            for prim in &p.prims {
+                let Prim::Triangle { v, n } = prim else { unreachable!("a prototype is triangles") };
+                let mut g = GpuPrim::zeroed();
+                g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, m, 0, 0);
+                let at = |v: &Vector3<f64>| Vec4::new(v.x as f32, v.y as f32, v.z as f32, 0.);
+                (g.v0, g.v1, g.v2) = (at(&v[0]), at(&v[1]), at(&v[2]));
+                if let Some(n) = n {
+                    (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
+                    g.info.w = 1;
+                }
+                prims.push(g);
+            }
+            prototype_prims += p.prims.len();
+        }
         if prims.is_empty() {
             prims.push(GpuPrim::zeroed());
         }
         // The shader's traversal stack holds at most one child per level of interior nodes.
         let exported: Vec<_> = flat.bvh.export().into_iter()
             .map(|(b, x, y)| (crate::shapes::bbox::BBox::new(b.min.coords - origin, b.max.coords - origin), x, y)).collect();
-        let depth = bvh_depth(&exported);
+        // (Into an instance, the traversal keeps two more entries, and goes as deep again as
+        // its prototype's tree.)
+        let prototype_depth = flat.prototypes.iter().map(|p| bvh_depth(&p.bvh.export()) + 2).max().unwrap_or(0);
+        let depth = bvh_depth(&exported) + prototype_depth;
         if depth > pathtrace::STACK {
             return Err(format!("a BVH {} levels deep (the shader's stack holds {})", depth, pathtrace::STACK));
+        }
+        if flat.instances.len() >= pathtrace::MAX_PACKED_INDEX as usize {
+            return Err(format!("{} instances (a hit names one in a float, exact to {})", flat.instances.len(), pathtrace::MAX_PACKED_INDEX));
         }
         if prims.len() > pathtrace::MAX_LEAF_ITEMS as usize {
             return Err(format!("{} primitives (the shader's traversal counts to {})", prims.len(), pathtrace::MAX_LEAF_ITEMS));
@@ -670,7 +695,19 @@ impl Buffers {
         if prims.len().max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
             return Err(format!("{} primitives or materials (the shader's buffers count to {})", prims.len().max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
         }
-        let nodes = gpu_nodes(&exported)?;
+        let mut nodes = gpu_nodes(&exported)?;
+        // Each prototype's tree after the scene's, its interior nodes' indices and its leaves'
+        // first triangles moved to where they are now; its root where its instances go in.
+        let mut roots = Vec::with_capacity(flat.prototypes.len());
+        for (p, start) in flat.prototypes.iter().zip(&flat.prototype_start) {
+            let base = nodes.len() as u32;
+            roots.push(base);
+            for mut n in gpu_nodes(&p.bvh.export())? {
+                let moved = |c: u32, count: u32| if c == pathtrace::NO_CHILD { c } else if count > 0 { c + start } else { c + base };
+                (n.a, n.b) = (moved(n.a, n.a_count), moved(n.b, n.b_count));
+                nodes.push(n);
+            }
+        }
 
         // Tables: emitters' primitives and their cumulative distribution, then the sky.
         let mut tables: Vec<f32> = Vec::new();
@@ -709,6 +746,19 @@ impl Buffers {
                 tables.extend(record);
                 materials[material_index[m] as usize].a = block;
             }
+        }
+        // The instances (`pathtrace::instance_record`): each one's map from the kernels' frame
+        // into its prototype's space, and its prototype's root.
+        let instances_off = tables.len() as u32;
+        for i in &flat.instances {
+            let into = i.to_world.try_inverse().ok_or("an instance that can't be undone")?
+                * crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(origin));
+            let m = into.matrix();
+            for row in 0..3 {
+                tables.extend((0..4).map(|c| m[(row, c)] as f32));
+            }
+            tables.push(f32::from_bits(roots[i.prototype as usize]));
+            tables.extend([0f32; 3]);
         }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
@@ -827,7 +877,9 @@ impl Buffers {
             origin: v4(origin, 0.),
             // A vertex's shadow rays (`pathtrace::trace_shadows`): every point light, the sun's
             // octaves (the Oz approximation's in a medium that takes it), an area light, the sky.
-            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, 0, 0, 0),
+            // (And the prototypes' triangles, which follow every other primitive, and where the
+            // instances are in `tables`.)
+            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, 0),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }

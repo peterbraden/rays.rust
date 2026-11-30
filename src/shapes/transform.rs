@@ -208,6 +208,14 @@ impl Geometry for Transform {
         self.item.flatten_faces()?.iter().map(|(p, face)| Some((p.transformed(&self.transform)?, *face))).collect()
     }
 
+    fn instance(&self) -> Option<crate::shapes::geometry::Instanced> {
+        Some(crate::shapes::geometry::Instanced { shape: self.item.clone(), transform: self.transform, keep: u32::MAX, add: 0 })
+    }
+
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        self.item.flatten_tagged()?.iter().map(|(p, face, part)| Some((p.transformed(&self.transform)?, *face, *part))).collect()
+    }
+
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         if let Some(prims) = self.flatten_faces() {
             return Some(prims);

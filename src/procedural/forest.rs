@@ -70,6 +70,21 @@ impl<T: Geometry> Geometry for PartOf<T> {
         self.item.occludes(r, min, max)
     }
 
+    // Its item's primitives, their faces this part's as its hits' are (`own`).
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        Some(self.item.flatten_faces()?.into_iter().map(|(p, face)| (p, (self.part << PART_SHIFT) | (face & ((1 << PART_SHIFT) - 1)))).collect())
+    }
+
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        Some(self.flatten_faces()?.into_iter().map(|(p, face)| (p, face, 0)).collect())
+    }
+
+    // Its item's copy, its faces this part's (as `own`).
+    fn instance(&self) -> Option<crate::shapes::geometry::Instanced> {
+        let mask = (1 << PART_SHIFT) - 1;
+        self.item.instance().map(|i| crate::shapes::geometry::Instanced { keep: i.keep & mask, add: (i.add & mask) | (self.part << PART_SHIFT), ..i })
+    }
+
     fn bounds(&self) -> BBox {
         self.item.bounds()
     }

@@ -637,7 +637,6 @@ impl Kernels<'_> {
         let f32s = |c: &Color| Vec3::new(c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32);
         let beta = Color::new(p.beta.x as f64, p.beta.y as f64, p.beta.z as f64);
         let depth = p.beta.w as u32;
-        let listed = flat.prims.len() + flat.planes.len();
         let miss = p.state.z == u32::MAX;
         let dist = if miss { f64::INFINITY } else { p.hit.x as f64 };
         let reaches_sky = dist >= crate::light::SUN_SHADOW_DISTANCE;
@@ -661,7 +660,7 @@ impl Kernels<'_> {
         // (past a collision): before the collision's vertex, which finds its stretch of the ray
         // by the walk this leaves (`volume::EQUIANGULAR_RAY`).
         if crate::volume::any_equiangular(s) {
-            let collision = !miss && (p.state.z as usize) >= listed && flat.shapes[p.state.z as usize - listed].0.geometry.is_stochastic();
+            let collision = !miss && flat.shape_of(p.state.z).is_some_and(|k| flat.shapes[k].0.geometry.is_stochastic());
             let surface = if collision { s.objects.nearest_surface(ray, dist) } else { dist };
             light = light + crate::volume::equiangular_inscattering(ray, surface, s);
         }
@@ -738,7 +737,10 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // Off the surface, on the side the ray arrived from (`trace::trace_intersection`).
     let bias = s.render.shadow_bias.max(found.spawn_offset());
     let hit = Intersection { point: found.point + found.facing_normal(&p.ray) * bias, ..found };
-    let shaded = crate::trace::shading(&p.ray, &*o.medium, &hit, s);
+    // (A part of a combined shape may have its own medium, `csg::Tagged`, as in
+    // `trace::trace_sample`.)
+    let medium = o.medium.part(h.part).unwrap_or(&*o.medium);
+    let shaded = crate::trace::shading(&p.ray, medium, &hit, s);
     // A moon is sampled as a light (`Scene::moonlight`): a ray that finds it counts it as one
     // that finds the sun's disc (`trace::trace_sample`).
     if let Some(moon) = s.moonlight.as_ref().filter(|m| m.is_on(&hit.point)) {
@@ -766,7 +768,7 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     let interaction = match from_covers {
         Some(x) => x,
         None => {
-            let material = o.medium.material_at(hit.point);
+            let material = medium.material_at(hit.point);
             if defer && material.direct_emit() {
                 crate::material::functions::defer();
             }
@@ -840,8 +842,8 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     // A shape the host intersects is the host's to shade whatever its material; else a
     // material that isn't data.
     let listed = flat.prims.len() + flat.planes.len();
-    let o = if hit.prim as usize >= listed {
-        &flat.shapes[hit.prim as usize - listed].0
+    let o = if let Some(k) = flat.shape_of(hit.prim) {
+        &flat.shapes[k].0
     } else if let FlatMaterial::Host { object } = flat.hit_material(hit.prim) {
         &flat.hosts[*object as usize]
     } else {
@@ -1573,6 +1575,80 @@ pub mod tests {
                     // (The crop's rows from the top, the renderer's from the bottom.)
                     let (fx, fy, _) = cropped.image.in_frame(x, y);
                     assert_eq!(b[y * 5 + x].rgb, a[fy * 12 + fx].rgb, "spectral {}: pixel ({}, {})", spectral, x, y);
+                }
+            }
+        }
+    }
+
+    /// Combined shapes whose parts have materials of their own: a transformed box in its own
+    /// material, flattened with each primitive's part (`Geometry::flatten_tagged`,
+    /// `FlatScene::prim_part`), and a union of spheres in two materials, a shape the host
+    /// intersects and shades by the part it hits; one of each part's materials the kernels',
+    /// the other the host's. The picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_parts_in_materials_of_their_own_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.4, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "R": { "type": "lambertian", "albedo": [0.8, 0.2, 0.1] },
+                "C": { "type": "checker", "colors": [[0.9, 0.9, 0.2], [0.1, 0.2, 0.8]], "scale": [6, 6] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "box", "min": [-0.4, 0, -0.4], "max": [0.4, 0.6, 0.4], "material": "C" },
+                  "rotate": { "yaw": 30 }, "translate": [-0.8, 0, 0.3] },
+                { "type": "union", "items": [
+                    { "type": "sphere", "location": [0.8, 0.45, 0], "radius": 0.45, "material": "R" },
+                    { "type": "sphere", "location": [1.2, 0.75, 0.2], "radius": 0.3, "material": "C" }
+                ] }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(!flat.prim_part.is_empty(), "the box flattened by part");
+        assert_eq!(flat.shapes.len(), 1, "the union is the host's");
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Instances (`FlatScene::instances`): a scatter's copies of a few boulders are kept as
+    /// each boulder once and each copy an instance of it, which the kernels' traversal goes
+    /// into (`pathtrace::PRIM_INSTANCE`); the picture is the path tracer's, tile by tile, with
+    /// the boulders' material the kernels' and the host's.
+    #[test]
+    fn test_instances_agree_with_the_path_tracer() {
+        for material in [r#""material": "B""#, r#""material": "C""#] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+                "sun": {{ "direction": [-1, 2, -1], "intensity": 2 }},
+                "camera": {{ "location": [0, 2.5, -7], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.8 }},
+                "materials": {{
+                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }},
+                    "B": {{ "type": "lambertian", "albedo": [0.7, 0.4, 0.3] }},
+                    "C": {{ "type": "checker", "colors": [[0.9, 0.9, 0.2], [0.1, 0.2, 0.8]], "scale": [8, 8] }}
+                }},
+                "objects": [
+                    {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "scatter", "seed": 4, "area": {{"min": [-5, -4], "max": [5, 6]}}, "spacing": 1.2,
+                      "items": [ {{ "boulder": {{ "angularity": 0.6, "detail": 2 }}, "variants": 2, "size": [0.3, 0.7], {material} }} ] }}
+                ]
+            }}"#, material = material));
+            let flat = FlatScene::build(&s).unwrap();
+            assert!(flat.prototypes.len() == 2 && flat.instances.len() > 10, "{} prototypes, {} instances", flat.prototypes.len(), flat.instances.len());
+            let n = 256;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+            for t in 0..6 {
+                for ch in 0..3 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", material, t, ch, a[t][ch], b[t][ch]);
                 }
             }
         }

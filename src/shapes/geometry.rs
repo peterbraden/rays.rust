@@ -140,6 +140,21 @@ pub trait Geometry: Sync{
     // (`uv`, `undisplaced`): by default its index if the shape's faces are its primitives
     // (`faces_are_primitives`), else 0. A shape whose faces are something else (a displaced
     // terrain's cells) says so here.
+    // Where this is a copy of a shared shape (a transform of one): that shape, the map from its
+    // space, and how its hits' faces become this one's (`Instanced`). Implemented by
+    // `Transform` and the wrappers about one that only retag faces.
+    fn instance(&self) -> Option<Instanced> { None }
+
+    // Where this is a set of such copies (`GeometrySet`): each, for the wavefront's kernels to
+    // keep each shape once (`wavefront::flat::Prototype`) and the copies as instances of it.
+    fn instances(&self) -> Option<Vec<Instanced>> { None }
+
+    // As `flatten_faces`, with the part of a combined shape each primitive is of, as its hits
+    // report it (`csg::Tagged`), which a medium of several parts shades by: 0 for the whole.
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        Some(self.flatten_faces()?.into_iter().map(|(p, face)| (p, face, 0)).collect())
+    }
+
     fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         let by_face = self.faces_are_primitives();
         Some(self.flatten()?.into_iter().enumerate().map(|(i, p)| (p, if by_face { i as u32 } else { 0 })).collect())
@@ -277,6 +292,9 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn transmittance_color(&self, r: &Ray, min: f64, max: f64) -> crate::color::Color { (**self).transmittance_color(r, min, max) }
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> { (**self).flatten() }
     fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_faces() }
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> { (**self).flatten_tagged() }
+    fn instance(&self) -> Option<Instanced> { (**self).instance() }
+    fn instances(&self) -> Option<Vec<Instanced>> { (**self).instances() }
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_parts() }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }
@@ -285,6 +303,15 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }
     fn medium(&self) -> Option<&crate::volume::Volume> { (**self).medium() }
     fn faces_are_primitives(&self) -> bool { (**self).faces_are_primitives() }
+}
+
+/// A copy of a shared shape (`Geometry::instance`): the shape, the map from its space to
+/// the world, and how the faces its hits report become the copy's: (face & `keep`) | `add`.
+pub struct Instanced {
+    pub shape: std::sync::Arc<dyn Geometry + Sync + Send>,
+    pub transform: Affine3<f64>,
+    pub keep: u32,
+    pub add: u32,
 }
 
 /// A geometry whose hits report `face`, so a composite object made of many of them (eg. the
@@ -314,6 +341,11 @@ impl<T: Geometry> Geometry for Tagged<T> {
 
     fn transformed_bounds(&self, t: &Affine3<f64>) -> BBox {
         self.item.transformed_bounds(t)
+    }
+
+    // Its item's primitives, each reporting this one's face, as its hits do.
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        Some(self.item.flatten()?.into_iter().map(|p| (p, self.face)).collect())
     }
 
     fn bounds(&self) -> BBox {

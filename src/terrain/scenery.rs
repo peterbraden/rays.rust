@@ -272,7 +272,9 @@ impl Layer {
         let water = map::water_lines(&t, min_river_width);
         let class = (0..t.domain.len()).map(|i| {
             if t.ice[i] >= ICE_FREE { ICE }
-            else if t.bed[i] < 0. { SEA_FLOOR }
+            // (Where the sea reaches: ground below its level inland, a depression it doesn't
+            // flood, was drawn as sea floor and beach, sandy patches far from the coast.)
+            else if t.bed[i] < 0. && t.sea.get(i).copied().unwrap_or(true) { SEA_FLOOR }
             else if t.fresh_lava(i) > 1. && t.sediment[i] < map::ALLUVIUM { LAVA }
             else if map::is_till(&t, i) { TILL }
             else if t.sediment[i] > map::ALLUVIUM { ALLUVIUM }

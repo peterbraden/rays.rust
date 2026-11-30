@@ -928,7 +928,8 @@ pub struct Rivers {
     /// The simulation's closed basins (`Terrain::basins`): their cells, by their centres on a
     /// grid of the simulation's spacing. Their water evaporates before it can spill, leaving a
     /// playa or a shallow salt lake, drawn as such; the drawn ground's filling would flood them
-    /// to their rims, so lakes there are dropped (`level`).
+    /// to their rims, so lakes there are dropped (`level`). With them the cells lava flowed
+    /// over in the run, which drain.
     terminal: std::collections::HashSet<(i64, i64)>,
     spacing: f64,
 }
@@ -966,7 +967,9 @@ impl Rivers {
         let spacing = 8. * step;
         let terminal = if extent > 0. {
             let b = t.basins();
-            (0..t.domain.len()).filter(|&i| b.closed[i]).map(|i| {
+            // (And lava erupted in the run: fresh basalt, its flows' rubble and tubes, drains
+            // whatever falls on it; ponds drawn in the hollows of its fields shone like snow.)
+            (0..t.domain.len()).filter(|&i| b.closed[i] || t.lava_time.get(i).is_some_and(|&l| l > crate::terrain::simulation::NO_LAVA)).map(|i| {
                 let q = cell_point(&t.domain, i);
                 ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64)
             }).collect()

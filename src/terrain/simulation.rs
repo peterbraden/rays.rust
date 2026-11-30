@@ -201,6 +201,10 @@ const SEA_POCKET: usize = 64;
 /// Ice thinner than this (metres) counts as ice-free ground.
 pub const ICE_FREE: f64 = 1.;
 
+/// The least fall along a coarser simulation's river course across a patch, metres per metre
+/// (`Terrain::keep_courses`): a lowland river's.
+const COURSE_FALL: f64 = 1e-4;
+
 pub struct Terrain {
     pub domain: Domain,
     pub params: TerrainParams,
@@ -291,6 +295,12 @@ pub struct Terrain {
     /// cut their valleys for it; with none, a river entering began again from nothing at the
     /// edge, and the finest patch, a few kilometres wide, drew none of its largest rivers.
     pub inflow: Vec<(u32, u32, f64)>,
+    /// The courses of the rivers of the simulation a patch is nested in, across the patch: runs
+    /// of its cells, each downstream of the one before, upstream runs first, kept falling at
+    /// every step (`keep_courses`). With none, a patch's rivers took their own ways over gentle
+    /// ground within a few thousand years, hundreds of metres from the coarser simulation's,
+    /// and differently wherever the patch was placed.
+    pub courses: Vec<Vec<u32>>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -360,7 +370,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], courses: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -382,6 +392,57 @@ impl Terrain {
         t.drainage = flow.area;
         t.receiver = flow.receiver;
         t
+    }
+
+    /// Keep the rivers of the simulation around a patch on their courses (`courses`): along
+    /// each, every cell's ground below the one before it, falling to it more steeply than to
+    /// that one's other neighbours by a gentle fall (`COURSE_FALL`), cut down through whatever
+    /// has risen across it, the sediment first. As an
+    /// antecedent river keeps its course through ground that rises across it, the patch's own
+    /// rivers keep the coarser simulation's large ones where they are; about them they make
+    /// their own detail.
+    pub fn keep_courses(&mut self) {
+        if self.courses.is_empty() { return; }
+        let outlets = self.outlets();
+        let level = self.sea_level();
+        for course in &self.courses {
+            for (k, w) in course.windows(2).enumerate() {
+                let (a, b) = (w[0] as usize, w[1] as usize);
+                // (Not into the sea, nor beside it: a neighbour on the sea floor dragged the
+                // course down to its depth, and every cell after it. But through the patch's
+                // edge where it leaves, which, held where the simulation around has its ground,
+                // stood hundreds of metres above the course and dammed it.)
+                let leaving = self.domain.boundary[b] && self.bed[b] >= level;
+                if outlets[a] || (outlets[b] && !leaving) { continue; }
+                let reach = self.domain.links(a).iter().find(|l| l.to == b).map_or_else(
+                    || self.domain.dirs[a].angle(&self.domain.dirs[b]) * self.domain.radius, |l| l.dist);
+                // Falling to it more steeply than to any of the cell before's other
+                // neighbours, so the water leaves that way (steepest descent; a diagonal step is
+                // the longer, so lower is not enough), not down a side valley.
+                let previous = if k > 0 { course[k - 1] as usize } else { usize::MAX };
+                let steepest = self.domain.links(a).iter().filter(|l| l.to != b && l.to != previous && !outlets[l.to])
+                    .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
+                let limit = self.bed[a] - reach * (steepest + COURSE_FALL);
+                if self.bed[b] > limit {
+                    let cut = self.bed[b] - limit;
+                    self.bed[b] = limit;
+                    self.sediment[b] = (self.sediment[b] - cut).max(0.);
+                }
+            }
+        }
+    }
+
+    /// Set the courses the rivers of the simulation around a patch take across it
+    /// (`courses`), and cut them into its first ground.
+    pub fn set_courses(&mut self, courses: Vec<Vec<u32>>) {
+        self.courses = courses;
+        self.keep_courses();
+        for i in 0..self.domain.len() { self.sea[i] = self.bed[i] < 0.; }
+        self.ground0 = self.bed.clone();
+        self.rain();
+        let flow = self.route();
+        self.drainage = flow.area;
+        self.receiver = flow.receiver;
     }
 
     /// Sea level at the present time, metres: 0 at time zero, falling by `eustasy` towards
@@ -827,6 +888,8 @@ impl Terrain {
             glacial = self.glaciate(&g, &fixed, dt);
         }
 
+        // (Here, after what moves the ground about above, so the water is routed along them.)
+        self.keep_courses();
         let flow = self.route();
         let surface = self.surface();
         // Lakes are where water stands over the surface, but not those dammed only by ice: a
@@ -923,6 +986,8 @@ impl Terrain {
         self.channel = (0..self.domain.len()).map(|i| if flow.area[i] >= AVULSION_AREA { flow.receiver[i] as u32 } else { u32::MAX }).collect();
         self.drainage = flow.area;
         self.compensate(&fixed, dt);
+        // (And once more after landslides and creep, which fill a narrow channel.)
+        self.keep_courses();
         self.time += dt;
     }
 
@@ -1272,7 +1337,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.courses).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()

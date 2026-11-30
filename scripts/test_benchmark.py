@@ -247,9 +247,11 @@ class Plot(unittest.TestCase):
     def test_commits_of_one_renderer_share_a_version(self):
         rows = [row("1", "A", "s", 1, commit="c1"), row("2", "B", "s", 1, commit="c1b"),
                 row("3", "A", "s", 1, commit="c2")]
-        labels = plot.versions(rows, KEYS, {"c1": "1", "c1b": "2", "c2": "3"})
+        labels = plot.versions(rows, KEYS, {"c1": "2022-09-01T10:00:00+01:00", "c1b": "2022-09-02T10:00:00+01:00",
+                                            "c2": "2022-09-03T10:00:00+01:00"})
         self.assertEqual(list(labels), ["r1", "r2"])
-        self.assertEqual(list(labels.values()), ["c1", "c2"])
+        self.assertEqual(list(labels.values()), ["c1 2022-09-01", "c2 2022-09-03"])
+        self.assertEqual(list(plot.versions(rows, KEYS, {}).values()), ["c1", "c2"])
 
     def test_a_changed_scene_breaks_its_line(self):
         rows = [row("1", "A", "s", 1, commit="c1"), row("2", "A", "s", 2, commit="c2", scene_hash="new"),
@@ -277,6 +279,31 @@ class Plot(unittest.TestCase):
                 row("2", "A", "s", 2, commit="c2")]
         lines = plot.series(rows, KEYS, {"r1": 0, "r2": 1}, lambda r: float(r["render_s"]), lambda r: 0)
         self.assertEqual(lines[("s", "A", "h")], [(0, 3.0, 0, "wavefront"), (1, 2.0, 0, "wavefront")])
+
+    def test_relative_times_are_each_over_the_lines_first(self):
+        lines = {("a", "m", "h"): [(0, 10.0, 1.0, "path-tracer"), (2, 2.0, 0.5, "gpu")],
+                 ("b", "m", "h"): [(1, 0.5, 0, "gpu"), (2, 1.0, 0, "gpu")]}
+        out = plot.relative(lines)
+        self.assertEqual(out[("a", "m", "h")], [(0, 1.0, 0.1, "path-tracer"), (2, 0.2, 0.05, "gpu")])
+        self.assertEqual(out[("b", "m", "h")], [(1, 1.0, 0, "gpu"), (2, 2.0, 0, "gpu")])
+
+    def test_a_root_scale_starts_at_zero_with_its_labels_apart(self):
+        try:
+            import matplotlib
+        except ImportError:
+            self.skipTest("matplotlib")
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        _, ax = plt.subplots()
+        ax.plot([0, 1], [0.2, 650])
+        plot.scale_axis(ax, "cbrt")
+        ticks = list(ax.get_yticks())
+        self.assertEqual(ax.get_ylim()[0], 0)
+        self.assertIn(300, ticks)
+        self.assertTrue(all((b ** (1 / 3) - a ** (1 / 3)) >= ax.get_ylim()[1] ** (1 / 3) / 20
+                            for a, b in zip(ticks, ticks[1:])))
+        plot.scale_axis(ax, "log")
+        self.assertEqual(ax.get_yscale(), "log")
 
     def test_moves_between_integrators_are_counted_where_they_happen(self):
         """Two scenes move to the GPU at the second version, one of them back to the CPU at the

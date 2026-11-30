@@ -91,6 +91,10 @@ def main():
     p.add_argument("scene", nargs="*", help="only these scenes")
     p.add_argument("--kind", default="any", choices=["suite", "all", "any"])
     p.add_argument("--normalise", action="store_true", help="each machine's times on the reference's scale")
+    p.add_argument("--relative", action="store_true",
+                   help="each line's times as fractions of its first measurement's, rather than seconds")
+    p.add_argument("--scale", default="log", choices=["log", "sqrt", "cbrt", "linear"],
+                   help="the time axis: log (default), a square or cube root (between log and linear), or linear")
     p.add_argument("-o", "--output", help="the image (.png, .svg, .pdf; default target/benchmark/history.png)")
 
     p = sub.add_parser("compare", help="the integrators' time and FLIP against a reference")

@@ -1025,6 +1025,13 @@ const LAKE_BELOW_RIM: f64 = 25.;
 const LAKE_DEPTH: f64 = 5.;
 const PIT_WALL: f64 = 3.;
 
+/// How far beyond a lava lake's edge the vent of the channel below it opens, metres: clear of
+/// its pit's walls (which reach out tens of metres) and of the rim's own slope.
+const VENT_BEYOND_RIM: f64 = 200.;
+/// How far from a lava lake's edge a channel running into its pit ends, metres: at the rim,
+/// beyond the pit's walls.
+const VENT_CLEAR: f64 = 40.;
+
 /// The surface of each of `eruption`'s lava lakes, level over the floor of its pit (`pits`,
 /// in the same order): a disc reaching into the pit's walls, its crust black glass glowing as
 /// the lava does on the ground (`ActiveLava`, from the landscape's `seed`, with the sun's
@@ -1053,7 +1060,7 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let d = frame.dir(x, z);
         relief.height(&d, &relief.slope(&d), 10.)
     };
-    let (mut lakes, mut channels, mut pits) = (vec![], vec![], vec![]);
+    let (mut lakes, mut channels, mut pits, mut vents) = (vec![], vec![], vec![], vec![]);
     let shields = &planet.shields().list;
     let origin = frame.dir(0., 0.);
     for (i, s) in shields.iter().enumerate() {
@@ -1080,10 +1087,39 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
             pits.push(crate::terrain::scenery::Pit { centre: frame.dir(low.1, low.2), radius: r - LAKE_DEPTH / PIT_WALL, floor, wall: PIT_WALL });
             lakes.push((Vector3::new(low.1, level, low.2), r));
         }
-        channels.push(eruption::channel(Vector3::new(low.1, low.0, low.2), &ground, 6000., 25., i as u64));
+        vents.push((i, low));
+    }
+    // Their channels, found over the ground with the pits cut into it, so that none crosses a
+    // lake's pit (its walls are deeper than a channel spills across, `eruption::channel`): one
+    // runs into a pit and ends at its rim, pouring over it. Where there is a lake, the
+    // summit's channel starts from a vent on the flank below the pit (the lake, 25 m down its
+    // walls, doesn't overflow: lava breaks out lower down, as Kīlauea's from Puʻu ʻŌʻō while
+    // Halemaʻumaʻu's lake stood), `VENT_BEYOND_RIM` beyond its edge.
+    let pitted = |x: f64, z: f64| {
+        let d = frame.dir(x, z);
+        pits.iter().fold(ground(x, z), |h, pit| pit.cut(radius * (d - pit.centre).norm(), h))
+    };
+    let clear = |c: eruption::Channel| -> Option<eruption::Channel> {
+        let end = c.points.iter().position(|q| lakes.iter().any(|&(l, r): &(Vector3<f64>, f64)| (q.x - l.x).hypot(q.z - l.z) < r + VENT_CLEAR)).unwrap_or(c.points.len());
+        (end >= 3).then(|| eruption::Channel { points: c.points[..end].to_vec(), widths: c.widths[..end].to_vec() })
+    };
+    for (i, low) in vents {
+        let s = &shields[i];
+        let start = match lakes.iter().find(|(c, _)| (c.x - low.1).hypot(c.z - low.2) < 1.) {
+            // (On the side where the ground falls away furthest over the next kilometre: the
+            // shield's flank, not a hollow of its summit.)
+            Some(&(c, r)) => (0..64).map(|k| {
+                let a = k as f64 * std::f64::consts::TAU / 64.;
+                let at = |d: f64| (c.x + d * a.cos(), c.z + d * a.sin());
+                let ((x, z), beyond) = (at(r + VENT_BEYOND_RIM), at(r + VENT_BEYOND_RIM + 1000.));
+                (Vector3::new(x, pitted(x, z), z), pitted(beyond.0, beyond.1))
+            }).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0,
+            None => Vector3::new(low.1, low.0, low.2),
+        };
+        channels.extend(clear(eruption::channel(start, &pitted, 6000., 25., i as u64)));
         if let Some(rift) = s.rift_points(radius).get(2) {
             let r = frame.to_scene(rift, 0.);
-            channels.push(eruption::channel(Vector3::new(r.x, 0., r.z), &ground, 8000., 35., i as u64 + 7));
+            channels.extend(clear(eruption::channel(Vector3::new(r.x, 0., r.z), &pitted, 8000., 35., i as u64 + 7)));
         }
     }
     // Its plumes carried by the climate's surface wind at the scene's latitude (the scene's x

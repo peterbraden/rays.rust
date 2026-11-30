@@ -598,7 +598,7 @@ pub struct Pit { pub centre: Vector3<f64>, pub radius: f64, pub floor: f64, pub 
 impl Pit {
     /// The height `h` at `along` metres from the pit's centre (the chord, which over a pit is
     /// the distance over the planet to well under a millimetre) with the pit cut into it.
-    fn cut(&self, along: f64, h: f64) -> f64 {
+    pub fn cut(&self, along: f64, h: f64) -> f64 {
         h.min(self.floor + self.wall * (along - self.radius).max(0.))
     }
 }

@@ -3,8 +3,9 @@
 //! A landscape with `"eruption": true` shows its active volcanoes erupting: each hotspot shield
 //! still building (`hotspot::activity`) holds a lava lake in its summit crater (level, ponded
 //! in a pit crater cut into the ground: `object::lava_lakes`, `scenery::Pit`), and lava runs
-//! down from the summit and from a rift zone in open channels, found on the landscape's own
-//! surface by the way down that is steepest (perturbed, as `volcano::erupt`'s flows are).
+//! down from a vent on the flank below it and from a rift zone in open channels, found on the
+//! landscape's own surface (its pits cut into it, so none crosses a lake) by the way down that
+//! is steepest (perturbed, as `volcano::erupt`'s flows are).
 //!
 //! Molten basalt is at 1,100-1,200 °C, a blackbody's dull orange: its luminance is about
 //! 1,000 cd/m² at 1,130 °C (a filament at 2,800 K is about 10⁷; the visible part of Planck's
@@ -155,7 +156,8 @@ impl Eruption {
 /// (`height` above the sea at scene x, z; the channel's points keep it as their y), in steps of `step` metres perturbed by up to `roughness`, for up to
 /// `length` metres or to the sea, from `seed`; `width` metres wide at the vent, spreading to
 /// three times that in a fan at its front. Lava ponds in a hollow and spills over its lowest
-/// side, so a channel crosses pits up to `SPILL` metres deep; it never turns back on itself.
+/// side, so a channel crosses pits up to `SPILL` metres deep; it never turns back on itself, nor
+/// crosses its own course, and ends where it would circle a hollow (`MOST_TURN`).
 pub fn channel(start: Vector3<f64>, height: &dyn Fn(f64, f64) -> f64, length: f64, width: f64, seed: u64) -> Channel {
     let step = 40.;
     let mut rng = Pcg32::new(seed, 11);
@@ -163,18 +165,26 @@ pub fn channel(start: Vector3<f64>, height: &dyn Fn(f64, f64) -> f64, length: f6
     let mut points = vec![p];
     let mut run = 0.;
     let mut heading: Option<Vector3<f64>> = None;
+    let mut turned = 0.;
     while run < length {
         let mut next: Option<(Vector3<f64>, f64)> = None;
         for k in 0..12 {
             let a = k as f64 * std::f64::consts::TAU / 12.;
             let (x, z) = (p.x + step * a.cos(), p.z + step * a.sin());
             if heading.is_some_and(|d| d.x * a.cos() + d.z * a.sin() < 0.) { continue; }
+            // (Nor back across its own course: in a closed hollow it would circle.)
+            if points[..points.len() - 1].iter().any(|q: &Vector3<f64>| (q.x - x).hypot(q.z - z) < 0.75 * step) { continue; }
             let h = height(x, z);
             let drop = p.y - h + 3. * (rng.next_f64() - 0.5);
             if drop > -SPILL && next.is_none_or(|(_, d)| drop > d) { next = Some((Vector3::new(x, h, z), drop)); }
         }
         let Some((q, _)) = next else { break };
-        heading = Some((q - p).normalize());
+        let way = (q - p).normalize();
+        if let Some(d) = heading {
+            turned += (d.x * way.z - d.z * way.x).atan2(d.x * way.x + d.z * way.z);
+            if turned.abs() > MOST_TURN { break; }
+        }
+        heading = Some(way);
         p = q;
         points.push(p);
         run += step;
@@ -190,6 +200,10 @@ pub fn channel(start: Vector3<f64>, height: &dyn Fn(f64, f64) -> f64, length: f6
 
 /// The deepest hollow a channel spills across, metres.
 const SPILL: f64 = 15.;
+
+/// The most a channel turns, all told, radians: one that would turn further is circling a
+/// hollow, where its lava ponds.
+const MOST_TURN: f64 = 1.5 * std::f64::consts::PI;
 
 /// The lava's material: the ground beneath (`crust`, the landscape's own ground cover) that
 /// also glows where `eruption` has lava.

@@ -139,6 +139,9 @@ class Logs(unittest.TestCase):
         # Before the bars and before the integrator was named: the path tracer.
         r = common.parse_log("Rays Cast: 42\nElapsed Time: 759.29ms\n")
         self.assertEqual((r["rays"], r["render_s"], r["integrator"]), ("42", "0.759", "path-tracer"))
+        # Older still (2022): the unit in the label.
+        r = common.parse_log("| Rays Cast: 17822648\n| Elapsed Time (s): 7.1604\n")
+        self.assertEqual((r["render_s"], r["integrator"]), ("7.160", "path-tracer"))
 
     def test_the_gpus_setup_is_counted_apart(self):
         r = common.parse_log(
@@ -226,16 +229,18 @@ class Suite(unittest.TestCase):
         with self.assertRaises(SystemExit):
             suite.load(only=["no-such-scene"])
 
-    def test_a_renderer_measured_on_every_scene_is_skipped(self):
-        rows = [row("a1", "A", "s", 1, scene_hash="h1"), row("a1", "A", "t", 1, scene_hash="h2"),
+    def test_only_the_scenes_a_renderer_lacks_are_rendered(self):
+        rows = [row("a1", "A", "s", 1, scene_hash="h1"), row("a1", "A", "t", 1, scene_hash="h2", status="failed"),
                 row("d1", "A", "u", 1, scene_hash="h3", dirty="1")]
+        s, t, u, new = ("s", "h1"), ("t", "h2"), ("u", "h3"), ("n", "new")
         with mock.patch.object(analysis, "renderer_key", lambda c: KEYS[c]):
-            self.assertTrue(suite.measured(rows, "A", "r1", {"h1", "h2"}))
-            self.assertFalse(suite.measured(rows, "A", "r1", {"h1", "h2", "new"}))
-            self.assertFalse(suite.measured(rows, "B", "r1", {"h1"}))
-            self.assertFalse(suite.measured(rows, "A", "r2", {"h1"}))
+            # A failure counts: it would fail again.
+            self.assertEqual(suite.unmeasured(rows, "A", "r1", [s, t]), [])
+            self.assertEqual(suite.unmeasured(rows, "A", "r1", [s, t, new]), [new])
+            self.assertEqual(suite.unmeasured(rows, "B", "r1", [s]), [s])
+            self.assertEqual(suite.unmeasured(rows, "A", "r2", [s]), [s])
             # A dirty tree's measurement is of no commit.
-            self.assertFalse(suite.measured(rows, "A", "r1", {"h3"}))
+            self.assertEqual(suite.unmeasured(rows, "A", "r1", [u]), [u])
 
 
 class Plot(unittest.TestCase):
@@ -253,8 +258,17 @@ class Plot(unittest.TestCase):
         xi = {"r1": 0, "r2": 1}
         lines = plot.series(rows, KEYS, xi, lambda r: float(r["render_s"]),
                             lambda r: common.num(r, "render_std_s") or 0)
-        self.assertEqual(lines[("s", "A")], [[(0, 1.0, 0.5)], [(1, 2.0, 0)]])
-        self.assertEqual(lines[("s", "B")], [[(0, 4.0, 0)]])
+        self.assertEqual(lines[("s", "A", "h")], [(0, 1.0, 0.5, "wavefront")])
+        self.assertEqual(lines[("s", "A", "new")], [(1, 2.0, 0, "wavefront")])
+        self.assertEqual(lines[("s", "B", "h")], [(0, 4.0, 0, "wavefront")])
+        self.assertEqual(plot.current(rows), {"s": "new"})
+
+    def test_versions_of_two_scene_files_measured_in_turn_make_two_lines(self):
+        rows = [row("1", "A", "s", 1, commit="c1"), row("2", "A", "s", 2, commit="c1", scene_hash="big"),
+                row("3", "A", "s", 3, commit="c2"), row("4", "A", "s", 4, commit="c2", scene_hash="big")]
+        lines = plot.series(rows, KEYS, {"r1": 0, "r2": 1}, lambda r: float(r["render_s"]), lambda r: 0)
+        self.assertEqual(lines, {("s", "A", "h"): [(0, 1.0, 0, "wavefront"), (1, 3.0, 0, "wavefront")],
+                                 ("s", "A", "big"): [(0, 2.0, 0, "wavefront"), (1, 4.0, 0, "wavefront")]})
 
     def test_a_version_measured_again_shows_its_newest_measurement(self):
         """c1 and c1b are one version: the later run replaces the earlier, whatever the order of
@@ -262,7 +276,19 @@ class Plot(unittest.TestCase):
         rows = [row("3", "A", "s", 3, commit="c1b"), row("1", "A", "s", 1, commit="c1"),
                 row("2", "A", "s", 2, commit="c2")]
         lines = plot.series(rows, KEYS, {"r1": 0, "r2": 1}, lambda r: float(r["render_s"]), lambda r: 0)
-        self.assertEqual(lines[("s", "A")], [[(0, 3.0, 0), (1, 2.0, 0)]])
+        self.assertEqual(lines[("s", "A", "h")], [(0, 3.0, 0, "wavefront"), (1, 2.0, 0, "wavefront")])
+
+    def test_moves_between_integrators_are_counted_where_they_happen(self):
+        """Two scenes move to the GPU at the second version, one of them back to the CPU at the
+        third; a row without an integrator is the path tracer's; a changed scene file starts a
+        new line, so its change of integrator isn't a move."""
+        rows = [row("1", "A", "s", 1, commit="c1", integrator=""), row("2", "A", "s", 1, commit="c2", integrator="gpu"),
+                row("3", "A", "s", 1, commit="c3", integrator="wavefront"),
+                row("1", "A", "t", 1, commit="c1", integrator="path-tracer"), row("2", "A", "t", 1, commit="c2", integrator="gpu"),
+                row("1", "A", "u", 1, commit="c1"), row("2", "A", "u", 1, commit="c2", integrator="gpu", scene_hash="new")]
+        keys = {"c1": "r1", "c2": "r2", "c3": "r3"}
+        lines = plot.series(rows, keys, {"r1": 0, "r2": 1, "r3": 2}, lambda r: 1.0, lambda r: 0)
+        self.assertEqual(plot.moves(lines), {1: {("path-tracer", "gpu"): 2}, 2: {("gpu", "wavefront"): 1}})
 
 
 class Files(unittest.TestCase):
@@ -316,13 +342,15 @@ class ImageDiffs(unittest.TestCase):
         self.assertGreater(float(shifted["diff_coarse"]), 30)
         self.assertLess(abs(float(shifted["diff_bias"])), 1)
 
-    def test_each_commit_is_diffed_against_the_last_and_kept(self):
-        """The first picture of a scene has nothing to compare with; the next commit's is
-        compared with it; a failed render neither compares nor replaces the last picture; a
-        picture of the scene with other overrides is compared only with its own kind."""
+    def test_each_commit_is_diffed_against_its_predecessor_and_kept(self):
+        """The first picture of a scene has nothing to compare with; a commit measured later
+        than one after it is compared with the one before it; a dirty tree with its own commit;
+        a failed render neither compares nor is kept; a picture of the scene with other
+        overrides is compared only with its own kind."""
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        shades = iter([50, 50, 60, 60, None, 90])
+        shades = iter([50, 50, 70, 70, 60, 75, None, 90])
+        times = {"aaaaaaaaa": 1, "bbbbbbbbb": 2, "ccccccccc": 3, "ddddddddd": 4, "eeeeeeeee": 5}
         rows = []
 
         def render(cmd, log, timing, timeout=None, cwd=None):
@@ -339,21 +367,23 @@ class ImageDiffs(unittest.TestCase):
         with mock.patch.object(common, "OUT", d.name), \
                 mock.patch.object(suite, "SCENES", os.path.join(d.name, "suite")), \
                 mock.patch.object(suite, "IMAGES", os.path.join(d.name, "images")), \
+                mock.patch.object(suite, "commit_time", lambda sha: times.get(sha[:9])), \
                 mock.patch.object(common, "timed", render), \
                 mock.patch.object(common, "machine_columns", lambda run, c, dirty: {"commit": c}), \
                 mock.patch.object(results, "append", rows.append):
             suite.measure("rays", "aaaaaaaaaaa", "0", [entry], 2, 60)
-            suite.measure("rays", "bbbbbbbbbbb", "0", [entry], 2, 60)
-            suite.measure("rays", "ccccccccccc", "0", [entry], 1, 60)
-            suite.measure("rays", "ddddddddddd", "0", [dict(entry, overrides={"width": 64})], 1, 60)
-        # The last, at another size, is another scene: nothing of it to compare with.
+            suite.measure("rays", "ccccccccccc", "0", [entry], 2, 60)
+            suite.measure("rays", "bbbbbbbbbbb", "0", [entry], 1, 60)
+            suite.measure("rays", "ccccccccccc", "1", [entry], 1, 60)
+            suite.measure("rays", "ddddddddddd", "0", [entry], 1, 60)
+            suite.measure("rays", "eeeeeeeeeee", "0", [dict(entry, overrides={"width": 64})], 1, 60)
         self.assertEqual([(r["status"], r["diff_bias"]) for r in rows],
-                         [("ok", ""), ("ok", "10.000"), ("failed", ""), ("ok", "")])
+                         [("ok", ""), ("ok", "20.000"), ("ok", "10.000"), ("ok", "5.000"),
+                          ("failed", ""), ("ok", "")])
         h = common.file_hash(os.path.join(common.ROOT, entry["scene"]))
         kept = os.path.join(d.name, "images", "teapot-sky", h)
-        self.assertEqual(sorted(os.listdir(kept)), ["aaaaaaaaa.png", "bbbbbbbbb.png"])
-        with open(os.path.join(d.name, "images", f"teapot-sky.{h}.png"), "rb") as f:
-            self.assertEqual(common.image_diff(f.read(), png(60))["diff_rmse"], "0.000")
+        self.assertEqual(sorted(os.listdir(kept)),
+                         ["aaaaaaaaa.png", "bbbbbbbbb.png", "ccccccccc+dirty.png", "ccccccccc.png"])
 
 
 class Warmup(unittest.TestCase):

@@ -122,15 +122,16 @@ Rays.rust is a raytracer written in Rust with the following features:
 - Benchmarks: `scripts/benchmark.py` (code in `scripts/benchmarking/`, tests
   `uv run --with pillow --with numpy scripts/test_benchmark.py`). `suite` renders the key scenes (`demo/benchmarks/suite.json`,
   with size and sample overrides) several times each, on the working tree or at commits built in a
-  scratch worktree (`--history N --every K` backfills master, skipping renderers this machine has
-  measured); `all` renders every demo scene at full settings (refreshing their images, hours);
+  scratch worktree (`--history N --every K` backfills master; a commit renders only the scenes this machine
+  hasn't measured its renderer on); `all` renders every demo scene at full settings (refreshing their images, hours);
   both append to `demo/benchmarks/results.csv` (who measured, means and standard deviations, memory;
   logs of `all` in `demo/benchmarks/logs/<run>/`; `trace_s` is the render less the GPU's set-up, `setup_s`, which
   the render's clock includes, and is what `report`, `machines` and `plot` compare). `report`, `machines` (factors between machines
   from work both measured: the same scene, the same trees of src/ and shaders/) and `plot`
-  (`uv run --with matplotlib`: time by commit, a colour a scene, a marker a machine, error bars);
+  (`uv run --with matplotlib`: time by commit, a colour a scene, a marker a machine, error bars, a
+  marker's fill its integrator, dotted lines where scenes moved between integrators);
   `compare` (the integrators' time and FLIP) and `variance` (noise efficiency) append to their own
-  CSVs beside it. `suite` and `all` diff each picture against the last (`diff_coarse`: RMS of 8-pixel block
+  CSVs beside it. `suite` and `all` diff each picture against the last (`suite`: the nearest earlier commit's) (`diff_coarse`: RMS of 8-pixel block
   averages, which noise barely moves, so above about 2 levels the picture changed; `diff_bias`: brightness;
   `suite` keeps each commit's in `target/benchmark/images/<scene>/<scene hash>/`, and drops the first GPU render, which
   compiles pipelines), so need Pillow: `uv run --with pillow --with numpy`.

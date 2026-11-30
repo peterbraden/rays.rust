@@ -227,8 +227,9 @@ def parse_log(text):
         # Old commits printed these without the leading bar.
         elif m := re.match(r"\|?\s*Rays Cast: (\d+)", l):
             row["rays"] = m.group(1)
-        elif m := re.match(r"\|?\s*Elapsed Time: (.+)", l):
-            seconds = duration(m.group(1))
+        elif m := re.match(r"\|?\s*Elapsed Time( \(s\))?: (.+)", l):
+            # In 2022, the seconds alone under a label naming the unit.
+            seconds = duration(m.group(2) + ("s" if m.group(1) else ""))
             row["render_s"] = "" if seconds is None else f"{seconds:.3f}"
         elif m := re.match(r"\|?\s*Rays per sec: ([0-9.]+)", l):
             row["mrays_per_s"] = f"{float(m.group(1)) / 1e6:.3f}"

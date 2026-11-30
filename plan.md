@@ -3164,7 +3164,17 @@ Decisions:
   default) for a mean and standard deviation; the plot draws ±1 s.d. as error bars. Rendering
   every scene (`all`) is for refreshing the demo images, not for each commit.
 - Old renderers are backfilled by building commits in a worktree and rendering the same suite
-  files from this checkout; a renderer this machine has measured is skipped.
+  files from this checkout; a commit renders only the scenes this machine hasn't measured its
+  renderer on (failures count), so gaps fill without re-rendering.
+- Each suite picture is diffed against the nearest earlier commit's kept picture of the same
+  scene file, so commits measured out of order still compare with their predecessor.
+- The plot draws a line per scene file as rendered (superseded files faded), fills each marker
+  by its integrator, and marks with a dotted line each version where scenes moved between
+  integrators.
+- The history starts at c636f27e (September 2022): from there teapot-sky and demo render the
+  pictures they do now. Before it they don't: 3e8f94e7 (November 2019) panics on
+  `checkeredplane`, 1de7f42a (January 2019) draws the teapot black in teapot-sky and leaves it
+  out of demo, 0d274c48 (December 2018) writes noise. Their times would measure other work.
 - One results file for speed, `demo/benchmarks/results.csv`, with a `kind` column (`suite` or
   `all`). `history.csv`'s rows become suite rows of teapot-sky. Logs of `all` runs move to
   `demo/benchmarks/logs/<run>/`.
@@ -3179,6 +3189,7 @@ Assumed:
 - Python's subprocess can stand in for the shell's process handling: a render in its own
   session, killed with its group when the run is stopped.
 - The suite's scenes parse far enough back to be useful; those that don't are recorded as
-  failed for those commits. Unverified until a backfill runs.
+  failed for those commits. Checked: teapot-sky and demo to 2022, the clouds, terrain and
+  forest only from November 2026.
 - Build times of old commits (the shader crate on its nightly) are minutes each, so a backfill
   of 20 commits with the suite at 3 runs is several hours.

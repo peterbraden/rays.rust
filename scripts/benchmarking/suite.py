@@ -5,15 +5,17 @@ With no commits named, the working tree is measured (built in place). Named comm
 worktree (target/benchmark/worktree), built there with their own Cargo.lock into a target
 directory of their own, and render the suite's scenes from *this* checkout: every commit
 renders the same files, so old commits measure the same work as new ones (a scene an old
-commit can't read is recorded as failed). A commit whose renderer this machine has already
-measured on every scene is skipped (`--force` measures it again), so the history can be
-backfilled a little at a time, and a new machine can catch up on old renderers.
+commit can't read is recorded as failed). A commit renders only the scenes this machine hasn't
+measured its renderer on, failures included (`--force` renders them all again), so the history
+can be backfilled a little at a time, a scene added to the suite reaches back alone, and a new
+machine can catch up on old renderers.
 
 Each scene is copied with its overrides (width, height, supersamples: top-level fields every
 version of the format reads) into target/benchmark/suite/ and rendered from the repository's
 root, where scenes' asset paths resolve, without options (old commits know few), its saved
 render state removed first so that each render starts afresh.
 """
+import functools
 import json
 import os
 import shutil
@@ -71,11 +73,12 @@ def prepare(entry):
     return path, hashlib.sha256(data).hexdigest()[:12]
 
 
-def measured(rows, machine, renderer, scene_hashes):
-    """Whether this machine has measured that renderer on all of these scenes."""
+def unmeasured(rows, machine, renderer, entries):
+    """The entries (with their scene hashes) this machine hasn't measured that renderer on; a
+    failure counts as measured, since it would fail again."""
     have = {r["scene_hash"] for r in rows if r["kind"] == "suite" and common.machine_key(r) == machine
             and r["dirty"] != "1" and analysis.renderer_key(r["commit"]) == renderer}
-    return scene_hashes <= have
+    return [(e, h) for e, h in entries if h not in have]
 
 
 def worktree():
@@ -125,6 +128,31 @@ def commits(args):
     return sorted(dict.fromkeys(shas), key=lambda s: (order.get(s, float("inf")), when(s)))
 
 
+@functools.lru_cache(maxsize=None)
+def commit_time(sha):
+    """A commit's time (seconds since the epoch), or None if git doesn't know it."""
+    out = common.git("log", "-1", "--format=%ct", sha)
+    return int(out) if out.isdigit() else None
+
+
+def previous_picture(folder, commit, dirty):
+    """The kept picture of the latest commit before this one, so that commits measured in any
+    order are each compared with their predecessor; a dirty tree's is its own commit's. None if
+    there is none."""
+    own = commit_time(commit)
+    if own is None or not os.path.isdir(folder):
+        return None
+    best = None
+    for f in os.listdir(folder):
+        name = f.removesuffix(".png")
+        if name.endswith("+dirty") or (name == commit[:9] and dirty != "1"):
+            continue
+        t = commit_time(name)
+        if t is not None and (t < own or name == commit[:9]) and (best is None or t > best[0]):
+            best = (t, f)
+    return os.path.join(folder, best[1]) if best else None
+
+
 def measure(binary, commit, dirty, entries, runs, timeout):
     """Render each entry `runs` times with the binary and record a row per scene."""
     run = common.now_utc()
@@ -158,19 +186,16 @@ def measure(binary, commit, dirty, entries, runs, timeout):
         row.update(results.combine(renders))
         row.update({"kind": "suite", "scene": entry["name"], "scene_hash": scene_hash})
         row["gpu"] = renders[-1].get("gpu", "")
-        # The last picture of this scene as rendered now (its hash: the file and its overrides).
-        last = os.path.join(IMAGES, f"{entry['name']}.{scene_hash}.png")
         if row["status"] == "ok" and os.path.exists(image):
-            # Against the last picture this machine took of the scene: the commit before,
-            # when backfilling oldest first.
-            if os.path.exists(last):
-                with open(image, "rb") as a, open(last, "rb") as b:
+            # Every commit's picture of the scene as rendered now (its hash: the file and its
+            # overrides), to look at where the differences say something changed.
+            folder = os.path.join(IMAGES, entry["name"], scene_hash)
+            before = previous_picture(folder, commit, dirty)
+            if before:
+                with open(image, "rb") as a, open(before, "rb") as b:
                     row.update(common.image_diff(a.read(), b.read()))
-            shutil.copy(image, last)
-            # Every commit's picture, to look at where the differences say something changed.
-            kept = os.path.join(IMAGES, entry["name"], scene_hash,
-                                f"{commit[:9]}{'+dirty' if dirty == '1' else ''}.png")
-            os.makedirs(os.path.dirname(kept), exist_ok=True)
+            kept = os.path.join(folder, f"{commit[:9]}{'+dirty' if dirty == '1' else ''}.png")
+            os.makedirs(folder, exist_ok=True)
             shutil.copy(image, kept)
         results.append(row)
         spread = f" ± {row['render_std_s']}" if row.get("render_std_s") else ""
@@ -193,16 +218,18 @@ def suite(args):
         return
     rows = results.read()
     machine = common.machine_key(common.machine_columns("", "", ""))
-    hashes = {prepare(e)[1] for e in entries}
+    hashed = [(e, prepare(e)[1]) for e in entries]
     for sha in shas:
         subject = common.git("show", "-s", "--format=%cs %s", sha)
-        if not args.force and measured(rows, machine, analysis.renderer_key(sha), hashes):
+        todo = hashed if args.force else unmeasured(rows, machine, analysis.renderer_key(sha), hashed)
+        if not todo:
             print(f"{sha[:9]} {subject[:70]}: measured", flush=True)
             continue
-        print(f"{sha[:9]} {subject[:70]}: building...", flush=True)
+        missing = "" if len(todo) == len(hashed) else f" ({len(todo)} of {len(hashed)} scenes)"
+        print(f"{sha[:9]} {subject[:70]}{missing}: building...", flush=True)
         log = os.path.join(common.OUT, "logs", f"build-{sha[:12]}.log")
         binary = build_commit(sha, log)
         if binary is None:
             print(f"  build failed: see {common.relative(log)}", flush=True)
             continue
-        measure(binary, sha, "0", entries, runs, args.timeout)
+        measure(binary, sha, "0", [e for e, _ in todo], runs, args.timeout)

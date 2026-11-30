@@ -247,6 +247,9 @@ pub struct Layer {
     /// Whether its ground's classes are read from the layer around it instead (a close level:
     /// `Layer::of_world`).
     borrowed_class: bool,
+    /// The spacing its closed basins (playas, terminal lakes) are resolved at: its own, or a
+    /// close level's, the patch around it's (`SimFields::take_basins`).
+    basin_spacing: f64,
     water: Option<WaterLines>,
     /// Its rivers as courses, levelled and carved once the relief is known.
     pub rivers: Option<crate::terrain::rivers::Rivers>,
@@ -290,7 +293,7 @@ impl Layer {
             }
             _ => None,
         };
-        Layer { spacing, corners, class, borrowed_class: false, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
+        Layer { spacing, corners, class, borrowed_class: false, basin_spacing: spacing, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
     }
 
     /// Tangent coordinates of `d` on a patch, if it is on the patch's side of the planet.
@@ -384,6 +387,7 @@ impl Layer {
         if close && n >= 2 {
             let (fine, around) = layers.split_at_mut(1);
             fine[0].fields.take_basins(&fine[0].domain, &around[0].fields, &around[0].domain);
+            fine[0].basin_spacing = around[0].spacing;
             // And what covers its ground: its own simulation, with its edges held, leaves more or
             // less sediment than the patch around it does over the same ground, so its classes
             // would stand out as a square of their own. (Read from the patch around it, at that
@@ -1784,7 +1788,7 @@ impl Ground {
     pub fn salt_lake(&self, p: &Vector3<f64>) -> bool {
         let (d, _) = self.frame.on_planet(p);
         let Some(layer) = self.layer_at(&d) else { return false };
-        let cell = layer.spacing;
+        let cell = layer.basin_spacing;
         let q = d * self.frame.radius;
         let n = |s: f64, o: f64| self.noise.fbm(q.x / s + o * 17., q.y / s, q.z / s, 4, 0.5, 2.);
         // (Little jitter: a shore is sharp, if ragged.)
@@ -2011,7 +2015,9 @@ impl Ground {
         // would be round blobs a cell across: read them at a point warped by noise (ragged
         // shores and tongues of sand) and jittered within a cell for each sample, so that
         // they fade into the ground around over a cell.
-        let cell = self.layer_at(&d).map_or(100., |l| l.spacing);
+        // (At the spacing the basins are resolved at: a close level's are the patch around it's,
+        // whose cells, warped over the close level's own, stood as squares.)
+        let cell = self.layer_at(&d).map_or(100., |l| l.basin_spacing);
         let warp = |o: f64| cell * (1.6 * (n(2. * cell, o) - 0.5) + 0.25 * (n(0.4 * cell, o + 0.37) - 0.5) + (rand() - 0.5));
         let edge = p + Vector3::new(warp(0.61), 0., warp(0.83));
         let playa = self.playa(&edge);

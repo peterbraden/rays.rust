@@ -42,6 +42,46 @@ impl Cone {
     fn radius_at(&self, s: f64) -> f64 {
         self.base_radius + self.slope() * s
     }
+
+    /// Its triangles (`Geometry::tessellate`) with the rings' radii scaled by `k`.
+    fn triangles(&self, k: f64) -> Vec<(crate::wavefront::flat::Prim, u32)> {
+        use crate::wavefront::flat::Prim;
+        let n = crate::wavefront::flat::TESSELLATION;
+        let u = if self.axis.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() }.cross(&self.axis).normalize();
+        let v = self.axis.cross(&u);
+        let cap = self.base + self.axis * self.height;
+        let ring = |c: Vector3<f64>, r: f64, i: usize| {
+            let phi = 2. * std::f64::consts::PI * i as f64 / n as f64;
+            c + (u * phi.cos() + v * phi.sin()) * (r * k)
+        };
+        let mut out = Vec::new();
+        // Wound to face `out`, away from the axis or along it.
+        let mut push = |mut t: [Vector3<f64>; 3], out_dir: Vector3<f64>| {
+            let normal = (t[1] - t[0]).cross(&(t[2] - t[0]));
+            if normal.norm() == 0. {
+                return;
+            }
+            if normal.dot(&out_dir) < 0. {
+                t.swap(1, 2);
+            }
+            out.push((Prim::Triangle { v: t, n: None }, 0));
+        };
+        for i in 0..n {
+            let (a, b) = (ring(self.base, self.base_radius, i), ring(self.base, self.base_radius, i + 1));
+            let (c, d) = (ring(cap, self.cap_radius, i + 1), ring(cap, self.cap_radius, i));
+            let side = |p: &Vector3<f64>, q: &Vector3<f64>| {
+                let m = (p + q) / 2. - self.base;
+                m - self.axis * m.dot(&self.axis)
+            };
+            push([a, b, c], side(&a, &b));
+            push([a, c, d], side(&d, &c));
+            if !self.open {
+                push([self.base, b, a], -self.axis);
+                push([cap, d, c], self.axis);
+            }
+        }
+        out
+    }
 }
 
 /// Bounds of a disc of radius `r` about `c` perpendicular to unit `w`: along each axis it reaches
@@ -55,6 +95,20 @@ pub fn disc_bounds(c: Vector3<f64>, w: Vector3<f64>, r: f64) -> BBox {
 }
 
 impl Geometry for Cone {
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        // The rings scaled out so the triangles' area is the shape's: the chords' sides and
+        // caps fall short of the curved ones.
+        let (b, c, h) = (self.base_radius, self.cap_radius, self.height);
+        let pi = std::f64::consts::PI;
+        let area = pi * (b + c) * ((b - c).powi(2) + h * h).sqrt() + if self.open { 0. } else { pi * (b * b + c * c) };
+        let (mut lo, mut hi) = (1., 1.1);
+        for _ in 0..40 {
+            let k = (lo + hi) / 2.;
+            if crate::wavefront::flat::triangles_area(&self.triangles(k)) < area { lo = k } else { hi = k }
+        }
+        Some(self.triangles((lo + hi) / 2.))
+    }
+
     /// Round the axis and along it: u = φ / 2π, v = height / length (PBR section 6.3); on the
     /// end caps, v is 0 or 1.
     fn uv(&self, p: &Vector3<f64>, _face: u32) -> Option<crate::na::Vector2<f64>> {

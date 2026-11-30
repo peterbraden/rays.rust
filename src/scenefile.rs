@@ -852,10 +852,12 @@ impl SceneFile {
         }))
     }
 
-    /// Whether a scene value (the camera, an object, a geometry) moves: holds a `"motion"`.
+    /// Whether a scene value (the camera, an object, a geometry) moves: holds a `"motion"`
+    /// object (the pose at the shutter's close; a front's `"motion"`, the way it advances, is
+    /// a direction, and moves nothing during the exposure).
     fn has_motion(v: &Value) -> bool {
         match v {
-            Value::Object(o) => o.contains_key("motion") || o.values().any(SceneFile::has_motion),
+            Value::Object(o) => o.get("motion").is_some_and(Value::is_object) || o.values().any(SceneFile::has_motion),
             Value::Array(a) => a.iter().any(SceneFile::has_motion),
             _ => false,
         }

@@ -298,6 +298,20 @@ pub fn woods(c: &Community) -> (f64, f64) {
     (total.min(1.), if total > 0. { needles / total } else { 0. })
 }
 
+/// How much of the ground a community's shrubs cover from afar, 0 to 1: their abundances, each
+/// crown small and the ground between showing (`SHRUB_COVER` of it), beyond the shrubs planted
+/// about the camera (`Regions::scrub`).
+pub fn scrub(c: &Community) -> f64 {
+    let total: f64 = c.plants.iter()
+        .filter_map(|(s, a)| plant_named(s).map(|p| (p, *a)))
+        .filter(|(p, _)| p.stratum == Shrub && !p.wet)
+        .map(|(_, a)| a).sum();
+    (SHRUB_COVER * total).min(1.)
+}
+
+/// The share of the ground a shrub of full abundance covers, seen from afar.
+const SHRUB_COVER: f64 = 0.45;
+
 /// The communities' region noises (`region_noise`), parsed once, for their weights at many
 /// points: as `weight` without its biome, each noise evaluated once rather than in every
 /// community's graph.
@@ -340,6 +354,11 @@ impl Regions {
             needles += w * v * n;
         }
         (cover, if cover > 0. { needles / cover } else { 0. })
+    }
+
+    /// The shrubs' cover of `biome` at `c`'s point (`scrub`), the communities weighted.
+    pub fn scrub(&self, biome: Biome, c: &crate::graph::Context) -> f64 {
+        self.weights(biome, c).into_iter().map(|(x, w)| w * scrub(x)).sum()
     }
 }
 

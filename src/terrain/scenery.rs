@@ -2456,7 +2456,14 @@ impl MaterialModel for Land {
             &rough
         } else { intersection };
         let mut sr = match g.materials.get(c.surface.index()).and_then(|m| m.as_deref()) {
-            Some(m) => m.scatter(r, at, s),
+            // With its own relief (a library preset's `"normal"`, the woods' crowns, lava's
+            // ropes and clinker), which the trace takes from the material it finds at the hit
+            // (`trace::shading`), and so never from one chosen here. (Not tilted past the
+            // ray's side of the surface.)
+            Some(m) => match m.shading_normal(at, s).filter(|n| (n.dot(&r.rd) < 0.) == (at.normal.dot(&r.rd) < 0.)) {
+                Some(n) => m.scatter(r, &Intersection { normal: n, ..*at }, s),
+                None => m.scatter(r, at, s),
+            },
             None => scatter_bsdf(&crate::material::bsdf::OrenNayarBSDF { albedo: c.ground.as_reflectance(), normal: at.normal, sigma: GROUND_ROUGHNESS.to_radians() }, r, &i.point, s),
         };
         // (Its light sampled at the vertex is in `emit`, through the same albedo, so both

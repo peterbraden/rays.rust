@@ -328,6 +328,19 @@ impl Layer {
 
     fn class_at(&self, d: &Vector3<f64>) -> u8 { self.class[self.domain.cell_at(d)] }
 
+    /// The class at `d` from the fields interpolated there (ice, sediment, till), as `new`
+    /// classes cells; the sea floor and fresh lava by the cell's own class.
+    fn class_smooth(&self, d: &Vector3<f64>) -> u8 {
+        let cell = self.class_at(d);
+        if matches!(cell, SEA_FLOOR | LAVA) { return cell; }
+        let at = |f: crate::graph::Field| self.fields.at(&self.domain, f, d, 0.).unwrap_or(0.);
+        if at(crate::graph::Field::Ice) >= ICE_FREE { return ICE; }
+        let (sediment, till) = (at(crate::graph::Field::Sediment), at(crate::graph::Field::Till));
+        if till > map::ALLUVIUM && till >= 0.5 * sediment { TILL }
+        else if sediment > map::ALLUVIUM { ALLUVIUM }
+        else { LAND }
+    }
+
     /// What is at direction `d` and height `h`: the surface of water (a river drawn on the
     /// ground, or an ox-bow lake), a river's bed under its own surface, or land. `surfaced`
     /// says whether a river of the given half width has a surface of its own at `d` (near
@@ -1792,10 +1805,19 @@ impl Ground {
         let threshold = (0.5 * rand() + 0.5 + 2. * (n(300., 0.47) - 0.5)).clamp(0.02, 0.98);
         let chosen = self.layers.iter().position(|l| l.weight(&d) > threshold)
             .or_else(|| self.layers.iter().position(|l| l.contains(&d)));
+        // Read from the simulation's fields interpolated between its cells' corners, at a point
+        // warped by noise over a couple of cells and jittered a little, so the classes' edges
+        // are ragged lines, not the cells' outlines (a coarse patch's glaciers stood as
+        // staircases and blocks across its 150 m cells).
         let read = |l: &Layer| {
             let (t1, t2) = Relief::tangents(&d);
-            let j = (d + (t1 * (rand() - 0.5) + t2 * (rand() - 0.5)) * l.spacing / r).normalize();
-            if l.contains(&j) { l.class_at(&j) } else { self.layer_at(&j).map_or(LAND, |l| l.class_at(&j)) }
+            let s = l.spacing;
+            let warp = |o: f64| s * (1.6 * (n(2. * s, o) - 0.5) + 0.4 * (n(0.5 * s, o + 0.37) - 0.5) + 0.3 * (rand() - 0.5));
+            let j = (d + (t1 * warp(0.19) + t2 * warp(0.71)) / r).normalize();
+            match if l.contains(&j) { Some(l) } else { self.layer_at(&j) } {
+                Some(l) => l.class_smooth(&j),
+                None => LAND,
+            }
         };
         let class = match chosen {
             Some(k) => {

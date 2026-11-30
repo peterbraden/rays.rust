@@ -60,6 +60,10 @@ use pathtrace::{PathState, PATH_ACTIVE, PATH_DIRECTIONAL, PATH_HOST, PATH_LIGHTS
 pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, pixel: u32, sample: u32,
              from: Option<crate::shapes::leaving::Leaving>, defer: bool) -> PathState {
     let mut next = *p;
+    // (What moves is where it is at the sample's time.)
+    if s.render.motion {
+        crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, sample as usize));
+    }
     let flags = p.state.y & !(PATH_HOST | PATH_ACTIVE);
     next.state.y = flags;
     next.state.z = 0;

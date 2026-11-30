@@ -463,6 +463,8 @@ fn main() {
     };
     if s.render.integrator != scene::Integrator::Path {
         lap(&mut run, "flatten", flatten_start);
+        // (And what it reported of itself: objects slow to flatten, ground baked at vertices.)
+        run.phases.extend(report::take_phases());
     }
     #[cfg(feature = "gpu")]
     let try_gpu = match s.render.integrator {

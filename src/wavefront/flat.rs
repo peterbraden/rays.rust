@@ -84,6 +84,64 @@ pub fn sphere_triangles(center: &Vector3<f64>, radius: f64) -> Vec<(Prim, u32)> 
     }).collect()
 }
 
+/// The camera's view as the planes through its eye and each side of the image, facing in, if
+/// it has one (a perspective camera, of less than a half turn each way).
+struct View {
+    eye: Vector3<f64>,
+    planes: [Vector3<f64>; 4],
+}
+
+/// How far past the image's edges, as a fraction of the distance, `View::holds` reaches.
+const VIEW_MARGIN: f64 = 0.1;
+
+fn view(s: &Scene) -> Option<View> {
+    let ray = |x: f64, y: f64| s.camera.get_ray(x, y, 0., 0.);
+    let centre = ray(0.5, 0.5);
+    let corners = [ray(0., 0.), ray(1., 0.), ray(1., 1.), ray(0., 1.)].map(|r| r.rd.normalize());
+    let d = centre.rd.normalize();
+    let planes: [Vector3<f64>; 4] = std::array::from_fn(|i| {
+        let n = corners[i].cross(&corners[(i + 1) % 4]);
+        if n.dot(&d) < 0. { -n } else { n }
+    });
+    // (Not where the sides meet in a line, or don't hold the middle: an orthographic or
+    // spherical camera.)
+    let sound = planes.iter().all(|n| n.norm() > 1e-6 && n.normalize().dot(&d) > 1e-3);
+    sound.then(|| View { eye: centre.ro, planes: planes.map(|n| n.normalize()) })
+}
+
+impl View {
+    /// Whether a piece about `p` of size `size` may be seen.
+    fn holds(&self, p: &Vector3<f64>, size: f64) -> bool {
+        let to = p - self.eye;
+        let reach = VIEW_MARGIN * to.norm() + size;
+        self.planes.iter().all(|n| n.dot(&to) >= -reach)
+    }
+}
+
+/// A phase of the render's report (`report::phase`), named when it ends if it took long
+/// enough to matter.
+struct SlowPhase<F: Fn() -> String> {
+    began: web_time::Instant,
+    name: F,
+}
+
+impl<F: Fn() -> String> Drop for SlowPhase<F> {
+    fn drop(&mut self) {
+        let seconds = self.began.elapsed().as_secs_f64();
+        if seconds > 0.25 {
+            crate::report::phase((self.name)(), seconds);
+        }
+    }
+}
+
+/// Whether a shape can be sampled as a light (`Geometry::sample_from`), as from a point well
+/// outside it: not only that it says it has an area.
+fn samples_itself(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send)) -> bool {
+    let b = g.bounds();
+    let size = (b.max - b.min).norm();
+    g.surface_area() > 0. && size.is_finite() && g.sample_from(&(b.max.coords + Vector3::repeat(size + 1.)), [0.3, 0.6, 0.5]).is_some()
+}
+
 /// The area of `prims`' triangles.
 pub fn triangles_area(prims: &[(Prim, u32)]) -> f64 {
     prims.iter().map(|(p, _)| match p {
@@ -308,13 +366,20 @@ fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>,
     o.medium.bake_at(&at(v[0], n[0], prims[0].1), s)?;
     let began = web_time::Instant::now();
     // The camera's position and the angle a pixel subtends, at the image's middle.
-    let (w, h) = (s.image.width as f64, s.image.height as f64);
-    let (a, b) = (s.camera.get_ray(w / 2., h / 2., 0.5, 0.5), s.camera.get_ray(w / 2. + 1., h / 2., 0.5, 0.5));
+    // (`Camera::get_ray` takes the image's coordinates from 0 to 1: in pixels, the two rays
+    // were far off the image, the angle between them many pixels', and nearly every triangle
+    // of a landscape baked, 1.2 million vertices for 40 s.)
+    let w = s.image.width as f64;
+    let (a, b) = (s.camera.get_ray(0.5, 0.5, 0., 0.), s.camera.get_ray(0.5 + 1. / w, 0.5, 0., 0.));
     let (eye, pixel) = (a.ro, a.rd.normalize().angle(&b.rd.normalize()).max(1e-12));
+    // And in the camera's view: most of a landscape's triangles, all of the planet's patches,
+    // are off the image, and paths reach few of them (shaded at their hits when they do).
+    let seen = view(s);
     let small = |v: &[Vector3<f64>; 3]| {
         let size = (v[1] - v[0]).norm().max((v[2] - v[1]).norm()).max((v[0] - v[2]).norm());
-        let distance = ((v[0] + v[1] + v[2]) / 3. - eye).norm();
-        size <= BAKE_PIXELS * pixel * distance
+        let centre = (v[0] + v[1] + v[2]) / 3.;
+        let distance = (centre - eye).norm();
+        size <= BAKE_PIXELS * pixel * distance && seen.as_ref().is_none_or(|f| f.holds(&centre, size))
     };
     // Each distinct vertex, by its position's bits.
     let mut index: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
@@ -347,7 +412,8 @@ pub struct FlatScene {
     /// Emitting primitives (indices into `prims`), chosen to sample by power.
     pub emitters: Vec<u32>,
     pub emitter_choice: Distribution1D,
-    /// Each primitive's index in `emitters`, if it is one.
+    /// Each primitive's index in `emitters`, if it is one (and after the primitives and the
+    /// planes, each shape's: a light the host samples).
     pub emitter_index: Vec<Option<u32>>,
     /// The skysphere, evaluated (by its material) for rays that escape.
     pub sky: Option<std::sync::Arc<crate::sceneobject::SceneObject>>,
@@ -380,9 +446,8 @@ impl FlatScene {
         if s.render.spectral {
             problems.push("spectral rendering".to_string());
         }
-        if s.render.motion {
-            problems.push("motion blur".to_string());
-        }
+        // (With motion blur, what moves is the host's: a moving transform doesn't flatten. The
+        // host sets each sample's time for what it does for the sample's path.)
         let mut sky = None;
         let mut materials: Vec<FlatMaterial> = Vec::new();
         // (Each with its material, its face, and its vertices' baked covers, if its object's
@@ -396,6 +461,8 @@ impl FlatScene {
         // Why each medium the host walks isn't the kernels' (`host_media`).
         let mut host_media: Vec<String> = Vec::new();
         let mut host_emitters = 0;
+        // The shapes (their places in `shapes`) that are lights the host samples.
+        let mut host_lights: Vec<usize> = Vec::new();
         let objects = s.objects.items().iter().chain(s.objects.infinite_items.iter());
         let (mut shapes_seen, mut unflat_shapes, mut unflat_materials) = (0, 0, 0);
         // Which objects are in the way, for whoever wants the scene on the GPU: each by its
@@ -411,6 +478,12 @@ impl FlatScene {
             }
         };
         for o in objects {
+            // (An object slow to flatten, a landscape's millions of triangles, is a phase of the
+            // render's report.)
+            let _timed = SlowPhase { began: web_time::Instant::now(), name: || match s.source_index(o) {
+                Some(i) => format!("flatten: objects[{}] ({})", i, o.geometry.kind()),
+                None => format!("flatten: {}", o.geometry.kind()),
+            } };
             shapes_seen += 1;
             if o.geometry.is_stochastic() {
                 let material = o.medium.material_at(Vector3::zeros());
@@ -427,7 +500,7 @@ impl FlatScene {
                 // Otherwise walked by its own code, as a shape the host intersects: its
                 // collisions are its vertices, which its material shades (`host_media`).
                 let hostable = match o.geometry.medium() {
-                    Some(volume) => volume.hostable(material.medium()),
+                    Some(volume) => volume.hostable(),
                     None if material.is_emitter() => Err("it emits"),
                     None => Ok(()),
                 };
@@ -460,6 +533,17 @@ impl FlatScene {
                 // Kept whole, for its own code to intersect.
                 None => None,
             };
+            // A light that can't be primitives but samples itself (a lightning channel) is a
+            // shape the host intersects and samples (`HostShapes::sample_light`), its light the
+            // host's to give (`HostShapes::emitted`).
+            if prims.is_none() && o.medium.material_at(Vector3::zeros()).is_emitter() && samples_itself(&*o.geometry) && o.medium.part(1).is_none() {
+                hosts.push(o.clone());
+                host_emitters += 1;
+                materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                shapes.push((o.clone(), materials.len() as u32 - 1));
+                host_lights.push(shapes.len() - 1);
+                continue;
+            }
             let m = match o.medium.flat_material() {
                 Some(m) => m,
                 // An emitter the host shades (a textured light) is primitives the stages sample
@@ -556,7 +640,9 @@ impl FlatScene {
                 m.sun_probes = false;
             }
         }
+        let began = web_time::Instant::now();
         let (bvh, bounded) = BinaryBvh::build(bounded, |(p, _, _, _)| p.bounds());
+        crate::report::phase(format!("flatten: the tree over {} primitives", bounded.len()), began.elapsed().as_secs_f64());
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
         let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
         let (prims, prim_material): (Vec<Prim>, Vec<u32>) = bounded.into_iter().map(|(p, m, _, _)| (p, m)).unzip();
@@ -584,6 +670,20 @@ impl FlatScene {
             if power > 0. {
                 emitter_index[i] = Some(emitters.len() as u32);
                 emitters.push(i as u32);
+                powers.push(power);
+            }
+        }
+        // Lights the host samples, after the primitives' (by their places among the kernels':
+        // after the primitives and the planes), by their mean light over their area.
+        let listed = prims.len() + planes.len();
+        emitter_index.resize(listed + shapes.len(), None);
+        for &k in &host_lights {
+            let o = &shapes[k].0;
+            let up = Vector3::y();
+            let power = crate::color::luminance(&o.medium.material_at(Vector3::zeros()).emitted(&up, &up)).max(0.) * o.geometry.surface_area();
+            if power > 0. {
+                emitter_index[listed + k] = Some(emitters.len() as u32);
+                emitters.push((listed + k) as u32);
                 powers.push(power);
             }
         }
@@ -644,6 +744,11 @@ impl FlatScene {
     pub fn light_pdf(&self, prim: u32, org: &Vector3<f64>, y: &Vector3<f64>, n: &Vector3<f64>) -> f64 {
         let Some(Some(e)) = self.emitter_index.get(prim as usize) else { return 0. };
         let chosen = self.emitter_choice.probability(*e as usize);
+        let listed = self.prims.len() + self.planes.len();
+        if prim as usize >= listed {
+            // A light the host samples, by its own density (`Geometry::pdf_from`).
+            return chosen * self.shapes[prim as usize - listed].0.geometry.pdf_from(org, y, n);
+        }
         let own = match &self.prims[prim as usize] {
             Prim::Sphere { center, radius } => {
                 let v = |a: &Vector3<f64>| pathtrace::glam::Vec3::new(a.x as f32, a.y as f32, a.z as f32);

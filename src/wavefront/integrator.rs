@@ -174,8 +174,20 @@ impl pathtrace::HostShapes for Kernels<'_> {
         })
     }
 
+    fn sample_light(&self, prim: u32, org: Vec3, u: [f32; 3]) -> (Vec3, Vec3, f32) {
+        let listed = self.flat.prims.len() + self.flat.planes.len();
+        let Some((light, _)) = (prim as usize).checked_sub(listed).and_then(|k| self.flat.shapes.get(k)) else { return (Vec3::ZERO, Vec3::ZERO, 0.) };
+        let f64s = |v: Vec3| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
+        let f32s = |v: &Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let org = f64s(org) + self.buffers.origin;
+        match light.geometry.sample_from(&org, [u[0] as f64, u[1] as f64, u[2] as f64]) {
+            Some((y, n, pdf)) if pdf > 0. => (f32s(&(y - self.buffers.origin)), f32s(&n), pdf as f32),
+            _ => (Vec3::ZERO, Vec3::ZERO, 0.),
+        }
+    }
+
     fn emitted(&self, prim: u32, y: Vec3, n: Vec3, towards: Vec3) -> Vec3 {
-        let FlatMaterial::Host { object } = self.flat.material(prim) else { return Vec3::ZERO };
+        let FlatMaterial::Host { object } = self.flat.hit_material(prim) else { return Vec3::ZERO };
         let light = &self.flat.hosts[*object as usize];
         let f64s = |v: Vec3| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
         let (y, n, towards) = (f64s(y) + self.buffers.origin, f64s(n), f64s(towards));
@@ -375,6 +387,9 @@ impl<'a> Kernels<'a> {
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
             for (((place, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
+                if s.render.motion {
+                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *k as usize));
+                }
                 if self.host_media {
                     self.host_path(p, *pixel, *k, round, false);
                     let (hero, ratios) = chroma.get(place).copied().unwrap_or((None, [1.; 3]));
@@ -410,6 +425,9 @@ impl<'a> Kernels<'a> {
             }
             lap(&mut stats, Stage::Shade, paths.len());
             for (i, (((_, pixel, sample), p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
+                if s.render.motion {
+                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *sample as usize));
+                }
                 if self.host_media {
                     self.host_path(p, *pixel, *sample, round, true);
                 }
@@ -613,7 +631,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     };
     // A light the host shades, which the stages sample by area too: counted against that as
     // the path tracer counts its area lights (`trace::trace_sample`).
-    if (hit.prim as usize) < listed && flat.emitter_index.get(hit.prim as usize).is_some_and(Option::is_some) {
+    if flat.emitter_index.get(hit.prim as usize).is_some_and(Option::is_some) {
         let w = if v.specular || v.directional {
             1.
         } else if v.lights_counted {
@@ -635,7 +653,8 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
     // (Its next vertex may be the kernels', which wouldn't take a probe's share of its
     // sunlight: `volume::without_probes`.)
-    let mut deferred = crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer));
+    // (And it chooses lights as they do: `scene::without_light_bvh`.)
+    let mut deferred = crate::scene::without_light_bvh(|| crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer)));
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
         // caller gives the path a round for them alone: `kernels::host::shade`.)
@@ -1035,7 +1054,7 @@ pub mod tests {
     }
 
     /// Media the kernels have no code for (filling a shape, sunlight diffused through them,
-    /// raindrops' bows, chromatic) are walked by their own code as shapes the host intersects, their
+    /// raindrops' bows, chromatic, glowing) are walked by their own code as shapes the host intersects, their
     /// collisions vertices the host shades: the picture is the path tracer's, tile by tile,
     /// beside a medium the kernels do walk, a surface the host shades and one they shade.
     #[test]
@@ -1046,6 +1065,8 @@ pub mod tests {
             r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 1.5, "rainbow": true, "albedo": [0.9, 0.8, 0.7]"#,
             // Chromatic: the path's ratios kept by the host, their weight in its throughput.
             r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "sigma_a": [0.2, 0.8, 2], "sigma_s": [1.5, 1.5, 1.5]"#,
+            // Glowing: its light gathered at its collisions, the host's vertices.
+            r#""min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": 2, "albedo": [0.5, 0.5, 0.5], "emission": [1, 0.4, 0.1]"#,
         ] {
             let s = SceneFile::from_string(format!(r#"{{
                 "width": 24, "height": 16, "background": [0.2, 0.25, 0.3], "max_depth": 24, "path_termination": "russian_roulette",
@@ -1139,6 +1160,100 @@ pub mod tests {
         for t in 0..6 {
             for ch in 0..3 {
                 assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Motion blur: what moves is the host's (a moving transform doesn't flatten), the camera
+    /// too, each sample at its own time (`kernels::sample_time`), which the host sets for all it
+    /// does for the sample's path; so the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_motion_blur_agrees_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0.3, 0.35, 0.4], "max_depth": 4, "shutter": [0, 1],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.2, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.7,
+                        "motion": { "location": [0.3, 1.2, -4] } },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "R": { "type": "lambertian", "albedo": [0.8, 0.2, 0.1] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "sphere", "location": [0, 0, 0], "radius": 0.4 },
+                  "translate": [-1, 0.4, 0], "motion": { "translate": [1, 0.6, 0] }, "material": "R" }
+            ]
+        }"#.to_string());
+        assert!(s.render.motion);
+        let flat = FlatScene::build(&s).unwrap();
+        assert_eq!(flat.shapes.len(), 1, "the moving sphere is the host's");
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Lights that aren't primitives but sample themselves (a torus, a disc) are shapes the host
+    /// intersects, which the stages choose among their lights and ask the host to sample
+    /// (`HostShapes::sample_light`); a path that hits one counts it by that density
+    /// (`FlatScene::light_pdf`): the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_lights_the_host_samples_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "background": [0, 0, 0], "max_depth": 4,
+            "camera": { "location": [0, 1.5, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "E": { "type": "diffuse-light", "color": [1, 0.8, 0.5], "intensity": 3 },
+                "D": { "type": "diffuse-light", "color": [0.4, 0.6, 1], "intensity": 4 }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.4, "minor": 0.08 }, "translate": [-0.7, 0.6, 0], "material": "E" },
+                { "type": "disc", "center": [0.8, 0.9, 0.3], "normal": [-0.3, -1, 0], "radius": 0.35, "material": "D" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert_eq!((flat.shapes.len(), flat.emitters.len(), flat.host_emitters), (2, 2, 2), "both lights the host's");
+        let n = 1024;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// A transparent sea (light passes it, to what is under it) is the host's shape, and its
+    /// water the host's material: the kernels' water reads their sea's tables, which a sea of
+    /// the host's doesn't have (a landscape's crashed). The picture is the path tracer's.
+    #[test]
+    fn test_a_transparent_sea_agrees_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-0.4, 1, 0.6], "intensity": 3 },
+            "camera": { "location": [0, 2, -6], "lookat": [0, -0.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": { "R": { "type": "lambertian", "albedo": [0.8, 0.6, 0.2] } },
+            "objects": [
+                { "type": "ocean", "wind": [3, 1], "planet_radius": 0, "transparent": true, "absorption": [0.6, 0.2, 0.1],
+                  "choppiness": 0, "whitecaps": 0, "detail_center": [0, 0], "detail_distance": 30 },
+                { "type": "sphere", "location": [0, -0.8, 0], "radius": 0.6, "material": "R" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let buffers = crate::kernels::Buffers::build(&s, &flat).unwrap();
+        assert!(!buffers.host_shapes.is_empty(), "the sea is the host's");
+        let n = 256;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
             }
         }
     }

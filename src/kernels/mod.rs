@@ -518,9 +518,11 @@ impl Buffers {
 /// For each of the flat scene's host materials, the kernels' record of it if they have its
 /// code after all: a material that isn't data to the CPU's integrator, but is one the shader
 /// has been given. So far the sea's water (`pathtrace::MAT_WATER`), where no moon lights it
-/// (the kernel's glitter is the sun's alone).
-fn host_kernels(s: &Scene, flat: &FlatScene) -> Vec<Option<GpuMaterial>> {
-    flat.hosts.iter().map(|o| host_kernel(s, &*o.medium)).collect()
+/// (the kernel's glitter is the sun's alone), and the kernels have the sea (`sea`), whose
+/// tables their water reads (a landscape's lakes, with no sea, or a transparent sea, the
+/// host's, read past the tables).
+fn host_kernels(s: &Scene, flat: &FlatScene, sea: bool) -> Vec<Option<GpuMaterial>> {
+    flat.hosts.iter().map(|o| host_kernel(s, &*o.medium).filter(|_| sea)).collect()
 }
 
 /// The kernels' record of a host material, as `host_kernels`: only of a medium that is the
@@ -559,7 +561,7 @@ impl Buffers {
                 None => o.geometry.kind().to_string(),
             }
         }).collect();
-        let kernels = host_kernels(s, flat);
+        let kernels = host_kernels(s, flat, sea.is_some());
         let hosts = kernels.iter().filter(|k| k.is_none()).count() + host_shapes.len();
         if !flat.media.is_empty() {
             // (The host's materials trace their own shadow rays through the media, by the
@@ -567,9 +569,6 @@ impl Buffers {
             // vertex has no kernel for moonlight.
             if s.moonlight.is_some() {
                 return Err("participating media lit by a moon".into());
-            }
-            if s.light_bvh.is_some() {
-                return Err("participating media with a light BVH".into());
             }
             if flat.media.len() > pathtrace::MAX_MEDIA as usize {
                 return Err(format!("{} media (the kernels count to {})", flat.media.len(), pathtrace::MAX_MEDIA));
@@ -846,6 +845,17 @@ pub fn camera_rays_for(s: &Scene, samples: &[Option<u32>], origin: &Vector3<f64>
     }).collect()
 }
 
+/// With motion blur, the time of pixel `index`'s sample `k` (`motion`): the third dimension of
+/// its camera ray's Sobol' point, after the filter's two, so stratified over its samples. The
+/// host sets it for whatever it does for the sample's path (`motion::begin_sample`): its
+/// shapes' intersections, its vertices.
+pub fn sample_time(s: &Scene, index: usize, k: usize) -> f64 {
+    let mut sampler = crate::sobol::SampleState::new(crate::sobol::hash(s.render.seed, index as u64), k as u32);
+    sampler.next();
+    sampler.next();
+    s.render.shutter.time(sampler.next())
+}
+
 /// Pixel `index`'s camera ray for its sample `k` (zero if the lens stops it).
 pub fn camera_ray(s: &Scene, index: usize, k: usize, origin: &Vector3<f64>) -> GpuRay {
     let (w, h) = (s.image.width, s.image.height);
@@ -854,6 +864,10 @@ pub fn camera_ray(s: &Scene, index: usize, k: usize, origin: &Vector3<f64>) -> G
     crate::geometry::seed_rand(s.render.seed ^ 0x5bd1_e995, stream);
     let mut sampler = crate::sobol::SampleState::new(crate::sobol::hash(s.render.seed, index as u64), k as u32);
     let ((fx, wx), (fy, wy)) = (s.render.filter.sample_weighted(sampler.next()), s.render.filter.sample_weighted(sampler.next()));
+    // (A moving camera, at the sample's time.)
+    if s.render.motion {
+        crate::motion::begin_sample(sample_time(s, index, k));
+    }
     match s.camera.get_ray_weighted(x as f64 / w as f64, y as f64 / h as f64, (0.5 + fx) / w as f64, (0.5 + fy) / h as f64) {
         // d.w: the sample's number plus one, for `pathtrace::start_paths`.
         Some((ray, weight)) => GpuRay { o: v4(&(ray.ro - origin), (weight * wx * wy) as f32), d: v4(&ray.rd.normalize(), (k + 1) as f32) },

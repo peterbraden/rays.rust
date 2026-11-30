@@ -415,6 +415,10 @@ pub trait HostShapes: Sync {
     /// The light emitted from `y` on primitive `prim` (normal `n`, its geometric) towards
     /// `towards`, where its material is the host's (`MAT_HOST`, a textured light).
     fn emitted(&self, prim: u32, y: Vec3, n: Vec3, towards: Vec3) -> Vec3;
+    /// A point `y` of the light that is the host's shape `prim` (after the primitives and the
+    /// planes), seen from `org`, its normal, and its density per solid angle; from three
+    /// numbers in [0, 1). A density of 0 for none.
+    fn sample_light(&self, prim: u32, org: Vec3, u: [f32; 3]) -> (Vec3, Vec3, f32);
 }
 
 /// How much work traversal does, counted on the CPU build only (the shader has nowhere to
@@ -858,6 +862,12 @@ fn ocean_altitude(o: &Ocean, p: Vec3) -> f32 {
         // (A flat sea's level is in its centre's y.)
         p.y - o.planet.y
     }
+}
+
+/// Whether the kernels have the sea (`Params::dims.z`, its tables' place plus one), which
+/// `load_ocean` reads: water elsewhere (a landscape's lakes) has none.
+fn has_sea(s: &Scene) -> bool {
+    s.params.dims.z > 0
 }
 
 fn ocean_up(o: &Ocean, p: Vec3) -> Vec3 {
@@ -2551,6 +2561,21 @@ fn sample_light(s: &Scene, i: u32, org: Vec3, u1: f32, u2: f32) -> (Vec3, Vec3, 
     (y, n, light_pdf(s, i, org, y, n))
 }
 
+/// `sample_light`, or for a light that isn't primitives (`PRIM_HOST`, a lightning channel), on
+/// the CPU the host's sample of it, from three numbers.
+fn sample_any_light(s: &Scene, i: u32, org: Vec3, u1: f32, u2: f32, u3: f32) -> (Vec3, Vec3, f32) {
+    #[cfg(not(target_arch = "spirv"))]
+    if whole_prim(s, i).info.x == PRIM_HOST {
+        return match s.host {
+            Some(host) => host.sample_light(i, org, [u1, u2, u3]),
+            None => (Vec3::ZERO, Vec3::ZERO, 0.0),
+        };
+    }
+    #[cfg(target_arch = "spirv")]
+    let _ = u3;
+    sample_light(s, i, org, u1, u2)
+}
+
 fn light_pdf(s: &Scene, i: u32, org: Vec3, y: Vec3, n: Vec3) -> f32 {
     let p = whole_prim(s, i);
     if p.info.x == PRIM_SPHERE {
@@ -3508,7 +3533,7 @@ fn probe_glitter(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, V
     }
     let (g, n) = normals(s, hit.state.z, ro, rd, hit.hit);
     let wo = -rd;
-    let up = if mat.p.x > 0.0 { ocean_up(&load_ocean(s), x) } else { Vec3::Y };
+    let up = if mat.p.x > 0.0 && has_sea(s) { ocean_up(&load_ocean(s), x) } else { Vec3::Y };
     // Seen from beyond a wave's slope: the mean surface.
     let n = if n.dot(wo) <= 0.0 { up } else { n };
     let sun = s.params.sun_dir.xyz();
@@ -3687,7 +3712,13 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // sampled ripple. Its lights are counted by sampling them alone (no sky sample: the
     // reflection finds the sky).
     let mut water = C::WATER && mat.kind == MAT_WATER;
-    let water_up = if water && mat.p.x > 0.0 { ocean_up(&load_ocean(s), point) } else { Vec3::Y };
+    // (Water that isn't the kernels' sea's, a landscape's lakes, has no sea's tables to read:
+    // its mean surface is the one hit, facing the ray.)
+    let water_up = if water && mat.p.x > 0.0 {
+        if has_sea(s) { ocean_up(&load_ocean(s), point) } else if hit_ng.dot(rd) < 0.0 { hit_ng } else { -hit_ng }
+    } else {
+        Vec3::Y
+    };
     // Seen from beyond a wave's slope: the mean surface.
     let water_n = if hit_ns.dot(wo) <= 0.0 { water_up } else { hit_ns };
     // Whitecaps: foam over a fraction of the point, chosen at random, scattering diffusely
@@ -3695,7 +3726,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // the surface pale the water.
     let mut foamed = false;
     let mut water_body = mat.c0.xyz();
-    if water {
+    if water && has_sea(s) {
         let foam = sea_foam(s, point.x, point.z, &mut rng);
         if foam.w > 0.0 {
             water = false;
@@ -3846,7 +3877,8 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                 let e = search(s, s.params.offs.y, n_emitters, u.z);
                 let pmf = emitter_probability(s, e);
                 let pi = at(s.tables, s.params.offs.x + e).to_bits();
-                let (y, ny, light_pdf) = sample_light(s, pi, above, u.x, u.y);
+                // (A light the host samples takes a third number: the point's fourth.)
+                let (y, ny, light_pdf) = sample_any_light(s, pi, above, u.x, u.y, u.w);
                 let to = y - above;
                 let d = to.length();
                 wi = to / d;

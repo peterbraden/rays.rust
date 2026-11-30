@@ -669,11 +669,12 @@ impl Volume {
     /// out: those change a render's noise, not its mean.
     /// Whether the wavefront's host can walk this medium by its own code, as a shape it
     /// intersects (`wavefront::flat::FlatScene::shapes`), or why not: what needs the path's
-    /// state beyond what the kernels' paths carry and the host keeps (the glow sampled along
-    /// every ray), or light it emits, which the kernels' paths don't gather.
-    pub fn hostable(&self, material: Option<&VolumeMaterial>) -> Result<(), &'static str> {
+    /// state beyond what the kernels' paths carry and the host keeps: the glow sampled along
+    /// every ray.
+    pub fn hostable(&self) -> Result<(), &'static str> {
+        // (Light a medium emits is gathered at its collisions, `VolumeMaterial::scatter`: the
+        // host's vertices.)
         let unhosted = [
-            (material.is_some_and(|m| m.emission.is_some()), "it emits"),
             (self.equiangular, "equi-angular sampling"),
         ];
         match unhosted.iter().find(|(is, _)| *is) {
@@ -1627,7 +1628,7 @@ impl LightRef {
 
     /// The chance that this light is the one chosen to be sampled from `at`, for `lobe`.
     fn chosen_from(&self, s: &Scene, at: &Vector3<f64>, lobe: &Lobe) -> f64 {
-        match (*self, &s.light_bvh) {
+        match (*self, s.light_bvh()) {
             (LightRef::Point(_, true), _) => 1.,
             (LightRef::Area(i), Some(bvh)) => bvh.pmf_towards(at, Some(lobe), i),
             (LightRef::Point(j, false), Some(bvh)) => bvh.pmf_towards(at, Some(lobe), s.bvh_area_lights() + j),
@@ -1703,7 +1704,7 @@ impl Volume {
         if summed {
             lights.extend((0..s.lights.len()).map(|j| (LightRef::Point(j, true), 1.)));
         }
-        match &s.light_bvh {
+        match s.light_bvh() {
             Some(bvh) => if let Some((i, chosen)) = bvh.sample_towards(&middle, Some(&lobe), rand()) {
                 let areas = s.bvh_area_lights();
                 lights.push((if i < areas { LightRef::Area(i) } else { LightRef::Point(i - areas, false) }, chosen));
@@ -1789,7 +1790,7 @@ impl VolumeMaterial {
             }
         }
         let lobe = Lobe { d: stretch.d, phase: *phase };
-        let (light, chosen) = match &s.light_bvh {
+        let (light, chosen) = match s.light_bvh() {
             Some(bvh) => match bvh.sample_towards(point, Some(&lobe), rand()) {
                 Some((i, chosen)) => {
                     let areas = s.bvh_area_lights();

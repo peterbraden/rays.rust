@@ -796,9 +796,10 @@ impl Carve {
         best.map(|(_, n, d, s)| (n, d, s))
     }
 
-    /// The river node nearest `q`, not in a lake: its point, level and node.
-    pub fn nearest(&self, q: Point) -> Option<(Point, f64, Node)> {
-        self.courses.iter().flatten().filter(|v| v.kind == Kind::River)
+    /// The river node nearest `q` among those `keep` accepts, not in a lake: its point, level
+    /// and node.
+    pub fn nearest(&self, q: Point, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {
+        self.courses.iter().flatten().filter(|v| v.kind == Kind::River && keep(v.node.p))
             .min_by(|a, b| dist(a.node.p, q).total_cmp(&dist(b.node.p, q)))
             .map(|v| (v.node.p, v.level, v.node))
     }

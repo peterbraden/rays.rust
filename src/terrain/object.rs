@@ -1122,10 +1122,14 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         let carve = l.rivers.as_ref()?.carve.get()?;
         let (foot, _) = frame.on_planet(&view.location);
         let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
-        let (p, level, node) = carve.nearest(q)?;
-        // Only rivers drawn: where this layer is the finest.
-        let d = patch_dir(&l.domain, p);
-        if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { return None; }
+        // Only rivers drawn: where this layer is the finest. (Taking each layer's nearest and
+        // dropping it where a finer layer covers it passed over the rivers a layer draws for
+        // one a coarser layer drew hundreds of kilometres away.)
+        let drawn = |p: crate::terrain::channel::Point| {
+            let d = patch_dir(&l.domain, p);
+            relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l))
+        };
+        let (p, level, node) = carve.nearest(q, drawn)?;
         let at = frame.to_scene(&patch_dir(&l.domain, p), level);
         // A place to see it from: on a bank a few metres from the water, eyes 1.7 m above the
         // ground, looking along it 150 m, where the relief doesn't hide the water.

@@ -228,16 +228,20 @@ impl Placed {
     /// crown. The trees' BVH is the forest's largest cost, and looser boxes are entered by
     /// more rays.
     pub fn bounds(&self, model: &Model) -> BBox {
+        model.transformed_bounds(&self.transform())
+    }
+
+    /// Its map from the model's frame to the world: as `world_point`, mirror, scale, turn
+    /// about the vertical, then move.
+    pub fn transform(&self) -> crate::na::Affine3<f64> {
         let (c, s) = self.turn();
         let (k, sx) = (self.scale(), self.sx());
         let at = self.at();
-        // As `world_point`: mirror, scale, turn about the vertical, then move.
-        let m = crate::na::Matrix4::new(
+        crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new(
             c * sx * k, 0., s * k, at.x,
             0., k, 0., at.y,
             -s * sx * k, 0., c * k, at.z,
-            0., 0., 0., 1.);
-        model.transformed_bounds(&crate::na::Affine3::from_matrix_unchecked(m))
+            0., 0., 0., 1.))
     }
 }
 
@@ -291,6 +295,14 @@ impl Geometry for Stand {
 
     fn primitives(&self) -> u64 {
         self.primitives
+    }
+
+    // Each tree, a copy of its model (`Placed::transform`): instances for the wavefront's
+    // kernels where every model flattens (`flat::prototypes_of`).
+    fn instances(&self) -> Option<Vec<crate::shapes::geometry::Instanced>> {
+        Some(self.trees.iter().map(|t| crate::shapes::geometry::Instanced {
+            shape: self.models[t.model()].clone(), transform: t.transform(), keep: u32::MAX, add: 0,
+        }).collect())
     }
 }
 

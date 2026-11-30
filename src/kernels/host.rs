@@ -60,6 +60,10 @@ use pathtrace::{PathState, PATH_ACTIVE, PATH_DIRECTIONAL, PATH_HOST, PATH_LIGHTS
 pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, pixel: u32, sample: u32,
              from: Option<crate::shapes::leaving::Leaving>, defer: bool) -> PathState {
     let mut next = *p;
+    // (What moves is where it is at the sample's time.)
+    if s.render.motion {
+        crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, sample as usize));
+    }
     let flags = p.state.y & !(PATH_HOST | PATH_ACTIVE);
     next.state.y = flags;
     next.state.z = 0;
@@ -84,6 +88,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         prev_pdf: p.d.w as f64,
         scattered: p.state.y & PATH_SCATTERED != 0,
         volume: volume_state(flat, p.state.y),
+        diffused: diffused(flat, p.state.y),
         done: false,
         defer: defer && !host_shapes(flat),
         deferred: Vec::new(),
@@ -154,8 +159,14 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     next.d = f32s(&v.ray.rd).extend(v.prev_pdf as f32);
     next.beta = f32s(&v.beta.rgb).extend(v.depth as f32);
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
-    // (A surface leaves what the path has done in media as it was.)
-    next.state.y = (p.state.y & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
+    // (A surface leaves what the path has done in media as it was; a collision in a medium
+    // the host walks counts there.)
+    let listed = (flat.prims.len() + flat.planes.len()) as u32;
+    let media = match prim.checked_sub(listed) {
+        Some(k) if flat.shapes[k as usize].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k as usize, v.volume.0),
+        _ => p.state.y,
+    };
+    next.state.y = (media & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
     next
 }
 
@@ -206,7 +217,7 @@ pub const HOST_VERTEX: f32 = -2.0;
 /// Whether the host intersects some of the scene's shapes, as `Buffers::build_at` gives it
 /// those the kernels have no code for: all but one sea.
 fn host_shapes(flat: &FlatScene) -> bool {
-    let seas = flat.shapes.iter().filter(|(o, _)| o.geometry.ocean().is_some()).count().min(1);
+    let seas = flat.shapes.iter().filter(|(o, _)| o.geometry.ocean().is_some() && !o.geometry.transmits()).count().min(1);
     flat.shapes.len() > seas
 }
 
@@ -225,18 +236,58 @@ pub fn leaving(p: &PathState, origin: &Vector3<f64>) -> Option<crate::shapes::le
 /// (`volume::resume_path`): how many times it has scattered there, and the factor on every
 /// medium's density that the one it last scattered in set for its segments, as the kernels
 /// read it (`pathtrace::segment_scale`).
-fn volume_state(flat: &FlatScene, flags: u32) -> (u32, f64) {
+///
+/// A medium the host walks (`FlatScene::shapes`) is named after the kernels' media, by its
+/// place in `shapes` (`host_medium_flags`); the kernels read such a path's segments through
+/// their own media as one that has left a vertex (`pathtrace::segment_scale`).
+pub fn volume_state(flat: &FlatScene, flags: u32) -> (u32, f64) {
     let last = (flags >> pathtrace::PATH_MEDIUM_SHIFT) & 0xff;
     if last == 0 {
         return (0, 1.);
     }
     let scatterings = (flags >> pathtrace::PATH_SCATTERINGS_SHIFT) & 0xff;
+    if last as usize > flat.media.len() {
+        // (A medium of another kind leaves densities as they are.)
+        return (scatterings.max(1), host_medium(flat, last).map_or(1., |m| m.density_scale(scatterings.max(1))));
+    }
     let medium = &flat.media[last as usize - 1];
     let scale = match medium.reduced {
         Some((from, reduced)) if scatterings >= from => reduced,
         _ => medium.scale,
     };
     (scatterings.max(1), scale)
+}
+
+/// The material of the medium the host walks that a path's last medium `last` names, if it
+/// names one (`volume_state`).
+fn host_medium(flat: &FlatScene, last: u32) -> Option<&crate::volume::VolumeMaterial> {
+    let k = (last as usize).checked_sub(flat.media.len() + 1)?;
+    let (o, _) = flat.shapes.get(k)?;
+    o.geometry.is_stochastic().then(|| o.medium.material_at(Vector3::zeros()).medium()).flatten()
+}
+
+/// Whether a path with these flags has gathered the sunlight diffused through a medium
+/// (`volume::set_diffused`): it has scattered in one the host walks with the diffusion
+/// approximation.
+pub fn diffused(flat: &FlatScene, flags: u32) -> bool {
+    let last = (flags >> pathtrace::PATH_MEDIUM_SHIFT) & 0xff;
+    (flags >> pathtrace::PATH_SCATTERINGS_SHIFT) & 0xff > 0 && host_medium(flat, last).is_some_and(|m| m.approximation.diffusion.is_some())
+}
+
+/// The flags of a path that has scattered in the medium the host walks as shape `k` of
+/// `FlatScene::shapes`, `scatterings` times in all (`volume_state` reads them back).
+fn host_medium_flags(flat: &FlatScene, flags: u32, k: usize, scatterings: u32) -> u32 {
+    let last = (flat.media.len() + 1 + k).min(255) as u32;
+    (flags & !pathtrace::PATH_MEDIA) | (last << pathtrace::PATH_MEDIUM_SHIFT) | (scatterings.min(255) << pathtrace::PATH_SCATTERINGS_SHIFT)
+}
+
+/// Set the thread's path state in media (`volume::resume_path`) as a path with these flags
+/// left it, for the scene's own code to walk the media the host does: before a round's
+/// intersection, and a vertex's shadow rays (`left`).
+pub fn resume_path(flat: &FlatScene, flags: u32, left: bool) {
+    let (scatterings, scale) = volume_state(flat, flags);
+    crate::volume::resume_path(scatterings, scale, left);
+    crate::volume::set_diffused(diffused(flat, flags));
 }
 
 #[cfg(test)]

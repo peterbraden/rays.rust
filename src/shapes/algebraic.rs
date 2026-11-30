@@ -106,6 +106,28 @@ impl Geometry for Torus {
     fn surface_area(&self) -> f64 {
         4. * std::f64::consts::PI * std::f64::consts::PI * self.major * self.minor
     }
+
+    /// Uniformly by area: about the axis by `u[0]`, and round the tube by `u[1]`, where the
+    /// area goes as R + r cos φ, by inverting its distribution, (R φ + r sin φ) / 2πR, by
+    /// Newton's method (it rises steadily, as R > r).
+    fn sample_surface(&self, u: [f64; 3]) -> Option<(Vector3<f64>, Vector3<f64>)> {
+        let (big, r) = (self.major, self.minor);
+        // (A self-intersecting torus's area isn't `surface_area`: left unsampled.)
+        if r >= big {
+            return None;
+        }
+        let tau = 2. * std::f64::consts::PI;
+        let target = u[1] * tau * big;
+        let mut phi = u[1] * tau;
+        for _ in 0..16 {
+            let f = big * phi + r * phi.sin() - target;
+            phi = (phi - f / (big + r * phi.cos())).clamp(0., tau);
+        }
+        let theta = u[0] * tau;
+        let n = Vector3::new(phi.cos() * theta.cos(), phi.sin(), phi.cos() * theta.sin());
+        let p = Vector3::new(big * theta.cos(), 0., big * theta.sin()) + n * r;
+        Some((p, n))
+    }
 }
 
 /// One term c x^i y^j z^k of a polynomial in three variables.
@@ -222,6 +244,27 @@ impl Geometry for Algebraic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A torus samples its surface by area: the points on it, the normals outward, and as
+    /// many on the outer half of the tube as its share of the area, (π R + 2r) / 2π R.
+    #[test]
+    fn test_a_torus_samples_its_surface_by_area() {
+        use crate::shapes::geometry::Geometry;
+        let t = Torus::new(1., 0.4);
+        let (mut outer, n) = (0, 20000);
+        for i in 0..n {
+            let u = [((i as f64) * 0.618_034).fract(), (i as f64 + 0.5) / n as f64, 0.5];
+            let (p, normal) = t.sample_surface(u).unwrap();
+            assert!(t.eval(&p).abs() < 1e-9, "{:?} is off the torus", p);
+            let centre = Vector3::new(p.x, 0., p.z).normalize();
+            assert!(((p - centre) / 0.4 - normal).norm() < 1e-9);
+            if Vector3::new(p.x, 0., p.z).norm() > 1. {
+                outer += 1;
+            }
+        }
+        let expected = (std::f64::consts::PI + 0.8) / (2. * std::f64::consts::PI);
+        assert!((outer as f64 / n as f64 - expected).abs() < 0.005, "{} vs {}", outer as f64 / n as f64, expected);
+    }
 
     fn v(x: f64, y: f64, z: f64) -> Vector3<f64> { Vector3::new(x, y, z) }
 

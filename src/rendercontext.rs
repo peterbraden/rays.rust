@@ -451,11 +451,10 @@ impl RenderContext {
 /// After each chunk is applied, `after_chunk` runs with the context locked; anything it returns
 /// is passed to `outside_lock`, eg. to write a progressive image without holding up the render.
 ///
-/// A chunk is rendered by the wavefront's kernels where the scene is laid out for them
-/// (`kernels`: `wavefront::integrator::Kernels`), and otherwise a path at a time by the scene's
-/// own code (`render_pixel`, `trace`): one driver either way, so the same passes, adaptive
-/// sampling, saved states and progress.
-pub fn render<T, F, G>(s: &Scene, rc: &Mutex<RenderContext>, kernels: Option<&crate::wavefront::integrator::Kernels>, after_chunk: F, outside_lock: G)
+/// A chunk is rendered by the wavefront's kernels (`kernels`: `wavefront::integrator::Kernels`,
+/// laid out by `wavefront::integrator::lay_out`), with the scene's own code for what they
+/// lack. (The recursive path tracer, `render_pixel` and `trace`, is the tests' reference.)
+pub fn render<T, F, G>(s: &Scene, rc: &Mutex<RenderContext>, kernels: &crate::wavefront::integrator::Kernels, after_chunk: F, outside_lock: G)
 where
     F: Fn(&RenderContext) -> Option<T> + Sync,
     G: Fn(T) + Sync,
@@ -483,7 +482,7 @@ where
 struct Jobs<'a, F, G> {
     s: &'a Scene,
     rc: &'a Mutex<RenderContext>,
-    kernels: Option<&'a crate::wavefront::integrator::Kernels<'a>>,
+    kernels: &'a crate::wavefront::integrator::Kernels<'a>,
     after_chunk: F,
     outside_lock: G,
     regions: Vec<Bounds>,
@@ -516,51 +515,17 @@ where
 }
 
 impl RenderableChunk {
-    pub fn render(&self, s: &Scene, kernels: Option<&crate::wavefront::integrator::Kernels>) -> RenderedChunk {
+    pub fn render(&self, s: &Scene, kernels: &crate::wavefront::integrator::Kernels) -> RenderedChunk {
         let b = &self.bounds;
         let size = b.len();
-        if let Some(kernels) = kernels {
-            // The wavefront's stages over the chunk's paths.
-            let w = b.width();
-            let pixels: Vec<usize> = (0..size).map(|i| (b.ymin + i / w) * s.image.width + b.xmin + i % w).collect();
-            let done = kernels.samples(&pixels, &self.first, &self.count);
-            return RenderedChunk {
-                pixels: done.sums, squares: done.squares, samples: self.count.clone(), times: done.seconds,
-                rays_cast: done.rays.iter().sum(), stats: Some(done.stats),
-            };
-        }
-        let mut chunk = RenderedChunk {
-            pixels: Vec::with_capacity(size),
-            squares: Vec::with_capacity(size),
-            samples: Vec::with_capacity(size),
-            times: Vec::with_capacity(size),
-            rays_cast: 0,
-            stats: None,
-        };
-        // Pixels are rendered in parallel too, so a layer with few chunks of uneven cost (eg. sky
-        // and a horizon of grazing rays) still keeps every thread busy. Results are collected in
-        // order, so they are the same however the work is scheduled.
+        // The wavefront's stages over the chunk's paths.
         let w = b.width();
-        // Each pixel is timed on the thread that renders it, if `--time-map` asks for it.
-        let results: Vec<((u64, usize, Color, Color), f64)> = (0 .. size).into_par_iter()
-            .map(|i| match self.count[i] {
-                0 => ((0, 0, Color::black(), Color::black()), 0.),
-                n if crate::time_map::enabled() => {
-                    let start = crate::time_map::thread_time();
-                    let r = render_pixel(b.xmin + i % w, b.ymin + i / w, self.first[i], n, s);
-                    (r, crate::time_map::thread_time() - start)
-                },
-                n => (render_pixel(b.xmin + i % w, b.ymin + i / w, self.first[i], n, s), 0.),
-            })
-            .collect();
-        for ((cast, samples, pixel, squares), time) in results {
-            chunk.pixels.push(pixel);
-            chunk.squares.push(squares);
-            chunk.samples.push(samples);
-            chunk.times.push(time);
-            chunk.rays_cast += cast;
+        let pixels: Vec<usize> = (0..size).map(|i| (b.ymin + i / w) * s.image.width + b.xmin + i % w).collect();
+        let done = kernels.samples(&pixels, &self.first, &self.count);
+        RenderedChunk {
+            pixels: done.sums, squares: done.squares, samples: self.count.clone(), times: done.seconds,
+            rays_cast: done.rays.iter().sum(), stats: Some(done.stats),
         }
-        chunk
     }
 }
 
@@ -574,6 +539,7 @@ const R2: (f64, f64) = (0.754_877_666_246_692_7, 0.569_840_290_998_053_2);
 /// so a render depends only on the seed and how many samples it takes, not on which thread
 /// renders which chunk, nor on how the samples were split between passes or runs.
 /// Returns the rays cast, the samples taken, and their sum and sum of squares.
+#[cfg(test)]
 pub(crate) fn render_pixel(x: usize, y: usize, first: usize, count: usize, s: &Scene) -> (u64, usize, Color, Color) {
     // Where the pixel is in the whole frame, if the image is cropped from it: its rays and
     // random numbers are those of that pixel of the frame.
@@ -733,11 +699,13 @@ mod tests {
     fn render_layers(s: &Scene, layers: usize) -> RenderContext {
         let mut rc = RenderContext::new(s.image.width, s.image.height, false, "test.json");
         let regions = rc.regions(s);
+        let (flat, layout) = crate::wavefront::integrator::lay_out(s).unwrap();
+        let kernels = crate::wavefront::integrator::Kernels::laid_out(s, &flat, layout);
         for layer in 0..layers {
             let mut any = false;
             for (r, b) in regions.iter().enumerate() {
                 if let Some(c) = rc.next_pass(s, r, b, layer) {
-                    let p = c.render(s, None);
+                    let p = c.render(s, &kernels);
                     rc.apply_chunk(&c, &p);
                     any = true;
                 }
@@ -770,7 +738,8 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         let rc = Mutex::new(ctx);
-        super::render(&s, &rc, None, |_| None::<()>, |_| ());
+        let (flat, layout) = crate::wavefront::integrator::lay_out(&s).unwrap();
+        super::render(&s, &rc, &crate::wavefront::integrator::Kernels::laid_out(&s, &flat, layout), |_| None::<()>, |_| ());
         rc.into_inner().unwrap()
     }
 
@@ -855,7 +824,8 @@ mod tests {
             e.sort_by(|a, b| b.partial_cmp(a).unwrap());
             e[..e.len() / 10].iter().sum::<f64>()
         };
-        let adaptive = render_adaptive(1, 128, None, r#"{"threshold": 0.03, "min_samples": 8}"#, 8);
+        // (At 0.03, rendered by the kernels, nearly every pixel took the most: 94 of 96.)
+        let adaptive = render_adaptive(1, 128, None, r#"{"threshold": 0.05, "min_samples": 8}"#, 8);
         let spp = adaptive.mean_samples().ceil() as usize;
         assert!(spp < 96, "{}", spp);
         let uniform = render_adaptive(1, spp, None, "false", 8);

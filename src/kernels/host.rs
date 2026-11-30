@@ -50,9 +50,20 @@ use pathtrace::{PathState, PATH_ACTIVE, PATH_DIRECTIONAL, PATH_HOST, PATH_LIGHTS
 
 /// A waiting path (`PATH_HOST`) of `pixel`'s sample `sample`, in the frame about `origin`
 /// (`kernels::origin`), after its vertex: with its next
-/// ray and queued to go on, or ended.
-pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, pixel: u32, sample: u32) -> PathState {
+/// ray and queued to go on, or ended. `from` is the vertex its ray left, if the host shaded
+/// that one too (`leaving`): finding the hit again must see the scene's shapes as the kernels'
+/// round did. With `defer`, the vertex's sun's and sky's shadow rays are left to the next
+/// round to trace, where its material allows (`pathtrace::PATH_DEFERRED`): for the device,
+/// whose rounds cost the host nothing. (Not where the host intersects shapes: their rays are
+/// the host's anyway, and `hit` carries the vertex then.)
+#[allow(clippy::too_many_arguments)]
+pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, pixel: u32, sample: u32,
+             from: Option<crate::shapes::leaving::Leaving>, defer: bool) -> PathState {
     let mut next = *p;
+    // (What moves is where it is at the sample's time.)
+    if s.render.motion {
+        crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, sample as usize));
+    }
     let flags = p.state.y & !(PATH_HOST | PATH_ACTIVE);
     next.state.y = flags;
     next.state.z = 0;
@@ -64,7 +75,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     // the precision the renderer's materials offset their rays by. (A ray that grazed the
     // primitive in f32 and misses it in f64 ends here: its vertex was an edge's.)
     let prim = p.state.z;
-    let Some(hit) = flat.refine(prim, &ray, p.hit.x as f64) else { return next };
+    let Some(hit) = crate::shapes::leaving::with(from, || flat.refine(prim, &ray, p.hit.x as f64)) else { return next };
     let depth = p.beta.w as u32;
     let mut v = HostVertex {
         ray,
@@ -77,13 +88,57 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         prev_pdf: p.d.w as f64,
         scattered: p.state.y & PATH_SCATTERED != 0,
         volume: volume_state(flat, p.state.y),
+        diffused: diffused(flat, p.state.y),
         done: false,
+        defer: defer && !host_shapes(flat),
+        deferred: Vec::new(),
     };
     let stream = crate::sobol::hash(s.render.seed ^ 0x686f_7374, ((pixel as u64) << 16) | depth as u64);
-    host_vertex(s, flat, &mut v, &hit, crate::sobol::SampleState::new(stream, sample));
+    // Its shadow rays, traced here by the scene's own code, leave this vertex
+    // (`shapes::leaving`), as does its next ray, traced in the next round (`HOST_VERTEX`).
+    // (Its rays start off it by the scene's shadow bias, or its rounding error if larger, as
+    // the path tracer's do: `wavefront::integrator::host_bounce`.)
+    let vertex = crate::shapes::leaving::Leaving {
+        point: hit.point,
+        tolerance: 1e-7 * (1. + hit.point.amax()),
+        reach: 10. * s.render.shadow_bias + 1e-5 * (1. + hit.point.amax() + hit.dist),
+    };
+    crate::shapes::leaving::with(Some(vertex), || host_vertex(s, flat, &mut v, &hit, crate::sobol::SampleState::new(stream, sample)));
     let f32s = |v: &Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+    // The kept rays as the next round reads them; one whose light can't be packed traced here.
+    let mut kept = [(0u32, 0u32); crate::material::functions::DEFERRED_MOST];
+    for (k, d) in v.deferred.iter().enumerate() {
+        let light = f32s(&d.light.rgb);
+        match pathtrace::pack_light(light) {
+            Some(bits) => {
+                // The path carries the light as packed, so what is taken back cancels it.
+                let packed = pathtrace::unpack_light(bits);
+                next.l += (packed - light).extend(0.);
+                kept[k] = (pathtrace::pack_direction(f32s(&d.ray.rd)), bits | if d.sun { pathtrace::DEFERRED_SUN } else { 0 });
+            }
+            None => {
+                let through = s.objects.transmittance(&d.ray, d.distance, f64::MIN_POSITIVE);
+                v.l = v.l - d.light * (Color::white() - through);
+            }
+        }
+    }
     next.l += f32s(&v.l.rgb).extend(0.);
+    let deferring = kept.iter().any(|&(_, light)| light != 0);
+    if deferring {
+        let f = pathtrace::bits_as_float;
+        next.hit = Vec4::new(f(kept[0].0), f(kept[0].1), f(kept[1].0), f(kept[1].1));
+        let reach = |k: usize| v.deferred.get(k).map_or(pathtrace::DISTANCE_UNBOUNDED, |d| pathtrace::pack_distance(d.distance as f32));
+        next.state.z = reach(0) | (reach(1) << 16);
+    }
     if v.done {
+        if deferring {
+            // A round for its shadow rays alone, from off the surface on the side its ray came
+            // from, as the host's own start (`integrator::host_bounce`).
+            let side = if ray.rd.dot(&hit.geometric) < 0. { hit.geometric } else { -hit.geometric };
+            let from = hit.point - origin;
+            next.o = f32s(&(from + side * (4e-6 * (1. + from.amax())))).extend(p.o.w);
+            next.state.y = (p.state.y & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | pathtrace::PATH_DEFERRED | pathtrace::PATH_SHADOWS_ONLY;
+        }
         return next;
     }
     // The next ray leaves from where the scene's own code put it, off the surface by what
@@ -94,28 +149,206 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     let from = v.ray.ro - origin;
     let from = from + side * (4e-6 * (1. + from.amax()));
     next.o = f32s(&from).extend(p.o.w);
+    // The vertex, for the next round to name to the scene's shapes its ray meets
+    // (`wavefront::integrator`'s batch reads it before `pathtrace::find_all`, which clears it).
+    // (Only where the host intersects shapes, which is on the CPU: the device's kernels read
+    // a path as they left it.)
+    if host_shapes(flat) {
+        next.hit = f32s(&(hit.point - origin)).extend(HOST_VERTEX);
+    }
     next.d = f32s(&v.ray.rd).extend(v.prev_pdf as f32);
     next.beta = f32s(&v.beta.rgb).extend(v.depth as f32);
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
-    // (A surface leaves what the path has done in media as it was.)
-    next.state.y = (p.state.y & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
+    // (A surface leaves what the path has done in media as it was; a collision in a medium
+    // the host walks counts there.)
+    let listed = (flat.prims.len() + flat.planes.len()) as u32;
+    let media = match prim.checked_sub(listed) {
+        Some(k) if flat.shapes[k as usize].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k as usize, v.volume.0),
+        _ => p.state.y,
+    };
+    next.state.y = (media & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
     next
+}
+
+/// How many shadow rays a path `shade` returned leaves to its next round (`PATH_DEFERRED`).
+pub fn deferred_rays(p: &PathState) -> u64 {
+    if p.state.y & pathtrace::PATH_DEFERRED == 0 {
+        return 0;
+    }
+    [p.hit.y, p.hit.w].iter().filter(|&&light| pathtrace::float_as_bits(light) & !pathtrace::DEFERRED_SUN != 0).count() as u64
+}
+
+/// The object the host answers for at a hit on primitive `prim`, as a key for its work
+/// (`scheduler::ObjectStats`): an object whose material isn't data by its place in
+/// `FlatScene::hosts`; a shape the host intersects after them, by its place in `shapes`.
+pub fn object_key(flat: &FlatScene, prim: u32) -> Option<usize> {
+    let listed = flat.prims.len() + flat.planes.len();
+    if prim as usize >= listed {
+        return Some(shape_key(flat, prim as usize - listed));
+    }
+    match flat.hit_material(prim) {
+        crate::wavefront::flat::FlatMaterial::Host { object } => Some(*object as usize),
+        _ => None,
+    }
+}
+
+/// The key of shape `k` of `FlatScene::shapes` (`object_key`).
+pub fn shape_key(flat: &FlatScene, k: usize) -> usize {
+    flat.hosts.len() + k
+}
+
+/// What each key names (`object_key`): the object by its place in the scene file and its kind
+/// of shape, and whether the host shades its material or intersects its shape.
+pub fn object_names(s: &Scene, flat: &FlatScene) -> Vec<(String, &'static str)> {
+    let name = |o: &crate::sceneobject::SceneObject| match s.source_index(o) {
+        Some(i) => format!("objects[{}] ({})", i, o.geometry.kind()),
+        None => o.geometry.kind().to_string(),
+    };
+    flat.hosts.iter().map(|o| (name(o), "material"))
+        .chain(flat.shapes.iter().map(|(o, _)| (name(o), "shape")))
+        .collect()
+}
+
+/// `PathState::hit.w` of a path whose ray leaves a vertex the host shaded, its point (in the
+/// frame about the origin) in `hit.xyz`: until its next ray is intersected, a path's `hit` is
+/// otherwise unread (`shade` clears what would read it, and `pathtrace::find_all` clears it).
+pub const HOST_VERTEX: f32 = -2.0;
+
+/// Whether the host intersects some of the scene's shapes, as `Buffers::build_at` gives it
+/// those the kernels have no code for: all but one sea.
+fn host_shapes(flat: &FlatScene) -> bool {
+    let seas = flat.shapes.iter().filter(|(o, _)| o.geometry.ocean().is_some() && !o.geometry.transmits()).count().min(1);
+    flat.shapes.len() > seas
+}
+
+/// The vertex a path's ray leaves (`shapes::leaving`), if the host shaded it, from its state
+/// in the frame about `origin`: as exact as single precision there, and the ray as far off it
+/// as `shade` started it.
+pub fn leaving(p: &PathState, origin: &Vector3<f64>) -> Option<crate::shapes::leaving::Leaving> {
+    (p.hit.w == HOST_VERTEX).then(|| {
+        let at = Vector3::new(p.hit.x as f64, p.hit.y as f64, p.hit.z as f64);
+        let far = 1. + at.amax();
+        crate::shapes::leaving::Leaving { point: at + origin, tolerance: 2e-7 * far, reach: 0.01 + 3e-5 * far }
+    })
 }
 
 /// What a path with these flags has done in media, as the scene's own code keeps it
 /// (`volume::resume_path`): how many times it has scattered there, and the factor on every
 /// medium's density that the one it last scattered in set for its segments, as the kernels
 /// read it (`pathtrace::segment_scale`).
-fn volume_state(flat: &FlatScene, flags: u32) -> (u32, f64) {
+///
+/// A medium the host walks (`FlatScene::shapes`) is named after the kernels' media, by its
+/// place in `shapes` (`host_medium_flags`); the kernels read such a path's segments through
+/// their own media as one that has left a vertex (`pathtrace::segment_scale`).
+pub fn volume_state(flat: &FlatScene, flags: u32) -> (u32, f64) {
     let last = (flags >> pathtrace::PATH_MEDIUM_SHIFT) & 0xff;
     if last == 0 {
         return (0, 1.);
     }
     let scatterings = (flags >> pathtrace::PATH_SCATTERINGS_SHIFT) & 0xff;
+    if last as usize > flat.media.len() {
+        // (A medium of another kind leaves densities as they are.)
+        return (scatterings.max(1), host_medium(flat, last).map_or(1., |m| m.density_scale(scatterings.max(1))));
+    }
     let medium = &flat.media[last as usize - 1];
     let scale = match medium.reduced {
         Some((from, reduced)) if scatterings >= from => reduced,
         _ => medium.scale,
     };
     (scatterings.max(1), scale)
+}
+
+/// The material of the medium the host walks that a path's last medium `last` names, if it
+/// names one (`volume_state`).
+fn host_medium(flat: &FlatScene, last: u32) -> Option<&crate::volume::VolumeMaterial> {
+    let k = (last as usize).checked_sub(flat.media.len() + 1)?;
+    let (o, _) = flat.shapes.get(k)?;
+    o.geometry.is_stochastic().then(|| o.medium.material_at(Vector3::zeros()).medium()).flatten()
+}
+
+/// Whether a path with these flags has gathered the sunlight diffused through a medium
+/// (`volume::set_diffused`): it has scattered in one the host walks with the diffusion
+/// approximation.
+pub fn diffused(flat: &FlatScene, flags: u32) -> bool {
+    let last = (flags >> pathtrace::PATH_MEDIUM_SHIFT) & 0xff;
+    (flags >> pathtrace::PATH_SCATTERINGS_SHIFT) & 0xff > 0 && host_medium(flat, last).is_some_and(|m| m.approximation.diffusion.is_some())
+}
+
+/// The flags of a path that has scattered in the medium the host walks as shape `k` of
+/// `FlatScene::shapes`, `scatterings` times in all (`volume_state` reads them back).
+fn host_medium_flags(flat: &FlatScene, flags: u32, k: usize, scatterings: u32) -> u32 {
+    let last = (flat.media.len() + 1 + k).min(255) as u32;
+    (flags & !pathtrace::PATH_MEDIA) | (last << pathtrace::PATH_MEDIUM_SHIFT) | (scatterings.min(255) << pathtrace::PATH_SCATTERINGS_SHIFT)
+}
+
+/// Set the thread's path state in media (`volume::resume_path`) as a path with these flags
+/// left it, for the scene's own code to walk the media the host does: before a round's
+/// intersection, and a vertex's shadow rays (`left`).
+pub fn resume_path(flat: &FlatScene, flags: u32, left: bool) {
+    let (scatterings, scale) = volume_state(flat, flags);
+    crate::volume::resume_path(scatterings, scale, left);
+    crate::volume::set_diffused(diffused(flat, flags));
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use pathtrace::glam::Vec3;
+
+    #[test]
+    fn test_any_thirty_bits_are_a_normal_float_and_back() {
+        let mut rng = crate::geometry::Pcg32::new(7, 1);
+        let mut patterns: Vec<u32> = (0..100_000).map(|_| rng.next_u32() & 0x3fff_ffff).collect();
+        patterns.extend([0, 1, 0x3fff_ffff, 1 << 29, (1 << 29) - 1, 0x1fff_ffff]);
+        for bits in patterns {
+            let f = pathtrace::bits_as_float(bits);
+            assert!(f.is_normal(), "{:#x} is {:e}", bits, f);
+            assert_eq!(pathtrace::float_as_bits(f), bits);
+        }
+    }
+
+    #[test]
+    fn test_light_packs_to_a_part_in_256_of_its_brightest_channel() {
+        let mut rng = crate::geometry::Pcg32::new(9, 1);
+        for _ in 0..100_000 {
+            let scale = 2f32.powf(rng.next_f64() as f32 * 31. - 20.);
+            let c = Vec3::new(rng.next_f64() as f32, rng.next_f64() as f32, rng.next_f64() as f32) * scale;
+            let most = c.max_element();
+            if !(pathtrace::LIGHT_LEAST..pathtrace::LIGHT_MOST).contains(&most) {
+                continue;
+            }
+            let bits = pathtrace::pack_light(c).expect("within bounds");
+            assert!(bits < 1 << 29, "{:#x} leaves no room for the sun's bit", bits);
+            let back = pathtrace::unpack_light(bits | pathtrace::DEFERRED_SUN);
+            assert!((back - c).abs().max_element() <= most / 256., "{:?} back as {:?}", c, back);
+        }
+        assert_eq!(pathtrace::pack_light(Vec3::ZERO), Some(0));
+        assert_eq!(pathtrace::pack_light(Vec3::splat(pathtrace::LIGHT_MOST)), None);
+        assert_eq!(pathtrace::pack_light(Vec3::new(0., pathtrace::LIGHT_LEAST / 2., 0.)), None);
+    }
+
+    #[test]
+    fn test_a_direction_packs_to_within_two_ten_thousandths_of_a_radian() {
+        let mut rng = crate::geometry::Pcg32::new(11, 1);
+        for _ in 0..100_000 {
+            let v = Vec3::new(rng.next_f64() as f32 - 0.5, rng.next_f64() as f32 - 0.5, rng.next_f64() as f32 - 0.5);
+            if v.length() < 1e-3 {
+                continue;
+            }
+            let v = v.normalize();
+            let back = pathtrace::unpack_direction(pathtrace::pack_direction(v));
+            assert!(back.cross(v).length() < 2e-4 && back.dot(v) > 0., "{:?} back as {:?}", v, back);
+        }
+    }
+
+    #[test]
+    fn test_a_distance_packs_short_by_at_most_a_part_in_1024() {
+        let mut rng = crate::geometry::Pcg32::new(13, 1);
+        for _ in 0..100_000 {
+            let d = 2f32.powf(rng.next_f64() as f32 * 62. - 31.);
+            let back = pathtrace::unpack_distance(pathtrace::pack_distance(d));
+            assert!(back <= d && back >= d * (1. - 1. / 1024.), "{} back as {}", d, back);
+        }
+        assert_eq!(pathtrace::pack_distance(1e30), pathtrace::DISTANCE_UNBOUNDED);
+        assert!(pathtrace::unpack_distance(pathtrace::DISTANCE_UNBOUNDED) > 1e38);
+    }
 }

@@ -246,6 +246,16 @@ impl SkyMaterial {
     /// enters (0 if it starts inside) to where it leaves, or hits the ground if it starts above
     /// the surface. None if it misses the atmosphere entirely. From orbit, the ray starts in
     /// space, and the air begins at the entry.
+    /// `p`, or, deeper than `AIR_FLOOR` below the ground, the point that deep above it: the air
+    /// is sampled no deeper (land lies a few hundred metres below sea level, the Dead Sea's
+    /// shore; a path that runs through the planet would otherwise overflow its density, and
+    /// make NaN of the light it gathers, where it should take it all).
+    fn above_floor(&self, p: Vector3<f64>) -> Vector3<f64> {
+        let radial = p - self.earth.center;
+        let (r, floor) = (radial.norm(), self.earth.radius - AIR_FLOOR);
+        if r < floor && r > 0. { self.earth.center + radial * (floor / r) } else { p }
+    }
+
     fn view_ray_span(&self, r: &Ray) -> Option<(f64, f64)> {
         let o = r.ro - self.atmosphere.center;
         let b = o.dot(&r.rd);
@@ -479,6 +489,9 @@ impl SkyMaterial {
 /// channel's band, and one wavelength can't stand for it; nor can three numbers for ozone's
 /// Chappuis band, which colours twilight.
 const SPECTRAL_BINS: usize = 15;
+
+/// How far below the ground the air is sampled at most, metres (`SkyMaterial::above_floor`).
+const AIR_FLOOR: f64 = 1000.;
 const SPECTRAL_SETS: usize = SPECTRAL_BINS / 3;
 
 /// The wavelength of spectral bin `k`, nm.
@@ -691,12 +704,13 @@ impl<'a> Air<'a> {
                 .component_mul(&self.c.scattered(here))
                 .component_mul(&self.multiple_at(&sample_position));
             // Sunlight reaching this sample, none in the earth's shadow, attenuated on its way
-            // in and on its way out to the viewer (Beer-Lambert along the whole path).
-            if let Some(to_sun) = self.sky.optical_depth_to_sun(sample_position) {
-                let attenuation = self.c.transmittance(depth + to_sun);
-                rayleigh_sum += attenuation * here.r;
-                mie_sum += attenuation * here.m;
-            }
+            // in and on its way out to the viewer (Beer-Lambert along the whole path). The
+            // depths towards the sun from the table, as `segment` takes them: integrated here,
+            // 16 steps for each of the view ray's 32, a sky below the horizon (which the
+            // sky-view table doesn't cover) cost 512 of them, 40% of a landscape's shading.
+            let attenuation = self.c.transmittance(depth + self.sky.sun_depths_at(&sample_position));
+            rayleigh_sum += attenuation * here.r;
+            mie_sum += attenuation * here.m;
             // And on through the rest of the step.
             depth = depth + here * 0.5;
         }
@@ -708,16 +722,36 @@ impl<'a> Air<'a> {
     /// towards `origin` on the way, on the same scale as the sky's radiance. This is the sky's
     /// own integral (`scattering`), stopped at `distance`, so that far enough away an object
     /// fades into the sky behind it. The air is lit by the sun as if nothing shadowed it.
+    ///
+    /// The integral is taken in steps a quarter of the haze's scale height long, from 4 to the
+    /// sky's 32: over the kilometre or two to an object in a landscape the air hardly changes,
+    /// and these segments are found for every camera ray that meets something, so 32 steps
+    /// were a tenth of a forest's render for no difference (`test_short_segments_take_fewer_steps`).
     pub fn segment(&self, origin: &Vector3<f64>, d: &Vector3<f64>, distance: f64) -> (Vector3<f64>, Vector3<f64>) {
+        self.segment_in(origin, d, distance, None)
+    }
+
+    /// `segment`, in `steps` steps if given.
+    /// How many steps a view ray's stretch from `start` to `end` is integrated in: a quarter of
+    /// the haze's scale height each, 4 to `DEFAULT_NUM_SAMPLES`. Aerial perspective
+    /// (`segment`) and the light shadow takes from it (`single_scattering_steps`) share it, so
+    /// what crepuscular rays take away is what was put in (the shader's `segment` and
+    /// `crepuscular_samples` likewise).
+    fn steps(&self, start: f64, end: f64) -> usize {
+        ((end - start) / (0.25 * self.sky.mie_thickness)).ceil().clamp(4., DEFAULT_NUM_SAMPLES as f64) as usize
+    }
+
+    fn segment_in(&self, origin: &Vector3<f64>, d: &Vector3<f64>, distance: f64, steps: Option<usize>) -> (Vector3<f64>, Vector3<f64>) {
         let r = Ray { ro: *origin, rd: *d };
         let (start, end) = match self.sky.view_ray_span(&r) {
             Some((start, end)) if start < distance => (start, end.min(distance)),
             _ => return (Vector3::repeat(1.), Vector3::zeros()),
         };
+        let steps = steps.unwrap_or_else(|| self.steps(start, end));
         let mut depth = Depths::default();
         let (mut rayleigh, mut mie, mut multiple) = (Vector3::zeros(), Vector3::zeros(), Vector3::zeros());
-        for (t, step) in self.sky.span_samples(&r, start, end, DEFAULT_NUM_SAMPLES) {
-            let p = origin + d * t;
+        for (t, step) in self.sky.span_samples(&r, start, end, steps) {
+            let p = self.sky.above_floor(origin + d * t);
             let height = (p - self.sky.earth.center).norm() - self.sky.earth.radius;
             let here = self.sky.depths(height, step);
             // To the middle of this step.
@@ -748,8 +782,8 @@ impl<'a> Air<'a> {
         let (rayleigh, mie) = (SkyMaterial::rayleigh_phase(mu), SkyMaterial::mie_phase(mu, self.sky.mie_anisotropy));
         let scale = self.sky.brightness * SKY_CALIBRATION;
         let mut depth = Depths::default();
-        self.sky.span_samples(&r, start, end, DEFAULT_NUM_SAMPLES).into_iter().map(|(t, step)| {
-            let p = origin + d * t;
+        self.sky.span_samples(&r, start, end, self.steps(start, end)).into_iter().map(|(t, step)| {
+            let p = self.sky.above_floor(origin + d * t);
             let here = self.sky.depths((p - self.sky.earth.center).norm() - self.sky.earth.radius, step);
             depth = depth + here * 0.5;
             let lit = self.c.transmittance(depth + self.sky.sun_depths_at(&p));
@@ -1071,6 +1105,17 @@ impl SkyViewLUT {
         SkyViewLUT { width, height, slices }
     }
 
+    /// This table at another size, `width` by `height`, each texel looked up in this one
+    /// (bilinearly); itself if it is that size already.
+    pub fn resized(&self, width: usize, height: usize) -> std::borrow::Cow<'_, SkyViewLUT> {
+        if (width, height) == (self.width, self.height) { return std::borrow::Cow::Borrowed(self); }
+        let slices = (0 .. self.slices.len()).map(|slice| (0 .. width * height).map(|i| {
+            let (x, y) = (i % width, i / width);
+            self.lookup_slice(slice, &SkyViewLUT::direction(x as f64 / width as f64, y as f64 / (height - 1) as f64))
+        }).collect()).collect();
+        std::borrow::Cow::Owned(SkyViewLUT { width, height, slices })
+    }
+
     /// The direction for texture coordinates u (longitude) and v (latitude), in [0, 1].
     fn direction(u: f64, v: f64) -> Vector3<f64> {
         let l = v * v * std::f64::consts::FRAC_PI_2;
@@ -1137,13 +1182,18 @@ static LAST_LUT: std::sync::Mutex<Option<(String, std::sync::Arc<SkyViewLUT>)>> 
 
 impl LUTSky {
     pub fn new(sky: SkyMaterial) -> LUTSky {
-        let lut = SkyViewLUT::build(&sky.rgb_air(), LUT_WIDTH, LUT_HEIGHT);
+        LUTSky::sized(sky, (LUT_WIDTH, LUT_HEIGHT))
+    }
+
+    /// With a view table of `size` (columns, rows) rather than `LUT_WIDTH` by `LUT_HEIGHT`.
+    pub fn sized(sky: SkyMaterial, size: (usize, usize)) -> LUTSky {
+        let lut = SkyViewLUT::build(&sky.rgb_air(), size.0, size.1);
         LUTSky { sky, lut, spectral_luts: std::sync::OnceLock::new(), moonlit: None }
     }
 
-    /// As `new`, reusing the last table built if it was for the same `description` (the sky's
+    /// As `sized`, reusing the last table built if it was for the same `description` (the sky's
     /// scene file entry: everything the table depends on comes from it).
-    pub fn cached(sky: SkyMaterial, description: &str) -> LUTSky {
+    pub fn cached(sky: SkyMaterial, description: &str, size: (usize, usize)) -> LUTSky {
         let cached = LAST_LUT.lock().unwrap().as_ref()
             .filter(|(d, _)| d == description)
             .map(|(_, lut)| lut.clone());
@@ -1151,7 +1201,7 @@ impl LUTSky {
         let lut = match cached {
             Some(lut) => (*lut).clone(),
             None => {
-                let lut = SkyViewLUT::build(&sky.rgb_air(), LUT_WIDTH, LUT_HEIGHT);
+                let lut = SkyViewLUT::build(&sky.rgb_air(), size.0, size.1);
                 *LAST_LUT.lock().unwrap() = Some((description.to_string(), std::sync::Arc::new(lut.clone())));
                 lut
             },
@@ -1164,7 +1214,8 @@ impl LUTSky {
     /// daylight is).
     pub fn moonlit(self, direction: Vector3<f64>, share: f64) -> LUTSky {
         let moon = self.sky.relit(direction, self.sky.brightness * share);
-        LUTSky { moonlit: Some(Box::new(LUTSky::new(moon))), ..self }
+        let size = (self.lut.width, self.lut.height);
+        LUTSky { moonlit: Some(Box::new(LUTSky::sized(moon, size))), ..self }
     }
 
     /// The light scattered by the air along `r`, without what shows through it from space.
@@ -1192,7 +1243,7 @@ impl LUTSky {
         self.spectral_luts.get_or_init(|| crate::geometry::build_apart(|| {
             (0..SPECTRAL_SETS).map(|set| {
                 let psi = if self.sky.multiple_scattering { Psi::Table(&self.sky.spectral_ms()[set]) } else { Psi::Off };
-                SkyViewLUT::build(&self.sky.bin_air(set, psi), LUT_WIDTH, LUT_HEIGHT)
+                SkyViewLUT::build(&self.sky.bin_air(set, psi), self.lut.width, self.lut.height)
             }).collect()
         }))
     }
@@ -1275,7 +1326,8 @@ impl LUTSky {
     /// The sky's air with its sky-view tables and moonlight (`AirExport`).
     pub fn export(&self) -> AirExport {
         AirExport {
-            lut: Some(self.lut.slices.iter().flatten().copied().collect()),
+            // The shader's table is `LUT_WIDTH` by `LUT_HEIGHT`: a smaller one is resampled.
+            lut: Some(self.lut.resized(LUT_WIDTH, LUT_HEIGHT).slices.iter().flatten().copied().collect()),
             moon: self.moonlit.as_ref().map(|m| Box::new(m.export())),
             ..self.sky.export()
         }
@@ -1345,7 +1397,12 @@ pub fn create_sky_sphere(o: &Value) -> SceneObject {
     let sky = parse_sky_material(o);
     // The lookup table is on by default; "lut": false integrates every ray exactly.
     let m: Box<dyn MaterialModel + Sync + Send> = if o["lut"].as_bool().unwrap_or(true) {
-        let sky = LUTSky::cached(sky, &o.to_string());
+        let sky = LUTSky::cached(sky, &o.to_string(), lut_size(o));
+        if let Some(dir) = o["cache"].as_str() {
+            let tables = TableFile { sun: sky.sky.sun_table.get().cloned().unwrap_or_default(),
+                psi: sky.sky.ms_table.get().map(|m| m.psi.clone()), lut: Some(sky.lut.clone()) };
+            tables.write(&table_file(dir, o));
+        }
         // Lit by a moon too (set by the scene, `celestial::moon::Moonlight`).
         Box::new(match o.get("moonlight") {
             Some(m) => sky.moonlit(SceneFile::parse_vec3(&m["direction"]), SceneFile::parse_number(&m["share"], 0.)),
@@ -1360,8 +1417,30 @@ pub fn create_sky_sphere(o: &Value) -> SceneObject {
     }
 }
 
-/// The sky described by a `skysphere` object.
+/// The sky described by a `skysphere` object, with its tables: kept from the last build of
+/// the same sky, read from its `cache` (`table_file`), or built.
 pub fn parse_sky_material(o: &Value) -> SkyMaterial {
+    let sky = parse_sky_params(o);
+    // Reuse the tables last built, if they were for this same description (see `LAST_LUT`).
+    let description = o.to_string();
+    let cached = LAST_TABLES.lock().unwrap().as_ref().filter(|t| t.0 == description).cloned();
+    if let Some((_, sun, multiple)) = cached {
+        if let Some(t) = sun { let _ = sky.sun_table.set(t); }
+        if let Some(psi) = multiple { let _ = sky.ms_table.set(MultipleScattering { psi }); }
+        return sky.with_tables();
+    }
+    if let Some(tables) = o["cache"].as_str().and_then(|dir| TableFile::read(&table_file(dir, o))) {
+        let _ = sky.sun_table.set(tables.sun);
+        if let Some(psi) = tables.psi { let _ = sky.ms_table.set(MultipleScattering { psi }); }
+        if let Some(lut) = tables.lut { *LAST_LUT.lock().unwrap() = Some((description.clone(), std::sync::Arc::new(lut))); }
+    }
+    let sky = sky.with_tables();
+    *LAST_TABLES.lock().unwrap() = Some((description, sky.sun_table.get().cloned(), sky.ms_table.get().map(|m| m.psi.clone())));
+    sky
+}
+
+/// The sky described by a `skysphere` object, its tables not yet built.
+pub fn parse_sky_params(o: &Value) -> SkyMaterial {
     let earth_location = SceneFile::parse_vec3_def(o, "earth_location", Vector3::new(0., -6360e3, 0.));
     
     // Handle preset or custom scattering parameters
@@ -1386,7 +1465,7 @@ pub fn parse_sky_material(o: &Value) -> SkyMaterial {
     let rayleigh_thickness = SceneFile::parse_number(&o["rayleigh_thickness"], preset.rayleigh_thickness);
     let mie_thickness = SceneFile::parse_number(&o["mie_thickness"], preset.mie_thickness);
     
-    let sky = SkyMaterial {
+    SkyMaterial {
         earth: Sphere::new(
             earth_location,
             SceneFile::parse_number(&o["earth_radius"], 6360e3),
@@ -1409,18 +1488,125 @@ pub fn parse_sky_material(o: &Value) -> SkyMaterial {
         ms_table: std::sync::OnceLock::new(),
         spectral_ms: std::sync::OnceLock::new(),
         crepuscular_rays: o["crepuscular_rays"].as_bool().unwrap_or(false),
-    };
-    // Reuse the tables last built, if they were for this same description (see `LAST_LUT`).
-    let description = o.to_string();
-    let cached = LAST_TABLES.lock().unwrap().as_ref().filter(|t| t.0 == description).cloned();
-    if let Some((_, sun, multiple)) = cached {
-        if let Some(t) = sun { let _ = sky.sun_table.set(t); }
-        if let Some(psi) = multiple { let _ = sky.ms_table.set(MultipleScattering { psi }); }
-        return sky.with_tables();
     }
-    let sky = sky.with_tables();
-    *LAST_TABLES.lock().unwrap() = Some((description, sky.sun_table.get().cloned(), sky.ms_table.get().map(|m| m.psi.clone())));
-    sky
+}
+
+/// # The sky's tables, kept in a file
+///
+/// The sky's tables (the view table, `SkyViewLUT`, the sun's optical depths and multiple
+/// scattering) depend only on the sky's parameters, and take seconds to build: on one thread,
+/// as in a browser, as long as the rest of a landscape's scene together. So a `skysphere` with
+/// a `"cache"` directory (by default its scene's landscape's, `SceneFile::sky_cache`) keeps
+/// them there, in `sky-<key>.bin` (`table_file`), the key a hash of those parameters; the
+/// scene builder fetches the file as it does a landscape's world. The numbers are kept whole
+/// (f64, little-endian), so a sky read from the file is the sky built, to the bit. About 19 MB,
+/// nearly all of it the view table.
+///
+/// The parameters are given to the key as Rust prints them, so they must come out the same
+/// on every platform, as a world's must: parsing, `sky_follows_sun` (a division) and
+/// normalising the sun's direction are exact.
+const TABLE_FILE_VERSION: &str = "1";
+const TABLE_FILE_MAGIC: &[u8; 8] = b"RAYSSKY\0";
+
+/// The size of a skysphere's view table, `"lut_size": [columns, rows]`: by default
+/// `LUT_WIDTH` by `LUT_HEIGHT`; smaller for a preview (the scene builder's is a quarter of
+/// that each way, sixteen times quicker to build, and within 0.4% of the full table's sky: the
+/// table is smooth, since the phase functions, the sun's glow, are applied after it).
+pub fn lut_size(o: &Value) -> (usize, usize) {
+    match (o["lut_size"][0].as_u64(), o["lut_size"][1].as_u64()) {
+        (Some(w), Some(h)) => ((w as usize).max(8), (h as usize).max(4)),
+        _ => (LUT_WIDTH, LUT_HEIGHT),
+    }
+}
+
+/// Where the tables of the sky that skysphere `o` describes are kept in directory `dir`.
+pub fn table_file(dir: &str, o: &Value) -> String {
+    let s = &parse_sky_params(o);
+    let (width, height) = lut_size(o);
+    let parameters = format!("{:?}", (
+        (s.atmosphere.center, s.atmosphere.radius, s.earth.center, s.earth.radius, s.sun_direction),
+        (s.rayleigh_thickness, s.mie_thickness, s.brightness, s.rayleigh_coefficients, s.mie_coefficient, s.mie_anisotropy),
+        (s.ozone, s.multiple_scattering, s.ground_albedo, LUT_ALTITUDES, width, height)));
+    let key = crate::world::key(&["sky tables", TABLE_FILE_VERSION, &parameters]);
+    std::path::Path::new(dir).join(format!("sky-{}.bin", key)).to_string_lossy().into_owned()
+}
+
+/// A sky's tables as kept in a file.
+struct TableFile {
+    sun: Vec<Depths>,
+    psi: Option<Vec<Vector3<f64>>>,
+    lut: Option<SkyViewLUT>,
+}
+
+impl TableFile {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = TABLE_FILE_MAGIC.to_vec();
+        let mut put = |v: f64| out.extend_from_slice(&v.to_le_bytes());
+        put(self.sun.len() as f64);
+        for d in &self.sun { put(d.r); put(d.m); put(d.o); }
+        match &self.psi {
+            Some(psi) => { put(psi.len() as f64); for v in psi { put(v.x); put(v.y); put(v.z); } },
+            None => put(-1.),
+        }
+        match &self.lut {
+            Some(lut) => {
+                put(lut.width as f64); put(lut.height as f64); put(lut.slices.len() as f64);
+                for slice in &lut.slices {
+                    put(slice.len() as f64);
+                    for (a, b, c) in slice { for v in [a, b, c] { put(v.x); put(v.y); put(v.z); } }
+                }
+            },
+            None => put(-1.),
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<TableFile> {
+        let body = bytes.strip_prefix(TABLE_FILE_MAGIC.as_slice())?;
+        let mut words = body.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()));
+        let mut next = || words.next();
+        let count = |next: &mut dyn FnMut() -> Option<f64>| -> Option<Option<usize>> {
+            let n = next()?;
+            Some((n >= 0.).then_some(n as usize))
+        };
+        let vector = |next: &mut dyn FnMut() -> Option<f64>| -> Option<Vector3<f64>> { Some(Vector3::new(next()?, next()?, next()?)) };
+        let sun = (0 .. count(&mut next)??).map(|_| Some(Depths { r: next()?, m: next()?, o: next()? })).collect::<Option<Vec<_>>>()?;
+        let psi = match count(&mut next)? {
+            Some(n) => Some((0 .. n).map(|_| vector(&mut next)).collect::<Option<Vec<_>>>()?),
+            None => None,
+        };
+        let lut = match count(&mut next)? {
+            Some(width) => {
+                let height = count(&mut next)??;
+                let slices = (0 .. count(&mut next)??).map(|_| {
+                    (0 .. count(&mut next)??).map(|_| Some((vector(&mut next)?, vector(&mut next)?, vector(&mut next)?))).collect::<Option<Vec<_>>>()
+                }).collect::<Option<Vec<_>>>()?;
+                Some(SkyViewLUT { width, height, slices })
+            },
+            None => None,
+        };
+        // Nothing left over: a file cut short or run on isn't this.
+        next().is_none().then_some(TableFile { sun, psi, lut })
+    }
+
+    /// The tables in `path` (through `assets`, so a browser can be given them), if they are
+    /// there and whole.
+    fn read(path: &str) -> Option<TableFile> {
+        TableFile::decode(&crate::assets::read(path).ok()?)
+    }
+
+    /// Keep the tables in `path`, unless they are there already; written under another name
+    /// first, so the file is never there in part. Where nothing can be written (a browser),
+    /// nothing is.
+    fn write(&self, path: &str) {
+        let path = std::path::Path::new(path);
+        if path.exists() || crate::assets::is_provided(&path.to_string_lossy()) { return; }
+        if let Some(dir) = path.parent() && std::fs::create_dir_all(dir).is_err() { return; }
+        let partial = path.with_extension("bin.part");
+        if std::fs::write(&partial, self.encode()).is_ok() && std::fs::rename(&partial, path).is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+    }
 }
 
 /// The sun and multiple scattering tables most recently built, with the description of the sky
@@ -1439,6 +1625,41 @@ mod tests {
 
     fn single_scattering_sky_at(sun: &str) -> SkyMaterial {
         SkyMaterial { multiple_scattering: false, ..sky_at(sun) }
+    }
+
+    /// A scene's sky keeps its tables where `cached_files` says, whole, and a sky with them
+    /// to hand reads them rather than building its own.
+    #[test]
+    fn test_sky_tables_are_kept_and_read() {
+        let base = std::env::temp_dir().join(format!("sky-tables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (first, second) = (base.join("a").to_string_lossy().into_owned(), base.join("b").to_string_lossy().into_owned());
+        let doc = |dir: &str| serde_json::json!({
+            "camera": { "location": [0, 2, 0], "lookat": [0, 2, 1], "up": [0, 1, 0], "angle": 0.8 }, "sun": { "intensity": 3 },
+            "objects": [{ "type": "skysphere", "sun_direction": [0.3, 0.4, -0.5], "cache": dir }]
+        });
+        let files = SceneFile::cached_files(doc(&first));
+        assert_eq!(files.len(), 1);
+        assert!(!std::path::Path::new(&files[0]).exists());
+        let _scene = SceneFile::from_value_overridden(doc(&first), &crate::scenefile::Overrides { width: Some(4), height: Some(3), seed: None });
+        let bytes = std::fs::read(&files[0]).expect("the sky's tables weren't kept");
+        let kept = TableFile::decode(&bytes).expect("the file doesn't read back");
+        assert_eq!(kept.encode(), bytes);
+        assert!(kept.lut.is_some() && !kept.sun.is_empty() && kept.psi.is_some());
+        // The same sky elsewhere, its tables changed where it will find them: it reads them.
+        let mut changed = kept;
+        for v in changed.psi.as_mut().unwrap() { *v *= 2.; }
+        let mut o = doc(&second)["objects"][0].clone();
+        o["brightness"] = serde_json::json!(sky_brightness_for_sun(3.));
+        let path = table_file(&second, &o);
+        assert_eq!(path, SceneFile::cached_files(doc(&second))[0]);
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(&path, changed.encode()).unwrap();
+        let sky = parse_sky_material(&o);
+        assert_eq!(sky.ms_table.get().unwrap().psi, changed.psi.unwrap());
+        // A file cut short is no table.
+        assert!(TableFile::decode(&bytes[.. bytes.len() - 8]).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1716,6 +1937,27 @@ mod tests {
     }
 
     #[test]
+    fn test_short_segments_take_fewer_steps() {
+        // Aerial perspective over the distances of a landscape, in fewer steps: the same as in
+        // the sky's 32 to within a fraction of a percent, looking along the ground, up and down.
+        let sky = sky_at("[0.3, 0.4, 1]");
+        let air = sky.air();
+        for o in [Vector3::new(0., 2., 0.), Vector3::new(0., 420., 0.)] {
+            for d in [Vector3::new(1., 0., 0.2), Vector3::new(0., -0.3, 1.), Vector3::new(0.2, 0.25, -1.)] {
+                let d = d.normalize();
+                for distance in [300., 1000., 3000., 8000., 25000.] {
+                    let (t, i) = air.segment_in(&o, &d, distance, None);
+                    let (t32, i32) = air.segment_in(&o, &d, distance, Some(DEFAULT_NUM_SAMPLES));
+                    for c in 0..3 {
+                        assert!((t[c] - t32[c]).abs() < 1e-3, "transmittance {} vs {} at {} m along {}", t, t32, distance, d);
+                        assert!((i[c] - i32[c]).abs() <= 5e-3 * i32[c].max(1e-6), "inscattered {} vs {} at {} m along {}", i, i32, distance, d);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_segment_attenuates_like_the_air() {
         let sky = sky_at("[0, 1, 0]");
         let o = Vector3::new(0., 1., 0.);
@@ -1800,6 +2042,22 @@ mod tests {
         // From 5 km up the sun is still above the horizon (the dip of the horizon there is about
         // 0.04 radians).
         assert!(after_sunset.optical_depth_to_sun(Vector3::new(0., 5000., 0.)).is_some());
+    }
+
+    #[test]
+    fn test_air_from_just_below_the_ground_is_finite() {
+        // A path leaving a wave's trough starts a little below sea level, inside the planet's
+        // radius: the air between it and what it meets is still the air at the ground.
+        let sky = test_sky(Vector3::new(0.5, 0.35, 0.6));
+        let below = Vector3::new(0., -0.3, 0.);
+        for d in [Vector3::new(1., 0.1, 0.), Vector3::new(0.3, 0.9, 0.2), Vector3::new(1., -0.01, 0.4)] {
+            let (t, i) = sky.segment(&below, &d.normalize(), 500.);
+            assert!(t.iter().chain(i.iter()).all(|v| v.is_finite()), "{:?} {:?} along {:?}", t, i, d);
+        }
+        // And a path through the planet (which a ray from under the sea's surface once took, to
+        // the far side) gets no light through, not NaN.
+        let (t, i) = sky.segment(&below, &Vector3::new(0.05, -1., 0.).normalize(), 12.7e6);
+        assert!(t.iter().chain(i.iter()).all(|v| v.is_finite()), "{:?} {:?}", t, i);
     }
 
     fn test_sky(sun: Vector3<f64>) -> SkyMaterial {
@@ -2103,6 +2361,25 @@ mod tests {
                 assert!((got[c] / want[c] - 1.).abs() < 0.05, "{} m, {} nm: {} vs {}", altitude, lambda[c], got[c], want[c]);
             }
         }
+    }
+
+    /// A view table at half the size each way gives nearly the sky of the full one, and the
+    /// GPU is given the shader's size either way.
+    #[test]
+    fn test_a_smaller_view_table_is_nearly_the_sky() {
+        let full = LUTSky::new(sky_at("[0.2, 0.3, 1]"));
+        let half = LUTSky::sized(sky_at("[0.2, 0.3, 1]"), (LUT_WIDTH / 2, LUT_HEIGHT / 2));
+        assert_eq!(half.lut.slices[0].len(), LUT_WIDTH * LUT_HEIGHT / 4);
+        for d in [[0., 0.02, 1.], [1., 0.1, 0.], [-0.3, 0.5, -0.8], [0., 1., 0.], [0.2, 0.3, 1.]] {
+            let r = Ray { ro: Vector3::new(0., 2., 0.), rd: Vector3::new(d[0], d[1], d[2]).normalize() };
+            let (a, b) = (full.air_radiance(&r), half.air_radiance(&r));
+            for c in 0..3 {
+                assert!((b[c] / a[c] - 1.).abs() < 0.05, "{:?}: {} vs {}", d, b, a);
+            }
+        }
+        assert_eq!(half.export().lut.unwrap().len(), full.export().lut.unwrap().len());
+        assert_eq!(lut_size(&serde_json::json!({ "lut_size": [128, 64] })), (128, 64));
+        assert_eq!(lut_size(&serde_json::json!({})), (LUT_WIDTH, LUT_HEIGHT));
     }
 
     /// The spectral sky-view tables, interpolated between bins, match the spectral integral.

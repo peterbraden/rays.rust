@@ -14,10 +14,10 @@
 //!   step (2 Myr by default) carries every plate's crust forward: a cell takes its crust from
 //!   where each plate's rotation brings it from (semi-Lagrangian advection, nearest cell).
 //! - **Divergence.** Where no plate arrives, the plates have pulled apart: new oceanic crust
-//!   forms at a mid-ocean ridge. Oceanic crust sinks as it cools and ages, by half-space cooling,
-//!   depth = 2500 m + 350 m √(age / Myr) (Parsons and Sclater, "An analysis of the variation of
-//!   ocean floor bathymetry and heat flow with age", JGR 82(5), 1977,
-//!   doi:10.1029/JB082i005p00803), flattening at about 6 km.
+//!   forms at a mid-ocean ridge. Oceanic crust sinks as it cools and ages, by half-space cooling
+//!   while young (Parsons and Sclater, "An analysis of the variation of ocean floor bathymetry
+//!   and heat flow with age", JGR 82(5), 1977, doi:10.1029/JB082i005p00803), flattening towards
+//!   5.65 km as the plate model has it, with pelagic sediment on it (`ocean_depth`).
 //! - **Convergence.** Where several plates arrive, one goes under. Continental crust is too
 //!   buoyant to subduct, and of two oceanic crusts the older, colder and denser sinks. Where
 //!   oceanic crust subducts, a trench forms along the front, and the overriding plate is uplifted
@@ -99,9 +99,20 @@ const SUTURE_TIME: f64 = 30.;
 /// Reach of collision uplift from the front, metres.
 const COLLISION_REACH: f64 = 700e3;
 
-/// Depth of oceanic crust of `age` million years, metres (negative: below sea level).
+/// Depth of the sea floor on oceanic crust of `age` million years, metres (negative: below sea
+/// level). Young floor sinks as half-space cooling has it, d = 2600 + 365 √t; from 20 Myr the
+/// cooling plate's base holds it up and the depth flattens towards 5.65 km, as Stein and Stein's
+/// fit to the ocean floor has it (GDH1: d = 5651 - 2473 exp(-0.0278 t); "A model for the global
+/// variation in oceanic depth and heat flow with lithospheric age", Nature 359, 1992). (Half-space
+/// cooling alone, capped at 6 km, made the ocean a kilometre deeper on average than the Earth's.)
+/// On it settles pelagic sediment, about 5 m a million years up to half a kilometre, which
+/// raises the floor by what it adds less the mantle it displaces under water, 0.57 of its
+/// thickness.
 pub fn ocean_depth(age: f64) -> f64 {
-    -(RIDGE_DEPTH + 350. * age.max(0.).sqrt()).min(6000.)
+    let t = age.max(0.);
+    let cooled = if t < 20. { 2600. + 365. * t.sqrt() } else { 5651. - 2473. * (-0.0278 * t).exp() };
+    let sediment = (5. * t).min(500.);
+    -(cooled - 0.57 * sediment)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -484,6 +495,7 @@ impl Tectonics {
             volcanism: corner(&|g| self.volcanism[g]),
             plate: self.current.iter().map(|c| c.plate).collect(),
             continental: self.current.iter().map(|c| c.continental).collect(),
+            hotspots: self.hotspots.iter().map(|h| (*h, self.plates[self.current[self.domain.cell_at(h)].plate as usize].omega)).collect(),
             domain: self.domain,
         }
     }
@@ -511,6 +523,10 @@ pub struct Crust {
     /// Each cell's plate, and whether it is continent.
     pub plate: Vec<u16>,
     pub continental: Vec<bool>,
+    /// The hotspots, and the angular velocity of the plate over each (radians per million
+    /// years, about the planet's centre): what their tracks of volcanoes follow
+    /// (`terrain::hotspot`).
+    pub hotspots: Vec<(Vector3<f64>, Vector3<f64>)>,
 }
 
 impl Crust {
@@ -535,6 +551,9 @@ pub struct CrustState {
     volcanism: Vec<f64>,
     plate: Vec<u16>,
     continental: Vec<bool>,
+    /// Each hotspot's direction and its plate's angular velocity: x, y, z, ωx, ωy, ωz.
+    #[serde(default)]
+    hotspots: Vec<[f64; 6]>,
 }
 
 impl Crust {
@@ -543,13 +562,15 @@ impl Crust {
         CrustState {
             cells: n, elevation: self.elevation.clone(), orogeny: self.orogeny.clone(), activity: self.activity.clone(),
             margin: self.margin.clone(), volcanism: self.volcanism.clone(), plate: self.plate.clone(), continental: self.continental.clone(),
+            hotspots: self.hotspots.iter().map(|(h, w)| [h.x, h.y, h.z, w.x, w.y, w.z]).collect(),
         }
     }
 
     /// The crust a state was taken from, on a planet of `radius`; None if the state isn't of a
-    /// grid of `cells` along a face's edge.
-    pub fn from_state(s: CrustState, cells: usize, radius: f64) -> Option<Crust> {
-        if s.cells != cells { return None; }
+    /// grid of `cells` along a face's edge with `hotspots` hotspots (a state saved before they
+    /// were kept has none).
+    pub fn from_state(s: CrustState, cells: usize, hotspots: usize, radius: f64) -> Option<Crust> {
+        if s.cells != cells || s.hotspots.len() != hotspots { return None; }
         let domain = Domain::sphere(cells, radius);
         let (corners, n) = (domain.corners.len(), domain.len());
         let fields = [&s.elevation, &s.orogeny, &s.activity, &s.margin, &s.volcanism];
@@ -557,6 +578,7 @@ impl Crust {
         Some(Crust {
             domain, elevation: s.elevation, orogeny: s.orogeny, activity: s.activity, margin: s.margin,
             volcanism: s.volcanism, plate: s.plate, continental: s.continental,
+            hotspots: s.hotspots.iter().map(|h| (Vector3::new(h[0], h[1], h[2]), Vector3::new(h[3], h[4], h[5]))).collect(),
         })
     }
 }
@@ -613,9 +635,14 @@ mod tests {
 
     #[test]
     fn test_ocean_floor_deepens_with_age() {
-        assert_eq!(ocean_depth(0.), -2500.);
-        assert!(ocean_depth(25.) < -4000. && ocean_depth(25.) > -4300.);
-        assert_eq!(ocean_depth(1000.), -6000.);
+        assert_eq!(ocean_depth(0.), -2600.);
+        // Deeper with age, a little less fast once the plate model takes over at 20 Myr, where
+        // the two curves meet; flattening at 5.65 km less the sediment's half kilometre.
+        let depths: Vec<f64> = (0..300).map(|t| ocean_depth(t as f64)).collect();
+        assert!(depths.windows(2).all(|w| w[1] < w[0]), "not deepening");
+        assert!((ocean_depth(19.999) - ocean_depth(20.001)).abs() < 5.);
+        assert!(ocean_depth(25.) < -4200. && ocean_depth(25.) > -4500., "{}", ocean_depth(25.));
+        assert!((ocean_depth(1000.) + 5651. - 285.).abs() < 1.);
     }
 
     #[test]
@@ -646,5 +673,10 @@ mod tests {
         let sea = e.iter().filter(|&&x| x < -1000.).count();
         let land = e.iter().filter(|&&x| x > 0.).count();
         assert!(sea > 400 && land > 150, "sea {} land {}", sea, land);
+        // Its hotspots, each with the motion of the plate over it, kept through a save.
+        assert_eq!(a.hotspots.len(), small().hotspots);
+        assert!(a.hotspots.iter().all(|(h, w)| (h.norm() - 1.).abs() < 1e-9 && w.norm() > 0.));
+        let back = Crust::from_state(a.state(), small().cells, small().hotspots, 6.371e6).unwrap();
+        assert_eq!(back.hotspots, a.hotspots);
     }
 }

@@ -61,8 +61,13 @@ jobs:
     # bits, right on other runners, and right on an Intel AVX-512 machine with the same Mesa
     # (plan.md section 12). Which of the driver's code for that CPU and our SPIR-V is at
     # fault isn't known; the "Diagnose" step below runs at the native width to find out.
+    # And without AVX-512: on runners that have it (EPYC 9V74 and 9V45, Xeon 6975P and 8573C)
+    # test_intersects_the_sea renders wrong, the same wrong numbers each run, with no change to
+    # the code (from a7358a6b, which changed only a workflow); on the EPYC 7763, which hasn't,
+    # it is right every time. GALLIUM_OVERRIDE_CPU_CAPS=avx keeps lavapipe's code to AVX.
     env:
       LP_NATIVE_VECTOR_WIDTH: 128
+      GALLIUM_OVERRIDE_CPU_CAPS: avx
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
@@ -94,7 +99,7 @@ jobs:
       timeout-minutes: 20
       continue-on-error: true
       run: |
-        unset LP_NATIVE_VECTOR_WIDTH
+        unset LP_NATIVE_VECTOR_WIDTH GALLIUM_OVERRIDE_CPU_CAPS
         grep -m1 "model name" /proc/cpuinfo
         apt list --installed 2>/dev/null | grep -E "mesa-vulkan-drivers" || true
         echo "as built:"; cargo test --release --features gpu -- gpu::tests::test_agrees gpu::tests::test_shader_on_the_cpu 2>&1 | grep -E "vs CPU|test result: .* [1-9][0-9]* (passed|failed)" || true
@@ -108,9 +113,10 @@ jobs:
     # The browser version (web/): the library for wasm32, rendering through WebGPU in headless
     # Chromium (SwiftShader), compared with the native GPU renderer's image of the same scene.
     runs-on: ubuntu-latest
-    # (The native one on lavapipe at 128-bit vectors: see the gpu job.)
+    # (The native one on lavapipe at 128-bit vectors, without AVX-512: see the gpu job.)
     env:
       LP_NATIVE_VECTOR_WIDTH: 128
+      GALLIUM_OVERRIDE_CPU_CAPS: avx
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
@@ -142,7 +148,7 @@ jobs:
         cargo run --release --features gpu -- --gpu --fresh --width 160 --height 90 --samples 32 -o native-spheres.png demo/benchmarks/spheres.json --compare web-spheres.png --max-flip 0.01
     - name: Keep the pictures
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: web-comparison
         path: |

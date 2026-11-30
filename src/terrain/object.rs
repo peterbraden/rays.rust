@@ -19,10 +19,15 @@
 //! - `time`: years of landscape evolution after the noise topography (default 0).
 //! - `domain`: `{"type": "patch", "cells", "spacing" (m), "lat", "lon"}`, where a patch without
 //!   `lat`/`lon` is placed on this seed's most mountainous spot (or, with `"near":
-//!   "volcanoes"`, its most volcanic mountains, or with `"near": "coast"`, a coast with
+//!   "volcanoes"`, its most volcanic mountains, with `"near": "plateau"`, a plateau of flat
+//!   strata in the subtropics (mesa country), with `"near": "rift"`, fault blocks in the
+//!   subtropics (basin and range), with `"near": "hotspot"`, the young shield volcano of a
+//!   hotspot standing highest above the sea, with `"near": "atoll"`, the youngest atoll of a
+//!   hotspot's chain, or with `"near": "coast"`, a coast with
 //!   mountains behind it); or `{"type": "planet",
 //!   "cells"}`, a cubed sphere with `cells` x `cells` per face.
-//! - Ground cover: ice, rivers, sea floor, bare rock on steep slopes, alluvium (sediment over
+//! - Ground cover: ice, rivers, sea floor, bare rock on steep slopes (coloured by the bedrock
+//!   at each point's height, `geology::Rock::colour`), alluvium (sediment over
 //!   2 m deep), lava, then a tint by elevation; or `"material"`, the name of a material for
 //!   all the ground but the rivers, typically `surface_layers` masked by what the simulation
 //!   left (`field` nodes in its graphs: sediment, ice, flow, wetness and so on, see
@@ -32,16 +37,42 @@
 //!   the origin, ignoring the planet's curvature. A planet is drawn centred on `centre`
 //!   (default the origin), its sea level a sphere of radius `radius / scale`.
 //! - Processes: `radius` (m), `step` (years), `land_bias`, `mountain_height` (m),
-//!   `uplift_rate` (m/yr), `belt_frequency`; `fluvial`: `{k, m, n, diffusivity, deposition}`;
+//!   `uplift_rate` (m/yr), `belt_frequency`, `plateau_uplift` (m/yr), `plateau_height` (m), `rift_rate` (m/yr), `rift_relief` (m), `rift_spacing` (m), `hotspot_volcanoes` (true: chains of shield volcanoes, `hotspot`); `fluvial`: `{k, m, n, diffusivity, deposition, lateral, avulsion}`;
 //!   `glacier` and `volcanoes`: `false` to disable, or overrides of `GlacierParams` and
-//!   `VolcanoParams` by field name. Geology: `strata_thickness` (m), `strata_contrast`,
-//!   `fold_amplitude` (m), `sediment_erodibility`, `lava_erodibility`.
+//!   `VolcanoParams` by field name. Geology (`geology`, docs/geology.md): `"geology"`,
+//!   overrides of `GeologyParams` by field name (`strata_thickness`, `contrast`,
+//!   `fold_amplitude`, `fold_wavelength`, `fold_relief`, `fold_growth`, `fold_vergence`,
+//!   `thrust_throw`, `fracturing`, `slope_strength`, `shortening_rate`, `karst_rate`, `infiltration`,
+//!   `warp_amplitude`,
+//!   `cover_thickness`, `exhumation`, `plutons`); also, at the top level, `strata_thickness`
+//!   (m), `strata_contrast` and `fold_amplitude` (m); and `sediment_erodibility`,
+//!   `lava_erodibility`, `sediment_glacial_erodibility`, `lava_glacial_erodibility`.
 //! - `min_river_width`: draw rivers at least this wide, metres (default 0: their modelled
 //!   widths, which may be thinner than a pixel from afar). On patches, rivers, meandering
 //!   channels and ox-bow lakes are drawn as lines at their widths (`channel`).
+//! - `isostasy`: the crust rising as erosion unloads it and sinking under ice
+//!   (`terrain::isostasy`): `false` for none, or overrides of `IsostasyParams`
+//!   (`elastic_thickness`, `mantle_density`, `rock_density`, `ice_density`, `relaxation`).
+//! - `eustasy`: how far sea level falls at the glacial cycle's maximum, m (120; 0 for a
+//!   constant sea level): at time zero, an interglacial, it is 0.
+//! - `aeolian`: sand blown by the wind where it is too dry for plants (`terrain::aeolian`):
+//!   `false` for none, or overrides of `AeolianParams` (`flux`, `vegetation` as [bare, covered]
+//!   mm/yr, `exposure`, `deposition`, `sand_fraction`).
+//! - `evaporation`: open-water evaporation relative to what the climate's temperature gives
+//!   (1; 0 for none): lakes that would lose more than flows in never spill, and their basins
+//!   are closed (`terrain::simulation`'s "Closed basins"). Needs a climate.
+//! - `orographic`: rain made by the terrain (`terrain::orographic`), which rivers gather and
+//!   glaciers' snow follows: `false` for the climate's rain everywhere, or overrides of
+//!   `OrographicParams` (`wind_speed`, `fallout_time`, `scale_height`, `gain_length`,
+//!   `sea_recharge`, `saturation_recovery`, `reference`).
 //! - `channels`: `false` for no meandering, or overrides of `ChannelParams`; `marine`: `false`
-//!   for no deltas, or `{diffusivity, depth_scale}`.
-//! - `map`: also write a shaded relief map to this PNG path.
+//!   for no deltas, or `{diffusivity, depth_scale, jet, cliff_retreat, longshore}`.
+//! - `map`: also write a shaded relief map to this PNG path; `geology_map`: also write one
+//!   coloured by the rock exposed; `rain_map`: one coloured by the rain (for a full-scale
+//!   landscape, each of the finest patch); `cover_map` (full scale): the ground cover's albedo
+//!   seen from above about the site, to check what it makes of the simulations; `height_map`:
+//!   the surface's heights as a 16-bit PNG (of the finest patch), north up, their range printed,
+//!   for finding ground to look at.
 //!
 //! Water is not part of the terrain: add a plane at y = 0 (patch) or a sphere (planet).
 
@@ -61,6 +92,8 @@ use crate::shapes::geometry::Geometry;
 use crate::shapes::mesh::vertex_normals;
 use crate::shapes::triangle::{SmoothTriangle, Triangle};
 use crate::terrain::domain::{Domain, Layout};
+use crate::terrain::features;
+use crate::terrain::geology::Rock;
 use crate::terrain::glacier::{slope_squared, GlacierParams};
 use crate::terrain::map::{self, is_river, land_colour, write_map};
 use crate::terrain::planet::Planet;
@@ -171,7 +204,9 @@ const SEA_FLOOR: u8 = 2;
 const ROCK: u8 = 3;
 const LAVA: u8 = 4;
 const ALLUVIUM: u8 = 5;
-const BAND0: u8 = 6;
+const PLAYA: u8 = 6;
+const SALT_LAKE: u8 = 7;
+const BAND0: u8 = 8;
 const BAND_HEIGHT: f64 = 250.;
 const BANDS: usize = 20;
 /// Slope (rise over run) above which no soil holds and bare rock shows.
@@ -184,13 +219,16 @@ impl TerrainMedium {
         let slope2 = slope_squared(&t.domain, &t.bed);
         let water = map::water_lines(&t, min_river_width);
         let lines = water.is_some();
+        let basins = t.basins();
         let class = (0..t.domain.len()).map(|i| {
             if t.ice[i] >= ICE_FREE { ICE }
+            else if basins.salt_lake(i) { SALT_LAKE }
+            else if basins.playa(&t, i) { PLAYA }
             else if t.bed[i] < 0. { SEA_FLOOR }
             else if is_river(&t, i) && !lines { RIVER }
             else if slope2[i] > ROCK_SLOPE * ROCK_SLOPE { ROCK }
             else if t.sediment[i] > map::ALLUVIUM { ALLUVIUM }
-            else if t.lava[i] > 1. { LAVA }
+            else if t.fresh_lava(i) > 1. { LAVA }
             else { BAND0 + ((t.bed[i] / BAND_HEIGHT) as usize).min(BANDS - 1) as u8 }
         }).collect();
         let lambertian = |c: [f64; 3]| -> Box<dyn MaterialModel + Sync + Send> {
@@ -203,8 +241,11 @@ impl TerrainMedium {
             lambertian([0.38, 0.36, 0.34]),
             lambertian(map::LAVA_COLOUR),
             lambertian(map::ALLUVIUM_COLOUR),
+            lambertian([0.55, 0.54, 0.5]),
+            lambertian([0.1, 0.25, 0.27]),
         ];
         for b in 0..BANDS { materials.push(lambertian(land_colour((b as f64 + 0.5) * BAND_HEIGHT))); }
+        for r in Rock::ALL { materials.push(lambertian(r.colour())); }
         let jitter = t.domain.min_spacing() / place.scale;
         TerrainMedium { domain: t.domain, place, jitter, class, materials, water, fields, ground }
     }
@@ -224,7 +265,14 @@ impl Medium for TerrainMedium {
             return &**g;
         }
         let j = Vector3::new(rand() - 0.5, rand() - 0.5, rand() - 0.5) * self.jitter;
-        &*self.materials[self.class[self.place.cell_at(&self.domain, &(pt + j))] as usize]
+        let class = self.class[self.place.cell_at(&self.domain, &(pt + j))];
+        if class == ROCK {
+            // Bare rock: the bedrock at the point's own height, so beds show as bands.
+            let (d, h) = self.place.on_terrain(&self.domain, &pt);
+            let rock = match self.fields.rock(&self.domain, &d, h) { Rock::Sediment => return &*self.materials[ROCK as usize], r => r };
+            return &*self.materials[BAND0 as usize + BANDS + rock.index()];
+        }
+        &*self.materials[class as usize]
     }
 
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { Some(self) }
@@ -254,7 +302,7 @@ fn number(o: &Value, k: &str, def: f64) -> f64 { SceneFile::parse_number(&o[k], 
 /// Override fields of `GlacierParams` named in `o`.
 fn glacier_params(o: &Value) -> GlacierParams {
     let mut g = GlacierParams::default();
-    let fields: [(&str, &mut f64); 16] = [
+    let fields: [(&str, &mut f64); 21] = [
         ("glen_a", &mut g.glen_a), ("glen_n", &mut g.glen_n), ("sliding", &mut g.sliding),
         ("erosion", &mut g.erosion), ("erosion_exponent", &mut g.erosion_exponent),
         ("ela_equator", &mut g.ela_equator), ("ela_pole", &mut g.ela_pole),
@@ -262,11 +310,40 @@ fn glacier_params(o: &Value) -> GlacierParams {
         ("balance_gradient", &mut g.balance_gradient), ("max_accumulation", &mut g.max_accumulation),
         ("max_step", &mut g.max_step), ("min_step", &mut g.min_step), ("max_speed", &mut g.max_speed), ("max_stiffness", &mut g.max_stiffness),
         ("acceleration", &mut g.acceleration),
+        ("geothermal_flux", &mut g.geothermal_flux), ("ela_temperature", &mut g.ela_temperature),
+        ("refreezing", &mut g.refreezing),
+        ("debris", &mut g.debris), ("lodgement", &mut g.lodgement),
     ];
     for (k, v) in fields {
         if let Some(x) = o.get(k).and_then(|x| x.as_f64()) { *v = x; }
     }
     if let Some(x) = o.get("picard").and_then(|x| x.as_u64()) { g.picard = x.max(1) as usize; }
+    g
+}
+
+/// The bedrock's parameters: the older top-level `strata_thickness`, `strata_contrast` and
+/// `fold_amplitude`, then overrides of `GeologyParams` by field name in `"geology"`.
+fn geology_params(o: &Value) -> crate::terrain::geology::GeologyParams {
+    let mut g = crate::terrain::geology::GeologyParams::default();
+    g.strata_thickness = number(o, "strata_thickness", g.strata_thickness);
+    g.contrast = number(o, "strata_contrast", g.contrast);
+    g.fold_amplitude = number(o, "fold_amplitude", g.fold_amplitude);
+    let v = &o["geology"];
+    let fields: [(&str, &mut f64); 17] = [
+        ("strata_thickness", &mut g.strata_thickness), ("contrast", &mut g.contrast),
+        ("fold_amplitude", &mut g.fold_amplitude), ("fold_wavelength", &mut g.fold_wavelength),
+        ("fold_relief", &mut g.fold_relief), ("fold_growth", &mut g.fold_growth), ("fold_vergence", &mut g.fold_vergence),
+        ("thrust_throw", &mut g.thrust_throw), ("fracturing", &mut g.fracturing),
+        ("slope_strength", &mut g.slope_strength), ("shortening_rate", &mut g.shortening_rate),
+        ("karst_rate", &mut g.karst_rate), ("infiltration", &mut g.infiltration),
+        ("warp_amplitude", &mut g.warp_amplitude), ("cover_thickness", &mut g.cover_thickness),
+        ("exhumation", &mut g.exhumation), ("plutons", &mut g.plutons),
+    ];
+    for (k, f) in fields {
+        if let Some(x) = v.get(k).and_then(|x| x.as_f64()) { *f = x; }
+    }
+    g.fold_wavelength = g.fold_wavelength.max(100.);
+    g.fold_vergence = g.fold_vergence.clamp(-0.95, 0.95);
     g
 }
 
@@ -278,6 +355,12 @@ pub fn terrain_params(o: &Value) -> TerrainParams {
     p.planet.mountain_height = number(o, "mountain_height", p.planet.mountain_height);
     p.planet.uplift_rate = number(o, "uplift_rate", p.planet.uplift_rate);
     p.planet.belt_frequency = number(o, "belt_frequency", p.planet.belt_frequency);
+    p.planet.plateau_uplift = number(o, "plateau_uplift", p.planet.plateau_uplift);
+    p.planet.plateau_height = number(o, "plateau_height", p.planet.plateau_height);
+    p.planet.rift_rate = number(o, "rift_rate", p.planet.rift_rate);
+    p.planet.rift_relief = number(o, "rift_relief", p.planet.rift_relief);
+    p.planet.rift_spacing = number(o, "rift_spacing", p.planet.rift_spacing).max(1000.);
+    p.planet.hotspot_volcanoes = o["hotspot_volcanoes"].as_bool().unwrap_or(p.planet.hotspot_volcanoes);
     p.step = number(o, "step", p.step);
     let f = &o["fluvial"];
     p.fluvial.k = number(f, "k", p.fluvial.k);
@@ -285,9 +368,9 @@ pub fn terrain_params(o: &Value) -> TerrainParams {
     p.fluvial.n = number(f, "n", p.fluvial.n);
     p.fluvial.diffusivity = number(f, "diffusivity", p.fluvial.diffusivity);
     p.fluvial.deposition = number(f, "deposition", p.fluvial.deposition);
-    p.planet.strata_thickness = number(o, "strata_thickness", p.planet.strata_thickness);
-    p.planet.strata_contrast = number(o, "strata_contrast", p.planet.strata_contrast);
-    p.planet.fold_amplitude = number(o, "fold_amplitude", p.planet.fold_amplitude);
+    p.fluvial.lateral = number(f, "lateral", p.fluvial.lateral);
+    p.fluvial.avulsion = number(f, "avulsion", p.fluvial.avulsion);
+    p.planet.geology = geology_params(o);
     // Plate tectonics: on by default at full scale, `false` for noise alone, or overrides of
     // `TectonicsParams` by field name.
     p.planet.tectonics = match &o["tectonics"] {
@@ -327,8 +410,60 @@ pub fn terrain_params(o: &Value) -> TerrainParams {
             Some(c)
         }
     };
+    // The crust's isostatic response: `false` for none, or overrides of `IsostasyParams`.
+    p.isostasy = match &o["isostasy"] {
+        Value::Bool(false) => None,
+        v => {
+            let mut x = crate::terrain::isostasy::IsostasyParams::default();
+            let fields: [(&str, &mut f64); 5] = [
+                ("elastic_thickness", &mut x.elastic_thickness), ("mantle_density", &mut x.mantle_density),
+                ("rock_density", &mut x.rock_density), ("ice_density", &mut x.ice_density), ("relaxation", &mut x.relaxation),
+            ];
+            for (k, f) in fields {
+                if let Some(n) = v.get(k).and_then(|n| n.as_f64()) { *f = n; }
+            }
+            x.relaxation = x.relaxation.max(1.);
+            x.mantle_density = x.mantle_density.max(1.);
+            Some(x)
+        }
+    };
+    // Rain made by the terrain: `false` for none, or overrides of `OrographicParams`.
+    p.orographic = match &o["orographic"] {
+        Value::Bool(false) => None,
+        v => {
+            let mut x = crate::terrain::orographic::OrographicParams::default();
+            let fields: [(&str, &mut f64); 7] = [
+                ("saturation_recovery", &mut x.saturation_recovery), ("wind_speed", &mut x.wind_speed), ("fallout_time", &mut x.fallout_time), ("scale_height", &mut x.scale_height),
+                ("gain_length", &mut x.gain_length), ("sea_recharge", &mut x.sea_recharge), ("reference", &mut x.reference),
+            ];
+            for (k, f) in fields {
+                if let Some(n) = v.get(k).and_then(|n| n.as_f64()) { *f = n; }
+            }
+            x.reference = x.reference.max(1.);
+            x.wind_speed = x.wind_speed.max(0.1);
+            Some(x)
+        }
+    };
+    p.aeolian = match &o["aeolian"] {
+        Value::Bool(false) => None,
+        v => {
+            let mut x = crate::terrain::aeolian::AeolianParams::default();
+            let fields: [(&str, &mut f64); 4] = [("flux", &mut x.flux), ("exposure", &mut x.exposure), ("deposition", &mut x.deposition), ("sand_fraction", &mut x.sand_fraction)];
+            for (k, f) in fields {
+                if let Some(n) = v.get(k).and_then(|n| n.as_f64()) { *f = n; }
+            }
+            if let Some([a, b]) = v.get("vegetation").and_then(|g| g.as_array()).and_then(|g| <[Value; 2]>::try_from(g.clone()).ok()) {
+                x.vegetation = (a.as_f64().unwrap_or(x.vegetation.0), b.as_f64().unwrap_or(x.vegetation.1));
+            }
+            Some(x)
+        }
+    };
+    p.eustasy = number(o, "eustasy", p.eustasy);
+    p.evaporation = number(o, "evaporation", p.evaporation).max(0.);
     p.sediment_erodibility = number(o, "sediment_erodibility", p.sediment_erodibility);
     p.lava_erodibility = number(o, "lava_erodibility", p.lava_erodibility);
+    p.sediment_glacial_erodibility = number(o, "sediment_glacial_erodibility", p.sediment_glacial_erodibility);
+    p.lava_glacial_erodibility = number(o, "lava_glacial_erodibility", p.lava_glacial_erodibility);
     p.volcano = match &o["volcanoes"] {
         Value::Bool(false) => None,
         v => {
@@ -367,6 +502,9 @@ pub fn terrain_params(o: &Value) -> TerrainParams {
             let mut x = crate::terrain::marine::MarineParams::default();
             if let Some(n) = v.get("diffusivity").and_then(|n| n.as_f64()) { x.diffusivity = n; }
             if let Some(n) = v.get("depth_scale").and_then(|n| n.as_f64()) { x.depth_scale = n; }
+            if let Some(n) = v.get("jet").and_then(|n| n.as_f64()) { x.jet = n.max(0.); }
+            if let Some(n) = v.get("cliff_retreat").and_then(|n| n.as_f64()) { x.cliff_retreat = n.max(0.); }
+            if let Some(n) = v.get("longshore").and_then(|n| n.as_f64()) { x.longshore = n.max(0.); }
             Some(x)
         }
     };
@@ -384,6 +522,10 @@ pub fn site_of(d: &Value) -> Site {
         (Some(lat), Some(lon), _) => Site::At { lat, lon },
         (_, _, Some("volcanoes")) => Site::Volcanoes,
         (_, _, Some("coast")) => Site::Coast,
+        (_, _, Some("plateau")) => Site::Plateau,
+        (_, _, Some("rift")) => Site::Rift,
+        (_, _, Some("hotspot")) => Site::Hotspot,
+        (_, _, Some("atoll")) => Site::Atoll,
         (_, _, None | Some("mountains")) => Site::Mountains,
         (_, _, Some(x)) => panic!("Unknown terrain domain \"near\": {}", x),
     }
@@ -431,6 +573,22 @@ fn evolve(o: &Value, mut t: Terrain, key: &str) -> Terrain {
         None => t.run_to(time),
     }
     println!("Terrain: {} cells evolved for {} years in {:.1?}", t.domain.len(), time, start.elapsed());
+    let level = t.sea_level();
+    if level.abs() > 1. {
+        println!("Terrain: sea level is {:.0} m then (the glacial cycle's); the scene's sea should stand there", level);
+    }
+    // What the wind and the glaciers laid down.
+    for (name, layer) in [("wind-blown sand", &t.sand), ("glacial till", &t.till)] {
+        let thick = (0..t.domain.len()).filter(|&i| layer.get(i).is_some_and(|&x| x > map::ALLUVIUM));
+        let area: f64 = thick.clone().map(|i| t.domain.area[i]).sum::<f64>() / 1e6;
+        let deepest = layer.iter().cloned().fold(0., f64::max);
+        if deepest > 0.1 { println!("Terrain: {} {:.0} km² more than {} m deep, {:.1} m at most", name, area, map::ALLUVIUM, deepest); }
+    }
+    let basins = t.basins();
+    if basins.count > 0 {
+        let km2 = |f: &dyn Fn(usize) -> bool| (0..t.domain.len()).filter(|&i| f(i)).map(|i| t.domain.area[i]).sum::<f64>() / 1e6 + 0.;
+        println!("Terrain: {} closed basins, {:.0} km² of them under salt lakes", basins.count, km2(&|i| basins.water[i] > 0.5));
+    }
     t
 }
 
@@ -440,21 +598,32 @@ fn ground_material(o: &Value, materials: &serde_json::Map<String, Value>) -> Opt
 }
 
 pub fn create_terrain(o: &Value, materials: &serde_json::Map<String, Value>) -> SceneObject {
-    let mut params = terrain_params(o);
-    // Without a `scale`, the landscape is drawn as itself, in metres on the scene's planet.
-    if o.get("scale").is_none() {
-        if o.get("radius").is_none() { params.planet.radius = crate::planet::EARTH_RADIUS; }
-        return full_scale_landscape(o, params, ground_material(o, materials));
+    create_landscape(o, materials).swap_remove(0)
+}
+
+/// The landscape, and at full scale the water in its rivers near the camera (a surface of its
+/// own, which transparent water needs to see the ground beneath it), in that order.
+pub fn create_landscape(o: &Value, materials: &serde_json::Map<String, Value>) -> Vec<SceneObject> {
+    if let Some(params) = full_scale_params(o) {
+        let (land, water) = full_scale_landscape(o, params, ground_material(o, materials));
+        return std::iter::once(land).chain(water).collect();
     }
+    let params = terrain_params(o);
     let t = evolved(o, params);
     if let Some(path) = o["map"].as_str() { write_map(&t, path, 2048); }
+    if let Some(path) = o["geology_map"].as_str() { map::write_geology_map(&t, path, 2048); }
+    if let Some(path) = o["rain_map"].as_str() { map::write_rain_map(&t, path, 2048); }
+    if let Some(path) = o["height_map"].as_str() && let Some((lo, hi)) = map::write_height_map(&t, path) {
+        println!("Terrain: heights from {:.1} to {:.1} m in {}", lo, hi, path);
+    }
     let place = Placement {
         scale: number(o, "scale", 1000.),
         exaggeration: number(o, "exaggeration", 1.),
         centre: SceneFile::parse_vec3_def(o, "centre", Vector3::zeros()),
     };
+    if o.get("features").is_some_and(|v| !matches!(v, Value::Bool(false))) { report_features(o, &scaled_survey(&t, &place, lens(o))); }
     let geometry = mesh(&t, &place);
-    SceneObject { geometry: Box::new(geometry), medium: Box::new(TerrainMedium::new(t, place, number(o, "min_river_width", 0.), ground_material(o, materials))) }
+    vec![SceneObject { geometry: Box::new(geometry), medium: Box::new(TerrainMedium::new(t, place, number(o, "min_river_width", 0.), ground_material(o, materials))) }]
 }
 
 pub use crate::world::Level;
@@ -480,13 +649,254 @@ pub fn levels(o: &Value, globe: f64) -> Vec<Level> {
 /// looks over (`world::Focus`).
 fn focus(o: &Value) -> Focus {
     if o.get("focus").is_some() { return Focus::Point(SceneFile::parse_vec3(&o["focus"])); }
+    camera(o, false)
+}
+
+/// The scene's camera (passed in as `camera`) as a focus, its height `above_ground` or not.
+fn camera(o: &Value, above_ground: bool) -> Focus {
     let location = SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.));
-    Focus::Camera { location, lookat: SceneFile::parse_vec3_def(&o["camera"], "lookat", location) }
+    Focus::Camera { location, lookat: SceneFile::parse_vec3_def(&o["camera"], "lookat", location), above_ground }
+}
+
+/// The camera that adds a close level to the world when it is near the ground
+/// (`world::close_level`): unless the scene gives its `levels`, or `"close_level": false`.
+fn close(o: &Value, above_ground: bool) -> Option<Focus> {
+    (o.get("levels").is_none() && o["close_level"].as_bool().unwrap_or(true)).then(|| camera(o, above_ground))
+}
+
+/// The spacing of the finest patch a world has (m), or the domain's without patches.
+fn finest_spacing(o: &Value, patches: &[crate::terrain::simulation::Terrain]) -> f64 {
+    patches.first().and_then(|t| match t.domain.layout {
+        crate::terrain::domain::Layout::Patch { spacing, .. } => Some(spacing),
+        _ => None,
+    }).unwrap_or_else(|| number(&o["domain"], "spacing", 750.))
 }
 
 /// A landscape's `"cache"`: the directory its world is kept in.
 pub fn world_directory(o: &Value) -> Option<&std::path::Path> {
     o["cache"].as_str().map(std::path::Path::new)
+}
+
+/// A landscape's parameters, if it is drawn at full scale: without a `scale`, the landscape is
+/// drawn as itself, in metres on the scene's planet.
+fn full_scale_params(o: &Value) -> Option<TerrainParams> {
+    if o.get("scale").is_some() { return None; }
+    let mut params = terrain_params(o);
+    if o.get("radius").is_none() { params.planet.radius = crate::planet::EARTH_RADIUS; }
+    Some(params)
+}
+
+/// The world a full-scale landscape builds (`world::build`); `above_ground`, the one built to
+/// find the ground under a camera `"above_ground"` (`above_ground`), before the camera is put
+/// there.
+fn world_description(o: &Value, params: &TerrainParams, above_ground: bool) -> Description {
+    let radius = params.planet.radius;
+    let time = number(o, "time", 0.);
+    let planet_cells = match &o["planet"] { Value::Bool(false) => None, v => Some(SceneFile::parse_int(&v["cells"], 64).max(2)) };
+    let globe_spacing = planet_cells.map_or(f64::INFINITY, |n| std::f64::consts::FRAC_PI_2 * radius / n as f64);
+    Description {
+        params: params.clone(), site: site_of(&o["domain"]), time, planet_cells, levels: levels(o, globe_spacing),
+        focus: match focus(o) {
+            Focus::Camera { location, lookat, .. } if above_ground => Focus::Camera { location, lookat, above_ground: true },
+            f => f,
+        },
+        exaggeration: scenery_params(o).exaggeration, close: close(o, above_ground),
+    }
+}
+
+/// Where a landscape's world manifest is (`world-<key>.json` in its `cache`), if it is a
+/// full-scale landscape with a cache; whether or not it has been built. A host without a
+/// filesystem (a browser) fetches it, and the stages it lists, to `assets::provide` them
+/// before building the scene. `o` is the landscape as the scene file's parser passes it on,
+/// with the scene's `camera` (`SceneFile::world_manifests`); `above_ground`, the world built to
+/// put a camera `"above_ground"` (see `world_description`).
+pub fn world_manifest(o: &Value, above_ground: bool) -> Option<String> {
+    let dir = world_directory(o)?;
+    let d = world_description(o, &full_scale_params(o)?, above_ground);
+    Some(dir.join(world::manifest_file(&d)).to_string_lossy().into_owned())
+}
+
+/// Scene points `y` metres above the ground under each (`x`, `y`, `z`) of `points`, on the
+/// full-scale landscape `o` (a camera's `"above_ground"`, `SceneFile::from_scenefile`): its
+/// world is built (from its `cache`, if it has one and was built before; a landscape without a
+/// cache is simulated twice), and its surface with the planet's detail found under each point.
+/// None for a scaled landscape.
+pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f64>>> {
+    let params = full_scale_params(o)?;
+    let p = scenery_params(o);
+    let radius = params.planet.radius;
+    let description = world_description(o, &params, true);
+    let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
+    let frame = world.frame.clone();
+    let World { planet, globe, patches, close: close_level, .. } = world;
+    let finest = finest_spacing(o, &patches);
+    let layers = Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics);
+    let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
+    Some(points.iter().map(|q| {
+        let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
+        let h = relief.height(&d, &relief.slope(&d), 1.);
+        frame.to_scene(&d, h + q.y)
+    }).collect())
+}
+
+/// How many of each kind of feature are given views, and how many views of each are written.
+const SURVEYED_PER_KIND: usize = 4;
+const REPORTED_VIEWS: usize = 3;
+
+/// A landscape's features, found in its simulations, with views of them (`terrain::features`).
+pub struct Survey {
+    pub found: Vec<features::Found>,
+    /// A direction on the planet and a height (m) to the scene.
+    pub to_scene: Box<dyn Fn(&Vector3<f64>, f64) -> Vector3<f64>>,
+    /// Whether its cameras are given with heights above the ground (a full-scale landscape's).
+    pub above_ground: bool,
+    /// For a full-scale landscape whose scene gives no `"focus"`: the scene point its patches
+    /// were centred on for the survey, to keep them there when its camera moves to a view.
+    pub focus: Option<Vector3<f64>>,
+}
+
+impl Survey {
+    pub fn json(&self) -> Value { features::to_json(&self.found, &*self.to_scene, self.above_ground, REPORTED_VIEWS) }
+}
+
+/// The lens views are framed for: the landscape's camera's (passed in as `camera`).
+fn lens(o: &Value) -> features::Lens {
+    let c = &o["camera"];
+    let default = features::Lens::default();
+    let aspect = match (c["image_width"].as_f64(), c["image_height"].as_f64()) {
+        (Some(w), Some(h)) if h > 0. => w / h,
+        _ => default.aspect,
+    };
+    features::Lens { angle: c["angle"].as_f64().unwrap_or(default.angle), aspect }
+}
+
+/// The features of a full-scale landscape's patches (finest first, without a close level),
+/// each searched where it is the finest.
+fn features_of(patches: &[Terrain]) -> Vec<features::Feature> {
+    let radius = patches.first().map_or(1., |t| t.domain.radius);
+    let lists = (0..patches.len()).map(|k| {
+        let finer: Vec<&Terrain> = patches[..k].iter().collect();
+        features::find(&patches[k], &features::Mask::of(&patches[k], &finer))
+    }).collect();
+    features::merge(lists, radius)
+}
+
+/// Views of `found` over a full-scale landscape's `relief`, marched in steps of half its
+/// `finest` spacing.
+fn view_features(found: &[features::Feature], relief: &Relief, radius: f64, finest: f64, lens: features::Lens) -> Vec<features::Found> {
+    let height = |d: &Vector3<f64>| relief.base(d);
+    let viewer = features::Viewer {
+        surface: features::Surface { height: &height, radius, step: (finest / 2.).max(5.) },
+        lens, judge: &features::Heuristic,
+    };
+    features::survey(&viewer, found, SURVEYED_PER_KIND)
+}
+
+/// The features of a scaled landscape, and views of them over its mesh.
+fn scaled_survey(t: &Terrain, place: &Placement, lens: features::Lens) -> Survey {
+    let found = features::find(t, &features::Mask::of(t, &[]));
+    let corners = scenery::corner_heights(t);
+    let height = |d: &Vector3<f64>| scenery::sample(&t.domain, &corners, d);
+    let viewer = features::Viewer {
+        surface: features::Surface { height: &height, radius: t.domain.radius, step: t.domain.min_spacing() / 2. },
+        lens, judge: &features::Heuristic,
+    };
+    let found = features::survey(&viewer, &found, SURVEYED_PER_KIND);
+    let (layout, radius, place) = (t.domain.layout.clone(), t.domain.radius, place.clone());
+    let to_scene = move |d: &Vector3<f64>, h: f64| match &layout {
+        Layout::Patch { up, east, north, .. } => {
+            let (x, z) = Domain::tangent(*up, *east, *north, radius, d);
+            Vector3::new(x, h * place.exaggeration, -z) / place.scale + place.centre
+        }
+        Layout::Sphere { .. } => place.centre + d * (radius + h * place.exaggeration) / place.scale,
+    };
+    Survey { found, to_scene: Box::new(to_scene), above_ground: false, focus: None }
+}
+
+/// The landscape `o`'s features and views of them, built (from its `cache`, if it has one and
+/// was built before; otherwise simulated again) about its camera (passed in as `camera`), whose
+/// `angle` and image size frame the views.
+pub fn survey(o: &Value) -> Survey {
+    let mut params = terrain_params(o);
+    if o.get("scale").is_some() {
+        let place = Placement {
+            scale: number(o, "scale", 1000.),
+            exaggeration: number(o, "exaggeration", 1.),
+            centre: SceneFile::parse_vec3_def(o, "centre", Vector3::zeros()),
+        };
+        return scaled_survey(&evolved(o, params), &place, lens(o));
+    }
+    if o.get("radius").is_none() { params.planet.radius = crate::planet::EARTH_RADIUS; }
+    let p = scenery_params(o);
+    let radius = params.planet.radius;
+    let planet_cells = match &o["planet"] { Value::Bool(false) => None, v => Some(SceneFile::parse_int(&v["cells"], 64).max(2)) };
+    let globe_spacing = planet_cells.map_or(f64::INFINITY, |n| std::f64::consts::FRAC_PI_2 * radius / n as f64);
+    let levels = levels(o, globe_spacing);
+    // No close level: it would follow the camera, which is about to move.
+    let description = Description {
+        params, site: site_of(&o["domain"]), time: number(o, "time", 0.), planet_cells, levels,
+        focus: focus(o), exaggeration: p.exaggeration, close: None,
+    };
+    let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
+    let frame = world.frame.clone();
+    let finest_half = description.levels.first().map_or(0., |l| l.cells as f64 * l.spacing / 2.);
+    let focus = o.get("focus").is_none().then(|| frame.to_scene(&description.focus.centre(&frame, 0.5 * finest_half), 0.));
+    let finest = finest_spacing(o, &world.patches);
+    let found = features_of(&world.patches);
+    let World { planet, globe, patches, .. } = world;
+    let layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, p.min_river_width, &p.hydraulics)).collect();
+    let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
+    let found = view_features(&found, &relief, radius, finest, lens(o));
+    Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus }
+}
+
+/// The landscape's `"features"`: `true` prints the best of each kind and how to see it, a file
+/// name (`.json`) writes them all, with their views as cameras, there too.
+fn report_features(o: &Value, survey: &Survey) {
+    let mut best: Vec<&features::Found> = vec![];
+    for f in &survey.found {
+        if !best.iter().any(|b| b.feature.kind == f.feature.kind) { best.push(f); }
+    }
+    say(format!("Landscape: {} features with views; the most salient of each kind:", survey.found.len()));
+    for f in best { say(format!("  {}", features::describe(f, &*survey.to_scene))); }
+    if let Some(path) = o["features"].as_str() {
+        let text = serde_json::to_string_pretty(&survey.json()).unwrap();
+        match std::fs::write(path, text) {
+            Ok(()) => say(format!("Landscape: features and views written to {}", path)),
+            Err(e) => say(format!("Landscape: couldn't write the features to {}: {}", path, e)),
+        }
+    }
+}
+
+/// A camera's `"feature"` (`features::Choice`) on the landscape `o` (with the scene's camera as
+/// `camera`): the camera's `location`, `lookat` (and `above_ground`) for the view chosen, the
+/// `focus` the landscape should keep its patches at (when it has none), and a description of
+/// what it sees. None if the landscape has no such feature, or no view of it.
+pub fn feature_camera(o: &Value, choice: &features::Choice) -> Option<(Value, Option<Vector3<f64>>, String)> {
+    let survey = survey(o);
+    let (found, shot) = choice.pick(&survey.found)?;
+    let camera = features::camera(shot, &*survey.to_scene, survey.above_ground);
+    Some((camera, survey.focus, features::describe(&features::Found { feature: found.feature.clone(), shots: vec![shot.clone()] }, &*survey.to_scene)))
+}
+
+/// The scenery's parameters from a landscape object.
+fn scenery_params(o: &Value) -> SceneryParams {
+    let mut p = SceneryParams::default();
+    p.resolution = SceneFile::parse_int(&o["resolution"], p.resolution).max(8);
+    p.min_spacing = number(o, "min_spacing", p.min_spacing).max(1e-3);
+    p.globe = SceneFile::parse_int(&o["globe"], p.globe).max(2);
+    p.roughness = number(o, "roughness", p.roughness);
+    p.exaggeration = number(o, "exaggeration", p.exaggeration);
+    p.snowline = o["snowline"].as_f64();
+    p.treeline = o["treeline"].as_f64();
+    p.min_river_width = number(o, "min_river_width", p.min_river_width);
+    p.ground_materials = o["ground_materials"].as_bool().unwrap_or(p.ground_materials);
+    p.hydraulics.flow = number(o, "river_flow", p.hydraulics.flow).max(0.);
+    p.sea = o.get("ocean").and_then(crate::ocean::shore_waves);
+    if let Some(w) = o["wind"].as_array() {
+        p.wind = [w.first().and_then(|v| v.as_f64()).unwrap_or(0.), w.get(1).and_then(|v| v.as_f64()).unwrap_or(0.)];
+    }
+    p
 }
 
 /// A landscape at full scale over the whole planet (see `scenery`):
@@ -500,6 +910,10 @@ pub fn world_directory(o: &Value) -> Option<&std::path::Path> {
 ///   one around it. Glaciers and meandering channels only run on the finest (`"glacier"` and
 ///   `"channels"` as for a patch): at kilometres per cell the ice can't drain down valleys
 ///   narrower than a cell, and every river's bends are smaller than one.
+/// - `close_level`: without `levels`, a camera within `world::CLOSE_HEIGHT` of the ground adds a
+///   patch five times finer than the finest, about the ground it sees (`world::close_level`;
+///   with the finest's glaciers, `world::take_glaciers`), unless this is `false`: below the finest cells the relief is synthetic, and up close a
+///   simulation's gullies and spurs look far less made than the synthetic's smooth forms.
 /// - `focus`: a scene point to centre the patches on; by default the ground the scene's camera
 ///   (passed in as `camera`) looks over. Patches are snapped to an eighth of their width, so
 ///   nearby cameras share them (and their cache).
@@ -509,65 +923,71 @@ pub fn world_directory(o: &Value) -> Option<&std::path::Path> {
 /// - The mesh: `resolution` (vertices along a clipmap ring), `min_spacing` (m), `globe` (cells
 ///   per face edge beyond the rings), `roughness` of the detail below the finest cells.
 /// - Ground cover: `snowline` and `treeline` (m; by default from the climate, by latitude),
-///   `min_river_width` (m); or `"material"`, a material for the ground but rivers and lakes,
+///   `min_river_width` (m), `river_flow` (the rivers' discharge as a multiple of their mean
+///   annual flow: `terrain::hydraulics`; near the camera rivers get channels and transparent
+///   surfaces of their own, `terrain::rivers`); or `"material"`, a material for the ground but rivers and lakes,
 ///   whose graphs' `field` nodes read the simulations (blended between patches) and the climate.
 /// - `displacement`: a graph displacing the ground about the camera at render time, as on a
 ///   `terrain` (see `displaced_patch`), with `displacement_detail`, `vertical_displacement`
 ///   and so on as there; `displacement_reach` (m, default 1000) out from under the camera on
 ///   each side, on a heightfield of `displacement_spacing` (m, default 2).
-fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<dyn MaterialModel + Sync + Send>>) -> SceneObject {
-    let mut p = SceneryParams::default();
-    p.resolution = SceneFile::parse_int(&o["resolution"], p.resolution).max(8);
-    p.min_spacing = number(o, "min_spacing", p.min_spacing).max(1e-3);
-    p.globe = SceneFile::parse_int(&o["globe"], p.globe).max(2);
-    p.roughness = number(o, "roughness", p.roughness);
-    p.exaggeration = number(o, "exaggeration", p.exaggeration);
-    p.snowline = o["snowline"].as_f64();
-    p.treeline = o["treeline"].as_f64();
-    p.min_river_width = number(o, "min_river_width", p.min_river_width);
-    let radius = params.planet.radius;
-    let time = number(o, "time", 0.);
-    let planet_cells = match &o["planet"] { Value::Bool(false) => None, v => Some(SceneFile::parse_int(&v["cells"], 64).max(2)) };
-    let globe_spacing = planet_cells.map_or(f64::INFINITY, |n| std::f64::consts::FRAC_PI_2 * radius / n as f64);
-    let levels = levels(o, globe_spacing);
-    let finest = levels.first().map_or(number(&o["domain"], "spacing", 750.), |l| l.spacing);
-
+fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<dyn MaterialModel + Sync + Send>>) -> (SceneObject, Vec<SceneObject>) {
+    let p = scenery_params(o);
     // The world: the planet, the site, and the simulations nested about the focus, each
     // driving the next at its edge (`world`), kept in the `cache` directory if there is one.
-    let description = Description {
-        params: params.clone(), site: site_of(&o["domain"]), time, planet_cells, levels,
-        focus: focus(o), exaggeration: p.exaggeration,
-    };
+    let description = world_description(o, &params, false);
+    let (radius, time) = (params.planet.radius, description.time);
     let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
     let frame = world.frame.clone();
+    let finest = finest_spacing(o, &world.patches);
     if let Some(t) = world.patches.first() {
         if let Some(path) = o["map"].as_str() { write_map(t, path, 2048); }
+        if let Some(path) = o["geology_map"].as_str() { map::write_geology_map(t, path, 2048); }
+        if let Some(path) = o["rain_map"].as_str() { map::write_rain_map(t, path, 2048); }
+        if let Some(path) = o["height_map"].as_str() && let Some((lo, hi)) = map::write_height_map(t, path) {
+            say(format!("Landscape: heights of its finest patch, {} cells of {} m, from {:.1} to {:.1} m in {}",
+                t.domain.len(), finest, lo, hi, path));
+        }
         // Where the glaciers are, to frame them.
         let ice = (0..t.domain.len()).filter(|&i| t.ice[i] >= crate::terrain::simulation::ICE_FREE);
         let cells = ice.clone().count();
         if let Some(i) = ice.max_by(|&a, &b| t.ice[a].total_cmp(&t.ice[b])) {
             let at = frame.to_scene(&t.domain.dirs[i], t.surface()[i]);
-            let spacing = description.levels[0].spacing;
+            let spacing = finest;
             say(format!("Landscape: glaciers cover {:.0} km²; the thickest ice, {:.0} m, is at [{:.0}, {:.0}, {:.0}]",
                 cells as f64 * spacing * spacing / 1e6, t.ice[i], at.x, at.y, at.z));
         }
     }
-    let World { planet, climate, globe, patches, .. } = world;
-    let built: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, p.min_river_width)).collect();
+    // Its features, found before the simulations are drawn (`terrain::features`).
+    let features = o.get("features").filter(|v| !matches!(v, Value::Bool(false)))
+        .map(|_| features_of(&world.patches[world.patches.len() - description.levels.len()..]));
+    let World { planet, climate, globe, patches, close: close_level, .. } = world;
+    let built = Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics);
 
     let start = web_time::Instant::now();
     if let Some(path) = o["planet_map"].as_str() { crate::terrain::map::write_planet_map(&planet, path, 2048); }
     let layers = Arc::new(built);
-    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
+    let relief = Arc::new(Relief::new(layers.clone(), &planet, radius, p.roughness, finest));
+    if let Some(features) = features {
+        let found = view_features(&features, &relief, radius, finest, lens(o));
+        let frame = frame.clone();
+        report_features(o, &Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus: None });
+    }
     let view = Viewpoint { location: SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.)) };
     let (foot, height) = frame.on_planet(&view.location);
-    let ground = relief.height(&foot, relief.slope(&foot), 1.);
-    say(format!("Landscape: the camera is {:.1} m above the ground under it ({:.1} m above sea level)", height - ground, ground));
+    let ground = relief.height(&foot, &relief.slope(&foot), 1.);
+    say(format!("Landscape: the camera is {:.1} m above the ground under it (the ground {:.1} m above sea level)", height - ground, ground));
+    let (o, displacement) = &procedural_displacement(o, height - ground, params.planet.seed);
     if let (Some(path), Some(c)) = (o["climate_map"].as_str(), &climate) { crate::terrain::map::write_climate_map(&planet, c, path, 2048); }
     // Built first, so the displacement's graphs can read its fields.
     let ground = Arc::new(Ground::new(layers, climate, params.glacier.clone().unwrap_or_default(), time, params.planet.seed, frame.clone(), &p));
-    let patches = o.get("displacement").map(|d| displaced_patches(o, d, &relief, &frame, &view, &p, ground.clone()));
+    if let Some(path) = o["cover_map"].as_str() {
+        let half = description.levels.first().map_or(32e3, |l| l.cells as f64 * l.spacing / 2.);
+        write_cover_map(&ground, &relief, &frame, half, path, 1024);
+    }
+    let patches = displacement.as_ref().map(|d| displaced_patches(o, d, &relief, &frame, &view, &p, ground.clone()));
     let mesh = scenery::mesh(&relief, &frame, &view, &p, patches.as_ref().map(|(h, _)| h));
+    let ground_for_water = ground.clone();
     let geometry: Box<dyn Geometry + Send + Sync> = match patches {
         Some((_, terrains)) => {
             let mut parts: Vec<Box<dyn Geometry + Send + Sync>> = vec![Box::new(mesh)];
@@ -577,7 +997,452 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
         None => Box::new(mesh),
     };
     say(format!("Landscape: {} triangles in {:.1?}", geometry.primitives(), start.elapsed()));
-    SceneObject { geometry, medium: Box::new(LandscapeMedium::with_ground(ground, material)) }
+    let _ = ground_for_water.clipmap.set(Clipmap::new(&relief, &frame, &view, &p));
+    let water = river_water(&relief, &frame, &view, &p, params.planet.seed);
+    let falls = waterfalls(&relief, &frame, params.planet.seed);
+    let mut medium = LandscapeMedium::with_ground(ground, material);
+    if o["eruption"].as_bool().unwrap_or(false) {
+        let e = eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default());
+        let at: Vec<String> = e.lakes.iter().map(|(c, _)| format!("[{:.0}, {:.0}, {:.0}]", c.x, c.y, c.z)).collect();
+        say(format!("Landscape: erupting, {} lava lakes (at {}) and {} channels", e.lakes.len(), at.join(", "), e.channels.len()));
+        medium = medium.with_eruption(Arc::new(e), params.planet.seed, o["sun_intensity"].as_f64().unwrap_or(1.));
+    }
+    (SceneObject { geometry, medium: Box::new(medium) }, water.into_iter().chain(falls).collect())
+}
+
+/// The eruption in progress about the scene (`terrain::eruption`): each young shield still
+/// building within 200 km (`hotspot::activity` over a fifth), a lava lake in its summit crater
+/// and channels from there and from a rift zone.
+fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &crate::terrain::scenery::Frame, climate: &crate::terrain::climate::ClimateParams) -> crate::terrain::eruption::Eruption {
+    use crate::terrain::{eruption, hotspot};
+    let radius = planet.params.radius;
+    // (Heights above the sea: the channels and lakes are read in plan, and stop at the sea.)
+    let ground = |x: f64, z: f64| {
+        let d = frame.dir(x, z);
+        relief.height(&d, &relief.slope(&d), 10.)
+    };
+    let (mut lakes, mut channels) = (vec![], vec![]);
+    let shields = &planet.shields().list;
+    let origin = frame.dir(0., 0.);
+    for (i, s) in shields.iter().enumerate() {
+        if hotspot::activity(s.age) < 0.2 || radius * s.dir.angle(&origin) > 200e3 { continue; }
+        let summit = frame.to_scene(&s.dir, 0.);
+        // The lake: in the summit's caldera, where the shield's own summit is (a place of the
+        // planet's, the same from wherever the scene is seen: the ground about the camera is
+        // finer than elsewhere).
+        let low = (ground(summit.x, summit.z), summit.x, summit.z);
+        // (A shield still beneath the sea erupts there, unseen.)
+        if low.0 <= 0. { continue; }
+        let crater = Vector3::new(low.1, low.0, low.2);
+        lakes.push((crater, 150.));
+        channels.push(eruption::channel(crater, &ground, 6000., 25., i as u64));
+        if let Some(rift) = s.rift_points(radius).get(2) {
+            let r = frame.to_scene(rift, 0.);
+            channels.push(eruption::channel(Vector3::new(r.x, 0., r.z), &ground, 8000., 35., i as u64 + 7));
+        }
+    }
+    // Its plumes carried by the climate's surface wind at the scene's latitude (the scene's x
+    // is east, its z south): the trades at 6 to 8 m/s, light airs in the calms.
+    let lat = origin.y.clamp(-1., 1.).asin();
+    let (east, north) = crate::terrain::climate::wind(climate, lat);
+    let strength = east.hypot(north);
+    eruption::Eruption::new(lakes, channels).with_wind(crate::na::Vector2::new(east, -north), 1. + 6. * strength)
+}
+
+/// The rivers' water near the camera, where the mesh is fine enough to carve their channels
+/// (`terrain::rivers`): transparent, so their beds show through.
+/// The waterfalls' jets (`terrain::rivers::Fall`), each a curtain of falling water.
+fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
+    use crate::shapes::mesh::{IndexedMesh, SmoothMesh};
+    use crate::terrain::rivers::patch_dir;
+    let mut out = vec![];
+    for l in relief.layers.iter() {
+        let Some(carve) = l.rivers.as_ref().and_then(|r| r.carve.get()) else { continue };
+        for f in &carve.falls {
+            let d = patch_dir(&l.domain, f.node.p);
+            if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
+            let (vertices, triangles) = f.sheet(48, 8);
+            let positions: Vec<Vector3<f64>> = vertices.iter().map(|(q, h, _)| frame.to_scene(&patch_dir(&l.domain, *q), *h)).collect();
+            // Normals across the sheet: facing out along the jet, as a flat sheet's would.
+            let out_dir = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - frame.to_scene(&d, f.top);
+            let normals = vec![out_dir.normalize(); positions.len()];
+            let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+            let material = crate::terrain::river_water::FallingWater {
+                frame: frame.clone(), top: f.top, breakup: f.jet.breakup, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
+            };
+            let geometry = crate::terrain::river_water::Curtain { mesh, frame: frame.clone(), top: f.top, breakup: f.jet.breakup };
+            out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
+        }
+    }
+    out
+}
+
+fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &SceneryParams, seed: u64) -> Option<SceneObject> {
+    use crate::shapes::mesh::{IndexedMesh, SmoothMesh};
+    use crate::terrain::rivers::patch_dir;
+    let clipmap = Clipmap::new(relief, frame, view, p);
+    let (mut positions, mut normals, mut triangles) = (vec![], vec![], vec![]);
+    for l in relief.layers.iter() {
+        let Some(carve) = l.rivers.as_ref().and_then(|r| r.carve.get()) else { continue };
+        let keep = |q: crate::terrain::channel::Point, half: f64| {
+            let d = patch_dir(&l.domain, q);
+            let finest = relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l));
+            let (x, z) = frame.tangent(&d);
+            finest && clipmap.local(x, z).is_some_and(|s| s < half)
+        };
+        let (mut vertices, mut tris) = carve.ribbon(keep);
+        // Lakes: flat water at their levels over their cells of the drawn ground's basins
+        // (`terrain::basins`), where this layer is drawn.
+        if let Some(basins) = l.rivers.as_ref().and_then(|r| r.basins.get()) {
+            let finest = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) };
+            for (lo, hi, level) in basins.water(finest) {
+                let k = vertices.len();
+                for (x, z) in [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])] { vertices.push(([x, z], level)); }
+                tris.push([k, k + 1, k + 2]);
+                tris.push([k, k + 2, k + 3]);
+            }
+        }
+        let base = positions.len();
+        for (q, level) in vertices {
+            let d = patch_dir(&l.domain, q);
+            positions.push(frame.to_scene(&d, level));
+            normals.push((frame.to_scene(&d, 0.) - frame.centre()).normalize());
+        }
+        triangles.extend(tris.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    }
+    // How many rivers each patch draws, and how much of it is ice.
+    for l in relief.layers.iter() {
+        let Some(r) = &l.rivers else { continue };
+        if r.courses.is_empty() && l.spacing > 1e4 { continue; }
+        let length: f64 = r.courses.iter().map(|c| c.nodes.windows(2).map(|w| crate::terrain::rivers::dist(w[0].p, w[1].p)).sum::<f64>()).sum();
+        say(format!("Landscape: the {:.0} m patch has {} river courses, {:.0} km of them", l.spacing, r.courses.len(), length / 1000.));
+    }
+    // Where the nearest river is, to frame it.
+    let near = relief.layers.iter().filter_map(|l| {
+        let carve = l.rivers.as_ref()?.carve.get()?;
+        let (foot, _) = frame.on_planet(&view.location);
+        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
+        let (p, level, node) = carve.nearest(q)?;
+        // Only rivers drawn: where this layer is the finest.
+        let d = patch_dir(&l.domain, p);
+        if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { return None; }
+        let at = frame.to_scene(&patch_dir(&l.domain, p), level);
+        // A place to see it from: on a bank a few metres from the water, eyes 1.7 m above the
+        // ground, looking along it 150 m, where the relief doesn't hide the water.
+        let (_, along, _) = carve.water_at(p)?;
+        let across = [-along[1], along[0]];
+        let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
+        let shift = |o: crate::terrain::channel::Point, a: f64, c: f64| [o[0] + along[0] * a + across[0] * c, o[1] + along[1] * a + across[1] * c];
+        let views = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter().flat_map(|(dir, side)| [4., 10., 25.].map(|off| (dir, side * (node.half + off))));
+        let seen = views.filter_map(|(dir, side)| {
+            let eye_q = shift(p, 0., side);
+            let eye = ground(eye_q) + 1.7;
+            let target = shift(p, 150. * dir, 0.);
+            let clear = (1..30).all(|k| {
+                let t = k as f64 / 30.;
+                let q = [eye_q[0] + (target[0] - eye_q[0]) * t, eye_q[1] + (target[1] - eye_q[1]) * t];
+                ground(q) + 0.3 < eye + (level - eye) * t
+            });
+            clear.then(|| (frame.to_scene(&patch_dir(&l.domain, eye_q), eye), frame.to_scene(&patch_dir(&l.domain, target), level)))
+        }).next();
+        Some(((at - view.location).norm(), at, node, seen))
+    }).min_by(|a, b| a.0.total_cmp(&b.0));
+    // The nearest lake, and a place on its shore to look across it from: walking out from
+    // one of its stretches of water until the ground rises above it, eyes 1.7 m above the
+    // ground there, looking back across.
+    let lake = relief.layers.iter().filter_map(|l| {
+        let r = l.rivers.as_ref()?;
+        let (foot, _) = frame.on_planet(&view.location);
+        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
+        let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
+        let finest = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) };
+        let mut cells: Vec<(crate::terrain::channel::Point, f64, f64, f64)> = r.basins.get()?.water(finest).into_iter()
+            .map(|(lo, hi, level)| {
+                let c = [(lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.];
+                (c, 0.5 * (hi[1] - lo[1]), level, (c[0] - q[0]).hypot(c[1] - q[1]))
+            }).collect();
+        // Nearest first, so the search for a shore stops at the first that has one (each walks
+        // the ground hundreds of times).
+        cells.sort_by(|a, b| a.3.total_cmp(&b.3));
+        cells.into_iter().find_map(|(c, half, level, dist)| {
+            // The shore: towards the camera first, then round.
+            let toward = (q[1] - c[1]).atan2(q[0] - c[0]);
+            (0..8).map(|k| toward + k as f64 * std::f64::consts::FRAC_PI_4).find_map(|a| {
+                let (dx, dz) = (a.cos(), a.sin());
+                (1..200).map(|i| i as f64 * 0.05 * half).find(|&r| ground([c[0] + dx * r, c[1] + dz * r]) > level + 0.5)
+                    .map(|r| {
+                        let shore = [c[0] + dx * (r + 2.), c[1] + dz * (r + 2.)];
+                        let eye = frame.to_scene(&patch_dir(&l.domain, shore), ground(shore) + 1.7);
+                        let across = [c[0] - dx * 4. * half, c[1] - dz * 4. * half];
+                        (dist, eye, frame.to_scene(&patch_dir(&l.domain, across), level))
+                    })
+            })
+        })
+    }).min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((distance, eye, at)) = lake {
+        say(format!("Landscape: the nearest lake is {:.0} m away; see it from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", distance, eye.x, eye.y, eye.z, at.x, at.y, at.z));
+    }
+    // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
+    // tallest from: downstream and to one side, a little above the ground.
+    // Each fall's height, discharge, lip, middle and viewpoint.
+    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>);
+    let falls: Vec<Seen> = relief.layers.iter().filter_map(|l| Some((l, l.rivers.as_ref()?.carve.get()?)))
+        .flat_map(|(l, carve)| carve.falls.iter().filter(move |f| {
+            // Only where this layer is the finest: elsewhere a finer one's rivers are drawn.
+            let d = patch_dir(&l.domain, f.node.p);
+            relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l))
+        }).map(move |f| {
+            let h = f.top - f.foot;
+            let at = frame.to_scene(&patch_dir(&l.domain, f.node.p), f.top);
+            let middle = frame.to_scene(&patch_dir(&l.domain, f.point(f.jet.speed * f.jet.time_to(h / 2.), 0.)), f.top - h / 2.);
+            let (mx, mh) = (f.jet.speed * f.jet.time_to(h / 2.), f.top - h / 2.);
+            // A viewpoint that sees the fall's middle over the relief: downstream first, then
+            // round to either side, near then farther.
+            let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
+            let candidates = [3. * h + 60., 6. * h + 150.].into_iter().flat_map(|r| [0., 30., -30., 60., -60., 90., -90., 120., -120.].map(|deg: f64| (r, deg.to_radians())));
+            let from = candidates.filter_map(|(r, a)| {
+                let q = f.point(mx + r * a.cos(), r * a.sin());
+                let eye = ground(q) + 2.;
+                let clear = (1..40).all(|k| {
+                    let t = k as f64 / 40.;
+                    let p = f.point(mx + r * a.cos() * (1. - t), r * a.sin() * (1. - t));
+                    t > 0.9 || ground(p) + 1. < eye + (mh - eye) * t
+                });
+                clear.then(|| frame.to_scene(&patch_dir(&l.domain, q), eye))
+            }).next().unwrap_or(middle);
+            (h, f.node.discharge, at, middle, from)
+        })).collect();
+    if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
+        let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
+        let v = |p: &Vector3<f64>| format!("[{:.0}, {:.1}, {:.0}]", p.x, p.y, p.z);
+        say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {} (seen from {} looking at {}); the nearest, {:.0} m, is {:.0} m away at {} (seen from {} looking at {})",
+            falls.len(), tallest.0, tallest.1, v(&tallest.2), v(&tallest.4), v(&tallest.3), nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), v(&nearest.4), v(&nearest.3)));
+    }
+    if let Some((distance, at, n, seen)) = near {
+        say(format!("Landscape: the nearest river, {:.0} m wide and {:.2} m deep (Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
+            2. * n.half, 1.5 * n.depth, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
+        if let Some((from, to)) = seen {
+            say(format!("Landscape: see the river from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", from.x, from.y, from.z, to.x, to.y, to.z));
+        }
+    }
+    if triangles.is_empty() { return None; }
+    say(format!("Landscape: rivers' water in {} triangles", triangles.len()));
+    let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+    // Clear water, a little more absorbing than the sea's (its colour from suspended sediment
+    // is for step 3).
+    // Shaded by the flow under each point (`terrain::river_water`).
+    let waves = crate::terrain::river_water::LakeWaves::new(relief, frame, p.wind, seed);
+    let water = Arc::new(crate::terrain::river_water::RiverWater {
+        relief: relief.clone(), frame: frame.clone(), noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0x5a7e5)),
+        waves, currents: crate::terrain::river_water::RiverWaves::new(seed.wrapping_add(0x71de)),
+    });
+    let lookup = water.clone();
+    let surface = crate::terrain::rivers::WaterSurface { mesh, centre: frame.centre(), attenuation: Box::new(move |p| lookup.attenuation(p)) };
+    Some(SceneObject { geometry: Box::new(surface), medium: Box::new(crate::material::texture::Solid { m: Box::new(ArcMaterial(water)) }) })
+}
+
+/// A shared material.
+struct ArcMaterial<M>(Arc<M>);
+
+impl<M: MaterialModel + Sync + Send> MaterialModel for ArcMaterial<M> {
+    fn scatter(&self, r: &Ray, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay { self.0.scatter(r, i, s) }
+    fn sun_glint(&self, r: &Ray, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<Color> { self.0.sun_glint(r, i, s) }
+}
+
+/// Cameras higher than this above the ground, metres, see no detail worth displacing: from
+/// there a pixel covers more than the ground's own detail (`terrain::detail`) within the reach.
+const DISPLACEMENT_HEIGHT: f64 = 2000.;
+
+/// A full-scale landscape's displacement: the scene's graph (`"displacement"`), none if it is
+/// `false`, or the landscape's own detail (`terrain::detail`, a `ground` node) if it is `true`
+/// or `"ground"`, or if it isn't given and the camera is `height` metres above the ground,
+/// within `DISPLACEMENT_HEIGHT`. For the landscape's own, the reach and the finest spacing,
+/// unless the scene gives them, follow the camera's height: 40 times its height out, from 500 m
+/// to 4 km, and about a hundredth of it, from 6 cm to 2 m. Returns the object with those settings,
+/// and the graph.
+fn procedural_displacement(o: &Value, height: f64, seed: u64) -> (Value, Option<Value>) {
+    let own = || serde_json::json!({"node": "ground", "seed": seed});
+    let graph = match o.get("displacement") {
+        Some(Value::Bool(false)) => return (o.clone(), None),
+        Some(Value::Bool(true)) => own(),
+        Some(Value::String(s)) if s == "ground" => own(),
+        Some(g) => return (o.clone(), Some(g.clone())),
+        None if height.abs() <= DISPLACEMENT_HEIGHT => own(),
+        None => return (o.clone(), None),
+    };
+    let mut o = o.clone();
+    let height = height.abs().max(1.);
+    if o.get("displacement_reach").is_none() { o["displacement_reach"] = (40. * height).clamp(500., 4000.).into(); }
+    // A power of two, so the nested grids' cells, each twice the last, lie exactly on each
+    // other's.
+    if o.get("displacement_spacing").is_none() { o["displacement_spacing"] = 2f64.powf((height / 100.).clamp(1. / 16., 2.).log2().round()).into(); }
+    // Quads two pixels across: the tiles a render dices are kept, and bounced light reaches
+    // nearly every cell near the camera.
+    if o.get("displacement_detail").is_none() { o["displacement_detail"] = serde_json::json!({"pixels": 2, "max_level": 7}); }
+    (o, Some(graph))
+}
+
+/// The name the landscape's own boulders' material is given (`boulders`).
+pub const BOULDER_MATERIAL: &str = "landscape boulders";
+
+/// The landscape's own boulders, when it draws its own detail (`procedural_displacement`):
+/// a `scatter` about the camera, and its rock material, unless the scene says `"boulders":
+/// false` (or gives a displacement graph of its own, unless `"boulders": true`). Like the
+/// detail they follow what the simulation left (`terrain::detail`):
+///
+/// - fallen blocks on scree, below the cliffs they came from: where the slope is moderate and
+///   sediment lies thinly over rock, thickest at the foot of steep ground;
+/// - erratics and boulder fields on till, in patches (moraines are strewn with boulders the ice
+///   carried, sorted by nothing);
+/// - none on sand, playas, alluvial flats or ice.
+///
+/// They are the bedrock most common about the camera (beneath any sediment, which the scree
+/// broke from; found by rays cast down onto the ground in a grid over the area), in its `rock` material style and shape: granite and gneiss rounded by
+/// weathering, sandstone, limestone and quartzite blocky along their joints and beds, shale and
+/// schist in slabs, basalt in angular columns. They reach as far as they show: 30 times the
+/// camera's height out, from 60 to 300 m.
+pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
+    use crate::graph::Field;
+    use crate::terrain::geology::Rock;
+    if o.get("scale").is_some() { return None; }
+    let own = matches!(o.get("displacement"), None | Some(Value::Bool(true))) || o["displacement"].as_str() == Some("ground");
+    match o.get("boulders") {
+        Some(Value::Bool(false)) => return None,
+        Some(Value::Bool(true)) => {},
+        _ if !own => return None,
+        _ => {},
+    }
+    let camera = SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.));
+    let down = |x: f64, z: f64, from: f64| landscape.geometry.intersects(&Ray { ro: Vector3::new(x, from, z), rd: -Vector3::y() });
+    let ground = down(camera.x, camera.z, camera.y + 1e4)?;
+    let height = camera.y - ground.point.y;
+    if height > DISPLACEMENT_HEIGHT && o.get("boulders").is_none() { return None; }
+    let reach = (30. * height.abs()).clamp(60., 300.);
+    // The rock most often bare about the camera.
+    let fields = landscape.medium.fields()?;
+    let mut counts = [0usize; 9];
+    for j in 0..12 {
+        for i in 0..12 {
+            let (x, z) = (camera.x + (i as f64 / 11. - 0.5) * 2. * reach, camera.z + (j as f64 / 11. - 0.5) * 2. * reach);
+            if let Some(hit) = down(x, z, camera.y + 1e4)
+                && let Some(r) = fields.field(Field::Bedrock, &hit.point) {
+                counts[(r.round() as usize).min(8)] += 1;
+            }
+        }
+    }
+    let rock = (1..9).max_by_key(|&k| (counts[k], k)).filter(|&k| counts[k] > 0).map_or(Rock::Granite, Rock::from_index);
+    let (style, angularity) = match rock {
+        Rock::Granite | Rock::Gneiss => ("granite", 0.35),
+        Rock::Sandstone => ("sandstone", 0.75),
+        Rock::Limestone => ("limestone", 0.7),
+        Rock::Quartzite => ("quartzite", 0.8),
+        Rock::Shale | Rock::Schist => ("slate", 0.85),
+        Rock::Basalt => ("basalt", 0.9),
+        Rock::Sediment => ("granite", 0.5),
+    };
+    let seed = o["seed"].as_u64().unwrap_or(0);
+    use serde_json::json;
+    let none_on = |field: &str, from: f64, to: f64| json!({"node": "field", "field": field, "from": from, "to": to});
+    let density = json!({"node": "multiply", "inputs": [
+        {"node": "max", "inputs": [
+            // Fallen blocks on scree, thin sediment below steep ground.
+            {"node": "multiply", "inputs": [
+                {"node": "slope", "from": 18, "to": 30},
+                {"node": "slope", "from": 48, "to": 38},
+                none_on("sediment", 6., 0.3),
+                // In patches: a talus apron isn't all blocks.
+                {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
+                1.2]},
+            // Boulders on till, in patches.
+            {"node": "multiply", "inputs": [
+                none_on("till", 1., 4.),
+                {"node": "fractal", "scale": 60, "smallest": 10, "amplitude": 0.8},
+                3.]}]},
+        none_on("sand", 2., 0.5),
+        none_on("playa", 0.5, 0.1),
+        none_on("ice", 5., 1.)]});
+    let scatter = json!({
+        "type": "scatter", "seed": seed.wrapping_add(17), "surface": "landscape",
+        "area": {"min": [camera.x - reach, camera.z - reach], "max": [camera.x + reach, camera.z + reach]},
+        "spacing": 3, "clustering": 0.65, "density": density,
+        "items": [{"boulder": {"angularity": angularity, "detail": 4}, "variants": 6, "size": [0.15, 1.8],
+                   "sink": 0.2, "tilt": 15, "material": BOULDER_MATERIAL}]});
+    let material = json!({"type": "rock", "preset": style, "seed": seed});
+    say(format!("Landscape: its own boulders of {} within {:.0} m of the camera", style, reach));
+    Some((scatter, material))
+}
+
+/// The populations and materials of an ecosystem's `"flora"` on the landscape `landscape`
+/// (`terrain::flora`): `true`, or `{"strata": ["trees", "shrubs", "ground"], "reach": 300,
+/// "far": 3000, "samples": 24}`. The communities found at `samples` x `samples` points as far
+/// as `far` metres about the camera (`o`'s `"camera"`) choose the plants: each community's
+/// trees by dart throwing out to `reach` and on a grid out to `far`, its shrubs out to half the
+/// reach, its ground plants about the camera (`flora::populations`). None without a flora, or
+/// where the landscape has no climate (no biomes); no populations where nothing grows.
+pub fn flora(o: &Value, landscape: &SceneObject) -> Option<(Vec<Value>, serde_json::Map<String, Value>)> {
+    let spec = match o.get("flora") {
+        None | Some(Value::Bool(false)) => return None,
+        Some(Value::Bool(true)) => serde_json::json!({}),
+        Some(v) => v.clone(),
+    };
+    let strata: Vec<String> = spec["strata"].as_array().map_or(vec!["trees".into(), "shrubs".into(), "ground".into()],
+        |a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect());
+    let strata: Vec<&str> = strata.iter().map(|s| s.as_str()).collect();
+    let reach = number(&spec, "reach", 300.);
+    let far = number(&spec, "far", 3000.);
+    // Surveyed as far as trees are planted, so the communities out there grow theirs.
+    let survey = reach.max(far);
+    let n = SceneFile::parse_int(&spec["samples"], 24).max(2);
+    let camera = SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.));
+    let fields = landscape.medium.fields()?;
+    // Each community's weight at each point (`flora::weight`), for the biome there.
+    let graphs: Vec<(&'static crate::terrain::flora::Community, crate::graph::Graph)> = crate::terrain::flora::COMMUNITIES.iter()
+        .map(|c| (c, crate::graph::Graph::parse(&crate::terrain::flora::weight(c)).expect("a community's weight"))).collect();
+    let mut samples = vec![];
+    for j in 0..n {
+        for i in 0..n {
+            let (x, z) = (camera.x + (i as f64 / (n - 1) as f64 - 0.5) * 2. * survey, camera.z + (j as f64 / (n - 1) as f64 - 0.5) * 2. * survey);
+            let down = Ray { ro: Vector3::new(x, camera.y + 1e4, z), rd: -Vector3::y() };
+            if let Some(hit) = landscape.geometry.intersects(&down) && let Some(b) = fields.biome(&hit.point) {
+                let c = crate::graph::Context::new(hit.point, hit.normal, 0.).with_fields(Some(fields));
+                samples.push(graphs.iter().filter(|(x, _)| x.biome == b).map(|(x, g)| (*x, g.eval(&c))).collect::<Vec<_>>());
+            }
+        }
+    }
+    if samples.is_empty() { return None; }
+    let present = crate::terrain::flora::shares(&samples);
+    if present.is_empty() { return Some((vec![], serde_json::Map::new())); }
+    let communities: Vec<&'static crate::terrain::flora::Community> = present.iter().map(|(c, _)| *c).collect();
+    let (populations, materials) = crate::terrain::flora::populations(&communities, &strata, SceneFile::parse_int(&o["seed"], 0) as u64, reach, far, (camera.x, camera.z));
+    say(format!("Flora: {} about the camera; {} populations: {}",
+        present.iter().map(|(c, s)| format!("{} ({}) {:.0}%", c.name, c.biome.name(), 100. * s)).collect::<Vec<_>>().join(", "),
+        populations.len(),
+        populations.iter().map(|p| p["forest"]["species"][0]["species"].as_str().map(String::from)
+            .unwrap_or_else(|| format!("{} ground", p["grass"]["species"].as_array().map_or(0, |a| a.len())))).collect::<Vec<_>>().join(", ")));
+    Some((populations, materials))
+}
+
+/// Write the ground cover's albedo (`Ground::albedo`), seen from straight above, over `half`
+/// metres either side of the site, north up, `width` pixels square, display-encoded, to `path`:
+/// for checking what the ground cover makes of the simulations without rendering.
+fn write_cover_map(ground: &Ground, relief: &Relief, frame: &crate::terrain::scenery::Frame, half: f64, path: &str, width: usize) {
+    use rayon::prelude::*;
+    let pixels: Vec<[u8; 3]> = (0..width * width).into_par_iter().map(|k| {
+        let (i, j) = (k % width, k / width);
+        let x = ((i as f64 + 0.5) / width as f64 * 2. - 1.) * half;
+        let z = (1. - (j as f64 + 0.5) / width as f64 * 2.) * half;
+        let d = frame.dir(x, z);
+        let slope = relief.slope(&d);
+        let local = 2. * half / width as f64;
+        let h = relief.height(&d, &slope, local);
+        let normal = (frame.to_scene(&relief.normal(&d, &slope, local), 0.) - frame.centre()).normalize();
+        let c = ground.albedo(&frame.to_scene(&d, h), &normal);
+        let encode = |v: f64| (v.clamp(0., 1.).powf(1. / 2.2) * 255.) as u8;
+        [encode(c.rgb.x), encode(c.rgb.y), encode(c.rgb.z)]
+    }).collect();
+    let mut img = image::RgbImage::new(width as u32, width as u32);
+    for (k, c) in pixels.into_iter().enumerate() { img.put_pixel((k % width) as u32, (k / width) as u32, image::Rgb(c)); }
+    img.save(path).unwrap();
 }
 
 /// The ground about the camera displaced at render time (`shapes::displaced`), out to
@@ -618,7 +1483,7 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
     let outermost = finest * (1u64 << (n - 1)) as f64;
     let snap = |c: f64| (c / outermost).round() * outermost;
     let (cx, cz) = (snap(m.x), snap(m.z));
-    let begun = std::time::Instant::now();
+    let begun = web_time::Instant::now();
     let clipmap = Clipmap::new(relief, frame, view, p);
     // Diced for the camera as it sees them, in the frame (from the middle of its path, if it
     // moves).
@@ -677,7 +1542,8 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
         let terrain = DisplacedTerrain::of(grid.clone(), displacement, inner, nest)
             .unwrap_or_else(|e| panic!("{}", e))
             .placed(local.origin, local.axes)
-            .with_fields(ground.clone());
+            .with_fields(ground.clone())
+            .tighten();
         let terrain = Arc::new(terrain);
         parts.push(Box::new(crate::shapes::transform::Transform::new(terrain.clone() as Arc<dyn Geometry + Sync + Send>, placement)));
         if k == n - 1 {
@@ -734,6 +1600,55 @@ mod tests {
         assert!(hit.normal.y > 0.);
         let off: Value = serde_json::from_str(r#"{ "glacier": false }"#).unwrap();
         assert!(terrain_params(&off).glacier.is_none());
+    }
+
+    /// The scene builder finds a landscape's world by the manifest it names, before building.
+    #[test]
+    fn test_world_manifest_is_the_one_a_build_writes() {
+        let dir = std::env::temp_dir().join(format!("landscape-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc = serde_json::json!({
+            "camera": { "location": [0, 3000, 0], "lookat": [0, 0, -1000], "up": [0, 1, 0], "angle": 0.8 },
+            "objects": [{
+                "type": "landscape", "seed": 5, "time": 0, "cache": dir.to_string_lossy(),
+                "domain": { "type": "patch", "cells": 16, "spacing": 1000 },
+                "planet": { "cells": 8 }, "resolution": 32, "globe": 8
+            }]
+        });
+        let manifests = SceneFile::world_manifests(doc.clone());
+        assert_eq!(manifests.len(), 1);
+        assert!(!std::path::Path::new(&manifests[0]).exists());
+        let _scene = SceneFile::from_value_overridden(doc, &crate::scenefile::Overrides { width: Some(8), height: Some(6), seed: None });
+        assert!(std::path::Path::new(&manifests[0]).exists(), "{} not written", manifests[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a camera `"above_ground"`, the scene's world is keyed by where the camera is put,
+    /// which a first world finds: that one is named until it can be read, then both are.
+    #[test]
+    fn test_world_manifests_follow_a_camera_above_the_ground() {
+        let dir = std::env::temp_dir().join(format!("landscape-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc = serde_json::json!({
+            "camera": { "location": [0, 3, 0], "lookat": [0, 3, -1000], "up": [0, 1, 0], "angle": 0.8, "above_ground": true },
+            "objects": [{
+                "type": "landscape", "seed": 5, "time": 0, "cache": dir.to_string_lossy(),
+                "domain": { "type": "patch", "cells": 16, "spacing": 1000 },
+                "planet": { "cells": 8 }, "resolution": 32, "globe": 8
+            }]
+        });
+        let before = SceneFile::world_manifests(doc.clone());
+        assert_eq!(before.len(), 1);
+        assert!(!crate::world::readable(std::path::Path::new(&before[0])));
+        let _scene = SceneFile::from_value_overridden(doc.clone(), &crate::scenefile::Overrides { width: Some(8), height: Some(6), seed: None });
+        let after = SceneFile::world_manifests(doc);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0]);
+        assert_ne!(after[1], after[0]);
+        for m in &after {
+            assert!(crate::world::readable(std::path::Path::new(m)), "{} isn't a whole world", m);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

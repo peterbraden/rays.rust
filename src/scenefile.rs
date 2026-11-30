@@ -148,6 +148,11 @@ impl crate::graph::Fields for ObjectFields {
         self.0.medium.fields()?.biome(p)
     }
 }
+/// The detail a forest's `"lod"` drops by default, in pixels: since its coarse levels shadow
+/// themselves, 2 is within 1% of full detail's brightness, with 38% less memory and about 15%
+/// less render time than 1 (docs/research/learned-lod/stage7.md).
+pub const FOREST_LOD_PIXELS: f64 = 2.;
+
 /// A part of a tree, as detail to make levels of, and its medium (`SceneFile::tree_details`).
 pub type TreeDetail = (crate::shapes::lod::Detail, Box<dyn Medium + Sync + Send>);
 
@@ -199,6 +204,11 @@ impl MeshKey {
 }
 
 impl GeometryLibrary {
+    /// The geometries as the scene defines them (its variables substituted).
+    pub fn definitions(&self) -> &Map<String, Value> {
+        &self.defined
+    }
+
     pub fn new(defined: Map<String, Value>) -> GeometryLibrary {
         GeometryLibrary {
             defined,
@@ -276,8 +286,12 @@ impl GeometryLibrary {
     }
 }
 
-static KEEP_OBJECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static KEPT_OBJECTS: std::sync::Mutex<Option<HashMap<String, Vec<Arc<SceneObject>>>>> = std::sync::Mutex::new(None);
+thread_local! {
+    // Per thread, so that a build elsewhere (another editor, a render, a test) neither takes
+    // nor replaces what this thread's editor keeps.
+    static KEEP_OBJECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT_OBJECTS: RefCell<Option<HashMap<String, Vec<Arc<SceneObject>>>>> = const { RefCell::new(None) };
+}
 
 /// Command-line settings that take precedence over the scene file.
 #[derive(Default)]
@@ -497,6 +511,30 @@ impl SceneFile {
     /// `textures::SlopeTexture`), or from the elevation (`{"height": [from, to], ...}`).
     pub fn parse_color_texture(v: &Value) -> crate::textures::ColorTexture {
         // A function graph's node (`graph.rs`): a grey level, eg. a mix's amount by slope.
+        // {"pattern": graph, "color_map": [[value, colour or texture], ...], "interpolation":
+        // "linear" | "smooth" | "step"}: a pattern coloured by a map (`textures::PatternTexture`).
+        if let Some(pattern) = v.get("pattern").filter(|p| !p.is_string()) {
+            use crate::textures::{Interpolation, PatternTexture};
+            let pattern = crate::graph::Graph::parse(pattern).unwrap_or_else(|e| panic!("texture pattern: {}", e));
+            let entries = v["color_map"].as_array().filter(|a| !a.is_empty())
+                .unwrap_or_else(|| panic!("a pattern texture needs a \"color_map\": [[value, colour], ...], got {}", v["color_map"]));
+            let mut map: Vec<(f64, crate::textures::ColorTexture)> = entries.iter().map(|e| match e.as_array() {
+                Some(pair) if pair.len() == 2 && pair[0].is_number() => (pair[0].as_f64().unwrap(), match &pair[1] {
+                    // A number is a grey level: for roughness maps.
+                    Value::Number(g) => { let g = g.as_f64().unwrap(); Color::new(g, g, g).into() },
+                    c => SceneFile::parse_color_texture(c),
+                }),
+                _ => panic!("a color_map entry is [value, colour], got {}", e),
+            }).collect();
+            map.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let interpolation = match v["interpolation"].as_str().unwrap_or("linear") {
+                "linear" => Interpolation::Linear,
+                "smooth" => Interpolation::Smooth,
+                "step" => Interpolation::Step,
+                s => panic!("a color_map's interpolation is linear, smooth or step, not \"{}\"", s),
+            };
+            return crate::textures::ColorTexture::Pattern(Box::new(PatternTexture { pattern, map, interpolation }));
+        }
         if v.get("node").is_some() {
             return crate::textures::ColorTexture::Graph(Arc::new(crate::graph::Graph::parse(v)
                 .unwrap_or_else(|e| panic!("texture graph: {}", e))));
@@ -814,10 +852,12 @@ impl SceneFile {
         }))
     }
 
-    /// Whether a scene value (the camera, an object, a geometry) moves: holds a `"motion"`.
+    /// Whether a scene value (the camera, an object, a geometry) moves: holds a `"motion"`
+    /// object (the pose at the shutter's close; a front's `"motion"`, the way it advances, is
+    /// a direction, and moves nothing during the exposure).
     fn has_motion(v: &Value) -> bool {
         match v {
-            Value::Object(o) => o.contains_key("motion") || o.values().any(SceneFile::has_motion),
+            Value::Object(o) => o.get("motion").is_some_and(Value::is_object) || o.values().any(SceneFile::has_motion),
             Value::Array(a) => a.iter().any(SceneFile::has_motion),
             _ => false,
         }
@@ -876,14 +916,18 @@ impl SceneFile {
          // keep from this one. Not those built from other entries too (a deck with the hills'
          // cloud, mountains raising theirs): their key, their own description, doesn't say all
          // they are made of.
-         let reuse = KEEP_OBJECTS.load(std::sync::atomic::Ordering::Relaxed);
-         let previous = if reuse { KEPT_OBJECTS.lock().unwrap().take().unwrap_or_default() } else { HashMap::new() };
+         let reuse = KEEP_OBJECTS.get();
+         let previous = if reuse { KEPT_OBJECTS.take().unwrap_or_default() } else { HashMap::new() };
          let mut kept: HashMap<String, Vec<Arc<SceneObject>>> = HashMap::new();
          for (i, mut obj) in objs.into_iter().enumerate() {
             if obj["type"] == "valley_fog" {
                 continue;
             }
             if let (Some(ocean), true) = (&ocean, obj["type"] == "iceberg" || obj["type"] == "ice_floes") {
+                if obj.get("ocean").is_none() { obj["ocean"] = ocean.clone(); }
+            }
+            // A landscape's shores are washed by the scene's ocean's waves.
+            if let (Some(ocean), true) = (&ocean, obj["type"] == "landscape") {
                 if obj.get("ocean").is_none() { obj["ocean"] = ocean.clone(); }
             }
             // (Nor what grows on, or reads, the landscape before it: forests, grass, ecosystems,
@@ -904,24 +948,59 @@ impl SceneFile {
             let start = web_time::Instant::now();
             let name = format!("{}{}", obj["type"].as_str().unwrap_or("?"),
                 obj["src"].as_str().or(obj["item"]["src"].as_str()).map_or(String::new(), |s| format!(" {}", s)));
+            crate::report::enter(format!("build: objects[{}] ({})", i, name));
             let built: Vec<Arc<SceneObject>> = if obj["type"] == "tree" {
                 SceneFile::parse_tree(&obj, materials, media)
+            } else if obj["type"] == "cottage" {
+                SceneFile::parse_cottage(&obj, materials)
             } else if obj["type"] == "forest" {
                 SceneFile::parse_forest(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
             } else if obj["type"] == "grass" && (obj.get("where").is_some() || matches!(obj["heightmap"].as_str(), Some("landscape" | "surface"))) {
                 vec![Arc::new(SceneFile::parse_ruled_grass(&obj, materials, media, geometries, landscape.as_deref()))]
             } else if obj["type"] == "ecosystem" {
-                SceneFile::parse_ecosystem(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
+                // Its plants from the landscape's biomes (`terrain::flora`), before any it lists.
+                match landscape.as_deref().and_then(|l| crate::terrain::object::flora(&obj, l)) {
+                    Some((populations, _)) if populations.is_empty() && obj.get("populations").is_none() => {
+                        println!("Ecosystem: nothing grows about the camera");
+                        vec![]
+                    },
+                    Some((mut populations, extra)) => {
+                        populations.extend(obj["populations"].as_array().cloned().unwrap_or_default());
+                        let mut obj = obj.clone();
+                        obj["populations"] = Value::from(populations);
+                        if obj.get("clear").is_none() { obj["clear"] = Value::from(12.); }
+                        let mut with = materials.clone();
+                        with.extend(extra);
+                        // Placed on the ground diced coarsely (an eighth of a cell), keeping no tiles.
+                        crate::shapes::displaced::coarsely(3, || SceneFile::parse_ecosystem(&obj, &with, media, geometries, landscape.as_deref()))
+                    },
+                    None => SceneFile::parse_ecosystem(&obj, materials, media, geometries, landscape.as_deref()),
+                }.into_iter().collect()
             } else if obj["type"] == "scatter" {
                 SceneFile::parse_scatter(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
             } else if obj["type"] == "volume" && matches!(obj.get("density"), Some(Value::Object(_) | Value::String(_))) {
                 let fields = landscape.clone().map(|l| Arc::new(ObjectFields(l)) as Arc<dyn crate::graph::Fields>);
                 vec![Arc::new(SceneFile::parse_volume_over(&obj, geometries, fields))]
+            } else if obj["type"] == "ocean" && landscape.is_some() {
+                // Over the landscape: its waves break in the shallows.
+                vec![Arc::new(crate::ocean::create_ocean_over(&obj, landscape.clone()))]
             } else if obj["type"] == "landscape" {
                 // Kept, as a surface for scatters after it.
-                let x: Vec<Arc<SceneObject>> = SceneFile::parse_object(obj, materials, media, geometries).into_iter().collect();
-                if let Some(first) = x.first() {
+                // With its rivers' water and falls (`create_landscape`).
+                let mut x: Vec<Arc<SceneObject>> = crate::terrain::object::create_landscape(&obj, materials).into_iter().map(Arc::new).collect();
+                if let Some(first) = x.first().cloned() {
                     landscape = Some(first.clone());
+                    // The gas plumes over its lava lakes, if it is erupting.
+                    if let Some(e) = first.medium.eruption() {
+                        x.extend(SceneFile::eruption_plumes(e, SceneFile::parse_seed(&obj).unwrap_or(0)));
+                    }
+                    // And the boulders it strews about the camera, if it draws its own detail.
+                    if let Some((scatter, material)) = crate::terrain::object::boulders(&obj, &first) {
+                        let mut with = materials.clone();
+                        with.insert(crate::terrain::object::BOULDER_MATERIAL.into(), material);
+                        // Placed on the ground diced coarsely (an eighth of a cell), keeping no tiles.
+                        x.extend(crate::shapes::displaced::coarsely(3, || SceneFile::parse_scatter(&scatter, &with, media, geometries, Some(&first))));
+                    }
                 }
                 x
             } else if Some(i) == deck && !hills.is_empty() {
@@ -938,16 +1017,19 @@ impl SceneFile {
             if reusable { kept.insert(key, built); }
             let t = start.elapsed().as_secs_f64();
             if t >= 0.1 {
-                println!("- Built {} in {:.2} s", name, t);
+                SceneFile::say(format!("- Built {} in {:.2} s", name, t));
             }
+            crate::report::phase(format!("build: objects[{}] ({})", i, name), t);
          }
          for (i, fog) in fogs {
             let start = web_time::Instant::now();
             let ground: Vec<Arc<SceneObject>> = objects.iter().map(|(_, o)| o.clone()).collect();
             objects.push((i, Arc::new(SceneFile::parse_valley_fog(&fog, &ground))));
-            println!("- Built valley_fog in {:.2} s", start.elapsed().as_secs_f64());
+            let t = start.elapsed().as_secs_f64();
+            SceneFile::say(format!("- Built valley_fog in {:.2} s", t));
+            crate::report::phase(format!("build: objects[{}] (valley_fog)", i), t);
          }
-         if reuse { *KEPT_OBJECTS.lock().unwrap() = Some(kept); }
+         if reuse { KEPT_OBJECTS.set(Some(kept)); }
          objects
     }
 
@@ -979,7 +1061,7 @@ impl SceneFile {
         key
     }
 
-    /// Keep each built object between builds (in this process), and reuse it when the next
+    /// Keep each built object between builds (on this thread), and reuse it when the next
     /// scene has an object with the same description and the same definitions behind it.
     ///
     /// For an editor, which rebuilds the scene on every change: only what changed is built
@@ -987,8 +1069,8 @@ impl SceneFile {
     /// so sharing one between scenes is safe. Off by default: a single render gains nothing,
     /// and the objects of the last scene would be held in memory for no reason.
     pub fn keep_objects_between_builds(keep: bool) {
-        KEEP_OBJECTS.store(keep, std::sync::atomic::Ordering::Relaxed);
-        if !keep { *KEPT_OBJECTS.lock().unwrap() = None; }
+        KEEP_OBJECTS.set(keep);
+        if !keep { KEPT_OBJECTS.set(None); }
     }
 
     /// Fog pooled in the valleys (see `procedural::valley_fog`), over the ground the scene's
@@ -1080,6 +1162,11 @@ impl SceneFile {
     /// "scale": 1 or [x, y, z], "octaves": 6 (wrinkles), "frequency": 1, "phase": 0 (ripples
     /// and waves, phase in cycles)}`.
     pub fn parse_bump(n: &Value) -> Bump {
+        // {"graph": node, "amount": 1}: relief from a function graph, in scene units.
+        if let Some(g) = n.get("graph") {
+            let graph = crate::graph::Graph::parse(g).unwrap_or_else(|e| panic!("normal graph: {}", e));
+            return Bump { pattern: Pattern::Graph(Arc::new(graph)), amount: SceneFile::parse_number(&n["amount"], 1.), scale: Vector3::repeat(1.) };
+        }
         let pattern = match n["pattern"].as_str() {
             Some("bumps") => Pattern::Bumps,
             Some("dents") => Pattern::Dents,
@@ -1088,7 +1175,7 @@ impl SceneFile {
                 frequency: SceneFile::parse_number(&n["frequency"], 1.), phase: SceneFile::parse_number(&n["phase"], 0.) },
             Some("waves") => Pattern::Waves {
                 frequency: SceneFile::parse_number(&n["frequency"], 1.), phase: SceneFile::parse_number(&n["phase"], 0.) },
-            _ => panic!("normal \"pattern\" must be \"bumps\", \"dents\", \"wrinkles\", \"ripples\" or \"waves\", got {}", n["pattern"]),
+            _ => panic!("normal \"pattern\" must be \"bumps\", \"dents\", \"wrinkles\", \"ripples\" or \"waves\" (or give a \"graph\"), got {}", n["pattern"]),
         };
         let scale = match &n["scale"] {
             Value::Number(s) => Vector3::repeat(s.as_f64().unwrap()),
@@ -1152,6 +1239,18 @@ impl SceneFile {
                 Box::new(GrassMedium::new(geometry.field.clone(), &conditions))
             };
             return Some(Arc::new(SceneObject { geometry: Box::new(geometry), medium }));
+        }
+        if t == "breaker" {
+            // A plunging wave close up (`procedural::breaker`): its surface lets shadow rays
+            // through; by default water's own dielectric. Give a volume the same shape for the
+            // water inside.
+            let breaker = crate::procedural::breaker::Breaker::parse(&o);
+            let medium: Box<dyn Medium + Sync + Send> = if o.get("material").is_some() || o.get("medium").is_some() {
+                SceneFile::parse_object_medium(&o, materials, media)
+            } else {
+                Box::new(Solid { m: Box::new(crate::procedural::breaker::BreakerWater::new(&breaker)) })
+            };
+            return Some(Arc::new(SceneObject { geometry: Box::new(crate::procedural::breaker::BreakerSurface { mesh: breaker.geometry() }), medium }));
         }
         if t == "iceberg" || t == "ice_floes" {
             return Some(Arc::new(SceneFile::parse_ice_object(&o, materials, media)));
@@ -1326,6 +1425,8 @@ impl SceneFile {
             patchiness: SceneFile::parse_number(&o["patchiness"], 0.5),
             max_slope: SceneFile::parse_number(&o["max_slope"], 35.),
             variants: SceneFile::parse_int(&o["variants"], 3).max(1),
+            clustering: SceneFile::parse_number(&o["clustering"], 0.),
+            grid: o["placement"].as_str() == Some("grid"),
         };
         let entries = o["species"].as_array().filter(|e| !e.is_empty())
             .unwrap_or_else(|| panic!("a forest needs a list of \"species\""));
@@ -1347,7 +1448,7 @@ impl SceneFile {
             (feature, SceneFile::parse_number(&f["strength"], 0.8).clamp(0., 1.))
         });
         // "where": a rule (a graph) for where trees grow and how thickly, read on the ground.
-        let placements = if feature.is_none() && rule.is_none() && room.is_none() {
+        let place = || if feature.is_none() && rule.is_none() && room.is_none() {
             forest::place(&layout, &species, seed, &refs)
         } else {
             forest::place_favouring(&layout, &species, seed, &refs, &|x, z| {
@@ -1356,6 +1457,31 @@ impl SceneFile {
                 if favoured <= 0. { return 0. }
                 favoured * rule.as_ref().map_or(1., |g| footing.rule(g, x, z))
             })
+        };
+        // With a `"cache"`, where the trees stand is kept beside their levels (`tree_cache`),
+        // keyed by the forest (but not its `"lod"`, which changes no placement) and every
+        // geometry the scene defines, since one is the ground. Not in an ecosystem, whose room
+        // depends on the populations before it, nor on a landscape.
+        let cache = o["cache"].as_str().filter(|_| room.is_none() && landscape.is_none())
+            .map(crate::procedural::tree_cache::TreeCache::new);
+        let placements = match cache {
+            Some(cache) => {
+                let mut forest = o.clone();
+                // (Nor its `"camera"`, which the scene gives every forest for its levels.)
+                if let Some(f) = forest.as_object_mut() {
+                    f.remove("lod");
+                    f.remove("cache");
+                    f.remove("camera");
+                }
+                let key = crate::world::key(&["forest placements", &forest.to_string(),
+                    &Value::Object(geometries.definitions().clone()).to_string()]);
+                cache.placements(&key).unwrap_or_else(|| {
+                    let placed = place();
+                    cache.put_placements(&key, &placed);
+                    placed
+                })
+            },
+            None => place(),
         };
         let claims: Vec<(Vector3<f64>, f64)> = placements.iter()
             .map(|p| (p.position, 0.5 * layout.spacing * species[p.species].spacing * p.scale)).collect();
@@ -1386,16 +1512,40 @@ impl SceneFile {
         }
 
         // Grow them one at a time, each made at the levels of detail its placements need (in
-        // parallel), so only one tree is ever held in full: what's kept is far smaller.
+        // parallel), so only one tree is ever held in full: what's kept is far smaller. With a
+        // `"cache"`, a tree's levels are kept on disk and read back, and a tree whose header is
+        // there isn't grown at all (`tree_cache`).
         // Each placement's level, position, yaw and scale; each part's geometry by level.
         type Place = (usize, Vector3<f64>, f64, f64, bool);
         type Levels = Vec<(usize, SharedGeometry)>;
         type Grown = (Vec<(Levels, Box<dyn Medium + Sync + Send>)>, Vec<Place>);
+        let cache = o["cache"].as_str().map(crate::procedural::tree_cache::TreeCache::new);
+        let (mut read, mut made) = (0usize, 0usize);
         let grown: Vec<Grown> = distinct.iter().map(|(k, here, p, tree_seed)| {
             let entry = &entries[*k];
             // On a slope, sink the trunk so its downhill side meets the ground.
             let base_radius = p.scale * p.stems[0].length * p.ratio * p.trunk_scale * (1. + 0.99 * p.flare);
-            let (details, base, bounds) = SceneFile::tree_details(entry, p, *tree_seed, Vector3::zeros(), materials, media);
+            // What makes the tree: its parameters, seed, entry and the materials it names.
+            let key = cache.as_ref().map(|_| {
+                let named: Vec<String> = [&entry["bark"], &entry["dead_bark"], &entry["leaves"]].iter()
+                    .flat_map(|v| match v { Value::Array(a) => a.clone(), Value::Null => vec![], v => vec![(*v).clone()] })
+                    .map(|v| { let n = SceneFile::parse_string(&v); format!("{n}={}", materials.get(&n).map_or(String::new(), |m| m.to_string())) })
+                    .collect();
+                crate::world::key(&["forest tree", &format!("{p:?}"), &tree_seed.to_string(), &entry.to_string(), &named.join(";"),
+                    &crate::shapes::lod::settings()])
+            });
+            // The tree grown, only if something it makes isn't kept.
+            let shape = std::sync::OnceLock::new();
+            let grow = || shape.get_or_init(|| SceneFile::tree_shape(entry, p, *tree_seed, Vector3::zeros(), materials));
+            let header = match (&cache, &key) {
+                (Some(c), Some(key)) => c.header(key).unwrap_or_else(|| {
+                    let header = grow().1.clone();
+                    c.put_header(key, &header);
+                    header
+                }),
+                _ => grow().1.clone(),
+            };
+            let (base, bounds) = (header.base, header.bounds);
             let places: Vec<Place> = here.iter().map(|t| {
                 let sink = base_radius * t.scale * (t.slope.to_radians().tan() + 0.05);
                 let at = t.position - Vector3::new(0., sink, 0.);
@@ -1405,17 +1555,40 @@ impl SceneFile {
             let mut levels: Vec<usize> = places.iter().map(|p| p.0).collect();
             levels.sort_unstable();
             levels.dedup();
-            let parts = details.into_par_iter().map(|(detail, medium)| {
-                let geometries = levels.par_iter().map(|&l| (l, detail.geometry(crate::shapes::lod::level_size(base, l)))).collect();
+            let media = SceneFile::tree_media(entry, &header.parts, Arc::new(header.states), materials, media);
+            let parts = media.into_iter().enumerate().collect::<Vec<_>>().into_par_iter().map(|(i, medium)| {
+                let geometries = levels.par_iter().map(|&l| {
+                    let size = crate::shapes::lod::level_size(base, l);
+                    let kept = cache.as_ref().zip(key.as_ref()).and_then(|(c, key)| c.level(key, i, l));
+                    // Made or read, a level is used as decoded, so the render doesn't depend on
+                    // which.
+                    let geometry = kept.as_deref().and_then(crate::shapes::lod::decode);
+                    let geometry = match geometry {
+                        Some(g) => g,
+                        None => {
+                            let bytes = grow().0[i].encode(size);
+                            if let (Some(c), Some(key)) = (&cache, &key) {
+                                c.put_level(key, i, l, &bytes);
+                            }
+                            crate::shapes::lod::decode(&bytes).expect("a level just encoded decodes")
+                        },
+                    };
+                    (l, geometry)
+                }).collect();
                 (geometries, medium)
             }).collect();
+            if shape.get().is_some() { made += 1 } else { read += 1 }
             (parts, places)
         }).collect();
+        if cache.is_some() {
+            println!("Forest: {read} distinct trees read from the cache, {made} grown");
+        }
 
         // Each tree at each level is one model of all its parts, each numbered for its medium,
         // placed as many times as there are trees at that level; the whole forest is one
         // object, so a ray searches one structure and stops at the first tree it meets.
         let mut trees: Vec<forest::Placed> = vec![];
+        let mut all_models: Vec<forest::Model> = vec![];
         let mut parts: Vec<Box<dyn Medium + Sync + Send>> = vec![];
         let mut per_level: Vec<usize> = vec![];
         let (mut primitives, mut built) = (0u64, 0u64);
@@ -1430,17 +1603,22 @@ impl SceneFile {
                 }
                 parts.push(medium);
             }
-            let models: std::collections::BTreeMap<usize, forest::Model> = models.into_iter()
-                .map(|(level, items)| (level, Arc::new(GeometrySet::new(&items)) as forest::Model)).collect();
-            built += models.values().map(|m| m.primitives()).sum::<u64>();
+            // Each model by its number in the stand.
+            let models: std::collections::BTreeMap<usize, (u32, u64)> = models.into_iter().map(|(level, items)| {
+                let model = Arc::new(GeometrySet::new(&items)) as forest::Model;
+                let primitives = model.primitives();
+                all_models.push(model);
+                (level, ((all_models.len() - 1) as u32, primitives))
+            }).collect();
+            built += models.values().map(|m| m.1).sum::<u64>();
             for (level, at, yaw, scale, mirror) in places {
                 if per_level.len() <= level {
                     per_level.resize(level + 1, 0);
                 }
                 per_level[level] += 1;
-                if let Some(model) = models.get(&level) {
-                    primitives += model.primitives();
-                    trees.push(forest::Placed::new(model.clone(), at, yaw, scale, mirror));
+                if let Some(&(model, count)) = models.get(&level) {
+                    primitives += count;
+                    trees.push(forest::Placed::new(model, at, yaw, scale, mirror));
                 }
             }
         }
@@ -1449,7 +1627,7 @@ impl SceneFile {
         if trees.is_empty() {
             return (vec![], claims);
         }
-        let stand = forest::Stand::new(trees);
+        let stand = forest::Stand::new(all_models, trees);
         (vec![Arc::new(SceneObject {
             geometry: Box::new(stand),
             medium: Box::new(Solid { m: Box::new(forest::PartsMaterial { parts }) }),
@@ -1470,6 +1648,7 @@ impl SceneFile {
     /// from under the camera on each side (300 for forests, 150 for scatters, 25 for grass),
     /// thinning out to nothing over its last `fade` (a fraction, 0.4 for grass, 0 else). Grass
     /// grows on the surface itself (`"heightmap": "surface"`), sampled every `cell` metres.
+    /// Nothing grows within `clear` metres of the camera (0; 12 with a `"flora"`).
     pub fn parse_ecosystem(o: &Value, materials: &Map<String, Value>, media: &Map<String, Value>,
                            geometries: &GeometryLibrary, landscape: Option<&SceneObject>) -> Vec<Arc<SceneObject>> {
         use crate::procedural::ecosystem::{Claim, Occupancy};
@@ -1478,7 +1657,16 @@ impl SceneFile {
         let seed = SceneFile::parse_int(&o["seed"], 0) as u64;
         let camera = SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::zeros());
         let mut occupancy = Occupancy::new(1.);
+        // Ground about the camera that nothing takes, so it doesn't stand in a tree.
+        let clear = SceneFile::parse_number(&o["clear"], 0.);
+        if clear > 0. {
+            occupancy.extend([Claim { x: camera.x, z: camera.z, base: clear, shade_radius: 0., shade: 0. }]);
+        }
         let mut objects: Vec<Arc<SceneObject>> = vec![];
+        // The trees' crowns, for the landscape to draw forest floor under (`terrain::canopy`), and
+        // how far out they were planted about the camera.
+        let mut crowns: Vec<crate::terrain::canopy::Crown> = vec![];
+        let mut planted: f64 = 0.;
         for (k, p) in populations.iter().enumerate() {
             let (kind, spec) = ["forest", "scatter", "grass"].iter().find_map(|kind| p.get(*kind).map(|s| (*kind, s)))
                 .unwrap_or_else(|| panic!("an ecosystem's population is a \"forest\", \"scatter\" or \"grass\": {}", p));
@@ -1487,6 +1675,7 @@ impl SceneFile {
                 if spec.get(key).is_none() && o.get(key).is_some() { spec[key] = o[key].clone(); }
             }
             if spec.get("seed").is_none() { spec["seed"] = Value::from(seed.wrapping_mul(31).wrapping_add(k as u64 + 1)); }
+            let began = web_time::Instant::now();
             let given = spec.clone();
             let num = |key: &str, def: f64| SceneFile::parse_number(&given[key], def);
             let reach = SceneFile::parse_number(&spec["reach"], match kind { "forest" => 300., "scatter" => 150., _ => 25. });
@@ -1508,6 +1697,10 @@ impl SceneFile {
                     spec["area"] = area;
                     let (made, placed) = SceneFile::forest_in(&spec, materials, media, geometries, landscape, Some(&room));
                     let (base, canopy, shade) = (num("base", 0.25), num("canopy", 1.3), num("shade", 0.6));
+                    if about { planted = planted.max(reach); }
+                    // Conifers drop needles; whether this forest's trees are conifers, by its first species.
+                    let needles = spec["species"][0]["species"].as_str().is_some_and(crate::terrain::flora::conifer);
+                    crowns.extend(placed.iter().map(|(p, r)| crate::terrain::canopy::Crown { x: p.x, z: p.z, radius: canopy * r, needles }));
                     (made, placed.iter().map(|(p, r)| Claim { x: p.x, z: p.z, base: base * r, shade_radius: canopy * r, shade }).collect())
                 },
                 "scatter" => {
@@ -1522,9 +1715,13 @@ impl SceneFile {
                     (vec![Arc::new(SceneFile::grass_in(&spec, materials, media, geometries, landscape, Some(&room)))], vec![])
                 },
             };
-            println!("Ecosystem: population {} ({}): {} placed", k, kind, claims.len());
+            println!("Ecosystem: population {} ({}): {} placed in {:.1} s", k, kind, claims.len(), began.elapsed().as_secs_f64());
             objects.extend(made);
             occupancy.extend(claims);
+        }
+        if o["surface"].as_str() == Some("landscape") && let Some(slot) = landscape.and_then(|l| l.medium.fields()).and_then(|f| f.canopy()) {
+            slot.add(&crowns);
+            if planted > 0. { slot.planted_about(camera.x, camera.z, planted); }
         }
         objects
     }
@@ -1618,6 +1815,8 @@ impl SceneFile {
             patchiness: SceneFile::parse_number(&o["patchiness"], 0.3),
             max_slope: SceneFile::parse_number(&o["max_slope"], 90.),
             variants: items.iter().map(|i| i.models.len()).max().unwrap_or(1),
+            clustering: SceneFile::parse_number(&o["clustering"], 0.),
+            grid: o["placement"].as_str() == Some("grid"),
         };
         let ground = |x: f64, z: f64| footing.at(x, z);
         let density = Footing::parse_rule(o, "scatter").or_else(|| o.get("density")
@@ -1872,14 +2071,15 @@ impl SceneFile {
         }
     }
 
-    /// A forest's `"lod"`: `true`, or `{"pixels": 1, "max_level": 12}`, to see each tree at the
+    /// A forest's `"lod"`: `true`, or `{"pixels": 2, "max_level": 12}`, to see each tree at the
     /// level of detail the size of a pixel where it stands calls for (`shapes::lod`), dropping
-    /// detail up to `pixels` across. It needs the scene's camera, which the scene gives it.
+    /// detail up to `pixels` across (by default 2: docs/adaptive-meshes.md). It needs the
+    /// scene's camera, which the scene gives it.
     fn parse_forest_lod(o: &Value) -> Option<crate::procedural::forest::Lod> {
         let pixels = match &o["lod"] {
             Value::Null | Value::Bool(false) => return None,
-            Value::Bool(true) => 1.,
-            v => SceneFile::parse_number(&v["pixels"], 1.),
+            Value::Bool(true) => FOREST_LOD_PIXELS,
+            v => SceneFile::parse_number(&v["pixels"], FOREST_LOD_PIXELS),
         };
         let camera = &o["camera"];
         let height = SceneFile::parse_number(&camera["image_height"], 0.);
@@ -1912,7 +2112,17 @@ impl SceneFile {
     pub fn tree_details(o: &Value, p: &tree::TreeParams, seed: u64, location: Vector3<f64>,
                         materials: &Map<String, Value>, media: &Map<String, Value>)
                         -> (Vec<TreeDetail>, f64, BBox) {
+        let (shape, header) = SceneFile::tree_shape(o, p, seed, location, materials);
+        let media = SceneFile::tree_media(o, &header.parts, Arc::new(header.states), materials, media);
+        (shape.into_iter().zip(media).collect(), header.base, header.bounds)
+    }
+
+    /// What of a tree depends on its mesh: each part's detail, and its header (what choosing
+    /// levels and making its materials need without the mesh, `tree_cache::Header`).
+    pub fn tree_shape(o: &Value, p: &tree::TreeParams, seed: u64, location: Vector3<f64>,
+                      materials: &Map<String, Value>) -> (Vec<crate::shapes::lod::Detail>, crate::procedural::tree_cache::Header) {
         use crate::shapes::lod::{self, Detail};
+        use crate::procedural::tree_cache::{Header, Part};
         let mesh = tree::generate(p, seed, location);
         let mut bounds = BBox::new(Vector3::repeat(f64::INFINITY), Vector3::repeat(f64::NEG_INFINITY));
         for t in &mesh.bark {
@@ -1923,6 +2133,57 @@ impl SceneFile {
         }
         let base = lod::piece_size(&mesh.leaves);
         let base = if base > 0. { base } else { 0.01 * (bounds.max - bounds.min).max() };
+        let (mut details, mut parts) = (vec![], vec![]);
+        if !mesh.bark.is_empty() {
+            details.push(Detail::Surface(mesh.bark.clone()));
+            parts.push(Part::Bark);
+        }
+        if !mesh.dead_bark.is_empty() {
+            details.push(Detail::Surface(mesh.dead_bark.clone()));
+            parts.push(Part::DeadBark);
+        }
+        // How much light each leaf material scatters, for the light leaves pass on to each other
+        // inside a level of detail's clusters (as luminance; a leaf's healthy colour).
+        let luminance = |c: &Value| c.as_array().map_or(0., |c| {
+            let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(0.);
+            0.2126 * at(0) + 0.7152 * at(1) + 0.0722 * at(2)
+        });
+        let leaf_albedo = |key: &Value| match materials.get(&SceneFile::parse_string(key)) {
+            Some(props) if props["type"] == "leaf" => {
+                let leaf = SceneFile::parse_leaf(props);
+                let lum = |c: &Color| 0.2126 * c.rgb.x + 0.7152 * c.rgb.y + 0.0722 * c.rgb.z;
+                lod::Albedo { reflectance: lum(&leaf.reflectance), transmittance: lum(&leaf.transmittance) }
+            },
+            Some(props) if props.get("albedo").is_some() => lod::Albedo { reflectance: luminance(&props["albedo"]), transmittance: 0. },
+            _ => lod::Albedo::GREEN_LEAF,
+        };
+        let leaf_albedos: Vec<lod::Albedo> = match o.get("leaves") {
+            None => vec![lod::Albedo { reflectance: 0.24, transmittance: 0. }],
+            Some(Value::Array(names)) if !names.is_empty() => names.iter().map(leaf_albedo).collect(),
+            Some(Value::Array(_)) => panic!("A tree's \"leaves\" list is empty"),
+            Some(name) => vec![leaf_albedo(name)],
+        };
+        // Deal each leaf (all its triangles) to one of the materials.
+        let mut groups: Vec<Vec<Arc<Tagged<Triangle>>>> = vec![vec![]; leaf_albedos.len()];
+        let mut rng = crate::geometry::Pcg32::new(seed, 0x1eaf);
+        for leaf in mesh.leaves.chunks(mesh.leaf_triangles) {
+            let k = ((rng.next_f64() * groups.len() as f64) as usize).min(groups.len() - 1);
+            groups[k].extend_from_slice(leaf);
+        }
+        for (k, (triangles, albedo)) in groups.into_iter().zip(leaf_albedos).enumerate() {
+            if !triangles.is_empty() {
+                details.push(Detail::Aggregate(triangles, albedo));
+                parts.push(Part::Leaves(k as u32));
+            }
+        }
+        (details, Header { base, bounds, states: mesh.leaf_states, parts })
+    }
+
+    /// The media of a tree's `parts`, as its forest entry `o` names them; leaf materials get each
+    /// leaf's state, `states`, for its autumn or dead colour.
+    pub fn tree_media(o: &Value, parts: &[crate::procedural::tree_cache::Part], states: Arc<Vec<crate::material::leaf::LeafState>>,
+                      materials: &Map<String, Value>, media: &Map<String, Value>) -> Vec<Box<dyn Medium + Sync + Send>> {
+        use crate::procedural::tree_cache::Part;
         let medium = |key: &Value| -> Box<dyn Medium + Sync + Send> {
             let name = SceneFile::parse_string(key);
             if materials.contains_key(&name) {
@@ -1934,8 +2195,6 @@ impl SceneFile {
                 panic!("Tree material {} is neither a material nor a medium", key)
             }
         };
-        // Leaf materials get each leaf's state, for its autumn or dead colour.
-        let states = Arc::new(mesh.leaf_states.clone());
         let leaf_medium = |key: &Value| -> Box<dyn Medium + Sync + Send> {
             match materials.get(&SceneFile::parse_string(key)) {
                 Some(props) if props["type"] == "leaf" => {
@@ -1950,34 +2209,15 @@ impl SceneFile {
             Box::new(Solid { m: Box::new(Lambertian { albedo: albedo.into() }) })
         };
         let bark = || o.get("bark").map_or_else(|| default(Color::new(0.25, 0.2, 0.16)), medium);
-
-        let mut parts: Vec<(Detail, Box<dyn Medium + Sync + Send>)> = vec![];
-        if !mesh.bark.is_empty() {
-            parts.push((Detail::Surface(mesh.bark.clone()), bark()));
-        }
-        if !mesh.dead_bark.is_empty() {
-            parts.push((Detail::Surface(mesh.dead_bark.clone()), o.get("dead_bark").map_or_else(bark, medium)));
-        }
-
-        let leaf_media: Vec<Box<dyn Medium + Sync + Send>> = match o.get("leaves") {
-            None => vec![default(Color::new(0.1, 0.3, 0.06))],
-            Some(Value::Array(names)) if !names.is_empty() => names.iter().map(leaf_medium).collect(),
-            Some(Value::Array(_)) => panic!("A tree's \"leaves\" list is empty"),
-            Some(name) => vec![leaf_medium(name)],
-        };
-        // Deal each leaf (all its triangles) to one of the media.
-        let mut groups: Vec<Vec<Arc<Tagged<Triangle>>>> = vec![vec![]; leaf_media.len()];
-        let mut rng = crate::geometry::Pcg32::new(seed, 0x1eaf);
-        for leaf in mesh.leaves.chunks(mesh.leaf_triangles) {
-            let k = ((rng.next_f64() * groups.len() as f64) as usize).min(groups.len() - 1);
-            groups[k].extend_from_slice(leaf);
-        }
-        for (triangles, medium) in groups.into_iter().zip(leaf_media) {
-            if !triangles.is_empty() {
-                parts.push((Detail::Aggregate(triangles), medium));
-            }
-        }
-        (parts, base, bounds)
+        parts.iter().map(|part| match part {
+            Part::Bark => bark(),
+            Part::DeadBark => o.get("dead_bark").map_or_else(bark, medium),
+            Part::Leaves(k) => match o.get("leaves") {
+                None => default(Color::new(0.1, 0.3, 0.06)),
+                Some(Value::Array(names)) => leaf_medium(&names[*k as usize]),
+                Some(name) => leaf_medium(name),
+            },
+        }).collect()
     }
 
     pub fn parse_skysphere(o: &Value) -> SceneObject {
@@ -2026,6 +2266,14 @@ impl SceneFile {
             _ => BBox::new(SceneFile::parse_vec3(&o["min"]), SceneFile::parse_vec3(&o["max"])),
         };
         let density: Arc<dyn DensityField> = match (grid, o.get("noise")) {
+            // The white water a breaker's landing lip throws up (`procedural::breaker`).
+            _ if o["whitewater"].is_object() => Arc::new(crate::procedural::breaker::Whitewater::new(&crate::procedural::breaker::Breaker::parse(&o["whitewater"]))),
+            // The air a breaker's lip carries.
+            _ if o["aeration"].is_object() => Arc::new(crate::procedural::breaker::Aeration::new(&crate::procedural::breaker::Breaker::parse(&o["aeration"]))),
+            // The spray a breaker throws off its crest.
+            _ if o["spray"].is_object() => Arc::new(crate::procedural::breaker::Spray::new(&crate::procedural::breaker::Breaker::parse(&o["spray"]))),
+            // The drops shed from a breaker's lip.
+            _ if o["droplets"].is_object() => Arc::new(crate::procedural::breaker::Droplets::new(&crate::procedural::breaker::Breaker::parse(&o["droplets"]))),
             _ if graphed => {
                 assert!(o.get("grid").is_none() && o.get("noise").is_none(), "Give a volume a density graph, or a grid or noise, not both");
                 let g = crate::graph::Graph::parse(&o["density"]).unwrap_or_else(|e| panic!("volume's density: {}", e));
@@ -2135,6 +2383,7 @@ impl SceneFile {
             emission: None,
             extinction: None,
             sun_probes: o["sun_probes"].as_bool().unwrap_or(crate::volume::SUN_PROBES),
+            equiangular: o["equiangular"].as_bool().unwrap_or(false),
         }
     }
 
@@ -2709,6 +2958,17 @@ impl SceneFile {
         );
         let (bounds, field) = SceneFile::curved(o, bounds, Arc::new(f));
         create_volume(bounds, field, SceneFile::parse_scattering(o, 0.85))
+    }
+
+    /// The plumes of an erupting landscape's lava lakes (`terrain::eruption`,
+    /// `procedural::plume`): steam and sulphate haze, white and scattering forward, lit by the
+    /// sun and the glowing lava beneath.
+    pub fn eruption_plumes(e: &crate::terrain::eruption::Eruption, seed: u64) -> Vec<Arc<SceneObject>> {
+        e.plumes(seed).into_iter().map(|p| {
+            let (lo, hi) = p.bounds();
+            let s = SceneFile::parse_scattering(&serde_json::json!({"albedo": [0.97, 0.97, 0.98]}), 0.7);
+            Arc::new(create_volume(BBox::new(lo, hi), Arc::new(p), s))
+        }).collect()
     }
 
     /// The clouds of a storm's gust front (see `procedural::arcus`): `"shelf_cloud"` (arcus), a
@@ -3403,8 +3663,36 @@ impl SceneFile {
     /// Look up a material by name. None if there is no such material; panics if it exists but
     /// has an unknown type.
     pub fn parse_material_ref(key: &Value, materials: &Map<String, Value> ) -> Option<Box<dyn MaterialModel + Sync + Send>> {
+        // A material may be defined where it is used, rather than named.
+        if key.is_object() {
+            return Some(SceneFile::parse_material_definition(key, "(inline)", materials));
+        }
         let name = SceneFile::parse_string(key);
         let props = materials.get(&name)?;
+        Some(SceneFile::parse_material_definition(props, &name, materials))
+    }
+
+    /// A material from its definition (`name` for messages), bump mapped if it has a
+    /// `"normal"` (`bump::BumpedMaterial`: as an object's, see `parse_bump`), so its relief
+    /// goes wherever it does.
+    pub fn parse_material_definition(props: &Value, name: &str, materials: &Map<String, Value>) -> Box<dyn MaterialModel + Sync + Send> {
+        // {"type": "library", "name": ..., "scale", "seed"}: a ready-made material
+        // (`material::library`).
+        if props["type"].as_str() == Some("library") {
+            let scene = materials.get(crate::material::library::SCENE_PRESETS).and_then(Value::as_object);
+            let expanded = crate::material::library::expand_in(props, scene).unwrap_or_else(|e| panic!("material '{}': {}", name, e));
+            return SceneFile::parse_material_definition(&expanded, name, materials);
+        }
+        let m = SceneFile::parse_unbumped_material(props, name, materials)
+            .unwrap_or_else(|| panic!("Material '{}' has unknown type {}", name, props["type"]));
+        match props.get("normal") {
+            Some(n) if n.is_object() => Box::new(crate::material::bump::BumpedMaterial { inner: m, bump: SceneFile::parse_bump(n) }),
+            _ => m,
+        }
+    }
+
+    fn parse_unbumped_material(props: &Value, name: &str, materials: &Map<String, Value>) -> Option<Box<dyn MaterialModel + Sync + Send>> {
+        let name = name.to_string();
         if props["type"].as_str() == Some("noise") {
             return Some(Box::new(SceneFile::parse_noise_texture(props, materials)));
         }
@@ -3457,10 +3745,7 @@ impl SceneFile {
                 SceneFile::parse_vec3_def(props, "up", Vector3::y()),
                 SceneFile::parse_number(&props["drift"], 0.3), seed)));
         }
-        match SceneFile::parse_material(props) {
-            Some(m) => Some(m),
-            None => panic!("Material '{}' has unknown type {}", name, props["type"]),
-        }
+        SceneFile::parse_material(props)
     }
 
     /// Look up a material that must exist; `context` names what references it.
@@ -3497,9 +3782,12 @@ impl SceneFile {
             } else {
                 Optics::Reflectance(SceneFile::parse_color_def(o, "reflectance", Color::new(0.9, 0.9, 0.9)))
             };
-            let r = SceneFile::parse_number(&o["roughness"], 0.);
+            // A roughness texture scales roughness_u and _v, 1 unless given.
+            let roughness_map = o["roughness"].is_object().then(|| SceneFile::parse_color_texture(&o["roughness"]));
+            let r = if roughness_map.is_some() { 1. } else { SceneFile::parse_number(&o["roughness"], 0.) };
             return Some(Box::new(Conductor {
                 optics,
+                roughness_map,
                 roughness: (SceneFile::parse_number(&o["roughness_u"], r), SceneFile::parse_number(&o["roughness_v"], r)),
                 tangent: SceneFile::parse_vec3_def(o, "tangent", Vector3::x()),
             }));
@@ -3576,7 +3864,8 @@ impl SceneFile {
             let d:Plastic = Plastic {
                 albedo: SceneFile::parse_color_texture(&o["albedo"]),
                 refractive_index: SceneFile::parse_number(&o["refractive_index"], 1.5),
-                roughness: SceneFile::parse_number(&o["roughness"], 0.),
+                roughness: if o["roughness"].is_object() { 0. } else { SceneFile::parse_number(&o["roughness"], 0.) },
+                roughness_map: o["roughness"].is_object().then(|| SceneFile::parse_color_texture(&o["roughness"])),
             };
             return Some(Box::new(d));
         }
@@ -3997,6 +4286,162 @@ impl SceneFile {
         }
     }
 
+    /// `{"type": "cottage", "style": "log" | "stone", "location": [x, y, z], "yaw": degrees,
+    /// "seed": 0}`: a cottage standing on the ground at `location` (`procedural::building`), its
+    /// door facing +z turned by `yaw`: of logs, or of rubble stone with a slate roof and a
+    /// chimney on each gable. Its size and weather (defaults for logs, then stone):
+    /// `"width"` (along the ridge, 7, 7.5), `"depth"` (5), `"wall_height"` (2.5, 2.4),
+    /// `"pitch"` (degrees, 38, 40), `"overhang"` (0.6, 0.2) and `"gable_overhang"` (0.5, 0.06),
+    /// `"log_radius"` (0.13), `"wall_thickness"` (stone, 0.55), `"plinth"` (0.4, 0), `"snow"`
+    /// (its depth on the roof, 0.3), `"icicles"` (0 to 1, 0.5), `"melt"` (how far the house's warmth
+    /// has melted the roof's snow, 0 to 1, 0.2), `"chimney"` (true, false, or
+    /// which gables carry a stack: "both", "left", "right", "none"; a gable with one has no
+    /// window) and `"wreath"`
+    /// (true). Each part has a material of its own, replaced by a name or a definition in
+    /// `"materials"`: `logs`, `log_ends`, `chinking`, `stone` (and for rubble `stone_2`,
+    /// `stone_3`), `dressed_stone`, `mortar`, `pots`, `roof`, `trim`, `door`, `iron`, `snow`,
+    /// `icicles`, `wreath`, `ribbon`, and `window`: by default glass over a lamplit room,
+    /// `"light"` (4) bright at `"light_temperature"` (2700 K); `"lit": false` for dark glass.
+    pub fn parse_cottage(o: &Value, materials: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
+        use crate::procedural::building::{Chimney, Cottage, Part, Style};
+        let d = match o["style"].as_str().unwrap_or("log") {
+            "log" => Cottage::default(),
+            "stone" => Cottage::stone(),
+            x => panic!("Unknown cottage style '{}': expected log or stone", x),
+        };
+        let stone = d.style == Style::Stone;
+        let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let seed = SceneFile::parse_int(&o["seed"], 0) as u64;
+        let cottage = Cottage {
+            style: d.style, wall_thickness: n("wall_thickness", d.wall_thickness).clamp(0.2, 1.2),
+            width: n("width", d.width).max(2.), depth: n("depth", d.depth).max(2.),
+            wall_height: n("wall_height", d.wall_height).max(1.), pitch: n("pitch", d.pitch).clamp(5., 70.),
+            overhang: n("overhang", d.overhang).max(0.), gable_overhang: n("gable_overhang", d.gable_overhang).max(if stone { 0. } else { 0.2 }),
+            log_radius: n("log_radius", d.log_radius).clamp(0.05, 0.4), plinth: n("plinth", d.plinth).max(0.),
+            snow: n("snow", d.snow).max(0.), icicles: n("icicles", d.icicles).clamp(0., 1.), melt: n("melt", d.melt).clamp(0., 1.),
+            chimney: match &o["chimney"] {
+                Value::Null => d.chimney,
+                Value::Bool(true) => Chimney::Both,
+                Value::Bool(false) => Chimney::None,
+                Value::String(c) => match c.as_str() {
+                    "both" => Chimney::Both, "left" => Chimney::Left, "right" => Chimney::Right, "none" => Chimney::None,
+                    x => panic!("Unknown cottage chimney '{}': expected both, left, right or none", x),
+                },
+                x => panic!("A cottage's chimney is true, false, or \"both\", \"left\", \"right\" or \"none\", not {}", x),
+            },
+            wreath: o["wreath"].as_bool().unwrap_or(d.wreath),
+            seed,
+        };
+        let built = cottage.build();
+        let place = Affine3::from_matrix_unchecked(
+            Translation3::from(SceneFile::parse_vec3_def(o, "location", Vector3::zeros())).to_homogeneous()
+                * Rotation3::from_axis_angle(&Vector3::y_axis(), n("yaw", 0.).to_radians()).to_homogeneous());
+        let given = &o["materials"];
+        let material = |name: &str, default: Value| -> Box<dyn MaterialModel + Sync + Send> {
+            match given.get(name) {
+                Some(m) => SceneFile::require_material(m, materials, &format!("cottage {}", name)),
+                None => SceneFile::parse_material_definition(&default, &format!("cottage {}", name), materials),
+            }
+        };
+        // Logs left out for years: silvered grey-brown, the grain standing up, split by checks
+        // along it; noise and cells stretched along each log.
+        let logs = |along: [f64; 3]| -> Value {
+            use serde_json::json;
+            let stretch = |by: f64, input: Value| json!({"node": "transform", "scale": along.map(|a| if a > 1. { by } else { 1. }), "input": input});
+            // Fine grain raised by the weather, and a few long thin checks, splits along the
+            // grain where the log dried, some open and some closed.
+            let grain = stretch(40., json!({"node": "fractal", "scale": 0.025, "smallest": 0.002, "seed": seed + 11}));
+            let checks = json!({"node": "multiply", "inputs": [
+                {"node": "smoothstep", "from": 0.018, "to": 0.0,
+                    "input": stretch(12., json!({"node": "cells", "style": "edges", "scale": 0.15, "seed": seed + 13}))},
+                {"node": "smoothstep", "from": 0.05, "to": 0.25, "input": {"node": "fractal", "scale": 0.6, "seed": seed + 21}}]});
+            // Weathering over the wall, and each log its own shade.
+            let weather = json!({"node": "add", "inputs": [{"node": "fractal", "scale": 0.8, "seed": seed + 12},
+                {"node": "multiply", "inputs": [0.8, {"node": "add", "inputs": [-0.5,
+                    stretch(25., json!({"node": "cells", "style": "id", "scale": 0.2, "seed": seed + 15}))]}]}]});
+            json!({"type": "lambertian", "albedo": {"pattern": checks.clone(), "color_map": [
+                    [0, {"pattern": {"node": "add", "inputs": [{"node": "multiply", "inputs": [1.0, grain.clone()]}, {"node": "multiply", "inputs": [0.7, weather]},
+                        // Darker in the seams between the logs, where water and dirt lie.
+                        {"node": "multiply", "inputs": [-1.1, {"node": "smoothstep", "from": 0.05, "to": 0.5,
+                            "input": {"node": "occlusion", "radius": 0.1, "rays": 4}}]}]},
+                         "color_map": [[-0.6, [0.1, 0.088, 0.075]], [0.0, [0.19, 0.17, 0.15]], [0.6, [0.29, 0.27, 0.24]]]}],
+                    [1, [0.03, 0.025, 0.02]]]},
+                "normal": {"graph": {"node": "add", "inputs": [{"node": "multiply", "inputs": [0.0008, grain]},
+                    {"node": "multiply", "inputs": [-0.003, checks]}]}, "amount": 1}})
+        };
+        let paint = |dark: [f64; 3], light: [f64; 3], seed: u64| -> Value {
+            serde_json::json!({"type": "lambertian", "albedo": {"pattern": {"node": "add", "inputs": [
+                {"node": "fractal", "scale": 0.3, "seed": seed},
+                {"node": "multiply", "inputs": [0.5, {"node": "fractal", "scale": 0.02, "smallest": 0.002, "seed": seed + 1}]}]},
+                "color_map": [[-0.6, dark], [0.5, light]]}})
+        };
+        let defaults = |part: Part| -> Value {
+            use serde_json::json;
+            match part {
+                Part::LogsAlongX => logs([16., 1., 1.]),
+                Part::LogsAlongZ => logs([1., 1., 16.]),
+                Part::LogEnds => json!({"type": "lambertian", "albedo": {"pattern": {"node": "fractal", "scale": 0.05, "seed": seed + 14},
+                    "color_map": [[-0.5, [0.1, 0.09, 0.075]], [0.5, [0.2, 0.17, 0.14]]]}}),
+                Part::Stone => json!({"type": "snow_cover", "cover": if stone { 0.12 } else { 0.22 }, "drift": 0.1, "seed": seed + 6,
+                    "snow": {"preset": "fresh"}, "material": {"type": "rock", "preset": "granite", "lichen": 0.2, "seed": seed}}),
+                // Rubble of the stones about: greys and buffs, lichened, catching a little
+                // snow on their ledges.
+                Part::Stone2 | Part::Stone3 => {
+                    let (preset, colour) = if part == Part::Stone2 { ("basalt", [0.24, 0.23, 0.22]) } else { ("granite", [0.4, 0.38, 0.35]) };
+                    json!({"type": "snow_cover", "cover": 0.12, "drift": 0.08, "seed": seed + 7,
+                        "snow": {"preset": "fresh"}, "material": {"type": "rock", "preset": preset, "color": colour, "lichen": 0.15, "seed": seed + 1}})
+                },
+                Part::Dressed => json!({"type": "snow_cover", "cover": 0.12, "drift": 0.08, "seed": seed + 8,
+                    "snow": {"preset": "fresh"}, "material": {"type": "rock", "preset": "limestone", "color": [0.47, 0.45, 0.41], "lichen": 0.08, "seed": seed + 2}}),
+                Part::Pots => json!({"type": "library", "name": "terracotta", "seed": seed}),
+                Part::Mortar if stone => json!({"type": "lambertian", "albedo": {"pattern": {"node": "fractal", "scale": 0.1, "seed": seed + 22},
+                    "color_map": [[-0.5, [0.24, 0.23, 0.21]], [0.5, [0.36, 0.35, 0.32]]]}}),
+                Part::Mortar => json!({"type": "lambertian", "albedo": [0.3, 0.29, 0.27]}),
+                // Slate, blue-grey, each a little different, dull where weathered.
+                Part::Roof if stone => json!({"type": "plastic", "roughness": 0.4, "albedo": {"pattern": {"node": "add", "inputs": [
+                    {"node": "cells", "style": "id", "scale": 0.15, "seed": seed + 23},
+                    {"node": "multiply", "inputs": [0.5, {"node": "fractal", "scale": 0.3, "seed": seed + 24}]}]},
+                    "color_map": [[0.0, [0.04, 0.045, 0.055]], [0.6, [0.07, 0.075, 0.085]], [1.2, [0.1, 0.1, 0.105]]]}}),
+                Part::Roof => json!({"type": "lambertian", "albedo": [0.1, 0.075, 0.06]}),
+                // Paint that has seen some winters: matt, uneven, greyed.
+                Part::Trim => paint([0.53, 0.52, 0.48], [0.68, 0.67, 0.62], seed + 16),
+                Part::Door => paint([0.2, 0.05, 0.035], [0.33, 0.085, 0.05], seed + 17),
+                Part::Chinking => json!({"type": "lambertian", "albedo": {"pattern": {"node": "fractal", "scale": 0.04, "seed": seed + 18},
+                    "color_map": [[-0.5, [0.05, 0.05, 0.03]], [0.5, [0.13, 0.12, 0.07]]]}}),
+                Part::Iron => json!({"type": "plastic", "albedo": [0.03, 0.03, 0.03], "roughness": 0.35}),
+                // Not icing: a fine unevenness where it fell and the wind moved it.
+                Part::Snow => json!({"type": "snow", "preset": "fresh", "sparkle": 0.05, "seed": seed,
+                    "normal": {"graph": {"node": "add", "inputs": [
+                        {"node": "fractal", "scale": 0.25, "smallest": 0.004, "amplitude": 0.005, "seed": seed + 19},
+                        {"node": "fractal", "scale": 0.03, "smallest": 0.002, "amplitude": 0.0008, "seed": seed + 20}]}, "amount": 1}}),
+                Part::Icicles => json!({"type": "ice", "preset": "white"}),
+                Part::Wreath => json!({"type": "lambertian", "albedo": [0.025, 0.07, 0.03]}),
+                Part::Ribbon => json!({"type": "plastic", "albedo": [0.55, 0.03, 0.03], "roughness": 0.25}),
+            }
+        };
+        let mut objects: Vec<Arc<SceneObject>> = built.parts.meshes.into_iter().map(|(part, meshes)| {
+            let m = material(part.name(), defaults(part));
+            let geometry = Transform::new(Arc::new(SmoothMesh::from_indexed(&meshes)) as Arc<dyn crate::shapes::geometry::Geometry + Sync + Send>, place);
+            Arc::new(SceneObject { geometry: Box::new(geometry), medium: Box::new(Solid { m }) })
+        }).collect();
+        let lit = o["lit"].as_bool().unwrap_or(true);
+        for (i, w) in built.windows.into_iter().enumerate() {
+            let m: Box<dyn MaterialModel + Sync + Send> = if lit && given.get("window").is_none() {
+                // Glass over a lamplit room (`building::WindowPane`).
+                Box::new(crate::procedural::building::WindowPane::new(Emission::blackbody(n("light_temperature", 2700.)),
+                    n("light", 4.), seed.wrapping_mul(31).wrapping_add(i as u64)))
+            } else if lit {
+                material("window", Value::Null)
+            } else {
+                material("window", serde_json::json!({"type": "plastic", "albedo": [0.01, 0.01, 0.012], "roughness": 0.02}))
+            };
+            let patch = crate::shapes::bilinear::BilinearPatch::new(w[0], w[1], w[2], w[3]);
+            let geometry = Transform::new(Arc::new(patch) as Arc<dyn crate::shapes::geometry::Geometry + Sync + Send>, place);
+            objects.push(Arc::new(SceneObject { geometry: Box::new(geometry), medium: Box::new(Solid { m }) }));
+        }
+        objects
+    }
+
     /// A noise texture over a base material. Needs the materials map to resolve the base.
     pub fn parse_noise_texture(o: &Value, materials: &Map<String, Value>) -> NoiseTexture {
         // Get base material by reference
@@ -4338,7 +4783,10 @@ impl SceneFile {
             return;
         }
         let intensity = SceneFile::parse_number(&sun["intensity"], 1.);
-        for o in objects.iter_mut().filter(|o| o["type"].as_str() == Some("lightning") && o.get("sun_intensity").is_none()) {
+        // Lightning, and a landscape's erupting lava (`terrain::eruption`), are as bright as they
+        // are on the sun's scale.
+        let bright = |o: &Value| matches!(o["type"].as_str(), Some("lightning") | Some("landscape"));
+        for o in objects.iter_mut().filter(|o| bright(o) && o.get("sun_intensity").is_none()) {
             o["sun_intensity"] = serde_json::json!(intensity);
         }
     }
@@ -4347,6 +4795,16 @@ impl SceneFile {
     /// radiance is the air's per unit of sunlight times the sun's `intensity`
     /// (`skysphere::sky_brightness_for_sun`), on the same scale as the sunlight on everything
     /// under it. So the sky can't be given a `brightness` of its own.
+    /// A skysphere without a `"cache"` of its own keeps its tables (`skysphere::table_file`)
+    /// in its scene's landscape's, if that has one: a scene that is slow to build for its
+    /// landscape is as slow again for its sky, in a browser.
+    pub fn sky_cache(objects: &mut [Value]) {
+        let Some(dir) = objects.iter().filter(|o| o["type"].as_str() == Some("landscape")).find_map(|o| o["cache"].as_str()).map(str::to_string) else { return };
+        for o in objects.iter_mut().filter(|o| o["type"].as_str() == Some("skysphere") && o.get("cache").is_none()) {
+            o["cache"] = serde_json::json!(dir);
+        }
+    }
+
     pub fn sky_follows_sun(sun: &Value, objects: &mut [Value]) {
         if sun.is_null() {
             return;
@@ -4444,6 +4902,39 @@ impl SceneFile {
     }
 
     pub fn from_scenefile(mut s: SceneFile) -> Scene {
+        // A camera `"feature"` looks at one of a landscape's features, from the best view the
+        // survey found of it (`terrain::features`).
+        if let Some(choice) = crate::terrain::features::Choice::parse(&s.camera["feature"])
+            && let Some(k) = s.objects.iter().position(|o| o["type"].as_str() == Some("landscape")) {
+            let mut l = s.objects[k].clone();
+            l["camera"] = s.camera.clone();
+            l["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+            l["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
+            match crate::terrain::object::feature_camera(&l, &choice) {
+                Some((camera, focus, description)) => {
+                    println!("Camera: looking at the {}", description);
+                    println!("Camera: {}", camera);
+                    for (key, value) in camera.as_object().unwrap() { s.camera[key] = value.clone(); }
+                    // The landscape keeps its patches where the survey found the feature.
+                    if let Some(f) = focus { s.objects[k]["focus"] = serde_json::json!([f.x, f.y, f.z]); }
+                },
+                None => println!("Camera: the landscape has no feature {:?} to look at; the camera stays where it is", choice),
+            }
+        }
+        // A camera `"above_ground"` stands, and looks, at heights above a landscape's ground.
+        if s.camera["above_ground"].as_bool() == Some(true)
+            && let Some(l) = s.objects.iter().find(|o| o["type"].as_str() == Some("landscape")) {
+            let at = |k: &str| SceneFile::parse_vec3_def(&s.camera, k, Vector3::zeros());
+            // With the camera, so its world is nested about the same ground as the scene's.
+            let mut l = l.clone();
+            l["camera"] = s.camera.clone();
+            if let Some(p) = crate::terrain::object::above_ground(&l, &[at("location"), at("lookat")]) {
+                let json = |v: &Vector3<f64>| serde_json::json!([v.x, v.y, v.z]);
+                println!("Camera: {:.1} m above the ground, at [{:.1}, {:.1}, {:.1}]", at("location").y, p[0].x, p[0].y, p[0].z);
+                s.camera["location"] = json(&p[0]);
+                s.camera["lookat"] = json(&p[1]);
+            }
+        }
         if s.camera["unwrap"] == serde_json::json!(true) {
             s.camera["unwrap"] = serde_json::json!({});
         }
@@ -4457,6 +4948,7 @@ impl SceneFile {
         }
         s.camera = SceneFile::axonometric(std::mem::take(&mut s.camera));
         SceneFile::sky_follows_sun(&s.sun, &mut s.objects);
+        SceneFile::sky_cache(&mut s.objects);
         SceneFile::lightning_follows_sun(&s.sun, &mut s.objects);
         let max_bounding = BBox::new( // TODO
             Vector3::new(-1000., -1000., -1000.),
@@ -4571,7 +5063,7 @@ impl SceneFile {
         let height =SceneFile::parse_int(&s.height, 480);
 
         let mut scene = Scene {
-            image: ImageOpts { width, height },
+            image: ImageOpts::whole(width, height),
             render: RenderOpts {
                 max_depth: SceneFile::parse_int(&s.max_depth, 2),
                 background: SceneFile::parse_background(&s.background, pixel_angle,
@@ -4637,9 +5129,18 @@ impl SceneFile {
         };
         // Tabulating the sky evaluates it, which needs the scene.
         if scene.render.sample_sky {
+            let start = web_time::Instant::now();
             scene.environment = crate::environment::Environment::build(&scene);
+            let t = start.elapsed().as_secs_f64();
+            if t >= 0.1 { SceneFile::say(format!("- Built the sky's sampling table in {:.2} s", t)); }
         }
         scene
+    }
+
+    /// A line about the build, for a person: printed, or given to the host's reporter
+    /// (`world::set_reporter`; a browser shows it on its console, where it can't print).
+    fn say(message: String) {
+        crate::world::report(&crate::world::Progress::note("scene", message));
     }
 
     /// The light BVH over a scene's sampled lights (`Scene::light_bvh`): its area lights, if
@@ -4777,8 +5278,19 @@ impl SceneFile {
     /// Build a scene from a scene file's JSON, applying command-line overrides first.
     pub fn from_value_overridden(doc: Value, o: &Overrides) -> Scene {
         let (width, height) = (o.width, o.height);
+        // The scene's own library presets (`material::library::load`), taken out before the
+        // scene's variables are substituted: presets have variables of their own.
+        let mut doc = doc;
+        let presets = doc.as_object_mut().and_then(|d| d.remove("library"));
         let mut doc = SceneFile::substitute_variables(doc)
             .unwrap_or_else(|e| panic!("Scene file: {}", e));
+        if let Some(spec) = presets {
+            let presets = crate::material::library::load(&spec).unwrap_or_else(|e| panic!("Scene file's library: {}", e));
+            if !doc["materials"].is_object() {
+                doc["materials"] = Value::Object(Map::new());
+            }
+            doc["materials"].as_object_mut().unwrap().insert(crate::material::library::SCENE_PRESETS.into(), Value::Object(presets));
+        }
         crate::weather::scene::choose_seeds(&mut doc);
         let mut scene: SceneFile = serde_json::from_value(doc).unwrap();
         if let Some(seed) = o.seed {
@@ -4808,6 +5320,58 @@ impl SceneFile {
             return crate::tungsten::to_scene(&doc, dir).map_err(|e| format!("{}: {}", filename, e));
         }
         Ok(doc)
+    }
+
+    /// Where the worlds of the scene's full-scale landscapes are kept (their manifests,
+    /// `terrain::object::world_manifest`), whether built yet or not: for a host without a
+    /// filesystem to fetch and provide before building the scene. Each landscape sees the
+    /// scene's camera as `from_scenefile` gives it one.
+    /// The files of tables the scene keeps in a `cache` (its skies', `skysphere::table_file`),
+    /// whether made yet or not: as `world_manifests`, for a host without a filesystem to fetch
+    /// before building the scene.
+    pub fn cached_files(doc: Value) -> Vec<String> {
+        let Ok(doc) = SceneFile::substitute_variables(doc) else { return vec![] };
+        let mut objects: Vec<Value> = doc["objects"].as_array().cloned().unwrap_or_default();
+        SceneFile::sky_follows_sun(&doc["sun"], &mut objects);
+        SceneFile::sky_cache(&mut objects);
+        objects.iter()
+            .filter(|o| o["type"].as_str() == Some("skysphere") && o["lut"].as_bool() != Some(false))
+            .filter_map(|o| Some(crate::skysphere::table_file(o["cache"].as_str()?, o)))
+            .collect()
+    }
+
+    ///
+    /// A camera `"above_ground"` is put above the ground of a world built to find it first, as
+    /// `from_scenefile` puts it, and the landscape's own world is keyed by where it ends up. So
+    /// that world is named only once the first can be read without simulating it (its files
+    /// on disk, or provided, `world::readable`): until then only the first is. A host asks
+    /// again once it has provided what it was told of, until nothing new is named.
+    pub fn world_manifests(doc: Value) -> Vec<String> {
+        let Ok(doc) = SceneFile::substitute_variables(doc) else { return vec![] };
+        let landscapes: Vec<&Value> = doc["objects"].as_array().into_iter().flatten()
+            .filter(|o| o["type"].as_str() == Some("landscape")).collect();
+        let mut manifests = vec![];
+        let mut camera = doc["camera"].clone();
+        if camera["above_ground"].as_bool() == Some(true) && let Some(l) = landscapes.first() {
+            let mut l = (*l).clone();
+            l["camera"] = camera.clone();
+            let Some(first) = crate::terrain::object::world_manifest(&l, true) else { return manifests };
+            let readable = crate::world::readable(std::path::Path::new(&first));
+            manifests.push(first);
+            if !readable { return manifests; }
+            let at = |k: &str| SceneFile::parse_vec3_def(&camera, k, Vector3::zeros());
+            if let Some(p) = crate::terrain::object::above_ground(&l, &[at("location"), at("lookat")]) {
+                camera["location"] = serde_json::json!([p[0].x, p[0].y, p[0].z]);
+                camera["lookat"] = serde_json::json!([p[1].x, p[1].y, p[1].z]);
+            }
+        }
+        let camera = SceneFile::axonometric(camera);
+        manifests.extend(landscapes.into_iter().filter_map(|o| {
+            let mut o = o.clone();
+            if o.get("camera").is_none() { o["camera"] = camera.clone(); }
+            crate::terrain::object::world_manifest(&o, false)
+        }));
+        manifests
     }
 
     pub fn from_file(filename: &str, overrides: &Overrides) -> Scene {
@@ -5119,7 +5683,7 @@ mod tests {
     }
 
     #[test]
-    fn test_transformed_emitters_are_area_lights_when_uniformly_scaled() {
+    fn test_transformed_emitters_are_area_lights() {
         let s = SceneFile::from_string(r#"{
             "camera": { "location": [0, 0, -10], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
             "materials": { "L": { "type": "diffuse-light", "color": [1, 1, 1] } },
@@ -5130,7 +5694,8 @@ mod tests {
                   "item": { "type": "sphere", "location": [0, 0, 0], "radius": 1 } }
             ]
         }"#.to_string());
-        assert_eq!(s.area_lights.len(), 1);
+        // Stretched ones too (`Transform::sample_from`).
+        assert_eq!(s.area_lights.len(), 2);
     }
 
     fn hit(g: &dyn Geometry, ro: [f64; 3], rd: [f64; 3]) -> Option<Vector3<f64>> {
@@ -5358,6 +5923,67 @@ mod tests {
         assert_eq!((s.image.width, s.image.height), (40, 2));
         let s = minimal_scene_sized("", None, Some(30));
         assert_eq!((s.image.width, s.image.height), (4, 30));
+    }
+
+    #[test]
+    fn test_a_scene_brings_its_own_library() {
+        // A preset written in the scene, with variables of its own that the scene's mustn't
+        // touch, used by name, scaled, and as an overlay's base.
+        let s = minimal_scene(r#", "variables": { "dark": [0.1, 0.1, 0.1] },
+            "library": { "striped": { "doc": "d", "variables": { "bands": {"node": "wave", "input": {"node": "gradient"}} },
+                "material": { "type": "lambertian", "albedo": {"pattern": "$bands", "color_map": [[0, [0, 0, 0]], [1, [1, 1, 1]]]} } } },
+            "materials": { "S": { "type": "library", "name": "striped", "scale": 2 },
+                           "D": { "type": "library", "name": "dust", "over": { "type": "library", "name": "striped" } },
+                           "P": { "type": "lambertian", "albedo": "$dark" } },
+            "objects": [ { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "S" },
+                         { "type": "sphere", "location": [3, 0, 0], "radius": 1, "material": "D" },
+                         { "type": "sphere", "location": [6, 0, 0], "radius": 1, "material": "P" } ]"#);
+        for x in [0., 3., 6.] {
+            let r = Ray { ro: Vector3::new(x + 0.1, 0.2, -5.), rd: Vector3::new(0., 0., 1.) };
+            assert!(crate::trace::trace(&r, 0, &s).1.rgb.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn test_patterns_go_with_their_objects() {
+        let s = minimal_scene(r#", "objects": [
+            { "type": "sphere", "location": [0, 0, 0], "radius": 1 },
+            { "type": "sphere", "location": [0, 0, 0], "radius": 1, "transform": [{"rotate": [0, 0, 90]}, {"translate": [5, 0, 0]}] },
+            { "type": "sphere", "location": [0, 0, 0], "radius": 0.5, "transform": [{"scale": 2}, {"rotate": [0, 0, 90]}, {"translate": [10, 0, 0]}] } ]"#);
+        let t = SceneFile::parse_color_texture(&serde_json::json!({"pattern": {"node": "gradient", "direction": [1, 0, 0]},
+            "color_map": [[-1, [0, 0, 0]], [1, [1, 1, 1]]]}));
+        let hit = |x: f64| s.objects.nearest_intersection(&Ray { ro: Vector3::new(x, 0.3, -5.), rd: Vector3::z() }, f64::INFINITY, 0.).unwrap();
+        // The sphere turned a quarter about z: its own x is the scene's y.
+        let (a, b) = (hit(0.), hit(5.));
+        let (ca, cb) = (t.eval(&a, &s), t.eval(&b, &s));
+        assert!((ca.rgb.x - 0.5).abs() < 1e-9, "{:?}", ca);
+        assert!((cb.rgb.x - 0.65).abs() < 1e-9, "{:?}", cb);
+        // Scaled, the pattern keeps its size: the same as the unscaled sphere's.
+        let cc = t.eval(&hit(10.), &s);
+        assert!((cc.rgb.x - 0.65).abs() < 1e-9, "{:?}", cc);
+    }
+
+    #[test]
+    fn test_materials_carry_their_own_bumps_and_may_be_inline() {
+        let s = minimal_scene(r#", "variables": { "veins": {"node": "wave", "shape": "triangle", "frequency": 4, "input": {"node": "gradient", "direction": [1, 0, 0]}} },
+            "materials": {
+                "STONE": { "type": "plastic", "albedo": {"pattern": "$veins", "color_map": [[0, [0.9, 0.9, 0.9]], [1, [0.2, 0.2, 0.2]]]},
+                           "roughness": {"node": "constant", "value": 0.3},
+                           "normal": {"graph": "$veins", "amount": 0.01} },
+                "WORN": { "type": "mix", "materials": ["STONE", { "type": "conductor", "metal": "Cu", "roughness": {"pattern": "$veins", "color_map": [[0, 0.1], [1, 0.5]]} }],
+                          "amount": 0.5 } },
+            "objects": [ { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "STONE" },
+                         { "type": "sphere", "location": [3, 0, 0], "radius": 1, "material": "WORN" } ]"#);
+        let r = Ray { ro: Vector3::new(0.1, 0.2, -5.), rd: Vector3::new(0., 0., 1.) };
+        let hit = s.objects.nearest_intersection(&r, f64::INFINITY, 0.).expect("hits the sphere");
+        let m = hit.object.medium.material_at(hit.point);
+        let n = m.shading_normal(&hit, &s).expect("the stone carries a bump");
+        assert!((n.norm() - 1.).abs() < 1e-9 && n.dot(&hit.normal) > 0.9 && n != hit.normal);
+        for x in [0., 3.] {
+            let r = Ray { ro: Vector3::new(x + 0.1, 0.2, -5.), rd: Vector3::new(0., 0., 1.) };
+            let c = crate::trace::trace(&r, 0, &s).1;
+            assert!(c.rgb.iter().all(|v| v.is_finite()));
+        }
     }
 
     #[test]

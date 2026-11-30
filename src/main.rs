@@ -5,7 +5,6 @@ use clap::Parser;
 use rayon::prelude::*;
 use rays::*;
 
-use rays::trace::trace;
 use rays::rendercontext::RenderContext;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +33,13 @@ struct Args {
     ///Set the height of the output image; overrides the scenefile if specified
     #[arg(long)]
     height: Option<usize>,
+
+    ///Render only part of the frame: the W by H pixels from column X and row Y, counted from the
+    ///top left of the whole (--width by --height) frame. Each pixel is the frame's own, sample
+    ///for sample (but where adaptive sampling stops at the edges), so a detail of a large image
+    ///can be checked without rendering it all. Not on the GPU
+    #[arg(long, num_args = 4, value_names = ["X", "Y", "W", "H"])]
+    crop: Option<Vec<usize>>,
 
     ///Write the image here instead of alongside the scene file. The extension selects the
     ///format: .png (8-bit, encoded for display) or .exr (linear floating point)
@@ -82,7 +88,7 @@ struct Args {
 
     ///Also write a profile of the render: each pixel's time rendering its samples, as a heatmap
     ///(black through orange to pale yellow at the 99.5th percentile's time); .exr keeps the
-    ///seconds. Path tracer only
+    ///seconds. Not on the GPU
     #[arg(long)]
     time_map: Option<String>,
 
@@ -91,18 +97,20 @@ struct Args {
     fresh: bool,
 
     ///Render with the wavefront integrator (the kernels) on the CPU, not the GPU (as the
-    ///scene's "integrator": "wavefront"); with the path tracer if they can't render the scene
+    ///scene's "integrator": "wavefront"); where they can't shade the scene, the host shades
+    ///every vertex, they still finding the hits
     #[arg(long)]
     wavefront: bool,
 
     ///Render on the GPU even if it is a software one (as "integrator": "gpu"; needs a build
-    ///with `--features gpu`); otherwise with the wavefront integrator or the path tracer.
-    ///Unasked, a scene renders on a hardware GPU if there is one, else with the wavefront
-    ///integrator on the CPU, else with the path tracer: the first that can render it
+    ///with `--features gpu`); otherwise with the wavefront integrator on the CPU. Unasked, a
+    ///scene renders on a hardware GPU if there is one and it can, else with the wavefront
+    ///integrator on the CPU
     #[arg(long)]
     gpu: bool,
 
-    ///Render with the recursive path tracer (as "integrator": "path")
+    ///Render as the path tracer did (as "integrator": "path"): the scene's own code shading every
+    ///vertex, on the CPU, the wavefront's kernels finding the hits
     #[arg(long, conflicts_with_all = ["wavefront", "gpu"])]
     path_tracer: bool,
 
@@ -148,6 +156,142 @@ fn peak_memory() -> Option<u64> {
     None
 }
 
+/// A value of the system's (`sysctlbyname`), as text or as a number.
+#[cfg(target_os = "macos")]
+fn sysctl(name: &str) -> Option<Vec<u8>> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut len = 0usize;
+    if unsafe { libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe { libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    Some(buf)
+}
+
+/// A line of `/proc/<file>` that begins `key`, after it and its colon.
+#[cfg(target_os = "linux")]
+fn proc_field(file: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{}", file)).ok()?;
+    text.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string())
+}
+
+/// The processor's name, as the system gives it.
+fn machine_cpu() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return sysctl("machdep.cpu.brand_string").map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').to_string());
+    #[cfg(target_os = "linux")]
+    return proc_field("cpuinfo", "model name");
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The machine's memory, bytes.
+fn machine_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return sysctl("hw.memsize").and_then(|b| Some(u64::from_ne_bytes(b.get(..8)?.try_into().ok()?)));
+    #[cfg(target_os = "linux")]
+    return proc_field("meminfo", "MemTotal").and_then(|v| v.trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb * 1024);
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The commit of the repository this program was run from (the one its executable is in, as
+/// `target/release/rays` is), and whether its sources had changes not committed. As the
+/// repository stands now, which needn't be what the program was built from.
+fn source_revision() -> (Option<String>, Option<bool>) {
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return (None, None) };
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().ok()
+        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let commit = git(&["rev-parse", "HEAD"]);
+    let dirty = commit.as_ref().and_then(|_| git(&["status", "--porcelain", "--", ":/src", ":/shaders", ":/Cargo.toml", ":/Cargo.lock", ":/build.rs"]))
+        .map(|s| !s.is_empty());
+    (commit, dirty)
+}
+
+/// The process's memory and the machine's now (`report::Reading`). macOS: the footprint and
+/// its lifetime peak and page-ins by `proc_pid_rusage`; free memory as `memory_pressure`
+/// gives it (`kern.memorystatus_level`, a percentage, of the machine's); swapping by
+/// `host_statistics64`.
+#[cfg(target_os = "macos")]
+fn read_memory() -> Option<report::Reading> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+    if got != 0 {
+        return None;
+    }
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    #[allow(deprecated)]
+    let host = unsafe { libc::mach_host_self() };
+    let vm_ok = unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, (&mut vm as *mut libc::vm_statistics64).cast(), &mut count) } == 0;
+    let level = sysctl("kern.memorystatus_level").and_then(|b| Some(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?)));
+    let free = level.zip(machine_memory()).map_or(0, |(percent, total)| total / 100 * percent as u64);
+    Some(report::Reading {
+        footprint: info.ri_phys_footprint,
+        peak: info.ri_lifetime_max_phys_footprint,
+        pageins: info.ri_pageins,
+        free,
+        swapins: if vm_ok { vm.swapins } else { 0 },
+        swapouts: if vm_ok { vm.swapouts } else { 0 },
+    })
+}
+
+/// As on macOS, from `/proc`: resident size and its peak, major faults, available memory,
+/// pages swapped.
+#[cfg(target_os = "linux")]
+fn read_memory() -> Option<report::Reading> {
+    let kb = |v: String| v.trim_end_matches("kB").trim().parse::<u64>().ok().map(|k| k * 1024);
+    let vmstat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    let counter = |name: &str| vmstat.lines().find_map(|l| l.strip_prefix(name).and_then(|v| v.trim().parse::<u64>().ok())).unwrap_or(0);
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Fields after the command's closing parenthesis: majflt is the tenth.
+    let majflt = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(9)?.parse().ok()).unwrap_or(0);
+    Some(report::Reading {
+        footprint: proc_field("self/status", "VmRSS").and_then(kb)?,
+        peak: proc_field("self/status", "VmHWM").and_then(kb).unwrap_or(0),
+        pageins: majflt,
+        free: proc_field("meminfo", "MemAvailable").and_then(kb).unwrap_or(0),
+        swapins: counter("pswpin "),
+        swapouts: counter("pswpout "),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_memory() -> Option<report::Reading> {
+    None
+}
+
+/// Read memory into the run's report every `report::memory_interval()` seconds, for as long as
+/// the program runs.
+fn start_memory_sampler() {
+    std::thread::spawn(|| loop {
+        if let Some(r) = read_memory() {
+            report::log_memory(r);
+        }
+        std::thread::sleep(Duration::from_secs_f64(report::memory_interval()));
+    });
+}
+
+/// What a run is made with: the program, the machine.
+fn run_context() -> report::Context {
+    let (commit, dirty) = source_revision();
+    report::Context {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        commit,
+        dirty,
+        arguments: std::env::args().collect(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu: machine_cpu(),
+        threads: rayon::current_num_threads(),
+        memory: machine_memory(),
+    }
+}
+
 /// rays serve: run as a render server, and host the scene builder
 #[derive(Parser, Debug)]
 #[command(name = "rays serve", about = "Serve the scene builder, and render layers for it over HTTP", long_about = None)]
@@ -171,6 +315,35 @@ struct ServeArgs {
     allow_origin: Vec<String>,
 }
 
+/// rays report: what a render's runs did, from its saved state
+#[derive(Parser, Debug)]
+#[command(name = "rays report", about = "Print the report kept in a render's saved state: each run that added samples, \
+what it ran on, what rendered it and why, where its time and memory went", long_about = None)]
+struct ReportArgs {
+    ///The render's image (its state, <image>.accum, is read) or the state itself
+    #[arg(index = 1)]
+    render: String,
+
+    ///Print the report as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+/// `rays report`: print a render's report.
+fn print_report(a: ReportArgs) {
+    let path = if a.render.ends_with(".accum") { a.render.clone() } else { rendercontext::state_path_for(&a.render) };
+    let report = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))
+        .and_then(|bytes| rendercontext::report_in_state(&bytes).map_err(|e| format!("{}: {}", path, e)));
+    match report {
+        Ok(r) if a.json => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+        Ok(r) => print!("{}", r.summary()),
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        },
+    }
+}
+
 fn main() {
     // `rays serve ...` is a different program from `rays <scene>`: it has its own options.
     if std::env::args().nth(1).as_deref() == Some("serve") {
@@ -186,12 +359,26 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("report") {
+        print_report(ReportArgs::parse_from(std::env::args().skip(1)));
+        return;
+    }
     let args = Args::parse();
+    if args.time_map.is_some() {
+        rays::time_map::enable();
+    }
 
     println!("{}",
         style("# 1. - Parsing scene, building models").bold().cyan()
     );
 
+    // This run, for the render's report (`report`), kept in its saved state.
+    report::record();
+    let mut run = report::Run::starting();
+    run.context = run_context();
+    report::set_probe(read_memory);
+    report::enter("build");
+    start_memory_sampler();
     let build_start = Instant::now();
     let mut doc = scenefile::SceneFile::read_document(&args.scene).unwrap_or_else(|e| {
         eprintln!("{}", e);
@@ -215,6 +402,16 @@ fn main() {
         height: args.height,
         seed: args.seed,
     });
+    // Reading the scene and building its objects, each a part of it.
+    run.phases.push(report::Phase { name: "build".into(), seconds: build_start.elapsed().as_secs_f64(), footprint: report::read().map(|r| r.footprint) });
+    run.phases.extend(report::take_phases());
+    if let Some(c) = &args.crop {
+        if let Err(e) = s.image.crop(c[0], c[1], c[2], c[3]) {
+            eprintln!("Can't crop: {}", e);
+            std::process::exit(1);
+        }
+        println!("- Cropped to {}x{} at ({}, {}) of the {}x{} frame", c[2], c[3], c[0], c[1], s.image.frame.width, s.image.frame.height);
+    }
 
     let mut rc = RenderContext::new(
             s.image.width,
@@ -225,37 +422,76 @@ fn main() {
     if let Some(path) = &args.output {
         rc.output_filename = path.clone();
     }
-    // What renders the scene: the first of the GPU, the kernels on the CPU and the path tracer
+    // What renders the scene: the first of the GPU and the kernels on the CPU
     // that can, unless one was asked for.
     if args.path_tracer {
         s.render.integrator = scene::Integrator::Path;
+    } else if args.crop.is_some() {
+        // The GPU numbers its pixels' random streams within the image; the kernels on the CPU
+        // by the frame's (`kernels::frame_pixel`).
+        if matches!(s.render.integrator, scene::Integrator::Gpu) || args.gpu {
+            println!("- The GPU doesn't render a crop; rendering with the kernels on the CPU");
+        }
+        if s.render.integrator != scene::Integrator::Path {
+            s.render.integrator = scene::Integrator::Wavefront;
+        }
     } else if args.gpu {
         s.render.integrator = scene::Integrator::Gpu;
     } else if args.wavefront {
         s.render.integrator = scene::Integrator::Wavefront;
     }
-    let flat = if s.render.integrator != scene::Integrator::Path {
+    run.decision.asked = format!("{:?}", s.render.integrator).to_lowercase();
+    let refuse = |run: &mut report::Run, integrator: &str, reason: String| {
+        run.decision.refused.push(report::Refusal { integrator: integrator.into(), reason });
+    };
+    let lap = |run: &mut report::Run, name: &str, since: Instant| {
+        run.phases.push(report::Phase { name: name.into(), seconds: since.elapsed().as_secs_f64(), footprint: report::read().map(|r| r.footprint) });
+    };
+    report::enter("flatten");
+    let flatten_start = Instant::now();
+    // What the kernels can't shade, the host does, the kernels finding the hits
+    // (`FlatScene::build_host`): the path tracer renders only when asked to.
+    let host_throughout = |s: &scene::Scene, why: &str| {
+        println!("- The kernels can't shade this scene ({}); the host shades every vertex", why);
+        wavefront::flat::FlatScene::build_host(s).map_err(|e| println!("- Nor can the host ({})", e)).ok()
+    };
+    let mut flat = if s.render.integrator != scene::Integrator::Path {
         match wavefront::flat::FlatScene::build(&s) {
-            Ok(f) => {
-                println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
-                    f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
-                Some(f)
-            },
-            Err(e) => {
-                println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", e);
-                None
-            },
+            Ok(f) => Some(f),
+            Err(e) => host_throughout(&s, &e),
         }
     } else {
-        None
+        // The path tracer's way: the scene's own code shades every vertex, the kernels only
+        // finding the hits.
+        println!("- The host shades every vertex, as the path tracer did");
+        wavefront::flat::FlatScene::build_host(&s).map_err(|e| println!("- The host can't shade this scene ({})", e)).ok()
     };
+    if let Some(f) = &flat {
+        println!("- Wavefront integrator: {} primitives, {} planes, {} materials, {} emitters",
+            f.prims.len(), f.planes.len(), f.materials.len(), f.emitters.len());
+    }
+    {
+        lap(&mut run, "flatten", flatten_start);
+        // (And what it reported of itself: objects slow to flatten, ground baked at vertices.)
+        run.phases.extend(report::take_phases());
+    }
     #[cfg(feature = "gpu")]
     let try_gpu = match s.render.integrator {
         scene::Integrator::Gpu => true,
         // Unasked, only a GPU that is one.
-        scene::Integrator::Auto => gpu::GpuRenderer::hardware().is_ok(),
+        scene::Integrator::Auto => match gpu::GpuRenderer::hardware() {
+            Ok(()) => true,
+            Err(e) => {
+                refuse(&mut run, "gpu", e);
+                false
+            },
+        },
         _ => false,
     };
+    #[cfg(feature = "gpu")]
+    let gpu_start = Instant::now();
+    #[cfg(feature = "gpu")]
+    report::enter("gpu set-up");
     #[cfg(feature = "gpu")]
     let mut gpu = match (&flat, try_gpu) {
         (Some(f), true) => match gpu::GpuRenderer::new(&s, f) {
@@ -263,10 +499,18 @@ fn main() {
                 println!("- GPU: {}", g.adapter_name);
                 let parts: Vec<String> = g.setup.iter().map(|(what, seconds)| format!("{} {:.0} ms", what, seconds * 1e3)).collect();
                 println!("- GPU set up in {:.0} ms: {}", g.setup.iter().map(|p| p.1).sum::<f64>() * 1e3, parts.join(", "));
+                lap(&mut run, "gpu set-up", gpu_start);
+                run.phases.extend(report::take_phases());
+                let adapter = g.adapter_name.trim_end_matches(", tracing by ray queries").to_string();
+                let buffers = g.buffers.iter().map(|&(name, bytes)| report::GpuBuffer { name: name.into(), bytes }).collect();
+                run.decision.gpu = Some(report::Gpu { adapter, ray_queries: g.ray_queries(), lanes: g.lanes, buffers });
                 Some(g)
             },
             Err(e) => {
                 println!("- The GPU can't render this scene ({}); rendering with the wavefront integrator", e);
+                lap(&mut run, "gpu set-up", gpu_start);
+                run.phases.extend(report::take_phases());
+                refuse(&mut run, "gpu", e);
                 None
             },
         },
@@ -279,17 +523,37 @@ fn main() {
     #[cfg(not(feature = "gpu"))]
     if s.render.integrator == scene::Integrator::Gpu {
         println!("- This build has no GPU support (build with --features gpu); rendering with the wavefront integrator");
+        refuse(&mut run, "gpu", "this build has no GPU support".into());
     }
     // Without the GPU the kernels run here, over the same buffers.
+    report::enter("kernel buffers");
+    let buffers_start = Instant::now();
     let buffers = match flat.as_ref().filter(|_| !on_gpu).map(|f| kernels::Buffers::build(&s, f)) {
         Some(Ok(b)) => Some(b),
+        Some(Err(why)) if !flat.as_ref().is_some_and(|f| f.all_host) => {
+            flat = host_throughout(&s, &why);
+            flat.as_ref().and_then(|f| kernels::Buffers::build(&s, f).map_err(|e| {
+                println!("- The wavefront integrator can't render this scene ({})", e);
+                refuse(&mut run, "wavefront", e.to_string());
+            }).ok())
+        },
         Some(Err(why)) => {
-            println!("- The wavefront integrator can't render this scene ({}); rendering with the path tracer", why);
+            println!("- The wavefront integrator can't render this scene ({})", why);
+            refuse(&mut run, "wavefront", why.to_string());
             None
         },
         None => None,
     };
-    println!("- Integrator: {}", if on_gpu { "the kernels on the GPU" } else if buffers.is_some() { "the kernels on the CPU (wavefront)" } else { "the path tracer" });
+    if flat.is_some() && !on_gpu {
+        lap(&mut run, "kernel buffers", buffers_start);
+    }
+    if !on_gpu && buffers.is_none() {
+        eprintln!("Nothing can render this scene");
+        std::process::exit(1);
+    }
+    let host_only = flat.as_ref().is_some_and(|f| f.all_host);
+    println!("- Integrator: {}", if on_gpu { "the kernels on the GPU" } else if host_only { "the kernels on the CPU (wavefront), the host shading every vertex" } else { "the kernels on the CPU (wavefront)" });
+    run.decision.integrator = (if on_gpu { "gpu" } else if s.render.integrator == scene::Integrator::Path { "path" } else { "wavefront" }).into();
 
     // Carry on from where an earlier render of the same scene stopped, if there was one.
     let state_path = rendercontext::state_path_for(&rc.output_filename);
@@ -301,7 +565,13 @@ fn main() {
     }
     // Each integrator's samples are its own, so a saved state is one's.
     let key = rendercontext::render_key(&contents, (args.width, args.height, args.seed))
-        ^ if on_gpu { 0x6770_7500_0000_0001 } else if buffers.is_some() { 0x7761_7665_6672_6f6e } else { 0 };
+        ^ args.crop.as_ref().map_or(0, |c| c.iter().fold(0x6372_6f70_u64, |h, &v| h.rotate_left(17) ^ (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+        ^ if on_gpu { 0x6770_7500_0000_0001 } else if s.render.integrator == scene::Integrator::Path { 0x686f_7374_7468_726f } else { 0x7761_7665_6672_6f6e };
+    // The objects the host answers for, by name, for what it did for each.
+    if let Some(f) = &flat {
+        run.object_names = kernels::host::object_names(&s, f);
+    }
+    rc.run = run;
     if !args.fresh && std::path::Path::new(&state_path).exists() {
         match rc.load_state(&state_path, key) {
             Ok(()) => println!("- Resuming from {:.1} samples per pixel on average, {} at least ({})",
@@ -349,6 +619,9 @@ fn main() {
     }
 
     let kernels = flat.as_ref().zip(buffers).map(|(f, b)| wavefront::integrator::Kernels::with(&s, f, b));
+    let render_start = Instant::now();
+    rc.run.phases.push(report::Phase { name: "render".into(), seconds: 0., footprint: None });
+    report::enter("render");
     let rcmtx = Mutex::new(rc);
 
     println!("{}",
@@ -385,7 +658,7 @@ fn main() {
         #[cfg(feature = "gpu")]
         gpu.as_mut().unwrap().render(&s, flat.as_ref().unwrap(), &rcmtx, after_pass);
     } else {
-    rendercontext::render(&s, &rcmtx, kernels.as_ref(),
+    rendercontext::render(&s, &rcmtx, kernels.as_ref().expect("the kernels, where not on the GPU"),
         |rc| {
             pb.set_position(rc.progress_percentage(&s) as u64);
             pb.set_message(rc.progress(&s));
@@ -419,7 +692,11 @@ fn main() {
     }
     pb.finish();
 
-    let rc = rcmtx.lock().unwrap();
+    let mut rc = rcmtx.lock().unwrap();
+    if let Some(render) = rc.run.phases.iter_mut().rfind(|p| p.name == "render") {
+        render.seconds = render_start.elapsed().as_secs_f64();
+        render.footprint = report::read().map(|r| r.footprint);
+    }
     if rc.samples_rendered > 0 {
         save_state(&state_path, &rc.encode_state(key));
     }
@@ -451,6 +728,13 @@ fn main() {
     }
     paint::poor_mans(&img, &s.output);
     rc.print_stats();
+    // Everything is written: end here rather than free the scene piece by piece, which took
+    // 0.65 to 1.3 s of `alpine-closeup`'s every run (and, swapping, may read back from disk
+    // what it frees).
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(0);
 }
 
 /// Write the render's profile, each pixel's time (see `time_map`), and summarise it.
@@ -494,7 +778,8 @@ fn measure_variance(s: &mut scene::Scene, runs: usize, output_filename: &str, wr
         s.render.seed = base.wrapping_add(i as u64);
         let rc = Mutex::new(RenderContext::new(s.image.width, s.image.height, false, output_filename));
         let start = Instant::now();
-        rendercontext::render(s, &rc, None, |_| None::<()>, |_| ());
+        let (flat, layout) = wavefront::integrator::lay_out(s).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
+        rendercontext::render(s, &rc, &wavefront::integrator::Kernels::laid_out(s, &flat, layout), |_| None::<()>, |_| ());
         let t = start.elapsed().as_secs_f64();
         seconds += t;
         println!("- Render {} of {} (seed {}): {:.2} s", i + 1, runs, s.render.seed, t);
@@ -536,6 +821,7 @@ fn compare_with(img: &output::LinearImage, reference: &str, output_filename: &st
     println!("{}", style("# Comparison").bold().cyan());
     println!("- Reference: {}", reference);
     println!("- Exposure fit: {:.4} (1 means the same brightness)", c.exposure);
+    println!("- Mean brightness: {:.4} of the reference's", c.mean_ratio);
     println!("- RMSE: {:.5}, after exposure fit: {:.5}", c.rmse, c.rmse_fitted);
     println!("- Mean FLIP error: {:.4} (error map: {})", c.flip_mean, map_path.display());
     println!("- Reference at this size: {}", reference_path);

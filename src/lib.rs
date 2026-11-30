@@ -24,6 +24,7 @@ pub mod schema;
 #[cfg(feature = "cli")]
 pub mod server;
 pub mod preview;
+pub mod raycaster;
 pub mod ray;
 pub mod color;
 pub mod spectrum;
@@ -59,6 +60,7 @@ pub mod material {
     pub mod noise;
     pub mod grass;
     pub mod bump;
+    pub mod library;
     pub mod rock;
     pub mod soil;
     pub mod snow;
@@ -106,10 +108,13 @@ pub mod shapes {
     pub mod tessellated;
     pub mod text;
     pub mod lod;
+    pub mod leaving;
     pub mod displaced;
     pub mod group;
 }
 pub mod bvh;
+#[cfg(test)]
+mod bvh_measure;
 pub mod scenegraph;
 pub mod scene;
 pub mod scenefile;
@@ -121,6 +126,7 @@ pub mod ocean;
 pub mod camera;
 pub mod trace;
 pub mod rendercontext;
+pub mod report;
 pub mod paint;
 pub mod output;
 #[cfg(feature = "cli")]
@@ -136,11 +142,15 @@ pub mod procedural {
     pub mod tree;
     pub mod succulent;
     pub mod forest;
+    pub mod tree_cache;
     pub mod ecosystem;
     pub mod heightmap;
     pub mod grass;
     pub mod rock;
     pub mod iceberg;
+    pub mod breaker;
+    pub mod wave_tank;
+    pub mod building;
     pub mod nubis_clouds;
     pub mod cauliflower;
     pub mod hogan_kew_cirrus;
@@ -153,6 +163,7 @@ pub mod procedural {
     pub mod hill_cloud;
     pub mod cumulonimbus;
     pub mod fractus;
+    pub mod plume;
     pub mod arcus;
     pub mod lightning;
     pub mod valley_fog;
@@ -161,6 +172,7 @@ pub mod procedural {
 }
 pub mod participatingmedia;
 pub mod noise;
+pub mod patterns;
 pub mod terrain;
 pub mod expr;
 pub mod graph;

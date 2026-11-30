@@ -39,6 +39,88 @@ pub struct Water {
     pub foam: Option<Vec<f32>>,
 }
 
+/// A surface's parameters at a point, as a rough plastic's: what the kernels need to shade it
+/// there without its own code, when it is shaded at vertices rather than at each hit
+/// (`MaterialModel::bake`; plan.md section 18). `coat` is the share coated: 0 for a Lambertian
+/// surface, 1 for a plastic, between for a blend of the two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Baked {
+    pub albedo: Color,
+    pub refractive_index: f64,
+    pub roughness: f64,
+    pub coat: f64,
+}
+
+impl Baked {
+    /// Lambertian, of `albedo`.
+    pub fn diffuse(albedo: Color) -> Baked {
+        Baked { albedo, refractive_index: 1.5, roughness: 1., coat: 0. }
+    }
+
+    /// `t` of `other` blended into this: albedo and coat as the shares of the surface they are,
+    /// the coat's refractive index and roughness weighted by the coat each brings.
+    pub fn mix(&self, other: &Baked, t: f64) -> Baked {
+        let t = t.clamp(0., 1.);
+        let coat = self.coat * (1. - t) + other.coat * t;
+        let (a, b) = (self.coat * (1. - t), other.coat * t);
+        let by_coat = |x: f64, y: f64| if a + b > 0. { (x * a + y * b) / (a + b) } else { x * (1. - t) + y * t };
+        Baked {
+            albedo: self.albedo * (1. - t) + other.albedo * t,
+            refractive_index: by_coat(self.refractive_index, other.refractive_index),
+            roughness: by_coat(self.roughness, other.roughness),
+            coat,
+        }
+    }
+}
+
+/// What covers a surface at a vertex, for shading it there (plan.md section 18): the shares of
+/// snow, glacier ice and water over it, the snow's age (0 settled, 1 firn) and the ice's
+/// blueness (0 white, 1 blue), and the rest bare, `bare`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Covered {
+    pub bare: Baked,
+    pub snow: f64,
+    pub snow_age: f64,
+    pub ice: f64,
+    pub blue: f64,
+    pub water: f64,
+}
+
+impl Covered {
+    /// Bare all over.
+    pub fn bare(bare: Baked) -> Covered {
+        Covered { bare, snow: 0., snow_age: 0., ice: 0., blue: 0., water: 0. }
+    }
+
+    /// `t` of `other` blended into this.
+    pub fn mix(&self, other: &Covered, t: f64) -> Covered {
+        let t = t.clamp(0., 1.);
+        let f = |a: f64, b: f64| a * (1. - t) + b * t;
+        Covered { bare: self.bare.mix(&other.bare, t), snow: f(self.snow, other.snow), snow_age: f(self.snow_age, other.snow_age),
+                  ice: f(self.ice, other.ice), blue: f(self.blue, other.blue), water: f(self.water, other.water) }
+    }
+
+    /// Three blended by barycentric weights `w` (summing to 1): across a triangle from its
+    /// corners'.
+    pub fn interpolate(c: [&Covered; 3], w: [f64; 3]) -> Covered {
+        let ab = w[0] + w[1];
+        let first = if ab > 0. { c[0].mix(c[1], w[1] / ab) } else { *c[0] };
+        first.mix(c[2], w[2])
+    }
+}
+
+/// What the kernels need of a ground shaded at its vertices (`Covered`) besides the covers:
+/// snow's spherical albedo, settled and firn (shaded as Lambertian there); glacier ice, white and
+/// blue, as a rough dielectric surface (`refractive index`, `roughness` as a plastic's: alpha is
+/// its square) over its body's albedo; and its rivers' and lakes' water.
+pub struct GroundExport {
+    pub snow: [Color; 2],
+    pub ice: [Color; 2],
+    pub ice_index: f64,
+    pub ice_roughness: [f64; 2],
+    pub water: Option<Water>,
+}
+
 pub trait MaterialModel: Sync{
     /// Scatter an intersection ray.
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay;
@@ -66,6 +148,23 @@ pub trait MaterialModel: Sync{
     /// This material as data, for the wavefront integrator (`wavefront::flat`); None if it
     /// can't be.
     fn flat(&self) -> Option<crate::wavefront::flat::FlatMaterial> { None }
+
+    /// Its parameters at the hit, as a plastic's (`Baked`), for shading at vertices; None for a
+    /// material that isn't a plastic, a Lambertian surface or a blend of them.
+    fn bake(&self, _i: &Intersection, _s: &Scene) -> Option<Baked> { None }
+
+    /// Whether `scatter`'s `emit` is always the light returned by `functions`' direct lighting
+    /// (`direct_lighting`, `scatter_bsdf`), or nothing, unscaled: then the sun's and the sky's
+    /// shadow rays can be kept and traced later, the light they bring taken back if blocked
+    /// (`functions::defer`). Not for a material that scales or builds its emit from such light
+    /// (noise, layered, leaf, subsurface), which would take back the wrong amount.
+    fn direct_emit(&self) -> bool { false }
+
+    /// The normal to shade with at a hit (whose normal is the surface's, already bumped by
+    /// its medium, if that is), if the material tilts it: a material's own bump map
+    /// (`bump::BumpedMaterial`), so its relief stays aligned with its pattern wherever it's
+    /// used. None to shade with the hit's normal.
+    fn shading_normal(&self, _i: &Intersection, _s: &crate::scene::Scene) -> Option<Vector3<f64>> { None }
 
     /// The sea's water, if this is its material and the GPU's kernel for it does all this one
     /// does (opaque water). See `ocean::PhysicalOcean`.
@@ -138,3 +237,37 @@ pub trait BSDFToRename{
 
 }
 */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_blend_takes_its_coat_from_what_is_coated() {
+        let rough = Baked { albedo: Color::new(0.4, 0.4, 0.4), refractive_index: 1.6, roughness: 0.3, coat: 1. };
+        let half = Baked::diffuse(Color::new(0.2, 0.2, 0.2)).mix(&rough, 0.5);
+        // The albedo and the coat by share; the coat's index and roughness all the plastic's,
+        // the Lambertian surface having none.
+        assert!((half.albedo.rgb.x - 0.3).abs() < 1e-12 && (half.coat - 0.5).abs() < 1e-12);
+        assert_eq!((half.refractive_index, half.roughness), (1.6, 0.3));
+        // Two coats, weighted by how much each brings.
+        let other = Baked { albedo: Color::black(), refractive_index: 1.4, roughness: 0.7, coat: 1. };
+        let both = rough.mix(&other, 0.25);
+        assert!((both.roughness - 0.4).abs() < 1e-12 && (both.refractive_index - 1.55).abs() < 1e-12);
+        // And the ends are the materials themselves.
+        assert_eq!(rough.mix(&other, 0.), rough);
+    }
+
+    #[test]
+    fn test_covers_interpolate_across_a_triangle() {
+        let corner = |snow: f64, grey: f64| Covered { snow, ..Covered::bare(Baked::diffuse(Color::new(grey, grey, grey))) };
+        let (a, b, c) = (corner(0., 0.1), corner(1., 0.4), corner(0.5, 0.7));
+        // At each corner, that corner's; at the middle, the mean.
+        for (w, at) in [([1., 0., 0.], &a), ([0., 1., 0.], &b), ([0., 0., 1.], &c)] {
+            let x = Covered::interpolate([&a, &b, &c], w);
+            assert!((x.snow - at.snow).abs() < 1e-12 && (x.bare.albedo.rgb.x - at.bare.albedo.rgb.x).abs() < 1e-12);
+        }
+        let mid = Covered::interpolate([&a, &b, &c], [1. / 3.; 3]);
+        assert!((mid.snow - 0.5).abs() < 1e-12 && (mid.bare.albedo.rgb.x - 0.4).abs() < 1e-12);
+    }
+}

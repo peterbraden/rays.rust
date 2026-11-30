@@ -27,7 +27,7 @@
 //! scheduler is for (plan.md sections 12 and 13; `scheduler`'s "CPU queue"): the stages cover
 //! what has been ported, and the rest is a queue of its own served by the renderer's code.
 
-use crate::bvh::Bvh;
+use crate::bvh::BinaryBvh;
 use crate::color::Color;
 use crate::environment::Distribution1D;
 use crate::intersection::RawIntersection;
@@ -46,6 +46,108 @@ pub enum Prim {
     Sphere { center: Vector3<f64>, radius: f64 },
     /// The infinite plane y = `y`, its normal facing each ray (as `Plane`); kept out of the BVH.
     Plane { y: f64 },
+}
+
+/// How many segments around a tessellated circle (`Geometry::tessellate`): its chords are
+/// within 0.2% of its radius, and the triangles are scaled to the shape's area.
+pub const TESSELLATION: usize = 48;
+
+/// The triangles of a sphere tessellated in rings (`Geometry::tessellate`), facing outwards,
+/// scaled about its centre so that their area is the sphere's.
+pub fn sphere_triangles(center: &Vector3<f64>, radius: f64) -> Vec<(Prim, u32)> {
+    let (around, rings) = (TESSELLATION, TESSELLATION / 2);
+    let at = |i: usize, j: usize| {
+        let (theta, phi) = (std::f64::consts::PI * j as f64 / rings as f64, 2. * std::f64::consts::PI * i as f64 / around as f64);
+        Vector3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin())
+    };
+    let mut unit = Vec::new();
+    for j in 0..rings {
+        for i in 0..around {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            if j > 0 {
+                unit.push([a, b, d]);
+            }
+            if j + 1 < rings {
+                unit.push([b, c, d]);
+            }
+        }
+    }
+    let area: f64 = unit.iter().map(|v| (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.).sum();
+    let r = radius * (4. * std::f64::consts::PI / area).sqrt();
+    unit.into_iter().map(|v| {
+        // (Wound to face away from the centre.)
+        let mut v = v.map(|p| center + p * r);
+        if (v[1] - v[0]).cross(&(v[2] - v[0])).dot(&(v[0] - center)) < 0. {
+            v.swap(1, 2);
+        }
+        (Prim::Triangle { v, n: None }, 0)
+    }).collect()
+}
+
+/// The camera's view as the planes through its eye and each side of the image, facing in, if
+/// it has one (a perspective camera, of less than a half turn each way).
+struct View {
+    eye: Vector3<f64>,
+    planes: [Vector3<f64>; 4],
+}
+
+/// How far past the image's edges, as a fraction of the distance, `View::holds` reaches.
+const VIEW_MARGIN: f64 = 0.1;
+
+fn view(s: &Scene) -> Option<View> {
+    let ray = |x: f64, y: f64| s.camera.get_ray(x, y, 0., 0.);
+    let centre = ray(0.5, 0.5);
+    let corners = [ray(0., 0.), ray(1., 0.), ray(1., 1.), ray(0., 1.)].map(|r| r.rd.normalize());
+    let d = centre.rd.normalize();
+    let planes: [Vector3<f64>; 4] = std::array::from_fn(|i| {
+        let n = corners[i].cross(&corners[(i + 1) % 4]);
+        if n.dot(&d) < 0. { -n } else { n }
+    });
+    // (Not where the sides meet in a line, or don't hold the middle: an orthographic or
+    // spherical camera.)
+    let sound = planes.iter().all(|n| n.norm() > 1e-6 && n.normalize().dot(&d) > 1e-3);
+    sound.then(|| View { eye: centre.ro, planes: planes.map(|n| n.normalize()) })
+}
+
+impl View {
+    /// Whether a piece about `p` of size `size` may be seen.
+    fn holds(&self, p: &Vector3<f64>, size: f64) -> bool {
+        let to = p - self.eye;
+        let reach = VIEW_MARGIN * to.norm() + size;
+        self.planes.iter().all(|n| n.dot(&to) >= -reach)
+    }
+}
+
+/// A phase of the render's report (`report::phase`), named when it ends if it took long
+/// enough to matter.
+struct SlowPhase<F: Fn() -> String> {
+    began: web_time::Instant,
+    name: F,
+}
+
+impl<F: Fn() -> String> Drop for SlowPhase<F> {
+    fn drop(&mut self) {
+        let seconds = self.began.elapsed().as_secs_f64();
+        if seconds > 0.25 {
+            crate::report::phase((self.name)(), seconds);
+        }
+    }
+}
+
+/// Whether a shape can be sampled as a light (`Geometry::sample_from`), as from a point well
+/// outside it: not only that it says it has an area.
+fn samples_itself(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send)) -> bool {
+    let b = g.bounds();
+    let size = (b.max - b.min).norm();
+    g.surface_area() > 0. && size.is_finite() && g.sample_from(&(b.max.coords + Vector3::repeat(size + 1.)), [0.3, 0.6, 0.5]).is_some()
+}
+
+/// The area of `prims`' triangles.
+pub fn triangles_area(prims: &[(Prim, u32)]) -> f64 {
+    prims.iter().map(|(p, _)| match p {
+        Prim::Triangle { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
+        _ => 0.,
+    }).sum()
 }
 
 /// The nearest a shape its own code intersects is asked for a hit: such shapes find their
@@ -208,6 +310,8 @@ pub enum FlatMaterial {
     /// A material that isn't data: `FlatScene::hosts[object]`'s own, asked through
     /// `MaterialModel::scatter` as the recursive tracer does.
     Host { object: u32 },
+    /// The procedural rock (`material::rock::Rock::export`; `pathtrace::MAT_ROCK`).
+    Rock { record: Vec<f32> },
 }
 
 impl FlatMaterial {
@@ -231,19 +335,85 @@ impl FlatMaterial {
     }
 }
 
+/// `FlatScene::prim_cover` of a primitive not shaded at its vertices.
+pub const NO_COVER: u32 = u32::MAX;
+
+/// A triangle is shaded at its vertices only if its longest edge spans no more than this many
+/// pixels from the camera: the displaced patches, diced a pixel apart, are; the clipmap's
+/// rings further out, whose vertices are many pixels apart, would blur the cover's edges
+/// (snow, rock bands: a mean FLIP of 0.02 on terrain-alpine), and are shaded at their hits.
+pub const BAKE_PIXELS: f64 = 2.;
+
+/// The covers of the vertices of `prims`, an object's (`o`), baked once a vertex (`covers`
+/// gains them): each triangle's corners' indices into `covers`, in order, or `NO_COVER` for one
+/// too large on the screen (`BAKE_PIXELS`). None if its medium doesn't bake (most don't: only a
+/// landscape's ground is shaded at its vertices), found at the first vertex. Vertices are
+/// shared between triangles by their position, and each is baked with its own normal and its
+/// first triangle's face (for where it was displaced from).
+fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, prims: &[(Prim, u32)],
+                 covers: &mut Vec<crate::material::model::Covered>) -> Option<Vec<[u32; 3]>> {
+    use rayon::prelude::*;
+    let corners = |p: &Prim| match p {
+        Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
+        _ => None,
+    };
+    let at = |point: Vector3<f64>, normal: Vector3<f64>, face: u32| crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 };
+    // (`RAYS_SHADE_AT_HITS=1` shades every hit by its material, to compare.)
+    if std::env::var_os("RAYS_SHADE_AT_HITS").is_some() {
+        return None;
+    }
+    let (v, n) = prims.iter().find_map(|(p, _)| corners(p))?;
+    o.medium.bake_at(&at(v[0], n[0], prims[0].1), s)?;
+    let began = web_time::Instant::now();
+    // The camera's position and the angle a pixel subtends, at the image's middle.
+    // (`Camera::get_ray` takes the image's coordinates from 0 to 1: in pixels, the two rays
+    // were far off the image, the angle between them many pixels', and nearly every triangle
+    // of a landscape baked, 1.2 million vertices for 40 s.)
+    let w = s.image.width as f64;
+    let (a, b) = (s.camera.get_ray(0.5, 0.5, 0., 0.), s.camera.get_ray(0.5 + 1. / w, 0.5, 0., 0.));
+    let (eye, pixel) = (a.ro, a.rd.normalize().angle(&b.rd.normalize()).max(1e-12));
+    // And in the camera's view: most of a landscape's triangles, all of the planet's patches,
+    // are off the image, and paths reach few of them (shaded at their hits when they do).
+    let seen = view(s);
+    let small = |v: &[Vector3<f64>; 3]| {
+        let size = (v[1] - v[0]).norm().max((v[2] - v[1]).norm()).max((v[0] - v[2]).norm());
+        let centre = (v[0] + v[1] + v[2]) / 3.;
+        let distance = (centre - eye).norm();
+        size <= BAKE_PIXELS * pixel * distance && seen.as_ref().is_none_or(|f| f.holds(&centre, size))
+    };
+    // Each distinct vertex, by its position's bits.
+    let mut index: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
+    let mut unique: Vec<(Vector3<f64>, Vector3<f64>, u32)> = Vec::new();
+    let mut out = Vec::with_capacity(prims.len());
+    for (p, face) in prims {
+        let Some((v, n)) = corners(p).filter(|(v, _)| small(v)) else { out.push([NO_COVER; 3]); continue };
+        out.push(std::array::from_fn(|k| {
+            let key = [v[k].x.to_bits(), v[k].y.to_bits(), v[k].z.to_bits()];
+            *index.entry(key).or_insert_with(|| { unique.push((v[k], n[k], *face)); (covers.len() + unique.len() - 1) as u32 })
+        }));
+    }
+    let baked: Vec<crate::material::model::Covered> = unique.par_iter()
+        .map(|&(point, normal, face)| o.medium.bake_at(&at(point, normal, face), s).unwrap_or_else(|| crate::material::model::Covered::bare(crate::material::model::Baked::diffuse(crate::color::Color::black()))))
+        .collect();
+    crate::report::phase(format!("flatten: {} vertices shaded at baking", baked.len()), began.elapsed().as_secs_f64());
+    covers.extend(baked);
+    Some(out)
+}
+
 /// The flattened scene.
 pub struct FlatScene {
     /// Bounded primitives, in the BVH's order, with their materials.
     pub prims: Vec<Prim>,
     pub prim_material: Vec<u32>,
-    pub bvh: Bvh,
+    pub bvh: BinaryBvh,
     /// Unbounded primitives (planes), and their materials.
     pub planes: Vec<(Prim, u32)>,
     pub materials: Vec<FlatMaterial>,
     /// Emitting primitives (indices into `prims`), chosen to sample by power.
     pub emitters: Vec<u32>,
     pub emitter_choice: Distribution1D,
-    /// Each primitive's index in `emitters`, if it is one.
+    /// Each primitive's index in `emitters`, if it is one (and after the primitives and the
+    /// planes, each shape's: a light the host samples).
     pub emitter_index: Vec<Option<u32>>,
     /// The skysphere, evaluated (by its material) for rays that escape.
     pub sky: Option<std::sync::Arc<crate::sceneobject::SceneObject>>,
@@ -255,28 +425,59 @@ pub struct FlatScene {
     /// Where there are hosts: each primitive's place among its object's (its face, for
     /// `Geometry::uv`: a mesh flattens to its triangles in order). Empty otherwise.
     pub prim_face: Vec<u32>,
+    /// What covers the ground at each vertex of the triangles shaded at their vertices
+    /// (`Medium::bake_at`; plan.md section 18), each vertex once.
+    pub covers: Vec<crate::material::model::Covered>,
+    /// Where there are any: each primitive's vertices' covers, indices into `covers` (in its
+    /// corners' order), or `NO_COVER` for a primitive shaded at its hits.
+    pub prim_cover: Vec<[u32; 3]>,
     /// Participating media, as data (`volume::Volume::flat`). The GPU's kernels track paths
     /// through them; this crate's own stages don't (`FlatScene::needs_kernels`).
     pub media: Vec<crate::volume::FlatMedium>,
+    /// How many objects are lights the host shades (textured lights): primitives among
+    /// `emitters`, whose light the host gives (`HostShapes::emitted`), which the GPU can't ask.
+    pub host_emitters: usize,
+    /// Whether the host shades every vertex and every escape (spectral rendering, media
+    /// sampled equi-angularly), the kernels only finding the hits (`Kernels::batch_host`);
+    /// every material is then the host's, and the kernels sample no lights.
+    pub all_host: bool,
 }
 
 impl FlatScene {
     /// Flatten a parsed scene, or say why it can't be.
     pub fn build(s: &Scene) -> Result<FlatScene, String> {
+        // Spectral rendering, and media sampled equi-angularly along every ray, the kernels
+        // have no code for: the host shades every vertex and every escape, as the path tracer
+        // does (`FlatScene::all_host`; `integrator::Kernels::batch_host`), the kernels finding
+        // the hits.
+        FlatScene::build_with(s, s.render.spectral || crate::volume::any_equiangular(s))
+    }
+
+    /// The scene for the host to shade throughout (`all_host`), the kernels finding the hits:
+    /// what a scene the kernels can't shade renders with, as it refuses nothing.
+    pub fn build_host(s: &Scene) -> Result<FlatScene, String> {
+        FlatScene::build_with(s, true)
+    }
+
+    fn build_with(s: &Scene, all_host: bool) -> Result<FlatScene, String> {
         let mut problems = Vec::new();
-        if s.render.spectral {
-            problems.push("spectral rendering".to_string());
-        }
-        if s.render.motion {
-            problems.push("motion blur".to_string());
-        }
+        // (With motion blur, what moves is the host's: a moving transform doesn't flatten. The
+        // host sets each sample's time for what it does for the sample's path.)
         let mut sky = None;
         let mut materials: Vec<FlatMaterial> = Vec::new();
-        let mut bounded: Vec<(Prim, u32, u32)> = Vec::new();
+        // (Each with its material, its face, and its vertices' baked covers, if its object's
+        // ground is shaded at vertices: indices into `covers`, `NO_COVER` otherwise.)
+        let mut bounded: Vec<(Prim, u32, u32, [u32; 3])> = Vec::new();
+        let mut covers: Vec<crate::material::model::Covered> = Vec::new();
         let mut hosts = Vec::new();
         let mut shapes = Vec::new();
         let mut planes: Vec<(Prim, u32)> = Vec::new();
         let mut media = Vec::new();
+        // Why each medium the host walks isn't the kernels' (`host_media`).
+        let mut host_media: Vec<String> = Vec::new();
+        let mut host_emitters = 0;
+        // The shapes (their places in `shapes`) that are lights the host samples.
+        let mut host_lights: Vec<usize> = Vec::new();
         let objects = s.objects.items().iter().chain(s.objects.infinite_items.iter());
         let (mut shapes_seen, mut unflat_shapes, mut unflat_materials) = (0, 0, 0);
         // Which objects are in the way, for whoever wants the scene on the GPU: each by its
@@ -292,43 +493,106 @@ impl FlatScene {
             }
         };
         for o in objects {
+            // (An object slow to flatten, a landscape's millions of triangles, is a phase of the
+            // render's report.)
+            let _timed = SlowPhase { began: web_time::Instant::now(), name: || match s.source_index(o) {
+                Some(i) => format!("flatten: objects[{}] ({})", i, o.geometry.kind()),
+                None => format!("flatten: {}", o.geometry.kind()),
+            } };
             shapes_seen += 1;
+            if all_host {
+                // Every object's material the host's, its shape primitives where it flattens
+                // (lights too: the host samples them by their own shapes, as it does all
+                // lights), the rest its own code's, media included.
+                let prims = if o.geometry.is_stochastic() { None } else { o.geometry.flatten_faces() };
+                if prims.is_none() && !o.geometry.is_stochastic() && o.medium.material_at(Vector3::zeros()).is_sky() {
+                    sky = Some(o.clone());
+                    continue;
+                }
+                hosts.push(o.clone());
+                let index = materials.len() as u32;
+                materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                match prims {
+                    Some(prims) => for (p, face) in prims {
+                        match p {
+                            Prim::Plane { .. } => planes.push((p, index)),
+                            _ => bounded.push((p, index, face, [NO_COVER; 3])),
+                        }
+                    },
+                    None => shapes.push((o.clone(), index)),
+                }
+                continue;
+            }
             if o.geometry.is_stochastic() {
                 let material = o.medium.material_at(Vector3::zeros());
-                match (o.geometry.medium(), material.medium()) {
+                let why = match (o.geometry.medium(), material.medium()) {
                     (Some(volume), Some(scattering)) => match volume.flat(scattering) {
-                        Ok(m) => media.push(m),
-                        Err(why) => {
-                            problems.push("participating media the kernels have no code for".to_string());
-                            blocked(o, &format!(", a medium: {}", why));
+                        Ok(m) => {
+                            media.push(m);
+                            continue;
                         },
+                        Err(why) => why,
                     },
-                    _ => {
+                    _ => "not a medium the kernels know".to_string(),
+                };
+                // Otherwise walked by its own code, as a shape the host intersects: its
+                // collisions are its vertices, which its material shades (`host_media`).
+                let hostable = match o.geometry.medium() {
+                    Some(volume) => volume.hostable(),
+                    None if material.is_emitter() => Err("it emits"),
+                    None => Ok(()),
+                };
+                match hostable {
+                    Ok(()) => {
+                        hosts.push(o.clone());
+                        materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                        shapes.push((o.clone(), materials.len() as u32 - 1));
+                        host_media.push(why);
+                    },
+                    Err(unhosted) => {
                         problems.push("participating media the kernels have no code for".to_string());
-                        blocked(o, ", a medium");
+                        blocked(o, &if why == unhosted { format!(", a medium: {}", why) } else { format!(", a medium: {}, and {}", why, unhosted) });
                     },
                 }
                 continue;
             }
-            let prims = match o.geometry.flatten() {
+            let prims = match o.geometry.flatten_faces() {
                 Some(prims) => Some(prims),
+                // A light must be primitives, for the stages to sample by area: within a small
+                // fraction of its surface if not exactly.
+                None if o.medium.material_at(Vector3::zeros()).is_emitter() && o.medium.flat_material().is_some()
+                    && let Some(prims) = o.geometry.tessellate() => Some(prims),
                 None if o.medium.material_at(Vector3::zeros()).is_sky() => {
                     sky = Some(o.clone());
                     continue;
                 },
-                // Light passes it in part, which the stages' shadow rays can't say.
-                None if o.geometry.transmits() => {
-                    unflat_shapes += 1;
-                    blocked(o, ", which light passes through");
-                    continue;
-                },
+                // (Light that passes it in part, the host's shadow rays let through as its own
+                // code says: `HostShapes::transmittance`.)
                 // Kept whole, for its own code to intersect.
                 None => None,
             };
+            // A light that can't be primitives but samples itself (a lightning channel) is a
+            // shape the host intersects and samples (`HostShapes::sample_light`), its light the
+            // host's to give (`HostShapes::emitted`).
+            if prims.is_none() && o.medium.material_at(Vector3::zeros()).is_emitter() && samples_itself(&*o.geometry) && o.medium.part(1).is_none() {
+                hosts.push(o.clone());
+                host_emitters += 1;
+                materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                shapes.push((o.clone(), materials.len() as u32 - 1));
+                host_lights.push(shapes.len() - 1);
+                continue;
+            }
             let m = match o.medium.flat_material() {
                 Some(m) => m,
-                // An emitter must be data: the stages' light sampling has to know it. So must
-                // a medium of several parts' (a combined shape's), as a primitive doesn't
+                // An emitter the host shades (a textured light) is primitives the stages sample
+                // by area, asking the host for its light (`HostShapes::emitted`).
+                None if o.medium.material_at(Vector3::zeros()).is_emitter() && prims.is_some() && o.medium.part(1).is_none() => {
+                    hosts.push(o.clone());
+                    host_emitters += 1;
+                    FlatMaterial::Host { object: hosts.len() as u32 - 1 }
+                },
+                // An emitter must otherwise be data: the stages' light sampling has to know it.
+                // So must a medium of several parts' (a combined shape's), as a primitive doesn't
                 // record its part.
                 None if o.medium.material_at(Vector3::zeros()).is_emitter() || (prims.is_some() && o.medium.part(1).is_some()) => {
                     unflat_materials += 1;
@@ -349,20 +613,49 @@ impl FlatScene {
             let index = materials.len() as u32;
             materials.push(m);
             let Some(prims) = prims else {
+                // Some of its parts primitives (a landscape's mesh), the kernels' to intersect,
+                // the rest its own code's (`Geometry::flatten_parts`, `intersects_rest`): unless
+                // its medium has parts, which a primitive doesn't record.
+                if o.medium.part(1).is_none() && let Some(parts) = o.geometry.flatten_parts() {
+                    for (p, face) in parts {
+                        match p {
+                            Prim::Plane { .. } => planes.push((p, index)),
+                            _ => bounded.push((p, index, face, [NO_COVER; 3])),
+                        }
+                    }
+                }
                 shapes.push((o.clone(), index));
                 continue;
             };
-            let by_face = o.geometry.faces_are_primitives();
-            for (face, p) in prims.into_iter().enumerate() {
-                let face = if by_face { face } else { 0 };
+            // A medium of several materials by place (the pebbles): each triangle its region's,
+            // where that is data.
+            let regions: Option<Vec<Option<u32>>> = matches!(materials[index as usize], FlatMaterial::Host { .. }).then(|| o.medium.flat_regions()).flatten()
+                .map(|r| r.into_iter().map(|m| m.map(|m| { materials.push(m); materials.len() as u32 - 1 })).collect());
+            // A material its own code shades, at vertices if its medium bakes (a landscape's
+            // ground); not if every region is data.
+            let baked = (matches!(materials[index as usize], FlatMaterial::Host { .. }) && regions.as_ref().is_none_or(|r| r.iter().any(Option::is_none)))
+                .then(|| bake_vertices(s, o, &prims, &mut covers)).flatten();
+            // (Each triangle's region found in parallel: a lookup in the pebbles' grid each.)
+            let region_of: Vec<u32> = match &regions {
+                Some(r) => {
+                    use rayon::prelude::*;
+                    prims.par_iter().map(|(p, _)| match p {
+                        Prim::Triangle { v, .. } => r.get(o.medium.region_at((v[0] + v[1] + v[2]) / 3.)).copied().flatten().unwrap_or(index),
+                        _ => index,
+                    }).collect()
+                },
+                None => Vec::new(),
+            };
+            for (k, (p, face)) in prims.into_iter().enumerate() {
+                let index = region_of.get(k).copied().unwrap_or(index);
                 match p {
                     Prim::Plane { .. } => planes.push((p, index)),
-                    _ => bounded.push((p, index, face as u32)),
+                    _ => bounded.push((p, index, face, baked.as_ref().map_or([NO_COVER; 3], |b| b[k]))),
                 }
             }
         }
         if unflat_shapes > 0 {
-            problems.push(format!("{} of {} objects whose shapes can't be flattened (light passes through them in part, or they are lights that aren't spheres, triangles, meshes, boxes or flat quads)", unflat_shapes, shapes_seen));
+            problems.push(format!("{} of {} objects whose shapes can't be flattened (lights that can't be triangles)", unflat_shapes, shapes_seen));
         }
         if unflat_materials > 0 {
             problems.push(format!("{} of {} objects whose materials can't be flattened (textured lights, and combined shapes with a material a part)", unflat_materials, shapes_seen));
@@ -377,25 +670,82 @@ impl FlatScene {
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
-        let (bvh, bounded) = Bvh::build(bounded, |(p, _, _)| p.bounds());
+        // A kernel's vertex in a medium sends sun probes whose share of the next vertex's
+        // sunlight that vertex takes (`pathtrace::PATH_SUN_SHARED`); the host's, in a medium
+        // walked by its own code, doesn't, so with any of those the kernels send none.
+        if !host_media.is_empty() {
+            for m in &mut media {
+                m.sun_probes = false;
+            }
+        }
+        let began = web_time::Instant::now();
+        let (bvh, bounded) = BinaryBvh::build(bounded, |(p, _, _, _)| p.bounds());
+        crate::report::phase(format!("flatten: the tree over {} primitives", bounded.len()), began.elapsed().as_secs_f64());
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
-        let (prims, prim_material): (Vec<Prim>, Vec<u32>) = bounded.into_iter().map(|(p, m, _)| (p, m)).unzip();
+        let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
+        let (prims, prim_material): (Vec<Prim>, Vec<u32>) = bounded.into_iter().map(|(p, m, _, _)| (p, m)).unzip();
         // Emitters, by power: luminance times area (times two if two-sided).
         let mut emitters = Vec::new();
         let mut powers = Vec::new();
         let mut emitter_index = vec![None; prims.len()];
-        for (i, p) in prims.iter().enumerate() {
-            if let FlatMaterial::Emitter { radiance, two_sided } = &materials[prim_material[i] as usize] {
-                let power = crate::color::luminance(radiance).max(0.) * p.area() * if *two_sided { 2. } else { 1. };
-                if power > 0. {
-                    emitter_index[i] = Some(emitters.len() as u32);
-                    emitters.push(i as u32);
-                    powers.push(power);
-                }
+        // (With the host shading everything, the kernels sample no lights.)
+        for (i, p) in prims.iter().enumerate().filter(|_| !all_host) {
+            let power = match &materials[prim_material[i] as usize] {
+                FlatMaterial::Emitter { radiance, two_sided } => crate::color::luminance(radiance).max(0.) * p.area() * if *two_sided { 2. } else { 1. },
+                // A light the host shades: by its mean (`MaterialModel::emitted`) each way.
+                FlatMaterial::Host { object } if host_emitters > 0 => {
+                    let material = hosts[*object as usize].medium.material_at(Vector3::zeros());
+                    match p {
+                        Prim::Triangle { v, .. } if material.is_emitter() => {
+                            let n = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize();
+                            let each = |towards: Vector3<f64>| crate::color::luminance(&material.emitted(&n, &towards)).max(0.);
+                            (each(n) + each(-n)) * p.area()
+                        },
+                        _ => 0.,
+                    }
+                },
+                _ => 0.,
+            };
+            if power > 0. {
+                emitter_index[i] = Some(emitters.len() as u32);
+                emitters.push(i as u32);
+                powers.push(power);
+            }
+        }
+        // Lights the host samples, after the primitives' (by their places among the kernels':
+        // after the primitives and the planes), by their mean light over their area.
+        let listed = prims.len() + planes.len();
+        emitter_index.resize(listed + shapes.len(), None);
+        for &k in &host_lights {
+            let o = &shapes[k].0;
+            let up = Vector3::y();
+            let power = crate::color::luminance(&o.medium.material_at(Vector3::zeros()).emitted(&up, &up)).max(0.) * o.geometry.surface_area();
+            if power > 0. {
+                emitter_index[listed + k] = Some(emitters.len() as u32);
+                emitters.push((listed + k) as u32);
+                powers.push(power);
             }
         }
         let emitter_choice = Distribution1D::new(if powers.is_empty() { vec![1.] } else { powers });
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, media })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, covers, prim_cover, media, host_emitters, all_host })
+    }
+
+    /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
+    /// corners' baked covers, if it is shaded at its vertices.
+    pub fn covered_at(&self, prim: u32, point: &Vector3<f64>) -> Option<crate::material::model::Covered> {
+        let corners = self.prim_cover.get(prim as usize).filter(|c| c[0] != NO_COVER)?;
+        let Prim::Triangle { v, .. } = &self.prims[prim as usize] else { return None };
+        // Barycentric weights of the point, projected onto the triangle's plane.
+        let (e1, e2, d) = (v[1] - v[0], v[2] - v[0], point - v[0]);
+        let (d11, d12, d22, d1, d2) = (e1.dot(&e1), e1.dot(&e2), e2.dot(&e2), d.dot(&e1), d.dot(&e2));
+        let det = d11 * d22 - d12 * d12;
+        if det <= 0. {
+            return Some(self.covers[corners[0] as usize]);
+        }
+        let b1 = ((d22 * d1 - d12 * d2) / det).clamp(0., 1.);
+        let b2 = ((d11 * d2 - d12 * d1) / det).clamp(0., 1. - b1);
+        let c = |k: usize| &self.covers[corners[k] as usize];
+        Some(crate::material::model::Covered::interpolate([c(0), c(1), c(2)], [1. - b1 - b2, b1, b2]))
     }
 
     pub fn material(&self, prim: u32) -> &FlatMaterial {
@@ -414,11 +764,43 @@ impl FlatScene {
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric, shading, prim, face: self.face(prim), part: 0 });
         }
         let geometry = &self.shapes[prim as usize - listed].0.geometry;
+        // A medium's collision is where its walk found it: found again, it would be another.
+        // (Its "normal" faces back along the ray, as `Volume::intersects`' does.)
+        if geometry.is_stochastic() {
+            return Some(Hit { dist: near, point: r.ro + r.rd * near, geometric: -r.rd, shading: -r.rd, prim, face: 0, part: 0 });
+        }
         // (Well beyond what f32 rounded the distance by, and where it rounded the ray's start.)
+        // Of the parts left to its own code: the rest were found as primitives.
         let slack = 1e-4 * near.abs() + 1e-3;
-        let x = geometry.intersects_range(r, (near - slack).max(MIN_SHAPE), near + slack)
-            .or_else(|| geometry.intersects_range(r, MIN_SHAPE, f64::INFINITY))?;
+        let x = geometry.intersects_rest(r, (near - slack).max(MIN_SHAPE), near + slack)
+            .or_else(|| geometry.intersects_rest(r, MIN_SHAPE, f64::INFINITY))?;
         Some(Hit { dist: x.dist, point: x.point, geometric: x.normal, shading: x.normal, prim, face: x.face, part: x.part })
+    }
+
+    /// The density per solid angle with which the stages' light sampling, from `org`, picks
+    /// the point `y` (normal `n`) of emitting primitive `prim`: the chance of choosing it, by
+    /// power, times its own (by area for a triangle, by the cone it subtends for a sphere).
+    pub fn light_pdf(&self, prim: u32, org: &Vector3<f64>, y: &Vector3<f64>, n: &Vector3<f64>) -> f64 {
+        let Some(Some(e)) = self.emitter_index.get(prim as usize) else { return 0. };
+        let chosen = self.emitter_choice.probability(*e as usize);
+        let listed = self.prims.len() + self.planes.len();
+        if prim as usize >= listed {
+            // A light the host samples, by its own density (`Geometry::pdf_from`).
+            return chosen * self.shapes[prim as usize - listed].0.geometry.pdf_from(org, y, n);
+        }
+        let own = match &self.prims[prim as usize] {
+            Prim::Sphere { center, radius } => {
+                let v = |a: &Vector3<f64>| pathtrace::glam::Vec3::new(a.x as f32, a.y as f32, a.z as f32);
+                pathtrace::sphere_pdf(v(&(center - org)), *radius as f32, pathtrace::glam::Vec3::ZERO, v(&(y - org)), v(n)) as f64
+            },
+            p => {
+                let w = y - org;
+                let d2 = w.norm_squared();
+                let cos = n.dot(&w).abs() / d2.sqrt();
+                if cos <= 0. { 0. } else { d2 / (cos * p.area()) }
+            },
+        };
+        chosen * own
     }
 
     /// A primitive by a hit's index: bounded, or after those a plane.
@@ -459,6 +841,51 @@ mod tests {
     }
 
     /// Flattened shapes are hit where the shapes themselves are, with the same normals' sides.
+    fn star(sweep: crate::shapes::polygon::Sweep, low: f64, high: f64) -> crate::shapes::polygon::Prism {
+        let points: Vec<crate::na::Vector2<f64>> = (0..10).map(|i| {
+            let (a, r) = (std::f64::consts::PI * i as f64 / 5., if i % 2 == 0 { 0.9 } else { 0.35 });
+            crate::na::Vector2::new(a.cos() * r, a.sin() * r)
+        }).collect();
+        crate::shapes::polygon::Prism::new(crate::shapes::polygon::Outline::new(vec![points]), low, high, sweep, false)
+    }
+
+    /// Lights that don't flatten exactly (a sphere stretched by a transform, a cylinder, a cone)
+    /// are triangles facing out, with the shape's area, within a small fraction of its surface.
+    #[test]
+    fn test_tessellated_lights_keep_their_area() {
+        use crate::shapes::cone::Cone;
+        let sphere = crate::shapes::sphere::Sphere::new(Vector3::new(0.3, 1., -2.), 0.7);
+        let shapes: Vec<(Box<dyn Geometry + Sync + Send>, f64, Vector3<f64>)> = vec![
+            (Box::new(sphere.clone()), 4. * std::f64::consts::PI * 0.49, sphere.center),
+            (Box::new(Cone::cylinder(Vector3::new(0., 0., 0.), Vector3::new(0., 2., 0.5), 0.3, false)), 2. * std::f64::consts::PI * 0.3 * (4.25f64.sqrt() + 0.3), Vector3::new(0., 1., 0.25)),
+            (Box::new(Cone::new(Vector3::new(1., 0., 0.), 0.5, Vector3::new(1., 1., 0.), 0., true)), std::f64::consts::PI * 0.5 * 1.25f64.sqrt(), Vector3::new(1., 0.3, 0.)),
+        ];
+        for (shape, area, inside) in &shapes {
+            let prims = shape.tessellate().unwrap();
+            assert!((triangles_area(&prims) - area).abs() < 1e-6 * area, "{} vs {}", triangles_area(&prims), area);
+            for (p, _) in &prims {
+                let Prim::Triangle { v, .. } = p else { panic!() };
+                let n = (v[1] - v[0]).cross(&(v[2] - v[0]));
+                assert!(n.dot(&((v[0] + v[1] + v[2]) / 3. - inside)) > 0., "a triangle faces in");
+                // On the surface, to within the chords' sag.
+                let mid = (v[0] + v[1] + v[2]) / 3.;
+                let r = crate::ray::Ray { ro: inside + (mid - inside) * 0.5, rd: (mid - inside).normalize() };
+                let x = shape.intersects(&r).unwrap();
+                assert!((x.point - mid).norm() < 0.01, "{:?} vs {:?}", x.point, mid);
+            }
+        }
+        // Stretched, a sphere's triangles are on its ellipsoid.
+        let stretched = crate::shapes::transform::Transform::new(
+            std::sync::Arc::new(sphere.clone()) as std::sync::Arc<dyn Geometry + Sync + Send>,
+            crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_nonuniform_scaling(&Vector3::new(0.5, 1.6, 0.5))));
+        assert!(stretched.flatten().is_none());
+        for (p, _) in stretched.tessellate().unwrap() {
+            let Prim::Triangle { v, .. } = p else { panic!() };
+            let q = v[0].component_div(&Vector3::new(0.5, 1.6, 0.5)) - sphere.center;
+            assert!((q.norm() - 0.7).abs() < 0.01, "{}", q.norm());
+        }
+    }
+
     #[test]
     fn test_flattened_shapes_match_their_originals() {
         seed_rand(1, 0);
@@ -475,6 +902,9 @@ mod tests {
             Box::new(crate::shapes::transform::Transform::new(
                 std::sync::Arc::new(crate::shapes::bilinear::BilinearPatch::new(Vector3::new(-1., 0.2, -1.), Vector3::new(1., 0.2, -1.), Vector3::new(-1., 0.2, 1.), Vector3::new(1., 0.2, 1.))) as std::sync::Arc<dyn Geometry + Sync + Send>,
                 crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_nonuniform_scaling(&Vector3::new(1., -1., 1.))))),
+            // A five-pointed star, concave, swept straight and to an apex.
+            Box::new(star(crate::shapes::polygon::Sweep::Linear, -0.4, 0.5)),
+            Box::new(star(crate::shapes::polygon::Sweep::Conic, 0.3, 1.1)),
         ];
         for shape in &shapes {
             let prims = shape.flatten().unwrap();
@@ -498,15 +928,28 @@ mod tests {
     fn test_scenes_that_cant_be_flattened_say_why() {
         let s = SceneFile::from_string(r#"{
             "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
-            "materials": { "N": { "type": "noise" }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "materials": { "E": { "type": "diffuse-light", "color": [1, 1, 1] }, "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
             "objects": [ { "type": "torus", "center": [0, 0, 0], "major": 1, "minor": 0.2, "material": "L" },
                          { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "L" },
-                         { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "noise": { "scale": 1 } } ]
+                         { "type": "torus", "center": [0, 2, 0], "major": 0.2, "minor": 0.3, "material": "E" } ]
         }"#.to_string());
         let e = FlatScene::build(&s).err().unwrap();
-        // The torus is kept, for its own code to intersect; the medium is what is in the way:
-        // one of noise, which no kernel has the code for (a constant one is carried as data).
-        assert!(e.contains("participating media") && e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
+        // The torus is kept, for its own code to intersect; the light is what is in the way: a
+        // self-intersecting torus, which neither flattens nor samples itself.
+        assert!(e.contains("objects[2]") && !e.contains("objects[0]"), "{}", e);
+        // A medium sampled equi-angularly makes the scene the host's throughout.
+        let glow = SceneFile::from_string(r#"{
+            "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "objects": [ { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": 0.5, "equiangular": true } ]
+        }"#.to_string());
+        assert!(FlatScene::build(&glow).unwrap().all_host);
+        // One of noise, which no kernel has the code for, the host walks by its own.
+        let noise = SceneFile::from_string(r#"{
+            "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "objects": [ { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "noise": { "scale": 1 } } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&noise).unwrap();
+        assert!(flat.media.is_empty() && flat.shapes.len() == 1 && flat.shapes[0].0.geometry.is_stochastic());
         let ok = SceneFile::from_string(r#"{
             "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
             "materials": { "L": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] }, "E": { "type": "diffuse-light", "color": [1, 1, 1] } },

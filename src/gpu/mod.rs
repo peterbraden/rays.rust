@@ -25,6 +25,9 @@
 //! lights chosen by power (not the light BVH); independent random numbers (a hash per pixel,
 //! pass and dimension), not Sobol'; point lights isotropic or spot.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod rt;
+
 use crate::color::Color;
 use crate::rendercontext::RenderContext;
 use crate::scene::{PathTermination, Scene};
@@ -108,30 +111,32 @@ struct BlockRays {
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// A round's three kernels, each over the queue of paths still alive: what each path's ray
-    /// hits, the rest of its vertex there, then the light its sky queries find
-    /// (`pathtrace::intersect_paths`, `bounce_paths`, `answer_sky`); and the one that ends a
-    /// pass, adding every path to the image (`add_paths`).
+    /// A round's kernels: what each live path's ray hits, which queues it by its vertex's class
+    /// (`pathtrace::intersect_paths`, `class_of`); the rest of its vertex there, by the kernel
+    /// of each class the scene has, over that class's queue (`shade_surfaces` and the others,
+    /// with the class); then the light its sky queries find, over the round's queue
+    /// (`answer_sky`); and the one that ends a pass, adding every path to the image
+    /// (`add_paths`).
     intersect_pipeline: wgpu::ComputePipeline,
-    bounce_pipeline: wgpu::ComputePipeline,
+    shade_pipelines: Vec<(u32, wgpu::ComputePipeline)>,
+    /// The shadow rays the round's vertices left (`pathtrace::trace_shadows`), over the round's queue.
+    trace_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::ComputePipeline,
     add_pipeline: wgpu::ComputePipeline,
     /// The paths started from their camera rays, and the first round's queue
     /// (`pathtrace::start_paths`), in a bind group of their own.
     start_pipeline: wgpu::ComputePipeline,
-    start_group: wgpu::BindGroup,
     rays_buffer: wgpu::Buffer,
-    /// The scene and the paths, for rounds reading the queue's side 0 and its side 1: they
-    /// differ in their parameters (`Params::seed.z`).
-    round_groups: [wgpu::BindGroup; 2],
     add_group: wgpu::BindGroup,
     params: Params,
-    params_buffers: [wgpu::Buffer; 2],
-    /// The two queues of paths (`pathtrace::queue`), and the buffer each round's dispatch is
-    /// read from: the header of the queue it reads, copied there, as a buffer bound for
-    /// writing can't also be a dispatch's arguments. `empty_header` resets a side.
-    queue_buffer: wgpu::Buffer,
-    dispatch_buffer: wgpu::Buffer,
+    /// The block's halves (`Half`): two where the scene has materials the host shades, so
+    /// that the host shades one's paths while the device runs the other's rounds; else one,
+    /// the whole block.
+    halves: Vec<Half>,
+    /// The kernels that gather the paths waiting for the host and scatter them back
+    /// (`pathtrace::gather_host`, `scatter_host`), where it shades any.
+    host_kernels: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
+    /// `empty_header` resets a side of a queue.
     empty_header: wgpu::Buffer,
     paths_buffer: wgpu::Buffer,
     accum_buffer: wgpu::Buffer,
@@ -142,30 +147,56 @@ pub struct GpuRenderer {
     rounds_buffer: wgpu::Buffer,
     /// The image, then the rounds, read together.
     readback: wgpu::Buffer,
-    /// Where the scene has materials the host shades (`host`): what serves its queue.
-    host_queue: Option<HostQueue>,
     /// The most samples of each pixel a pass may carry at once (`pathtrace::slots`): what the
     /// wavefront's buffers have room for, within `WAVEFRONT_BUDGET`.
     pub lanes: usize,
     block: Mutex<Block>,
     pub adapter_name: String,
+    /// Whether the kernels trace by the device's ray queries (`rt`), and what they trace through.
+    #[cfg(not(target_arch = "wasm32"))]
+    acceleration: Option<rt::Acceleration>,
     timers: Option<Timers>,
     /// What setting up took, part by part, in seconds: the render's start, which a short
     /// render is mostly made of (plan.md section 12).
     pub setup: Vec<(&'static str, f64)>,
+    /// The buffers it made, by name, and their sizes in bytes (not the acceleration structures,
+    /// whose sizes wgpu doesn't give).
+    pub buffers: Vec<(&'static str, u64)>,
     /// The render's origin, which the scene's buffers are laid out about (`kernels::origin`):
     /// the camera's, when the scene was uploaded. Rays from a camera since moved are still
     /// given in this frame.
     pub origin: Vector3<f64>,
 }
 
-/// What serves the host's queue (`host`; `GpuRenderer::serve_host`): the kernels that gather
-/// the waiting paths side by side and scatter them back once shaded (`pathtrace::gather_host`,
-/// `scatter_host`), the buffer they are gathered in, the dispatch over the host's queue (a
-/// copy of its header), and what is read: that header, then the gathered paths.
+/// A block's half (plan.md section 22): its rows (`pathtrace::FLAG_ROWS_EVEN`, `FLAG_ROWS_ODD`,
+/// or 0 for every row), and what of the wavefront is its own: its parameters, its queues and
+/// what reads them. The paths, the sky queries, the camera rays and the image are shared, the
+/// halves' slots being apart, so the halves together cost little more memory than one.
+struct Half {
+    rows: u32,
+    /// Its parameters for rounds reading the queue's side 0 and its side 1 (`Params::seed.z`).
+    params_buffers: [wgpu::Buffer; 2],
+    /// The two queues of paths and the host's (`pathtrace::queue`), and the buffer each
+    /// round's dispatch is read from: the header of the queue it reads, copied there, as a
+    /// buffer bound for writing can't also be a dispatch's arguments.
+    queue_buffer: wgpu::Buffer,
+    dispatch_buffer: wgpu::Buffer,
+    /// The scene and the paths, for rounds reading side 0 and side 1.
+    round_groups: [wgpu::BindGroup; 2],
+    start_group: wgpu::BindGroup,
+    /// Where the scene has materials the host shades (`host`): what serves its queue.
+    host: Option<HostQueue>,
+}
+
+/// What serves a half's host queue (`host`; `GpuRenderer::request_host`, `serve_host`): the
+/// buffer the waiting paths are gathered in side by side and scattered back from once shaded,
+/// the dispatch over the host's queue (a copy of its header), and what is read: that header,
+/// then the gathered paths.
+/// The turns of a block whose host reads are guessed apart (`HostQueue::guess`); later ones
+/// share the last's.
+const GUESSED_TURNS: usize = 16;
+
 struct HostQueue {
-    gather: wgpu::ComputePipeline,
-    scatter: wgpu::ComputePipeline,
     /// The paths, the queues and `gathered`; the second with the parameters under which a
     /// kernel's appends go to side 0 of the queue, where the next rounds begin.
     groups: [wgpu::BindGroup; 2],
@@ -173,8 +204,11 @@ struct HostQueue {
     dispatch: wgpu::Buffer,
     readback: wgpu::Buffer,
     /// How many paths to read with the header, before their number is known: somewhat more
-    /// than waited last time. (More waiting than that takes a second read.)
-    guess: std::sync::atomic::AtomicUsize,
+    /// than waited at the same turn of the block before (`GUESSED_TURNS`), since the turns of
+    /// a block differ a hundredfold (a pass's first vertices, then the few paths that bounce
+    /// onto host materials again) but repeat from block to block. (More waiting than that
+    /// takes a second read, queued behind the other half's rounds.)
+    guess: [std::sync::atomic::AtomicUsize; GUESSED_TURNS],
 }
 
 fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -210,6 +244,14 @@ impl GpuRenderer {
         pollster::block_on(Self::create(s, flat))
     }
 
+    /// Whether rays are traced by the hardware's ray queries (`rt`), rather than the BVH.
+    pub fn ray_queries(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.acceleration.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Whether there is a GPU worth choosing unasked, or why not: none at all, or a software
     /// rasteriser (lavapipe, SwiftShader), for which the kernels are quicker compiled for the
     /// CPU itself.
@@ -230,17 +272,42 @@ impl GpuRenderer {
     /// Upload the flattened scene, or say why the GPU can't render it. Async, for a browser,
     /// whose WebGPU can't be waited on.
     pub async fn create(s: &Scene, flat: &FlatScene) -> Result<GpuRenderer, String> {
+        // (`RAYS_GPU_HALVES=1` keeps a block whole, to compare.)
+        let halves = if std::env::var("RAYS_GPU_HALVES").is_ok_and(|v| v == "1") { 1 } else { 2 };
+        Self::create_with(s, flat, halves).await
+    }
+
+    /// `create`, with a block in `halves` (1 or 2) where the scene has materials the host
+    /// shades (`Half`); otherwise it is whole.
+    pub async fn create_with(s: &Scene, flat: &FlatScene, halves: usize) -> Result<GpuRenderer, String> {
         let mut setup = Vec::new();
         let mut clock = web_time::Instant::now();
         let mut lap = |setup: &mut Vec<(&'static str, f64)>, what: &'static str| {
             let now = web_time::Instant::now();
             setup.push((what, (now - clock).as_secs_f64()));
+            // And for the render's report, with the memory then.
+            crate::report::phase(format!("gpu set-up: {}", what), (now - clock).as_secs_f64());
             clock = now;
         };
-        let Buffers { params, prims, nodes, materials, lights, tables, hosts: any_host, unported, origin, .. } = Buffers::build(s, flat)?;
+        #[allow(unused_mut)]
+        let Buffers { mut params, prims, prim_records, nodes, materials, lights, mut tables, hosts: any_host, unported, origin, .. } = Buffers::build(s, flat)?;
         // A kernel can't stop for the host in the midst of a shadow ray.
         if !unported.is_empty() {
             return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
+        }
+        // A crop's pixels are numbered by the frame's (`kernels::frame_pixel`), the device's by
+        // its slots.
+        if (s.image.width, s.image.height) != (s.image.frame.width, s.image.frame.height) {
+            return Err("a crop of the frame".into());
+        }
+        // A scene the host shades throughout (spectral, or media sampled equi-angularly) has
+        // nothing for the device to do but find hits.
+        if flat.all_host {
+            return Err("spectral rendering or media sampled equi-angularly: the host shades every vertex".into());
+        }
+        // Nor in the midst of sampling a light for the light the host gives it.
+        if flat.host_emitters > 0 {
+            return Err("lights whose light the host gives (textured lights)".into());
         }
         // A browser's passes are queued without waiting on the device, which serving the
         // host's queue must (`host`).
@@ -260,32 +327,57 @@ impl GpuRenderer {
         let available = adapter.limits();
         // Refuse (and fall back) rather than let wgpu panic on a buffer the device can't bind.
         let pixels = (s.image.width * s.image.height) as u64;
+        // Each slot's two sky queries, then the shadow rays its vertex leaves (`pathtrace::shadow_slot`).
+        let queries_a_slot = 2 + params.shadows.x as u64;
         let largest = available.max_storage_buffer_binding_size.min(available.max_buffer_size);
         for (what, bytes) in [("primitives", std::mem::size_of_val(prims.as_slice()) as u64),
                               ("BVH nodes", std::mem::size_of_val(nodes.as_slice()) as u64),
                               ("tables", std::mem::size_of_val(tables.as_slice()) as u64),
                               ("paths", pixels * std::mem::size_of::<PathState>() as u64),
-                              ("sky queries", 2 * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
+                              ("sky queries and shadow rays", queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
             if bytes > largest {
                 return Err(format!("its {} need {} MB, more than the GPU's largest buffer ({} MB)", what, bytes >> 20, largest >> 20));
             }
         }
         // The wavefront's width (`pathtrace::slots`): as many lanes as the budget and the
         // device's largest buffer have room for.
-        let slot_bytes = std::mem::size_of::<PathState>() as u64 + 2 * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 12;
+        let slot_bytes = std::mem::size_of::<PathState>() as u64 + queries_a_slot * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 4 * (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64;
         let lanes = (WAVEFRONT_BUDGET / (pixels * slot_bytes).max(1))
-            .min(largest / (2 * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
+            .min(largest / (queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
             .clamp(1, PASSES_PER_READ as u64);
         let slots = lanes * pixels;
         limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
         limits.max_buffer_size = available.max_buffer_size;
         let timed = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // With ray queries, the hardware traces the bounded primitives (`rt`), found through a
+        // table in `tables`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let ray_query = rt::wanted(&adapter) && params.counts.x > 0;
+        #[cfg(target_arch = "wasm32")]
+        let ray_query = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if ray_query {
+            params.origin.w = rt::map_table(&prim_records[..params.counts.x as usize], &mut tables);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = &prim_records;
+        let mut required_features = if timed { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+        if ray_query {
+            required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            limits.max_acceleration_structures_per_shader_stage = available.max_acceleration_structures_per_shader_stage;
+            limits.max_tlas_instance_count = available.max_tlas_instance_count;
+            limits.max_blas_geometry_count = available.max_blas_geometry_count;
+            limits.max_blas_primitive_count = available.max_blas_primitive_count;
+        }
         let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rays"),
-            required_features: if timed { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+            required_features,
             required_limits: limits,
+            // (Ray queries are wgpu's experimental feature.)
+            experimental_features: if ray_query { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { Default::default() },
             ..Default::default()
         }).await.map_err(|e| format!("can't open the GPU ({})", e))?;
+        let adapter_name = if ray_query { format!("{}, tracing by ray queries", adapter_name) } else { adapter_name };
 
         // The shader, written in Rust (`shaders/pathtrace`) and compiled to SPIR-V by rust-gpu
         // (`scripts/build-shaders.sh`); a browser takes the WGSL translation made with it.
@@ -293,8 +385,12 @@ impl GpuRenderer {
         // rewritten for naga's MSL and HLSL writers (`fold_continuing_blocks` in
         // shaders/builder: from SPIR-V, Metal's loops left one iteration early). RAYS_GPU_WGSL=1 runs the WGSL
         // on Vulkan too, to test the translation without a browser.
+        // The kernels that trace by ray queries are WGSL on every backend: wgpu reads SPIR-V with
+        // its own naga, which can't read ray queries (`shaders/builder`).
         #[cfg(not(target_arch = "wasm32"))]
-        let source = if info.backend != wgpu::Backend::Vulkan || std::env::var_os("RAYS_GPU_WGSL").is_some() {
+        let source = if ray_query {
+            wgpu::ShaderSource::Wgsl(include_str!("pathtrace-rq.wgsl").into())
+        } else if info.backend != wgpu::Backend::Vulkan || std::env::var_os("RAYS_GPU_WGSL").is_some() {
             wgpu::ShaderSource::Wgsl(include_str!("pathtrace.wgsl").into())
         } else {
             wgpu::util::make_spirv(include_bytes!("pathtrace.spv"))
@@ -316,7 +412,19 @@ impl GpuRenderer {
             }
         });
         lap(&mut setup, "the device");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source });
+        let descriptor = wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source };
+        let module = if ray_query {
+            // Without wgpu's checks of each ray query, which on Metal test flags and trackers at
+            // every call (`pathtrace::ray_query::traverse` keeps to the rules they enforce); its
+            // bounds checks and the rest as for any shader.
+            // SAFETY: the shader initializes every query before it proceeds, reads, confirms or
+            // generates candidates only while `proceed` returns true, reads what is committed
+            // only once it has returned false, and its rays are finite.
+            let checks = wgpu::ShaderRuntimeChecks { ray_query_initialization_tracking: false, ..wgpu::ShaderRuntimeChecks::checked() };
+            unsafe { device.create_shader_module_trusted(descriptor, checks) }
+        } else {
+            device.create_shader_module(descriptor)
+        };
         lap(&mut setup, "the shader");
         // One layout for both kernels, so they share a bind group: the parameters, the scene's
         // buffers (read only), the paths, the image and the sky queries.
@@ -329,11 +437,17 @@ impl GpuRenderer {
         // A round's kernels: the scene (read only), the paths, the queues and the sky queries.
         // WebGPU allows a kernel eight storage buffers, so the image has a layout of its own,
         // with the kernel that adds to it.
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene"),
-            entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, read), binding(2, read), binding(3, read),
-                       binding(4, read), binding(5, read), binding(6, write), binding(7, write), binding(8, write)],
-        });
+        let mut scene_entries = vec![binding(0, wgpu::BufferBindingType::Uniform), binding(1, read), binding(2, read), binding(3, read),
+                                     binding(4, read), binding(5, read), binding(6, write), binding(7, write), binding(8, write)];
+        // And with ray queries, the acceleration structure (which isn't a storage buffer).
+        #[cfg(not(target_arch = "wasm32"))]
+        if ray_query {
+            scene_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: pathtrace::ray_query::BINDING, visibility: wgpu::ShaderStages::COMPUTE, count: None,
+                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene"), entries: &scene_entries });
         let add_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("image"),
             entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, read), binding(2, write)],
@@ -358,9 +472,20 @@ impl GpuRenderer {
         // Each kernel is compiled by the driver when its pipeline is made, the large ones
         // (shading, the sky) for a good part of a second: all at once, on threads, where there
         // are threads.
-        // A scene with media takes the kernels that have their code (`pathtrace::Media`).
-        let (intersect, bounce) = if params.media.y > 0 { ("intersect_paths_media", "bounce_paths_media") } else { ("intersect_paths", "bounce_paths") };
-        let wanted = [(intersect, &layout), (bounce, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
+        // A scene with media takes the kernels that have their code (`pathtrace::Media`), and
+        // the shading kernels of the classes of vertex it can have (`pathtrace::Class`).
+        let media = params.media.y > 0;
+        let has = |kinds: &[u32]| materials.iter().any(|m| kinds.contains(&m.kind));
+        let classes: Vec<(u32, &str)> = [
+            (pathtrace::CLASS_SURFACE, true, "shade_surfaces"),
+            (pathtrace::CLASS_WATER, has(&[pathtrace::MAT_WATER]), "shade_water"),
+            (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), "shade_rocks"),
+            (pathtrace::CLASS_MEDIUM, media, "shade_collisions"),
+        ].into_iter().filter(|c| c.1).map(|(class, _, name)| (class, name)).collect();
+        let intersect = if media { "intersect_paths_media" } else { "intersect_paths" };
+        let trace = if media { "trace_shadow_rays_media" } else { "trace_shadow_rays" };
+        let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout), (trace, &layout)];
+        wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {
             let threads: Vec<_> = wanted.iter().map(|&(name, layout)| { let kernel = &kernel; scope.spawn(move || kernel(name, layout)) }).collect();
@@ -368,30 +493,21 @@ impl GpuRenderer {
         });
         #[cfg(target_arch = "wasm32")]
         let made: Vec<wgpu::ComputePipeline> = wanted.iter().map(|&(name, layout)| kernel(name, layout)).collect();
-        let Ok([intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline]) = <[wgpu::ComputePipeline; 5]>::try_from(made) else {
-            unreachable!("five kernels were asked for")
-        };
+        let mut made = made.into_iter();
+        let mut next = || made.next().expect("a pipeline for each kernel asked for");
+        let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline, trace_pipeline) = (next(), next(), next(), next(), next());
+        let shade_pipelines: Vec<(u32, wgpu::ComputePipeline)> = classes.iter().map(|&(class, _)| (class, next())).collect();
         lap(&mut setup, "the kernels");
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE,
         });
         let prims_buffer = storage("prims", bytemuck::cast_slice(&prims));
-        let nodes_buffer = storage("nodes", bytemuck::cast_slice(&nodes));
+        // The kernels built for ray queries don't read the BVH: one node fills its binding.
+        let nodes_buffer = storage("nodes", bytemuck::cast_slice(if ray_query { &nodes[..1] } else { &nodes }));
+        drop((prims, nodes));
         let materials_buffer = storage("materials", bytemuck::cast_slice(&materials));
         let lights_buffer = storage("lights", bytemuck::cast_slice(&lights));
         let tables_buffer = storage("tables", bytemuck::cast_slice(&tables));
-        let params_buffers = [0, 1].map(|_| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params"), contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }));
-        let queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + 3 * slots) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        let dispatch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dispatch"), size: 16,
-            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
         let empty_header = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("empty queue"), contents: bytemuck::cast_slice(&pathtrace::EMPTY_QUEUE), usage: wgpu::BufferUsages::COPY_SRC,
         });
@@ -404,7 +520,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let queries_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sky queries"), size: 2 * slots * std::mem::size_of::<SkyQuery>() as u64,
+            label: Some("sky queries and shadow rays"), size: queries_a_slot * slots * std::mem::size_of::<SkyQuery>() as u64,
             usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -420,19 +536,58 @@ impl GpuRenderer {
             label: Some("readback"), size: pixels * 32 + rounds_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        let round_groups = [0, 1].map(|side| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene"),
-            layout: &layout,
-            entries: &[entry(0, &params_buffers[side]), entry(1, &prims_buffer), entry(2, &nodes_buffer), entry(3, &materials_buffer),
-                       entry(4, &lights_buffer), entry(5, &tables_buffer), entry(6, &paths_buffer), entry(7, &queue_buffer),
-                       entry(8, &queries_buffer)],
-        }));
-        let host_queue = any_host.then(|| {
-            let host_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("host"),
-                entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, write), binding(2, write), binding(3, write)],
+        #[cfg(not(target_arch = "wasm32"))]
+        let acceleration = ray_query.then(|| rt::build(&device, &queue, &prim_records[..params.counts.x as usize]));
+        if ray_query {
+            lap(&mut setup, "the acceleration structures");
+        }
+        let host_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("host"),
+            entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, write), binding(2, write), binding(3, write)],
+        });
+        let host_kernels = any_host.then(|| (kernel("gather_host", &host_layout), kernel("scatter_host", &host_layout)));
+        // Two halves where the host shades: by row, even and odd.
+        let halves: Vec<u32> = if any_host && halves > 1 {
+            vec![pathtrace::FLAG_ROWS_EVEN, pathtrace::FLAG_ROWS_ODD]
+        } else {
+            vec![0]
+        };
+        // A half's most slots: its rows' (the even ones, if they are more).
+        let half_slots = if halves.len() > 1 { s.image.height.div_ceil(2) as u64 * s.image.width as u64 * lanes as u64 } else { slots };
+        let halves: Vec<Half> = halves.into_iter().map(|rows| {
+            let mut own = params;
+            own.offs2.w |= rows;
+            let params_buffers = [0, 1].map(|_| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("params"), contents: bytemuck::bytes_of(&own),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }));
+            let queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64 * slots) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
-            let size = slots * std::mem::size_of::<PathState>() as u64;
+            let dispatch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dispatch"), size: 16 * (1 + pathtrace::CLASSES as u64),
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            let round_groups = [0, 1].map(|side| {
+                #[allow(unused_mut)]
+                let mut entries = vec![entry(0, &params_buffers[side]), entry(1, &prims_buffer), entry(2, &nodes_buffer), entry(3, &materials_buffer),
+                                       entry(4, &lights_buffer), entry(5, &tables_buffer), entry(6, &paths_buffer), entry(7, &queue_buffer),
+                                       entry(8, &queries_buffer)];
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(a) = &acceleration {
+                    entries.push(wgpu::BindGroupEntry { binding: pathtrace::ray_query::BINDING, resource: wgpu::BindingResource::AccelerationStructure(&a.tlas) });
+                }
+                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene"), layout: &layout, entries: &entries })
+            });
+            // Side 1's parameters: `start_paths` appends to side 0, which the first round reads.
+            let start_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("start"),
+                layout: &start_layout,
+                entries: &[entry(0, &params_buffers[1]), entry(1, &rays_buffer), entry(2, &paths_buffer), entry(3, &queue_buffer)],
+            });
+            let host = any_host.then(|| {
+            let size = half_slots * std::mem::size_of::<PathState>() as u64;
             let gathered = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gathered"), size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
@@ -450,25 +605,30 @@ impl GpuRenderer {
                 layout: &host_layout,
                 entries: &[entry(0, &params_buffers[side]), entry(1, &paths_buffer), entry(2, &queue_buffer), entry(3, &gathered)],
             }));
-            HostQueue {
-                gather: kernel("gather_host", &host_layout), scatter: kernel("scatter_host", &host_layout), groups, gathered, dispatch, readback,
-                guess: std::sync::atomic::AtomicUsize::new(pixels as usize),
-            }
-        });
+            HostQueue { groups, gathered, dispatch, readback, guess: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(pixels as usize)) }
+            });
+            Half { rows, params_buffers, queue_buffer, dispatch_buffer, round_groups, start_group, host }
+        }).collect();
         let add_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
             layout: &add_layout,
-            entries: &[entry(0, &params_buffers[0]), entry(1, &paths_buffer), entry(2, &accum_buffer)],
+            entries: &[entry(0, &halves[0].params_buffers[0]), entry(1, &paths_buffer), entry(2, &accum_buffer)],
         });
-        // Side 1's parameters: `start_paths` appends to side 0, which the first round reads.
-        let start_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("start"),
-            layout: &start_layout,
-            entries: &[entry(0, &params_buffers[1]), entry(1, &rays_buffer), entry(2, &paths_buffer), entry(3, &queue_buffer)],
-        });
-        Ok(GpuRenderer { device, queue, intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline, start_group, rays_buffer,
-            round_groups, add_group, params, params_buffers,
-            queue_buffer, dispatch_buffer, empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, host_queue, lanes: lanes as usize, block: Default::default(), adapter_name, timers, setup, origin })
+        let mut buffers: Vec<(&'static str, u64)> = vec![("prims", prims_buffer.size()), ("nodes", nodes_buffer.size()),
+            ("materials", materials_buffer.size()), ("lights", lights_buffer.size()), ("tables", tables_buffer.size()),
+            ("params", 2 * halves.len() as u64 * halves[0].params_buffers[0].size()), ("queues", halves.len() as u64 * halves[0].queue_buffer.size()), ("paths", paths_buffer.size()),
+            ("camera rays", rays_buffer.size()), ("sky queries", queries_buffer.size()), ("accum", accum_buffer.size()),
+            ("rounds", rounds_buffer.size()), ("readback", readback.size())];
+        if let Some(h) = &halves[0].host {
+            let n = halves.len() as u64;
+            buffers.extend([("host gathered", n * h.gathered.size()), ("host readback", n * h.readback.size())]);
+        }
+        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, trace_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
+            add_group, params, halves, host_kernels,
+            empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name,
+            #[cfg(not(target_arch = "wasm32"))]
+            acceleration,
+            timers, setup, origin })
     }
 
     /// Zero the image accumulated on the GPU.
@@ -502,11 +662,11 @@ impl GpuRenderer {
 
     /// `dispatch_block` from rays made already (`make_rays`).
     fn dispatch_rays(&mut self, rays: BlockRays) {
-        assert!(self.host_queue.is_none(), "a scene with materials the host shades takes its passes through block_with_host");
+        assert!(self.host_kernels.is_none(), "a scene with materials the host shades takes its passes through block_with_host");
         let slot = self.begin_pass_with(rays);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.encode_start(&mut encoder);
-        self.encode_rounds(&mut encoder, slot);
+        self.encode_start(&mut encoder, 0);
+        self.encode_rounds(&mut encoder, 0, slot);
         self.encode_add(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
     }
@@ -519,31 +679,37 @@ impl GpuRenderer {
         self.block_with_host_rays(s, flat, first, rays).await
     }
 
-    /// `block_with_host` from rays made already (`make_rays`).
+    /// `block_with_host` from rays made already (`make_rays`). With two halves (`Half`), each
+    /// half's read of its host queue is queued after its own rounds and before the other's
+    /// next ones, so that the host shades one half's paths while the device runs the other's.
     async fn block_with_host_rays(&mut self, s: &Scene, flat: &FlatScene, first: &[usize], rays: BlockRays) -> Result<(), String> {
         let slot = self.begin_pass_with(rays);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.encode_start(&mut encoder);
-        self.encode_rounds(&mut encoder, slot);
-        self.queue.submit(Some(encoder.finish()));
-        while self.serve_host(s, flat, first).await? {
-            let rounds = self.rounds();
-            let slot = {
-                let mut block = self.block.lock().unwrap();
-                (block.counted < COUNTED_PASSES).then(|| {
-                    block.counted += 1;
-                    let run = block.counted - 1;
-                    block.after_host.push(run);
-                    run * rounds
-                })
-            };
+        let n = self.halves.len();
+        let mut reads = Vec::with_capacity(n);
+        for h in 0..n {
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            if let Some(slot) = slot {
-                // How many paths these rounds start with: those the host sent on.
-                encoder.copy_buffer_to_buffer(&self.queue_buffer, 12, &self.rounds_buffer, 4 * slot as u64, 4);
-            }
-            self.encode_rounds(&mut encoder, slot);
+            self.encode_start(&mut encoder, h);
+            // (The other half's first rounds counted as the pass's too.)
+            let slot = if h == 0 { slot } else { self.run_slot(false) };
+            self.encode_rounds(&mut encoder, h, slot);
             self.queue.submit(Some(encoder.finish()));
+            reads.push(Some(self.request_host(h, 0)));
+        }
+        while reads.iter().any(Option::is_some) {
+            for h in 0..n {
+                let Some(read) = reads[h].take() else { continue };
+                let turn = read.1;
+                let Some(rounds) = self.serve_host(s, flat, first, h, read).await? else { continue };
+                let slot = self.run_slot(true);
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                if let Some(slot) = slot {
+                    // How many paths these rounds start with: those the host sent on.
+                    encoder.copy_buffer_to_buffer(&self.halves[h].queue_buffer, 12, &self.rounds_buffer, 4 * slot as u64, 4);
+                }
+                self.encode_rounds_up_to(&mut encoder, h, slot, rounds);
+                self.queue.submit(Some(encoder.finish()));
+                reads[h] = Some(self.request_host(h, turn + 1));
+            }
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.encode_add(&mut encoder);
@@ -551,29 +717,61 @@ impl GpuRenderer {
         Ok(())
     }
 
-    /// The host's turn: the paths waiting for it gathered and read (`pathtrace::gather_host`),
-    /// shaded (`host::shade`), and scattered back to their slots, those that go on queued for
-    /// the next rounds (`scatter_host`). Whether any waited.
-    async fn serve_host(&self, s: &Scene, flat: &FlatScene, first: &[usize]) -> Result<bool, String> {
-        use std::sync::atomic::Ordering;
-        let host = self.host_queue.as_ref().expect("a scene with host materials");
-        let image = s.image.width * s.image.height;
-        let slots = image * self.params.seed.w as usize;
+    /// A run of rounds' slot for the scheduler's counts, if any are left before the next read;
+    /// `after` for a run that follows the host's turn, which counts towards the stages' work
+    /// but not the paths alive by round.
+    fn run_slot(&self, after: bool) -> Option<usize> {
+        let rounds = self.rounds();
+        let mut block = self.block.lock().unwrap();
+        (block.counted < COUNTED_PASSES).then(|| {
+            block.counted += 1;
+            let run = block.counted - 1;
+            if after {
+                block.after_host.push(run);
+            }
+            run * rounds
+        })
+    }
+
+    /// Half `h`'s paths waiting for the host gathered (`pathtrace::gather_host`), and their
+    /// count and as many as are guessed to wait copied to be read: queued, not waited for.
+    /// Returns the guess and the submission to wait for. `turn` is which of the block's turns
+    /// this is for the half.
+    fn request_host(&self, h: usize, turn: usize) -> (u64, usize, wgpu::SubmissionIndex) {
+        let half = &self.halves[h];
+        let host = half.host.as_ref().expect("a scene with host materials");
+        let (gather, _) = self.host_kernels.as_ref().expect("a scene with host materials");
         let size = std::mem::size_of::<PathState>() as u64;
         let header = 16 * pathtrace::HOST_QUEUE as u64;
-        let guess = host.guess.load(Ordering::Relaxed).min(slots) as u64;
+        let guess = (host.guess[turn.min(GUESSED_TURNS - 1)].load(std::sync::atomic::Ordering::Relaxed) as u64).min(host.gathered.size() / size);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.queue_buffer, header, &host.dispatch, 0, 16);
+        encoder.copy_buffer_to_buffer(&half.queue_buffer, header, &host.dispatch, 0, 16);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&host.gather);
+            pass.set_pipeline(gather);
             pass.set_bind_group(0, &host.groups[0], &[]);
             pass.dispatch_workgroups_indirect(&host.dispatch, 0);
         }
-        encoder.copy_buffer_to_buffer(&self.queue_buffer, header, &host.readback, 0, 16);
+        encoder.copy_buffer_to_buffer(&half.queue_buffer, header, &host.readback, 0, 16);
         encoder.copy_buffer_to_buffer(&host.gathered, 0, &host.readback, 16, guess * size);
-        self.queue.submit(Some(encoder.finish()));
-        self.map(&host.readback, 0..16 + guess * size).await?;
+        (guess, turn, self.queue.submit(Some(encoder.finish())))
+    }
+
+    /// The host's turn for half `h`, once its read (`request_host`) is done: the paths
+    /// waiting shaded (`host::shade`), and scattered back to their slots, those that go on
+    /// queued for the next rounds (`scatter_host`). None if none waited; else how many rounds
+    /// those that go on can take at most: a path whose next vertex is its D-th has at most
+    /// `max_depth` + 1 - D left, so the rounds after the host's turn needn't be a whole
+    /// pass's, most of which, late in a pass, would be empty dispatches the host waits out.
+    async fn serve_host(&self, s: &Scene, flat: &FlatScene, first: &[usize], h: usize, (guess, turn, read): (u64, usize, wgpu::SubmissionIndex)) -> Result<Option<u32>, String> {
+        use std::sync::atomic::Ordering;
+        let half = &self.halves[h];
+        let host = half.host.as_ref().expect("a scene with host materials");
+        let (_, scatter) = self.host_kernels.as_ref().expect("a scene with host materials");
+        let image = s.image.width * s.image.height;
+        let size = std::mem::size_of::<PathState>() as u64;
+        let header = 16 * pathtrace::HOST_QUEUE as u64;
+        self.map_after(&host.readback, 0..16 + guess * size, Some(read)).await?;
         let (count, mut paths) = {
             let data = host.readback.get_mapped_range(..16 + guess * size).unwrap();
             let count = bytemuck::pod_read_unaligned::<u32>(&data[12..16]) as u64;
@@ -582,7 +780,7 @@ impl GpuRenderer {
         };
         host.readback.unmap();
         if count == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if count > guess {
             // More waited than was read with the header: the rest.
@@ -594,35 +792,52 @@ impl GpuRenderer {
             paths.extend(bytemuck::pod_collect_to_vec::<u8, PathState>(&host.readback.get_mapped_range(rest).unwrap()));
             host.readback.unmap();
         }
-        host.guess.store((count + count / 4 + 64) as usize, Ordering::Relaxed);
+        host.guess[turn.min(GUESSED_TURNS - 1)].store((count + count / 4 + 64) as usize, Ordering::Relaxed);
         let began = web_time::Instant::now();
         let origin = self.origin;
-        let shaded: Vec<PathState> = paths.par_iter().map(|p| {
+        // (`RAYS_HOST_SHADOWS=1` traces the host's vertices' shadow rays on the host, to compare.)
+        let defer = std::env::var_os("RAYS_HOST_SHADOWS").is_none();
+        let shaded: Vec<(PathState, Option<usize>, f64)> = paths.par_iter().map(|p| {
             // Its slot (`gather_host`) is its pixel's path in a lane, so that sample of the
             // pixel's.
             let (pixel, lane) = (p.state.w as usize % image, p.state.w as usize / image);
-            host::shade(s, flat, &origin, p, pixel as u32, (first[pixel] + lane) as u32)
+            let (began, key) = (web_time::Instant::now(), host::object_key(flat, p.state.z));
+            let next = host::shade(s, flat, &origin, p, pixel as u32, (first[pixel] + lane) as u32, None, defer);
+            (next, key, began.elapsed().as_secs_f64())
         }).collect();
+        // Each object's vertices, for the report.
+        let mut objects = crate::scheduler::Stats::default();
+        for (next, key, seconds) in shaded.iter().map(|(p, k, t)| (p, *k, *t)) {
+            if let Some(key) = key {
+                objects.object(key).vertices += 1;
+                objects.object(key).shade_seconds += seconds;
+                objects.object(key).deferred += host::deferred_rays(next);
+            }
+        }
+        let shaded: Vec<PathState> = shaded.into_iter().map(|(p, _, _)| p).collect();
+        let shallowest = shaded.iter().filter(|p| p.state.y & pathtrace::PATH_ACTIVE != 0).map(|p| p.beta.w as u32).min();
+        let rounds = shallowest.map_or(0, |d| (self.params.dims.w + 1).saturating_sub(d).max(1));
         self.queue.write_buffer(&host.gathered, 0, bytemuck::cast_slice(&shaded));
         let seconds = began.elapsed().as_secs_f64();
         // The next rounds begin at side 0 of the queue, which the scattered paths that go on
         // are appended to; then the host's queue is empty again.
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &self.queue_buffer, 0, 16);
-        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &self.queue_buffer, 16, 16);
+        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, 0, 16);
+        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, 16, 16);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&host.scatter);
+            pass.set_pipeline(scatter);
             pass.set_bind_group(0, &host.groups[1], &[]);
             pass.dispatch_workgroups_indirect(&host.dispatch, 0);
         }
-        encoder.copy_buffer_to_buffer(&self.queue_buffer, 0, &self.dispatch_buffer, 0, 16);
-        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &self.queue_buffer, header, 16);
+        encoder.copy_buffer_to_buffer(&half.queue_buffer, 0, &half.dispatch_buffer, 0, 16);
+        encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, header, 16);
         self.queue.submit(Some(encoder.finish()));
         let mut block = self.block.lock().unwrap();
         block.host_seconds += seconds;
         block.stats.record(crate::scheduler::Stage::Host, count, seconds);
-        Ok(true)
+        block.stats.merge_objects(&objects.objects);
+        Ok(Some(rounds))
     }
 
     /// A pass's paths, from their camera rays, and its first queue, uploaded: pixel i's
@@ -635,16 +850,20 @@ impl GpuRenderer {
         assert!(lanes <= self.lanes, "a pass of {} samples a pixel, with lanes for {}", lanes, self.lanes);
         let pixels = self.params.dims.x * self.params.dims.y;
         self.params.seed.w = lanes as u32;
-        for side in 0..2 {
-            self.params.seed.z = side as u32;
-            self.queue.write_buffer(&self.params_buffers[side], 0, bytemuck::bytes_of(&self.params));
+        // Every queue starts empty: the kernel fills side 0, and the first round's dispatch is
+        // copied from it.
+        let empty: Vec<u32> = (0..pathtrace::CLASS_QUEUE + pathtrace::CLASSES).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
+        for half in &self.halves {
+            let mut own = self.params;
+            own.offs2.w |= half.rows;
+            for side in 0..2 {
+                own.seed.z = side as u32;
+                self.queue.write_buffer(&half.params_buffers[side], 0, bytemuck::bytes_of(&own));
+            }
+            self.queue.write_buffer(&half.queue_buffer, 0, bytemuck::cast_slice(&empty));
         }
         self.queue.write_buffer(&self.rays_buffer, 0, bytemuck::cast_slice(&rays.rays));
         let live = rays.live;
-        // Every queue starts empty: the kernel fills side 0, and the first round's dispatch is
-        // copied from it.
-        let empty: Vec<u32> = (0..3).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
-        self.queue.write_buffer(&self.queue_buffer, 0, bytemuck::cast_slice(&empty));
         // The host's part ends here: the rays generated and uploaded. Encoding and submitting
         // the kernels is counted as the device's, since a driver may run them as they arrive.
         // Rays made while the block before ran are none of this block's time.
@@ -697,39 +916,58 @@ impl GpuRenderer {
     /// A path has at most `max_depth` + 1 vertices: that many rounds, each over the paths the
     /// last left alive, starting from side 0 of the queue. With a `slot`, each round's count
     /// is kept for the scheduler's measurements.
-    fn encode_rounds(&self, encoder: &mut wgpu::CommandEncoder, slot: Option<usize>) {
-        for round in 0..=self.params.dims.w {
+    fn encode_rounds(&self, encoder: &mut wgpu::CommandEncoder, h: usize, slot: Option<usize>) {
+        self.encode_rounds_up_to(encoder, h, slot, self.params.dims.w + 1);
+    }
+
+    /// `encode_rounds`, `rounds` of them (at most a pass's).
+    fn encode_rounds_up_to(&self, encoder: &mut wgpu::CommandEncoder, h: usize, slot: Option<usize>, rounds: u32) {
+        let half = &self.halves[h];
+        for round in 0..rounds.min(self.params.dims.w + 1) {
             let side = (round % 2) as usize;
             // A compute pass a kernel, so that each can be timed (`Timers`).
             use crate::scheduler::Stage;
-            for (stage, pipeline) in [(Stage::Intersect, &self.intersect_pipeline), (Stage::Shade, &self.bounce_pipeline), (Stage::Sky, &self.sky_pipeline)] {
+            let kernel = |encoder: &mut wgpu::CommandEncoder, stage: Stage, pipeline: &wgpu::ComputePipeline, arguments: u64| {
                 let mut pass = self.timed_pass(encoder, stage);
-                pass.set_bind_group(0, &self.round_groups[side], &[]);
+                pass.set_bind_group(0, &half.round_groups[side], &[]);
                 pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups_indirect(&self.dispatch_buffer, 0);
+                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, arguments);
+            };
+            kernel(encoder, Stage::Intersect, &self.intersect_pipeline, 0);
+            // Each class's kernel over its queue, which the intersection filled: its header
+            // copied to the dispatch's arguments, then emptied for the next round.
+            for (class, pipeline) in &self.shade_pipelines {
+                let header = 16 * (pathtrace::CLASS_QUEUE + class) as u64;
+                let arguments = 16 * (1 + *class as u64);
+                encoder.copy_buffer_to_buffer(&half.queue_buffer, header, &half.dispatch_buffer, arguments, 16);
+                kernel(encoder, Stage::Shade, pipeline, arguments);
+                encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, header, 16);
             }
+            kernel(encoder, Stage::Shadow, &self.trace_pipeline, 0);
+            kernel(encoder, Stage::Sky, &self.sky_pipeline, 0);
             // The next round reads the side this one filled, and fills the side it read.
-            encoder.copy_buffer_to_buffer(&self.queue_buffer, 16 * (1 - side as u64), &self.dispatch_buffer, 0, 16);
+            encoder.copy_buffer_to_buffer(&half.queue_buffer, 16 * (1 - side as u64), &half.dispatch_buffer, 0, 16);
             if let Some(slot) = slot.filter(|_| round < self.params.dims.w) {
                 // How many paths the next round starts with (the header's count).
-                encoder.copy_buffer_to_buffer(&self.queue_buffer, 16 * (1 - side as u64) + 12, &self.rounds_buffer, 4 * (slot + round as usize + 1) as u64, 4);
+                encoder.copy_buffer_to_buffer(&half.queue_buffer, 16 * (1 - side as u64) + 12, &self.rounds_buffer, 4 * (slot + round as usize + 1) as u64, 4);
             }
-            encoder.copy_buffer_to_buffer(&self.empty_header, 0, &self.queue_buffer, 16 * side as u64, 16);
+            encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, 16 * side as u64, 16);
         }
     }
 
     /// The pass's paths started from their camera rays, and side 0 filled with the live ones
     /// (`pathtrace::start_paths`); the first round's dispatch is the count they leave.
-    fn encode_start(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_start(&self, encoder: &mut wgpu::CommandEncoder, h: usize) {
+        let half = &self.halves[h];
         let slots = self.params.dims.x * self.params.dims.y * self.params.seed.w;
         let groups = slots.div_ceil(pathtrace::WORKGROUP);
         {
             let mut pass = self.timed_pass(encoder, crate::scheduler::Stage::Generate);
-            pass.set_bind_group(0, &self.start_group, &[]);
+            pass.set_bind_group(0, &half.start_group, &[]);
             pass.set_pipeline(&self.start_pipeline);
             pass.dispatch_workgroups(groups.min(pathtrace::MAX_GROUPS), groups.div_ceil(pathtrace::MAX_GROUPS), 1);
         }
-        encoder.copy_buffer_to_buffer(&self.queue_buffer, 0, &self.dispatch_buffer, 0, 16);
+        encoder.copy_buffer_to_buffer(&half.queue_buffer, 0, &half.dispatch_buffer, 0, 16);
     }
 
     /// A compute pass for one kernel of `stage`, with the device's clock read at each end where
@@ -759,6 +997,12 @@ impl GpuRenderer {
     /// Map `buffer` for reading. Natively this waits for the GPU; in a browser it yields until
     /// the buffer can be read.
     async fn map(&self, buffer: &wgpu::Buffer, range: std::ops::Range<u64>) -> Result<(), String> {
+        self.map_after(buffer, range, None).await
+    }
+
+    /// `map`, natively waiting only for submission `after` (and those before it), if given,
+    /// not for everything queued since: the other half's rounds run on meanwhile.
+    async fn map_after(&self, buffer: &wgpu::Buffer, range: std::ops::Range<u64>, after: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
         let mapped = Mapped::default();
         let slot = mapped.0.clone();
         buffer.map_async(wgpu::MapMode::Read, range, move |r| {
@@ -769,7 +1013,7 @@ impl GpuRenderer {
             }
         });
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU device lost ({})", e))?;
+        self.device.poll(wgpu::PollType::Wait { submission_index: after, timeout: None }).map_err(|e| format!("GPU device lost ({})", e))?;
         mapped.await.map_err(|e| format!("couldn't read from the GPU ({})", e))
     }
 
@@ -904,7 +1148,7 @@ impl GpuRenderer {
                 _ => Self::make_rays(s, &first, &count, &self.origin),
             };
             self.clear();
-            if self.host_queue.is_some() {
+            if self.host_kernels.is_some() {
                 pollster::block_on(self.block_with_host_rays(s, flat, &first, rays)).expect("GPU readback");
             } else {
                 self.dispatch_rays(rays);
@@ -1859,6 +2103,38 @@ mod tests {
     /// the wavefront integrator's, which shades the same vertices the same way, and the
     /// report counts them.
     #[test]
+    fn test_halves_render_the_whole_blocks_picture() {
+        // A block in two halves (by row, so the host shades one's paths while the device runs
+        // the other's rounds) traces the same paths, in other queues: the same picture, bit for
+        // bit, the image's sums added once after both.
+        use crate::wavefront::integrator::tests::host_scene;
+        let mut s = host_scene();
+        s.render.supersamples = 16;
+        let flat = FlatScene::build(&s).unwrap();
+        let render = |halves: usize| -> Option<Vec<Color>> {
+            let mut gpu = match pollster::block_on(GpuRenderer::create_with(&s, &flat, halves)) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: {}", e);
+                    return None;
+                },
+            };
+            assert_eq!(gpu.halves.len(), halves);
+            let (w, h) = (s.image.width, s.image.height);
+            let rc = Mutex::new(RenderContext::new(w, h, false, "test.png"));
+            gpu.render(&s, &flat, &rc, |_| ());
+            let rc = rc.into_inner().unwrap();
+            Some((0..w * h).map(|i| rc.get_pixel(i % w, i / w)).collect())
+        };
+        let Some(whole) = render(1) else { return };
+        let halves = render(2).unwrap();
+        assert!(whole.iter().any(|c| c.rgb.max() > 0.), "a picture");
+        for (k, (a, b)) in whole.iter().zip(&halves).enumerate() {
+            assert_eq!(a.rgb, b.rgb, "pixel {}", k);
+        }
+    }
+
+    #[test]
     fn test_host_shades_what_the_kernels_cant() {
         use crate::scheduler::Stage;
         use crate::wavefront::integrator::tests::{host_scene, mean_image, tiles};
@@ -2193,6 +2469,47 @@ mod tests {
     /// samples the sky as the CPU does; skipped without a GPU adapter, such as Mesa's
     /// lavapipe).
     #[test]
+    fn test_rock_on_the_device_is_the_cpus() {
+        // The procedural rock in the kernels (`pathtrace::MAT_ROCK`, `shared::rock`) on the
+        // device: the CPU's kernels' picture, the same code in other arithmetic.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 64, "background": [0.2, 0.25, 0.3], "max_depth": 6,
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "lights": [ { "location": [1, 2, -1], "intensity": 3 } ],
+            "camera": { "location": [0, 1.5, -4], "lookat": [0, 0.4, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": {
+                "R": { "type": "rock", "preset": "sandstone", "scale": 0.3, "bump": 0.6, "seed": 4, "pits": 0.5, "fractal": 0.4,
+                       "layers": [[0, [0.6, 0.4, 0.3]], [0.8, [0.5, 0.5, 0.5]]], "varnish": 0.5 },
+                "G": { "type": "rock", "preset": "granite", "scale": 0.5, "seed": 2, "lichen": 0.3 }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "R" },
+                { "type": "sphere", "location": [-0.5, 0.5, 0], "radius": 0.5, "material": "G" }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty(), "the rock is the kernels'");
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
     fn test_agrees_with_the_wavefront_integrator() {
         let s = scene();
         let flat = FlatScene::build(&s).unwrap();
@@ -2207,7 +2524,7 @@ mod tests {
         gpu.render(&s, &flat, &rc, |_| ());
         let (gpu_image, gpu_rays) = { let rc = rc.lock().unwrap(); (rc.snapshot(), rc.rays_cast) };
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
-        crate::rendercontext::render(&s, &rc, Some(&crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap()), |_| None::<()>, |_| ());
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let (cpu_image, cpu_rays) = { let rc = rc.lock().unwrap(); (rc.snapshot(), rc.rays_cast) };
         // Russian roulette ends paths by different random numbers, so the counts differ a little.
         assert!((gpu_rays as f64 - cpu_rays as f64).abs() < 0.02 * cpu_rays as f64, "rays: GPU {} vs CPU {}", gpu_rays, cpu_rays);

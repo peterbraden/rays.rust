@@ -54,7 +54,8 @@ use crate::ray::Ray;
 use crate::shapes::bbox::BBox;
 use crate::shapes::geometry::Geometry;
 use std::cell::Cell;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// Threads for dicing large cells asked for from outside a thread pool, shared by every
 /// displaced terrain (one pool each would start a thread per core for each).
@@ -76,6 +77,31 @@ pub fn roughly<T>(f: impl FnOnce() -> T) -> T {
         fn drop(&mut self) { ROUGHLY.with(|r| r.set(self.0)); }
     }
     let _restore = Restore(ROUGHLY.with(|r| r.replace(true)));
+    f()
+}
+
+/// While nonzero, displaced terrains are diced no finer than this level less one, on the fly,
+/// keeping no tiles (`coarsely`).
+static COARSELY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The tiles diced coarsely while `coarsely` runs, by terrain and cell; dropped after.
+static COARSE_TILES: LazyLock<std::sync::Mutex<HashMap<(usize, usize), Arc<Tile>>>> = LazyLock::new(Default::default);
+
+/// Run `f` with displaced terrains diced no finer than `level` (cells split 2^level ways),
+/// each ray's cells diced afresh and not kept: for placing things on the ground while a scene
+/// is built (a landscape's own boulders), where the camera's detail isn't needed, and keeping
+/// the tile under every one of thousands of candidates, diced as finely as the camera wants
+/// the cells near it, took gigabytes. For every thread, so only while nothing renders.
+pub fn coarsely<T>(level: u32, f: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering;
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COARSELY.store(self.0, Ordering::Relaxed);
+            if self.0 == 0 { COARSE_TILES.lock().unwrap().clear(); }
+        }
+    }
+    let _restore = Restore(COARSELY.swap(level + 1, Ordering::Relaxed));
     f()
 }
 
@@ -160,13 +186,49 @@ impl View {
 }
 
 /// A diced cell: its (2^k + 1)^2 vertices and their normals, row by row along x, and the
-/// bounds of each block of 2^j x 2^j quads for j from 1 to k.
+/// bounds of each block of 2^j x 2^j quads for j from 1 to k. Kept small, as every cell a ray
+/// has met is kept for the render (a finely diced terrain's tiles once filled 13 GB): positions
+/// in single precision in the terrain's own frame, as every tile and every nested terrain
+/// (`Nest`) rounds them, so that a vertex neighbours share rounds alike in each and no crack opens
+/// between them (to within 0.25 mm 4 km from the frame's origin, where a landscape's patches,
+/// placed about its camera, stay), and its blocks' bounds from them exactly; normals as two
+/// 16-bit octahedral coordinates (`lod::encode_normal`, to within 0.01 degrees): 16 bytes a
+/// vertex rather than 36.
 struct Tile {
     n: usize,
-    pos: Vec<Vector3<f64>>,
-    nrm: Vec<[f32; 3]>,
-    boxes: Vec<Vec<BBox>>,
+    origin: Vector3<f64>,
+    pos: Vec<[f32; 3]>,
+    nrm: Vec<[i16; 2]>,
+    boxes: Vec<Vec<[f32; 6]>>,
 }
+
+impl Tile {
+    fn pos(&self, i: usize) -> Vector3<f64> {
+        let p = self.pos[i];
+        self.origin + Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+    }
+
+    fn normal(&self, i: usize) -> Vector3<f64> {
+        crate::shapes::lod::decode_normal(self.nrm[i])
+    }
+
+    /// Block `b` of depth `depth`'s bounds.
+    fn block(&self, depth: usize, b: usize) -> BBox {
+        let x = &self.boxes[depth][b];
+        BBox::new(self.origin + Vector3::new(x[0] as f64, x[1] as f64, x[2] as f64), self.origin + Vector3::new(x[3] as f64, x[4] as f64, x[5] as f64))
+    }
+}
+
+/// `b` grown by what rounding a point in it to single precision may move it (`Tile`): four of
+/// f32's steps at its largest coordinate, so a cell's bounds still hold its diced triangles.
+fn rounding_margin(b: &BBox) -> BBox {
+    let m = 4. * f32::EPSILON as f64 * b.min.coords.abs().max().max(b.max.coords.abs().max());
+    BBox::new(b.min.coords - Vector3::repeat(m), b.max.coords + Vector3::repeat(m))
+}
+
+/// The most levels of quads a tile's quadtree has (`intersect_cell`'s stack): a cell diced to
+/// 2^16 a side would be 4 billion vertices.
+const MAX_TILE_LEVEL: usize = 16;
 
 /// A cell's edge: its first vertex (i, j), the step along it, and the offset to the cell across it.
 type Edge = ((usize, usize), (usize, usize), (isize, isize));
@@ -282,6 +344,36 @@ fn slab(b: &BBox, ro: &Vector3<f64>, inv: &Vector3<f64>, t0: f64, t1: f64) -> Op
     Some(near)
 }
 
+/// Conservative bounds of cell (`ix`, `iz`) of `grid` displaced by `range` (along the base's
+/// normal, or straight up if `vertical`), lifted by `up` and moved by `aside` along x, y, z.
+fn cell_bound(grid: &HeightGrid, ix: usize, iz: usize, range: (f64, f64), up: (f64, f64), aside: &[(f64, f64); 3], vertical: bool) -> BBox {
+    let cell = grid.cell;
+    let reach = range.0.abs().max(range.1.abs());
+    let (lo, hi) = grid.smooth_range(ix, iz);
+    let (x0, z0) = (grid.min.0 + ix as f64 * cell, grid.min.1 + iz as f64 * cell);
+    let (min, max) = if vertical {
+        (Vector3::new(x0, lo + range.0, z0), Vector3::new(x0 + cell, hi + range.1, z0 + cell))
+    } else {
+        // Moved along the base's normal, (-hx, 1, -hz) normalised: sideways by at most reach
+        // times |hx| / sqrt(1 + hx^2) (and so in z), and up or down by the displacement times
+        // a y component between 1 and 1 / sqrt(1 + hx^2 + hz^2). On gentle ground that keeps
+        // the bounds to a little more than the cell, so rays dice only cells they come near.
+        let (sx, sz) = grid.smooth_slope_bounds(ix, iz);
+        let side = |s: f64| reach * (s / (1. + s * s).sqrt()).min(1.);
+        let (rx, rz) = (side(sx), side(sz));
+        let ny = 1. / (1. + sx * sx + sz * sz).sqrt();
+        let down = if range.0 < 0. { range.0 } else { range.0 * ny };
+        let rise = if range.1 > 0. { range.1 } else { range.1 * ny };
+        (Vector3::new(x0 - rx, lo + down, z0 - rz), Vector3::new(x0 + cell + rx, hi + rise, z0 + cell + rz))
+    };
+    let (min, max) = (min + Vector3::y() * up.0.min(0.), max + Vector3::y() * up.1.max(0.));
+    let (min, max) = (min + Vector3::new(aside[0].0.min(0.), aside[1].0.min(0.), aside[2].0.min(0.)),
+        max + Vector3::new(aside[0].1.max(0.), aside[1].1.max(0.), aside[2].1.max(0.)));
+    // Room for rounding.
+    let pad = Vector3::repeat(1e-9 * (1. + min.abs().max().max(max.abs().max())));
+    BBox::new(min - pad, max + pad)
+}
+
 impl DisplacedTerrain {
     pub fn new(grid: Arc<HeightGrid>, graph: Graph, vertical: bool, detail: &Detail) -> Result<DisplacedTerrain, String> {
         DisplacedTerrain::with_lift(grid, graph, vertical, None, 0., detail)
@@ -334,33 +426,8 @@ impl DisplacedTerrain {
         }
         let reach = range.0.abs().max(range.1.abs());
         let (nx, nz, cell) = (grid.nx, grid.nz, grid.cell);
-        let cell_bounds: Vec<BBox> = (0 .. nx * nz).into_par_iter().map(|k| {
-            let (ix, iz) = (k % nx, k / nx);
-            let (lo, hi) = grid.smooth_range(ix, iz);
-            let (x0, z0) = (grid.min.0 + ix as f64 * cell, grid.min.1 + iz as f64 * cell);
-            let (min, max) = if vertical {
-                (Vector3::new(x0, lo + range.0, z0), Vector3::new(x0 + cell, hi + range.1, z0 + cell))
-            } else {
-                // Moved along the base's normal, (-hx, 1, -hz) normalised: sideways by at most
-                // reach times |hx| / sqrt(1 + hx^2) (and so in z), and up or down by the
-                // displacement times a y component between 1 and 1 / sqrt(1 + hx^2 + hz^2). On
-                // gentle ground that keeps the bounds to a little more than the cell, so rays
-                // dice only cells they come near.
-                let (sx, sz) = grid.smooth_slope_bounds(ix, iz);
-                let side = |s: f64| reach * (s / (1. + s * s).sqrt()).min(1.);
-                let (rx, rz) = (side(sx), side(sz));
-                let ny = 1. / (1. + sx * sx + sz * sz).sqrt();
-                let down = if range.0 < 0. { range.0 } else { range.0 * ny };
-                let rise = if range.1 > 0. { range.1 } else { range.1 * ny };
-                (Vector3::new(x0 - rx, lo + down, z0 - rz), Vector3::new(x0 + cell + rx, hi + rise, z0 + cell + rz))
-            };
-            let (min, max) = (min + Vector3::y() * up.0.min(0.), max + Vector3::y() * up.1.max(0.));
-            let (min, max) = (min + Vector3::new(aside[0].0.min(0.), aside[1].0.min(0.), aside[2].0.min(0.)),
-                max + Vector3::new(aside[0].1.max(0.), aside[1].1.max(0.), aside[2].1.max(0.)));
-            // Room for rounding.
-            let pad = Vector3::repeat(1e-9 * (1. + min.abs().max().max(max.abs().max())));
-            BBox::new(min - pad, max + pad)
-        }).collect();
+        let cell_bounds: Vec<BBox> = (0 .. nx * nz).into_par_iter()
+            .map(|k| cell_bound(&grid, k % nx, k / nx, range, up, &aside, vertical)).collect();
         // Dice no finer than half the finest detail, or an eighth of a cell, so the smooth base
         // itself looks smooth.
         // A steep cell's surface is longer than the cell is wide: on a cliff, a 1.5 m cell may
@@ -441,6 +508,7 @@ impl DisplacedTerrain {
                 }
             }
         }
+        let cell_bounds: Vec<BBox> = cell_bounds.iter().map(rounding_margin).collect();
         let (bvh, cells) = Bvh::build((0 .. (nx * nz) as u32).filter(|&k| !in_hole(k as usize % nx, k as usize / nx)).collect(),
             |&k| cell_bounds[k as usize]);
         let bounds = bvh.bounds();
@@ -464,6 +532,53 @@ impl DisplacedTerrain {
     /// `altitude`).
     pub fn with_fields(mut self, fields: Arc<dyn crate::graph::Fields>) -> DisplacedTerrain {
         self.fields = Some(fields);
+        self
+    }
+
+    /// Bound each cell by what its displacement can be there (`Graph::range_near`, at the
+    /// cell's centre with the fields and placement it has now, for its steepest base), rather
+    /// than by the displacement's whole range, and rebuild the hierarchy over them. Only where
+    /// the displacement is a graph that knows its local bounds (the landscape's own detail):
+    /// sand varies by centimetres where granite does by metres, and a ray grazing the ground
+    /// dices only the cells it comes near. Cells along a nested terrain's edge keep their
+    /// bounds, which allow for the outer's points.
+    pub fn tighten(mut self) -> DisplacedTerrain {
+        use rayon::prelude::*;
+        if self.lift.is_some() || self.sideways.graphs().next().is_some() { return self; }
+        let g = self.grid.clone();
+        let (nx, nz) = (g.nx, g.nz);
+        // Every bound includes zero: where the terrain fades out at its edges, and where what
+        // its graph reads changes after it is built, scaling its detail towards zero (forest
+        // floor under trees planted afterwards, `terrain::detail`).
+        let toward_zero = |r: (f64, f64)| (r.0.min(0.), r.1.max(0.));
+        let aside = [(0., 0.); 3];
+        let tightened: Vec<BBox> = (0 .. nx * nz).into_par_iter().map(|k| {
+            let (ix, iz) = (k % nx, k / nx);
+            if self.outer.is_some() && (ix == 0 || iz == 0 || ix == nx - 1 || iz == nz - 1) { return self.cell_bounds[k]; }
+            let (x, z) = (g.min.0 + (ix as f64 + 0.5) * g.cell, g.min.1 + (iz as f64 + 0.5) * g.cell);
+            let (y, hx, hz) = g.smooth(x, z);
+            let base = Vector3::new(x, y, z);
+            let normal = Vector3::new(-hx, 1., -hz).normalize();
+            let c = match &self.place {
+                Some((origin, axes)) => Context::new(origin + axes * base, axes * normal, g.cell),
+                None => Context::new(base, normal, g.cell),
+            }.with_fields(self.fields.as_deref());
+            let (sx, sz) = g.smooth_slope_bounds(ix, iz);
+            let steepest = sx.hypot(sz).atan().to_degrees() + 5.;
+            let (lo, hi) = g.smooth_range(ix, iz);
+            let r = self.graph.range_near(&c, steepest, 0.5 * g.cell, (lo - y, hi - y));
+            let r = (r.0.max(self.range.0), r.1.min(self.range.1));
+            cell_bound(&g, ix, iz, toward_zero(r), (0., 0.), &aside, self.vertical)
+        }).collect();
+        let hole = self.hole;
+        let tightened: Vec<BBox> = tightened.iter().map(rounding_margin).collect();
+        let in_hole = |ix: usize, iz: usize| hole.is_some_and(|(x0, x1, z0, z1)| ix >= x0 && ix < x1 && iz >= z0 && iz < z1);
+        let (bvh, cells) = Bvh::build((0 .. (nx * nz) as u32).filter(|&k| !in_hole(k as usize % nx, k as usize / nx)).collect(),
+            |&k| tightened[k as usize]);
+        self.bounds = bvh.bounds();
+        self.bvh = bvh;
+        self.cells = cells;
+        self.cell_bounds = tightened;
         self
     }
 
@@ -537,8 +652,12 @@ impl DisplacedTerrain {
     }
 
     fn dice(&self, k: usize, parallel: bool) -> Tile {
+        self.dice_at(k, self.levels[k] as u32, parallel)
+    }
+
+    /// Cell k diced to `level`.
+    fn dice_at(&self, k: usize, level: u32, parallel: bool) -> Tile {
         let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
-        let level = self.levels[k] as u32;
         let n = 1usize << level;
         let ni = n as i64;
         // With a ring of vertices outside the cell, for normals.
@@ -555,7 +674,7 @@ impl DisplacedTerrain {
         };
         let at = |i: usize, j: usize| ring[(j + 1) * w + i + 1];
         let mut pos = Vec::with_capacity((n + 1) * (n + 1));
-        let mut nrm = Vec::with_capacity((n + 1) * (n + 1));
+        let mut nrm: Vec<[i16; 2]> = Vec::with_capacity((n + 1) * (n + 1));
         for j in 0 ..= n {
             for i in 0 ..= n {
                 pos.push(at(i, j));
@@ -563,7 +682,7 @@ impl DisplacedTerrain {
                 let tv = ring[(j + 2) * w + i + 1] - ring[j * w + i + 1];
                 let m = tv.cross(&tu);
                 let m = if m.norm() > 0. { m.normalize() } else { Vector3::y() };
-                nrm.push([m.x as f32, m.y as f32, m.z as f32]);
+                nrm.push(crate::shapes::lod::encode_normal(&m));
             }
         }
         // Edges: where the neighbour across is coarser, follow its edge; and evaluate the
@@ -600,28 +719,32 @@ impl DisplacedTerrain {
             }
             pos[(j0 + dj * n) * (n + 1) + i0 + di * n] = prev;
         }
-        // Bounds of blocks of quads, from 2 x 2 up to the whole cell.
-        let mut boxes: Vec<Vec<BBox>> = vec![];
+        // The positions as the triangles will be intersected: in the terrain's frame, in f32.
+        let origin = Vector3::zeros();
+        let pos: Vec<[f32; 3]> = pos.iter().map(|p: &Vector3<f64>| { let d = p - origin; [d.x as f32, d.y as f32, d.z as f32] }).collect();
+        // Bounds of blocks of quads, from 2 x 2 up to the whole cell, of those (so exactly).
+        let mut boxes: Vec<Vec<[f32; 6]>> = vec![];
         let mut size = 2;
         while size <= n {
             let blocks = n / size;
             let level_boxes = (0 .. blocks * blocks).map(|b| {
                 let (bi, bj) = ((b % blocks) * size, (b / blocks) * size);
-                let mut lo = Vector3::repeat(f64::INFINITY);
-                let mut hi = Vector3::repeat(f64::NEG_INFINITY);
+                let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
                 for j in bj ..= bj + size {
                     for i in bi ..= bi + size {
                         let p = pos[j * (n + 1) + i];
-                        lo = lo.inf(&p);
-                        hi = hi.sup(&p);
+                        for a in 0..3 {
+                            b[a] = b[a].min(p[a]);
+                            b[a + 3] = b[a + 3].max(p[a]);
+                        }
                     }
                 }
-                BBox::new(lo, hi)
+                b
             }).collect();
             boxes.push(level_boxes);
             size *= 2;
         }
-        Tile { n, pos, nrm, boxes }
+        Tile { n, origin, pos, nrm, boxes }
     }
 
     fn tile(&self, k: usize) -> &Tile {
@@ -644,7 +767,20 @@ impl DisplacedTerrain {
         if ROUGHLY.with(Cell::get) {
             return self.intersect_base(r, k, t0, t1);
         }
-        let tile = self.tile(k);
+        let coarse = COARSELY.load(std::sync::atomic::Ordering::Relaxed);
+        let fresh: Arc<Tile>;
+        let tile = if coarse > 0 && (self.levels[k] as u32) >= coarse && self.tiles[k].get().is_none() {
+            let key = (self as *const DisplacedTerrain as usize, k);
+            let kept = COARSE_TILES.lock().unwrap().get(&key).cloned();
+            fresh = kept.unwrap_or_else(|| {
+                let t = Arc::new(self.dice_at(k, coarse - 1, false));
+                COARSE_TILES.lock().unwrap().insert(key, t.clone());
+                t
+            });
+            &*fresh
+        } else {
+            self.tile(k)
+        };
         let n = tile.n;
         let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);
         let mut best: Option<(f64, Vector3<f64>)> = None;
@@ -654,10 +790,9 @@ impl DisplacedTerrain {
             let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
             let mut hit: Option<(f64, Vector3<f64>)> = None;
             for [p, q, s] in [[a, b, c], [d, c, b]] {
-                if let Some((t, u, w)) = intersect_triangle(r, tile.pos[p], tile.pos[q], tile.pos[s])
+                if let Some((t, u, w)) = intersect_triangle(r, tile.pos(p), tile.pos(q), tile.pos(s))
                     && t >= t0 && t <= far && hit.is_none_or(|(ht, _)| t < ht) {
-                    let nv = |x: usize| Vector3::new(tile.nrm[x][0] as f64, tile.nrm[x][1] as f64, tile.nrm[x][2] as f64);
-                    let m = nv(p) * (1. - u - w) + nv(q) * u + nv(s) * w;
+                    let m = tile.normal(p) * (1. - u - w) + tile.normal(q) * u + tile.normal(s) * w;
                     hit = Some((t, if m.norm() > 0. { m.normalize() } else { Vector3::y() }));
                 }
             }
@@ -668,12 +803,21 @@ impl DisplacedTerrain {
         }
         // Descend the quadtree, nearest block first: (depth in `boxes`, block x, block z).
         let top = tile.boxes.len() - 1;
-        let mut stack: Vec<(usize, usize, usize, f64)> = Vec::with_capacity(4 * (top + 1));
-        stack.push((top, 0, 0, t0));
-        while let Some((depth, bi, bj, entry)) = stack.pop() {
+        // On the stack, not the heap: allocated afresh for every cell a ray met, the stack was a
+        // third of a finely diced terrain's render in the allocator. Each level down pushes at
+        // most four, and a tile is at most `MAX_TILE_LEVEL` levels deep.
+        assert!(top < MAX_TILE_LEVEL, "a tile {} levels deep", top + 1);
+        // (Uninitialised, as `bvh::Bvh`'s: only entries below `size`, all written, are read.)
+        let mut stack = [std::mem::MaybeUninit::<(usize, usize, usize, f64)>::uninit(); 4 * MAX_TILE_LEVEL + 1];
+        stack[0].write((top, 0, 0, t0));
+        let mut size = 1;
+        while size > 0 {
+            size -= 1;
+            // SAFETY: stack[size] was written when size last rose past it.
+            let (depth, bi, bj, entry) = unsafe { stack[size].assume_init() };
             if entry > far { continue }
             let blocks = n >> (depth + 1);
-            if slab(&tile.boxes[depth][bj * blocks + bi], &r.ro, &inv, t0, far).is_none() { continue }
+            if slab(&tile.block(depth, bj * blocks + bi), &r.ro, &inv, t0, far).is_none() { continue }
             if depth == 0 {
                 for (i, j) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
                     if let Some(h) = quad(i, j, far) {
@@ -688,7 +832,7 @@ impl DisplacedTerrain {
             let mut children: [(usize, usize, f64); 4] = [(0, 0, 0.); 4];
             let mut count = 0;
             for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
-                if let Some(e) = slab(&tile.boxes[depth - 1][cj * child_blocks + ci], &r.ro, &inv, t0, far) {
+                if let Some(e) = slab(&tile.block(depth - 1, cj * child_blocks + ci), &r.ro, &inv, t0, far) {
                     children[count] = (ci, cj, e);
                     count += 1;
                 }
@@ -697,7 +841,8 @@ impl DisplacedTerrain {
             // Farthest pushed first, so the nearest is visited next.
             children.sort_by(|a, b| b.2.total_cmp(&a.2));
             for &(ci, cj, e) in children.iter() {
-                stack.push((depth - 1, ci, cj, e));
+                stack[size].write((depth - 1, ci, cj, e));
+                size += 1;
             }
         }
         best
@@ -739,7 +884,7 @@ impl DisplacedTerrain {
             let mut stack = vec![(tile.boxes.len() - 1, 0usize, 0usize)];
             while let Some((depth, bi, bj)) = stack.pop() {
                 let blocks = n >> (depth + 1);
-                if !contains(&tile.boxes[depth][bj * blocks + bi]) { continue }
+                if !contains(&tile.block(depth, bj * blocks + bi)) { continue }
                 for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
                     if depth == 0 { quads.push((ci, cj)) } else { stack.push((depth - 1, ci, cj)) }
                 }
@@ -749,7 +894,7 @@ impl DisplacedTerrain {
         let mut best: Option<(f64, (f64, f64))> = None;
         for (i, j) in quads {
             for tri in [[(i, j), (i + 1, j), (i, j + 1)], [(i + 1, j + 1), (i, j + 1), (i + 1, j)]] {
-                let at = |(a, b): (usize, usize)| tile.pos[b * (n + 1) + a];
+                let at = |(a, b): (usize, usize)| tile.pos(b * (n + 1) + a);
                 let (a, e1, e2) = (at(tri[0]), at(tri[1]) - at(tri[0]), at(tri[2]) - at(tri[0]));
                 let (d11, d12, d22) = (e1.dot(&e1), e1.dot(&e2), e2.dot(&e2));
                 let det = d11 * d22 - d12 * d12;
@@ -830,6 +975,63 @@ impl Geometry for DisplacedTerrain {
     fn primitives(&self) -> u64 {
         (self.cells.len() * 2) as u64
     }
+
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        Some(self.flatten_faces()?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// Every cell diced, as it would be once a ray met it (to its level for the camera, coarser
+    /// out of its view), as triangles with the dicing's normals: for the kernels, which can't
+    /// dice as they go. Each triangle's face is its cell, as a hit's is, so `undisplaced` finds
+    /// its tile, which stays diced. Only within `FLATTEN_TRIANGLES`: a terrain the camera sees
+    /// up close, diced finely where it looks, can come to hundreds of millions of triangles
+    /// over all its cells (`displaced-terrain.json`: 200 million), of which rays meet a few.
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        self.flatten_within(FLATTEN_TRIANGLES)
+    }
+}
+
+/// The most triangles a displaced terrain flattens to (`flatten_faces`); beyond them it stays
+/// its own code's to intersect, diced as rays meet it. A landscape's patches about a camera
+/// near the ground come to some 3 million (`terrain-alpine`: 5.3 million primitives in all, at
+/// a peak of 6.9 GB on the GPU).
+pub const FLATTEN_TRIANGLES: u64 = 6_000_000;
+
+impl DisplacedTerrain {
+    /// The triangles it would dice to, over every cell.
+    pub fn diced_triangles(&self) -> u64 {
+        self.cells.iter().map(|&k| 2u64 << (2 * self.levels[k as usize] as u64)).sum()
+    }
+
+    /// `flatten_faces`, if within `budget` triangles.
+    fn flatten_within(&self, budget: u64) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        use rayon::prelude::*;
+        if self.diced_triangles() > budget {
+            return None;
+        }
+        let triangles = |k: usize| -> Vec<(crate::wavefront::flat::Prim, u32)> {
+            let tile = self.tile(k);
+            let n = tile.n;
+            let at = |i: usize, j: usize| j * (n + 1) + i;
+            let normal = |x: usize| tile.normal(x);
+            let mut out = Vec::with_capacity(2 * n * n);
+            for j in 0 .. n {
+                for i in 0 .. n {
+                    let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+                    // Wound so the geometric normal points up the base's normal, as the
+                    // dicing's do: (c - a) x (b - a) with x and z increasing along b and c.
+                    for [p, q, s] in [[a, c, b], [d, b, c]] {
+                        out.push((crate::wavefront::flat::Prim::Triangle {
+                            v: [tile.pos(p), tile.pos(q), tile.pos(s)],
+                            n: Some([normal(p), normal(q), normal(s)]),
+                        }, k as u32));
+                    }
+                }
+            }
+            out
+        };
+        Some(self.cells.par_iter().map(|&k| triangles(k as usize)).flatten().collect())
+    }
 }
 
 #[cfg(test)]
@@ -865,16 +1067,17 @@ mod tests {
         let here = DisplacedTerrain::new(flat(), graph(), true, &detail).unwrap();
         let there = DisplacedTerrain::new(flat(), graph(), true, &detail).unwrap()
             .placed(Vector3::new(100., 0., 0.), Matrix3::identity());
-        assert!((rise(&here, 1.5, 0.5) - 0.015).abs() < 1e-9);
-        assert!((rise(&there, 1.5, 0.5) - 1.015).abs() < 1e-9);
+        // (To within the diced positions' single precision, `Tile`.)
+        assert!((rise(&here, 1.5, 0.5) - 0.015).abs() < 1e-6);
+        assert!((rise(&there, 1.5, 0.5) - 1.015).abs() < 1e-6);
         // A field, read at the scene's points too.
         let sediment = || Graph::parse(&serde_json::json!({"node": "field", "field": "sediment", "from": 0, "to": 200})).unwrap();
         let unread = DisplacedTerrain::new(flat(), sediment(), true, &detail).unwrap();
-        assert!(rise(&unread, 1.5, 0.5).abs() < 1e-9);
+        assert!(rise(&unread, 1.5, 0.5).abs() < 1e-6);
         let read = DisplacedTerrain::new(flat(), sediment(), true, &detail).unwrap()
             .placed(Vector3::new(100., 0., 0.), Matrix3::identity())
             .with_fields(Arc::new(East));
-        assert!((rise(&read, 1.5, 0.5) - crate::procedural::nubis_clouds::smoothstep(0., 200., 101.5)).abs() < 1e-9);
+        assert!((rise(&read, 1.5, 0.5) - crate::procedural::nubis_clouds::smoothstep(0., 200., 101.5)).abs() < 1e-6);
     }
 
     #[test]
@@ -906,7 +1109,8 @@ mod tests {
         assert_eq!(t.point(n / 2, n / 2, 3), plain.point(n / 2, n / 2, 3));
         for k in 0 .. 64 {
             let b = t.cell_bounds[k];
-            for p in &t.dice(k, false).pos {
+            let tile = t.dice(k, false);
+            for p in (0 .. tile.pos.len()).map(|i| tile.pos(i)) {
                 assert!((0 .. 3).all(|a| p[a] >= b.min[a] && p[a] <= b.max[a]), "cell {}: {:?} outside {:?}", k, p, b);
             }
         }
@@ -939,6 +1143,39 @@ mod tests {
             // A point on no cell's surface has no answer.
             assert!(t.undisplaced(&Vector3::new(0., 50., 0.), 0).is_none());
         }
+    }
+
+    #[test]
+    fn test_flattened_cells_are_the_diced_surface() {
+        // The triangles a terrain flattens to (for the kernels) are hit where the terrain is,
+        // facing up, each numbered by its cell, whose tile `undisplaced` then reads.
+        let g = json!({"node": "fractal", "scale": 3, "smallest": 0.5, "amplitude": 0.3});
+        let t = DisplacedTerrain::new(grid(8, 8.), Graph::parse(&g).unwrap(), false, &Detail { level: 4, min_spacing: Some(0.05), ..Default::default() }).unwrap();
+        // Counted before dicing, so a terrain too fine to hold whole (`FLATTEN_TRIANGLES`) isn't
+        // diced to find out.
+        assert!(t.flatten_within(t.diced_triangles() - 1).is_none());
+        assert!(t.tiles.iter().all(|tile| tile.get().is_none()));
+        let prims = t.flatten_faces().unwrap();
+        let diced: usize = t.cells.iter().map(|&k| 2 * t.tile(k as usize).n.pow(2)).sum();
+        assert_eq!((prims.len(), prims.len() as u64), (diced, t.diced_triangles()));
+        let mut rng = crate::geometry::Pcg32::new(5, 2);
+        let mut tested = 0;
+        for _ in 0 .. 300 {
+            let ro = Vector3::new(rng.next_f64() * 7. - 3.5, 5., rng.next_f64() * 7. - 3.5);
+            let r = Ray { ro, rd: Vector3::new(rng.next_f64() - 0.5, -2., rng.next_f64() - 0.5) };
+            let Some(hit) = t.intersects(&r) else { continue };
+            // The nearest of the triangles, by brute force.
+            let nearest = prims.iter().filter_map(|(p, face)| match p {
+                crate::wavefront::flat::Prim::Triangle { v, .. } => intersect_triangle(&r, v[0], v[1], v[2]).map(|(d, _, _)| (d, *face, (v[1] - v[0]).cross(&(v[2] - v[0])).y)),
+                _ => None,
+            }).filter(|x| x.0 > 0.).min_by(|a, b| a.0.total_cmp(&b.0)).expect("the triangles are hit where the terrain is");
+            assert!((nearest.0 * r.rd.norm() - hit.dist).abs() < 1e-9, "{} against {}", nearest.0 * r.rd.norm(), hit.dist);
+            assert_eq!(nearest.1, hit.face);
+            assert!(nearest.2 > 0., "wound to face up: the geometric normal, (v1 - v0) x (v2 - v0), along +y");
+            assert!(t.undisplaced(&hit.point, nearest.1).is_some());
+            tested += 1;
+        }
+        assert!(tested > 200, "{} rays hit", tested);
     }
 
     /// With no displacement, rays straight down land on the smooth base surface.
@@ -1018,7 +1255,8 @@ mod tests {
             let b = t.cell_bounds[k];
             let x0 = t.grid.min.0 + (k % n) as f64;
             sideways = sideways.max(x0 - b.min.x);
-            for p in &t.dice(k, false).pos {
+            let tile = t.dice(k, false);
+            for p in (0 .. tile.pos.len()).map(|i| tile.pos(i)) {
                 assert!((0 .. 3).all(|a| p[a] >= b.min[a] && p[a] <= b.max[a]), "cell {}: {:?} outside {:?}", k, p, b);
             }
         }
@@ -1027,6 +1265,50 @@ mod tests {
         assert!(sideways > 0.3, "{}", sideways);
         let flat = t.cell_bounds[0];
         assert!(flat.max.x - flat.min.x < 1. + 0.8, "{:?}", flat);
+    }
+
+    /// Sand on the west, bare granite on the east, rising into a cliff between.
+    struct SandAndGranite;
+
+    impl crate::graph::Fields for SandAndGranite {
+        fn field(&self, f: crate::graph::Field, p: &Vector3<f64>) -> Option<f64> {
+            use crate::graph::Field;
+            use crate::terrain::geology::Rock;
+            let sandy = p.x < 0.;
+            Some(match f {
+                Field::Sediment => if sandy { 10. } else { 0. },
+                Field::Sand => if sandy { 10. } else { 0. },
+                Field::Rock => if sandy { 0. } else { Rock::Granite.index() as f64 },
+                Field::Hardness => if sandy { 0. } else { -Rock::Granite.scores().0 },
+                _ => 0.,
+            })
+        }
+    }
+
+    /// The landscape's own detail bounds each cell by the ground there: thinly on sand, more
+    /// on rock, and every diced vertex stays within its cell's bounds.
+    #[test]
+    fn test_tightened_cells_hold_the_ground_detail() {
+        let n = 8;
+        let heights = (0 .. (n + 1) * (n + 1)).map(|k| {
+            let i = (k % (n + 1)) as f64;
+            6. / (1. + (-(i - 6.) * 2.).exp())
+        }).collect();
+        let grid = Arc::new(HeightGrid::from_heights((-4., -4.), 1., n, n, heights));
+        let g = Graph::parse(&json!({"node": "ground", "seed": 2})).unwrap();
+        let t = DisplacedTerrain::new(grid, g, false, &Detail { level: 5, ..Default::default() }).unwrap()
+            .with_fields(Arc::new(SandAndGranite)).tighten();
+        let height = |k: usize| t.cell_bounds[k].max.y - t.cell_bounds[k].min.y;
+        // A sand cell's bounds are a fraction of the ±4 m reach; a granite cell's aren't.
+        assert!(height(2 * n + 1) < 1.5, "sand {}", height(2 * n + 1));
+        assert!(height(2 * n + 6) > 3., "granite {}", height(2 * n + 6));
+        for k in 0 .. n * n {
+            let b = t.cell_bounds[k];
+            let tile = t.dice(k, false);
+            for p in (0 .. tile.pos.len()).map(|i| tile.pos(i)) {
+                assert!((0 .. 3).all(|a| p[a] >= b.min[a] && p[a] <= b.max[a]), "cell {}: {:?} outside {:?}", k, p, b);
+            }
+        }
     }
 
     /// Cells outside the camera's view are diced coarser than those in it, at the same distance.

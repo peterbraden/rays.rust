@@ -136,6 +136,30 @@ pub trait Geometry: Sync{
     // (`wavefront::flat`); None if it can't be.
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> { None }
 
+    // `flatten`'s primitives, each with the `face` a hit on it reports to the shape's materials
+    // (`uv`, `undisplaced`): by default its index if the shape's faces are its primitives
+    // (`faces_are_primitives`), else 0. A shape whose faces are something else (a displaced
+    // terrain's cells) says so here.
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        let by_face = self.faces_are_primitives();
+        Some(self.flatten()?.into_iter().enumerate().map(|(i, p)| (p, if by_face { i as u32 } else { 0 })).collect())
+    }
+
+    // For a shape of parts of which some are primitives and some aren't (`group::Group`: a
+    // landscape's mesh and its displaced patches), when it can't `flatten` whole: the parts
+    // that can, as primitives, each with the `face` the shape's own hit there would report. The
+    // others are left to the shape's own code, `intersects_rest` and `occludes_rest`, which
+    // test only them: for a shape without such parts, all of it.
+    fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { None }
+    fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { self.intersects_range(r, min, max) }
+
+    // As `flatten_faces`, or failing that triangles within a small fraction of the surface
+    // (`TESSELLATION`): for a light the wavefront's kernels must sample by area, a sphere
+    // stretched by a transform or a cylinder, where flattening needs the exact shape. Its
+    // triangles face outwards and their area is the shape's.
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { self.flatten_faces() }
+    fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { self.occludes(r, min, max) }
+
     // Whether a hit's `face` is which of `flatten`'s primitives was hit, as a mesh's is (its
     // triangle, for `uv`); otherwise the flat scene's hits report face 0, as the shape's do.
     fn faces_are_primitives(&self) -> bool { false }
@@ -181,6 +205,13 @@ pub trait Geometry: Sync{
     /// moved from: so textures and masks evaluated there line up with the relief. None for
     /// other shapes.
     fn undisplaced(&self, _p: &Vector3<f64>, _face: u32) -> Option<Undisplaced> { None }
+
+    /// The map from the scene's space to the shape's own at `p` (hit as part `face`), where it
+    /// was placed by a transform, less any scaling: solid textures are read there, so they move
+    /// and turn with their object, as POV-Ray's do (a plank turned turns its grain), but keep
+    /// their size in scene units (a library material's grain is as fine on a large table as on
+    /// a small box; its `scale` sizes it). None where the shape's space is the scene's.
+    fn pattern_frame(&self, _p: &Vector3<f64>, _face: u32) -> Option<Affine3<f64>> { None }
 
     /// The accuracy of this shape's hits, in its own units, beyond floating-point rounding: the
     /// tolerance of an iterative solver (an isosurface's `accuracy`), or 0 for shapes solved in
@@ -235,6 +266,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn sample_surface(&self, u: [f64; 3]) -> Option<(Vector3<f64>, Vector3<f64>)> { (**self).sample_surface(u) }
     fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<Vector2<f64>> { (**self).uv(p, face) }
     fn undisplaced(&self, p: &Vector3<f64>, face: u32) -> Option<crate::shapes::geometry::Undisplaced> { (**self).undisplaced(p, face) }
+    fn pattern_frame(&self, p: &Vector3<f64>, face: u32) -> Option<Affine3<f64>> { (**self).pattern_frame(p, face) }
     fn tolerance(&self) -> f64 { (**self).tolerance() }
     fn tangent(&self, p: &Vector3<f64>, face: u32) -> Option<Vector3<f64>> { (**self).tangent(p, face) }
     fn sample_from(&self, from: &Vector3<f64>, u: [f64; 3]) -> Option<(Vector3<f64>, Vector3<f64>, f64)> { (**self).sample_from(from, u) }
@@ -244,6 +276,11 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn transmittance(&self, r: &Ray, min: f64, max: f64) -> f64 { (**self).transmittance(r, min, max) }
     fn transmittance_color(&self, r: &Ray, min: f64, max: f64) -> crate::color::Color { (**self).transmittance_color(r, min, max) }
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> { (**self).flatten() }
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_faces() }
+    fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_parts() }
+    fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }
+    fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { (**self).occludes_rest(r, min, max) }
     fn kind(&self) -> &'static str { (**self).kind() }
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }
     fn medium(&self) -> Option<&crate::volume::Volume> { (**self).medium() }
@@ -252,6 +289,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
 
 /// A geometry whose hits report `face`, so a composite object made of many of them (eg. the
 /// triangles of a tree's leaves) can say which part was hit; see `RawIntersection::face`.
+#[derive(Clone)]
 pub struct Tagged<T: Geometry> {
     pub item: T,
     pub face: u32,

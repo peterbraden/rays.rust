@@ -1,4 +1,5 @@
-//! An interactive preview: the same path tracer, driven a few rows at a time by a caller that
+//! An interactive preview: the same renderer as the command line's on the CPU, the wavefront's
+//! kernels (`wavefront::integrator::Kernels`), driven a few rows at a time by a caller that
 //! wants to stay responsive and to restart when the scene is edited.
 //!
 //! `rendercontext::render` runs a whole image to completion on every thread, which suits the
@@ -7,20 +8,21 @@
 //! layer on request. A layer is one pass over the image at `samples_per_chunk`^2 samples per
 //! pixel; the caller adds layers up and divides by their count.
 //!
-//! Each (layer, pixel) has its own random stream (see `rendercontext::render_pixel`), so
+//! Each (layer, pixel) has its own random stream (see `kernels::camera_ray`), so
 //! layers can be rendered in any order, by any number of independent `Preview`s of the same
 //! scene, and add up to the image the command line gives. `web/` uses this for parallelism:
 //! each web worker has its own copy of the scene and renders different layers.
-use crate::camera::Camera;
-use crate::geometry::seed_rand;
 use crate::output::OutputOpts;
-use crate::rendercontext::render_pixel;
+use crate::raycaster::{Raycaster, Shading};
 use crate::scene::Scene;
 use crate::scenefile::SceneFile;
 use serde_json::Value;
 
 pub struct Preview {
     pub scene: Scene,
+    /// The scene laid out for the kernels (`wavefront::integrator::lay_out`), kept when the
+    /// camera moves, as the GPU's buffers are.
+    wavefront: (crate::wavefront::flat::FlatScene, std::sync::Arc<crate::wavefront::integrator::Layout>),
 }
 
 impl Preview {
@@ -29,7 +31,15 @@ impl Preview {
     pub fn new(json: &str) -> Preview {
         // A preview is rebuilt after every edit: build only what the edit changed.
         SceneFile::keep_objects_between_builds(true);
-        Preview { scene: SceneFile::from_string(json.to_string()) }
+        let scene = SceneFile::from_string(json.to_string());
+        let wavefront = crate::wavefront::integrator::lay_out(&scene).unwrap_or_else(|e| panic!("The scene can't be rendered: {}", e));
+        Preview { scene, wavefront }
+    }
+
+    /// The kernels that render the scene.
+    pub fn kernels(&self) -> crate::wavefront::integrator::Kernels<'_> {
+        let (flat, layout) = &self.wavefront;
+        crate::wavefront::integrator::Kernels::laid_out(&self.scene, flat, layout.clone())
     }
 
     pub fn width(&self) -> usize { self.scene.image.width }
@@ -53,20 +63,17 @@ impl Preview {
         let (w, h) = (self.width(), self.height());
         // Layer n is samples n * per to (n + 1) * per of every pixel, each with a stream of its own.
         let per = self.samples_per_layer();
-        let mut cast = 0;
-        for (row, y) in (y0 .. y1.min(h)).enumerate() {
-            for x in 0 .. w {
-                // The renderer's rows run from the bottom; images' from the top.
-                let (c, _, sum, _) = render_pixel(x, h - 1 - y, layer * per, per, &self.scene);
-                let sum = sum.ignore_nan();
-                let i = (row * w + x) * 3;
-                out[i] = sum.rgb.x as f32;
-                out[i + 1] = sum.rgb.y as f32;
-                out[i + 2] = sum.rgb.z as f32;
-                cast += c;
-            }
+        let kernels = self.kernels();
+        // The renderer's rows run from the bottom; images' from the top.
+        let pixels: Vec<usize> = (y0 .. y1.min(h)).flat_map(|y| (0 .. w).map(move |x| (h - 1 - y) * w + x)).collect();
+        let done = kernels.samples(&pixels, &vec![layer * per; pixels.len()], &vec![per; pixels.len()]);
+        for (i, sum) in done.sums.iter().enumerate() {
+            let sum = sum.ignore_nan();
+            out[i * 3] = sum.rgb.x as f32;
+            out[i * 3 + 1] = sum.rgb.y as f32;
+            out[i * 3 + 2] = sum.rgb.z as f32;
         }
-        cast
+        done.rays.iter().sum()
     }
 
     /// Render a whole layer on every thread, for a caller with threads to use (`render_rows`
@@ -83,35 +90,20 @@ impl Preview {
         wanted().then_some(out)
     }
 
-    /// Render rows `y0 .. y1` of a draft image, `cols` by `rows` pixels whatever the scene's
-    /// own size, with `trace::draft`: one unbounced ray per pixel. `out` takes three `f32`s
-    /// per pixel. Fast enough to follow the camera while it is being dragged.
-    pub fn render_draft(&self, cols: usize, rows: usize, y0: usize, y1: usize, out: &mut [f32]) {
-        let (w, h) = (cols as f64, rows as f64);
-        for (row, y) in (y0 .. y1.min(rows)).enumerate() {
-            for x in 0 .. cols {
-                // The same numbers for a pixel every time, so a still camera gives a still image.
-                seed_rand(0, (y * cols + x) as u64);
-                let r = self.scene.camera.get_ray(x as f64 / w, (rows - 1 - y) as f64 / h, 0.5 / w, 0.5 / h);
-                let c = crate::trace::draft(&r, &self.scene).ignore_nan();
-                let i = (row * cols + x) * 3;
-                out[i] = c.rgb.x as f32;
-                out[i + 1] = c.rgb.y as f32;
-                out[i + 2] = c.rgb.z as f32;
-            }
-        }
+    /// Render rows `y0 .. y1` of a quick image from the realtime raycaster (`raycaster`),
+    /// `cols` by `rows` pixels whatever the scene's own size, three `f32`s a pixel into `out`.
+    pub fn raycast(&self, shading: Shading, cols: usize, rows: usize, y0: usize, y1: usize, out: &mut [f32]) {
+        Raycaster::new(shading).render_rows(&self.scene, cols, rows, y0, y1, out);
     }
 
     /// The object seen at image position (x, y), in pixels from the top left: its index in the
     /// scene file's `objects` list. None for the background, or an object with no entry of its
     /// own.
     pub fn pick(&self, x: f64, y: f64) -> Option<usize> {
-        let (w, h) = (self.width() as f64, self.height() as f64);
-        // The lens jitters ray origins; a fixed seed makes the same click pick the same thing.
-        seed_rand(0, 0);
-        let r = self.scene.camera.get_ray(x.floor() / w, (h - 1. - y.floor()) / h, 0.5 / w, 0.5 / h);
-        let hit = self.scene.objects.nearest_intersection(&r, f64::INFINITY, 0.)?;
-        self.scene.source_index(hit.object)
+        if x < 0. || y < 0. {
+            return None;
+        }
+        Raycaster::pick(&self.scene, x as usize, y as usize)
     }
 }
 
@@ -127,16 +119,16 @@ pub fn encode_rgba(sums: &[f32], samples: f64, opts: &OutputOpts, out: &mut [u8]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rendercontext::{RenderContext, render};
     use std::sync::Mutex;
 
     /// Previews share the objects kept between builds, so tests that build them take turns.
     static TURN: Mutex<()> = Mutex::new(());
-    fn turn() -> std::sync::MutexGuard<'static, ()> { TURN.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> { TURN.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    const SCENE: &str = r#"{
+    pub(crate) const SCENE: &str = r#"{
         "width": 12, "height": 8, "chunk_size": 4, "supersamples": 3, "samples_per_chunk": 1,
         "seed": 7, "background": [0.3, 0.4, 0.5], "max_depth": 4,
         "camera": { "location": [0, 1, -5], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.5, "aperture": 0.1 },
@@ -167,7 +159,7 @@ mod tests {
             }
         }
         let rc = Mutex::new(RenderContext::new(w, h, false, "t.json"));
-        render(&p.scene, &rc, None, |_| None::<()>, |_| ());
+        render(&p.scene, &rc, &p.kernels(), |_| None::<()>, |_| ());
         let img = rc.lock().unwrap().snapshot();
         for (i, px) in img.pixels.iter().enumerate() {
             for ch in 0 .. 3 {
@@ -193,6 +185,10 @@ mod tests {
         let d = Preview::new(SCENE);
         assert_ne!(address(&c, 1), address(&d, 1), "the plane kept its old material");
         assert_eq!(address(&c, 2), address(&d, 2), "the sphere was rebuilt");
+        // A scene built on another thread in between leaves this thread's objects alone.
+        std::thread::spawn(|| { Preview::new(&SCENE.replace(r#""albedo": [0.8, 0.8, 0.8]"#, r#""albedo": [0.8, 0.1, 0.8]"#)); }).join().unwrap();
+        let e = Preview::new(SCENE);
+        assert_eq!(address(&d, 1), address(&e, 1), "another thread's build replaced the plane");
     }
 
     #[test]
@@ -215,22 +211,6 @@ mod tests {
         assert_eq!(p.pick(6., 7.), Some(1));
         p.set_camera(r#"{ "location": [0, 1, 5], "lookat": [0, 20, 5.1], "up": [0, 1, 0], "angle": 0.5 }"#);
         assert_eq!(p.pick(6., 3.), Some(0));
-    }
-
-    #[test]
-    fn test_draft_shows_the_scene_at_any_size() {
-        let _turn = turn();
-        let p = Preview::new(SCENE);
-        let (cols, rows) = (6, 4);
-        let mut out = vec![0f32; cols * rows * 3];
-        p.render_draft(cols, rows, 0, 2, &mut out[.. cols * 2 * 3]);
-        p.render_draft(cols, rows, 2, 4, &mut out[cols * 2 * 3 ..]);
-        let again = { let mut o = vec![0f32; cols * rows * 3]; p.render_draft(cols, rows, 0, rows, &mut o); o };
-        assert_eq!(out, again);
-        let px = |x: usize, y: usize| &out[(y * cols + x) * 3 .. (y * cols + x) * 3 + 3];
-        // Sky at the top, lit ground at the bottom, and they differ.
-        assert!(px(0, 0).iter().all(|v| *v > 0.) && px(0, 3).iter().all(|v| *v > 0.));
-        assert_ne!(px(0, 0), px(0, 3));
     }
 
     #[test]

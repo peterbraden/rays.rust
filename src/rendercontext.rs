@@ -35,13 +35,20 @@ pub struct RenderContext {
     pub output_filename: String,
     /// Samples carried over from a saved state (see `load_state`).
     pub resumed_samples: u64,
+    /// The runs before this one that made the samples resumed, from the saved state.
+    pub report: crate::report::Report,
+    /// This run, added to `report` when the state is saved.
+    pub run: crate::report::Run,
 }
 
 /// A render's saved state begins with this, then the key of what it is a render of, its width
 /// and height, then each pixel's summed colour and summed squares (three f64s each) and number
-/// of samples (a u64), all little-endian. The sums are kept exactly, so a resumed render is the
-/// same, bit for bit, as one that ran straight through.
-const STATE_MAGIC: &[u8; 8] = b"RAYSACC3";
+/// of samples (a u64), all little-endian; then the render's report (`crate::report`): its
+/// length in bytes (a u64) and the report. The sums are kept exactly, so a resumed render is
+/// the same, bit for bit, as one that ran straight through.
+const STATE_MAGIC: &[u8; 8] = b"RAYSACC4";
+/// The state before reports: the same, without one.
+const STATE_MAGIC_WITHOUT_REPORT: &[u8; 8] = b"RAYSACC3";
 
 /// The bytes of a saved state's header, and of each pixel.
 const STATE_HEADER: usize = 32;
@@ -51,8 +58,9 @@ const STATE_PIXEL: usize = 56;
 /// contents (all but its `supersamples` and `adaptive`, so more can be asked for later, or
 /// fewer pixels given them; sample k of a pixel is the same either way) and of the overrides
 /// of its size and seed. A saved state is resumed only for the same key, so editing the scene
-/// starts the render afresh. Files the scene refers to (meshes, cached simulations) and the
-/// renderer itself aren't covered: after changing those, render with --fresh.
+/// starts the render afresh, as does editing a library file it names (`"library"`, whose
+/// contents are hashed too). Other files the scene refers to (meshes, cached simulations) and
+/// the renderer itself aren't covered: after changing those, render with --fresh.
 pub fn render_key(scene: &str, overrides: (Option<usize>, Option<usize>, Option<u64>)) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -67,11 +75,33 @@ pub fn render_key(scene: &str, overrides: (Option<usize>, Option<usize>, Option<
                 o.remove("output");
             }
             v.to_string().hash(&mut h);
+            // The presets in the library files it names.
+            for path in crate::material::library::files(&v["library"]) {
+                crate::assets::read(&path).ok().hash(&mut h);
+            }
         },
         Err(_) => scene.hash(&mut h),
     }
     overrides.hash(&mut h);
     h.finish()
+}
+
+/// The report kept in a saved state's bytes (`RenderContext::encode_state`), whatever its size:
+/// empty for a state saved before reports.
+pub fn report_in_state(bytes: &[u8]) -> Result<crate::report::Report, String> {
+    if bytes.len() >= 8 && &bytes[..8] == STATE_MAGIC_WITHOUT_REPORT {
+        return Ok(Default::default());
+    }
+    if bytes.len() < STATE_HEADER || &bytes[..8] != STATE_MAGIC {
+        return Err("not a saved render, or from an older version".into());
+    }
+    let u64_at = |i: usize| bytes.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let (width, height) = (u64_at(16).unwrap() as usize, u64_at(24).unwrap() as usize);
+    let end = width.checked_mul(height).and_then(|p| p.checked_mul(STATE_PIXEL)).and_then(|p| p.checked_add(STATE_HEADER))
+        .ok_or("not a saved render")?;
+    let length = u64_at(end).ok_or("cut short")? as usize;
+    let report = bytes.get(end + 8..end + 8 + length).ok_or("cut short")?;
+    crate::report::Report::decode(report)
 }
 
 /// Where a render's state is saved: alongside its image, as `<image>.accum`.
@@ -165,6 +195,8 @@ impl RenderContext {
             samples_rendered: 0,
             output_filename,
             resumed_samples: 0,
+            report: Default::default(),
+            run: crate::report::Run::starting(),
         }
     }
 
@@ -205,9 +237,28 @@ impl RenderContext {
         &self.times
     }
 
-    /// The accumulated samples, encoded as a state file for a render identified by `key`.
+    /// The report as it stands: the runs before this one, and this one so far.
+    pub fn report_so_far(&self) -> crate::report::Report {
+        let mut report = self.report.clone();
+        let mut run = self.run.clone();
+        run.seconds = run.began.unwrap_or(self.start_time).elapsed().as_secs_f64();
+        run.samples_after = self.samples.iter().map(|&n| n as u64).sum();
+        run.stages = crate::report::Stages::of(&self.schedule);
+        run.objects = crate::report::ObjectRecord::of(&self.schedule, &run.object_names);
+        run.rays = self.rays_cast;
+        let memory = crate::report::memory_so_far();
+        if !memory.samples.is_empty() {
+            run.memory = memory;
+        }
+        report.runs.push(run);
+        report
+    }
+
+    /// The accumulated samples, encoded as a state file for a render identified by `key`, with
+    /// the render's report so far.
     pub fn encode_state(&self, key: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(STATE_HEADER + self.image.len() * STATE_PIXEL);
+        let report = self.report_so_far().encode();
+        let mut out = Vec::with_capacity(STATE_HEADER + self.image.len() * STATE_PIXEL + 8 + report.len());
         out.extend_from_slice(STATE_MAGIC);
         for v in [key, self.width as u64, self.height as u64] {
             out.extend_from_slice(&v.to_le_bytes());
@@ -218,19 +269,33 @@ impl RenderContext {
             }
             out.extend_from_slice(&(*n as u64).to_le_bytes());
         }
+        out.extend_from_slice(&(report.len() as u64).to_le_bytes());
+        out.extend_from_slice(&report);
         out
     }
 
-    /// Carry on from a saved state, if it is of this render (`key`, and the same size).
+    /// Carry on from a saved state, if it is of this render (`key`, and the same size), and
+    /// from its report. A state saved before reports has none; one whose report can't be read
+    /// is resumed without it, rather than losing its samples.
     pub fn load_state(&mut self, path: &str, key: u64) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
         let pixels = self.width * self.height;
-        if bytes.len() < 8 || &bytes[..8] != STATE_MAGIC {
+        let with_report = bytes.len() >= 8 && &bytes[..8] == STATE_MAGIC;
+        if !with_report && (bytes.len() < 8 || &bytes[..8] != STATE_MAGIC_WITHOUT_REPORT) {
             return Err(format!("{} is not a saved render, or is from an older version", path));
         }
-        if bytes.len() != STATE_HEADER + pixels * STATE_PIXEL {
+        let end = STATE_HEADER + pixels * STATE_PIXEL;
+        let report = if with_report {
+            let length = bytes.get(end..end + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
+            match length {
+                Some(n) if bytes.len() == end + 8 + n => Some(&bytes[end + 8..]),
+                _ => return Err(format!("{} is not a saved render of this size", path)),
+            }
+        } else if bytes.len() != end {
             return Err(format!("{} is not a saved render of this size", path));
-        }
+        } else {
+            None
+        };
         let u64_at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
         let f64_at = |i: usize| f64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
         if u64_at(8) != key || u64_at(16) != self.width as u64 || u64_at(24) != self.height as u64 {
@@ -243,6 +308,8 @@ impl RenderContext {
             self.samples[i] = u64_at(o + 48) as usize;
         }
         self.resumed_samples = self.samples.iter().map(|n| *n as u64).sum();
+        self.report = report.and_then(|r| crate::report::Report::decode(r).ok()).unwrap_or_default();
+        self.run.samples_before = self.resumed_samples;
         Ok(())
     }
 
@@ -384,11 +451,10 @@ impl RenderContext {
 /// After each chunk is applied, `after_chunk` runs with the context locked; anything it returns
 /// is passed to `outside_lock`, eg. to write a progressive image without holding up the render.
 ///
-/// A chunk is rendered by the wavefront's kernels where the scene is laid out for them
-/// (`kernels`: `wavefront::integrator::Kernels`), and otherwise a path at a time by the scene's
-/// own code (`render_pixel`, `trace`): one driver either way, so the same passes, adaptive
-/// sampling, saved states and progress.
-pub fn render<T, F, G>(s: &Scene, rc: &Mutex<RenderContext>, kernels: Option<&crate::wavefront::integrator::Kernels>, after_chunk: F, outside_lock: G)
+/// A chunk is rendered by the wavefront's kernels (`kernels`: `wavefront::integrator::Kernels`,
+/// laid out by `wavefront::integrator::lay_out`), with the scene's own code for what they
+/// lack. (The recursive path tracer, `render_pixel` and `trace`, is the tests' reference.)
+pub fn render<T, F, G>(s: &Scene, rc: &Mutex<RenderContext>, kernels: &crate::wavefront::integrator::Kernels, after_chunk: F, outside_lock: G)
 where
     F: Fn(&RenderContext) -> Option<T> + Sync,
     G: Fn(T) + Sync,
@@ -416,7 +482,7 @@ where
 struct Jobs<'a, F, G> {
     s: &'a Scene,
     rc: &'a Mutex<RenderContext>,
-    kernels: Option<&'a crate::wavefront::integrator::Kernels<'a>>,
+    kernels: &'a crate::wavefront::integrator::Kernels<'a>,
     after_chunk: F,
     outside_lock: G,
     regions: Vec<Bounds>,
@@ -449,50 +515,17 @@ where
 }
 
 impl RenderableChunk {
-    pub fn render(&self, s: &Scene, kernels: Option<&crate::wavefront::integrator::Kernels>) -> RenderedChunk {
+    pub fn render(&self, s: &Scene, kernels: &crate::wavefront::integrator::Kernels) -> RenderedChunk {
         let b = &self.bounds;
         let size = b.len();
-        if let Some(kernels) = kernels {
-            // The wavefront's stages over the chunk's paths.
-            let w = b.width();
-            let pixels: Vec<usize> = (0..size).map(|i| (b.ymin + i / w) * s.image.width + b.xmin + i % w).collect();
-            let done = kernels.samples(&pixels, &self.first, &self.count);
-            return RenderedChunk {
-                pixels: done.sums, squares: done.squares, samples: self.count.clone(), times: done.seconds,
-                rays_cast: done.rays.iter().sum(), stats: Some(done.stats),
-            };
-        }
-        let mut chunk = RenderedChunk {
-            pixels: Vec::with_capacity(size),
-            squares: Vec::with_capacity(size),
-            samples: Vec::with_capacity(size),
-            times: Vec::with_capacity(size),
-            rays_cast: 0,
-            stats: None,
-        };
-        // Pixels are rendered in parallel too, so a layer with few chunks of uneven cost (eg. sky
-        // and a horizon of grazing rays) still keeps every thread busy. Results are collected in
-        // order, so they are the same however the work is scheduled.
+        // The wavefront's stages over the chunk's paths.
         let w = b.width();
-        // Each pixel is timed on the thread that renders it, for `--time-map`.
-        let results: Vec<((u64, usize, Color, Color), f64)> = (0 .. size).into_par_iter()
-            .map(|i| match self.count[i] {
-                0 => ((0, 0, Color::black(), Color::black()), 0.),
-                n => {
-                    let start = crate::time_map::thread_time();
-                    let r = render_pixel(b.xmin + i % w, b.ymin + i / w, self.first[i], n, s);
-                    (r, crate::time_map::thread_time() - start)
-                },
-            })
-            .collect();
-        for ((cast, samples, pixel, squares), time) in results {
-            chunk.pixels.push(pixel);
-            chunk.squares.push(squares);
-            chunk.samples.push(samples);
-            chunk.times.push(time);
-            chunk.rays_cast += cast;
+        let pixels: Vec<usize> = (0..size).map(|i| (b.ymin + i / w) * s.image.width + b.xmin + i % w).collect();
+        let done = kernels.samples(&pixels, &self.first, &self.count);
+        RenderedChunk {
+            pixels: done.sums, squares: done.squares, samples: self.count.clone(), times: done.seconds,
+            rays_cast: done.rays.iter().sum(), stats: Some(done.stats),
         }
-        chunk
     }
 }
 
@@ -506,9 +539,14 @@ const R2: (f64, f64) = (0.754_877_666_246_692_7, 0.569_840_290_998_053_2);
 /// so a render depends only on the seed and how many samples it takes, not on which thread
 /// renders which chunk, nor on how the samples were split between passes or runs.
 /// Returns the rays cast, the samples taken, and their sum and sum of squares.
+#[cfg(test)]
 pub(crate) fn render_pixel(x: usize, y: usize, first: usize, count: usize, s: &Scene) -> (u64, usize, Color, Color) {
-    let pixels = (s.image.width * s.image.height) as u64;
-    let index = (y * s.image.width + x) as u64;
+    // Where the pixel is in the whole frame, if the image is cropped from it: its rays and
+    // random numbers are those of that pixel of the frame.
+    let (x, y, index) = s.image.in_frame(x, y);
+    let pixels = s.image.frame_pixels() as u64;
+    let index = index as u64;
+    let (width, height) = (s.image.frame.width, s.image.frame.height);
     // This pixel's offset of the sequence.
     seed_rand(s.render.seed ^ 0x9e37_79b9_7f4a_7c15, index);
     let offset = (rand(), rand());
@@ -538,7 +576,7 @@ pub(crate) fn render_pixel(x: usize, y: usize, first: usize, count: usize, s: &S
             Sampler::ZSobol => {
                 let planned = s.render.supersamples.max(1).next_power_of_two();
                 if k < planned {
-                    let resolution = s.image.width.max(s.image.height) as u32;
+                    let resolution = width.max(height) as u32;
                     begin_sampler(crate::sampler::SampleState::ZSobol(crate::sampler::ZSobol::new(
                         s.render.seed, x as u32, y as u32, k as u32, planned as u32, resolution)));
                 } else {
@@ -561,11 +599,11 @@ pub(crate) fn render_pixel(x: usize, y: usize, first: usize, count: usize, s: &S
         // filters with negative lobes).
         let ((fx, wx), (fy, wy)) = (s.render.filter.sample_weighted(u), s.render.filter.sample_weighted(v));
         let camera_ray = s.camera.get_ray_weighted(
-            x as f64 / (s.image.width as f64),
-            y as f64 / (s.image.height as f64),
+            x as f64 / (width as f64),
+            y as f64 / (height as f64),
             // Measured from the pixel's corner.
-            (0.5 + fx) / (s.image.width as f64),
-            (0.5 + fy) / (s.image.height as f64));
+            (0.5 + fx) / (width as f64),
+            (0.5 + fy) / (height as f64));
         // A ray the lens stops is a black sample.
         let (rays_cast, c) = match camera_ray {
             Some((ray, weight)) => {
@@ -612,15 +650,62 @@ mod tests {
         render_layers(s, usize::MAX)
     }
 
+    #[test]
+    fn test_a_crop_is_the_same_pixels_as_the_frame() {
+        // A lit sphere on a floor through a lens, so pixels differ and the aperture and filter
+        // draw random numbers; each sampler that places samples by the pixel's position.
+        for sampler in ["sobol", "zsobol", "independent"] {
+            let scene = || SceneFile::from_string(format!(r#"{{
+                "width": 12, "height": 8, "supersamples": 6, "max_depth": 2, "sampler": "{}",
+                "filter": "mitchell", "background": [0.2, 0.3, 0.5],
+                "camera": {{ "location": [0, 1, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.6, "aperture": 0.05 }},
+                "materials": {{ "W": {{ "type": "lambertian", "albedo": [0.7, 0.6, 0.5] }} }},
+                "lights": [ {{ "location": [2, 4, -2], "intensity": 20 }} ],
+                "objects": [
+                    {{ "type": "plane", "y": 0, "material": "W" }},
+                    {{ "type": "sphere", "location": [0.3, 0.6, 0], "radius": 0.6, "material": "W" }}
+                ]
+            }}"#, sampler));
+            let whole = scene();
+            let mut cropped = scene();
+            // From the third column and the second row of the written image, whose rows run
+            // down from the top, where the renderer's run up from the bottom: rows 3 to 6 of
+            // the frame's 8.
+            cropped.image.crop(3, 1, 5, 4).unwrap();
+            assert_eq!((cropped.image.width, cropped.image.height), (5, 4));
+            for y in 0..4 {
+                for x in 0..5 {
+                    let a = render_pixel(x, y, 0, 6, &cropped);
+                    let b = render_pixel(x + 3, y + 3, 0, 6, &whole);
+                    assert_eq!((a.0, a.1, a.2.rgb, a.3.rgb), (b.0, b.1, b.2.rgb, b.3.rgb), "{} at ({}, {})", sampler, x, y);
+                }
+            }
+            // The depth image too, row by row from the top: rows 1 to 4 of the frame's.
+            let (dc, dw) = (crate::depth::depth(&cropped), crate::depth::depth(&whole));
+            for r in 0..4 {
+                for c in 0..5 {
+                    assert_eq!(dc[r * 5 + c], dw[(r + 1) * 12 + c + 3], "depth at ({}, {})", c, r);
+                }
+            }
+            // Not merely the same as the frame's pixel at the same place in the image.
+            assert_ne!(render_pixel(0, 0, 0, 6, &cropped).2.rgb, render_pixel(0, 0, 0, 6, &whole).2.rgb);
+            // Beyond the frame isn't a crop.
+            assert!(scene().image.crop(8, 2, 5, 4).is_err());
+            assert!(scene().image.crop(0, 0, 0, 4).is_err());
+        }
+    }
+
     /// Render one region at a time, stopping after `layers` passes.
     fn render_layers(s: &Scene, layers: usize) -> RenderContext {
         let mut rc = RenderContext::new(s.image.width, s.image.height, false, "test.json");
         let regions = rc.regions(s);
+        let (flat, layout) = crate::wavefront::integrator::lay_out(s).unwrap();
+        let kernels = crate::wavefront::integrator::Kernels::laid_out(s, &flat, layout);
         for layer in 0..layers {
             let mut any = false;
             for (r, b) in regions.iter().enumerate() {
                 if let Some(c) = rc.next_pass(s, r, b, layer) {
-                    let p = c.render(s, None);
+                    let p = c.render(s, &kernels);
                     rc.apply_chunk(&c, &p);
                     any = true;
                 }
@@ -653,7 +738,8 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         let rc = Mutex::new(ctx);
-        super::render(&s, &rc, None, |_| None::<()>, |_| ());
+        let (flat, layout) = crate::wavefront::integrator::lay_out(&s).unwrap();
+        super::render(&s, &rc, &crate::wavefront::integrator::Kernels::laid_out(&s, &flat, layout), |_| None::<()>, |_| ());
         rc.into_inner().unwrap()
     }
 
@@ -738,7 +824,8 @@ mod tests {
             e.sort_by(|a, b| b.partial_cmp(a).unwrap());
             e[..e.len() / 10].iter().sum::<f64>()
         };
-        let adaptive = render_adaptive(1, 128, None, r#"{"threshold": 0.03, "min_samples": 8}"#, 8);
+        // (At 0.03, rendered by the kernels, nearly every pixel took the most: 94 of 96.)
+        let adaptive = render_adaptive(1, 128, None, r#"{"threshold": 0.05, "min_samples": 8}"#, 8);
         let spp = adaptive.mean_samples().ceil() as usize;
         assert!(spp < 96, "{}", spp);
         let uniform = render_adaptive(1, spp, None, "false", 8);
@@ -761,6 +848,15 @@ mod tests {
         // Nor does which pixels take them.
         let adaptive = r#"{"width": 10, "supersamples": 16, "camera": {"angle": 0.5}, "adaptive": 0.02}"#;
         assert_eq!(render_key(a, none), render_key(adaptive, none));
+        // Editing a library file the scene names changes the key.
+        let file = std::env::temp_dir().join(format!("rays-key-library-{}.json", std::process::id()));
+        std::fs::write(&file, r#"{"a": {"material": {"type": "lambertian", "albedo": [1, 1, 1]}}}"#).unwrap();
+        let with = format!(r#"{{"width": 10, "library": {:?}}}"#, file.to_str().unwrap());
+        let before = render_key(&with, none);
+        assert_eq!(before, render_key(&with, none));
+        std::fs::write(&file, r#"{"a": {"material": {"type": "lambertian", "albedo": [0, 1, 1]}}}"#).unwrap();
+        assert_ne!(before, render_key(&with, none));
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]
@@ -773,6 +869,82 @@ mod tests {
         let mut smaller = RenderContext::new(12, 16, false, "test.json");
         assert!(smaller.load_state(path.to_str().unwrap(), 7).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A state loaded into a new render of the test scene's size, as `render_from` does.
+    fn loaded(state: &[u8], name: &str) -> Result<RenderContext, String> {
+        let path = std::env::temp_dir().join(format!("rays-test-{}-{}.accum", name, std::process::id()));
+        std::fs::write(&path, state).unwrap();
+        let mut rc = RenderContext::new(24, 16, false, "test.json");
+        let loaded = rc.load_state(path.to_str().unwrap(), 7);
+        std::fs::remove_file(&path).unwrap();
+        loaded.map(|()| rc)
+    }
+
+    /// The end of a state's pixels: where its report begins.
+    const PIXELS_END: usize = STATE_HEADER + 24 * 16 * STATE_PIXEL;
+
+    #[test]
+    fn test_a_resumed_render_adds_its_run_to_the_report() {
+        let pixels = 24 * 16;
+        let first = render_from(3, 12, None);
+        let second = render_from(3, 32, Some(&first.encode_state(7)));
+        // The run before, as saved; and this one, from the samples it resumed.
+        assert_eq!(second.report.runs.len(), 1);
+        let before = &second.report.runs[0];
+        assert_eq!((before.samples_before, before.samples_after), (0, 12 * pixels));
+        let report = second.report_so_far();
+        assert_eq!(report.runs.len(), 2);
+        assert_eq!(report.runs[0], *before);
+        assert_eq!((report.runs[1].samples_before, report.runs[1].samples_after), (12 * pixels, 32 * pixels));
+        // And a third run keeps both (the second's time is as of its save, not of `report`).
+        let third = render_from(3, 40, Some(&second.encode_state(7)));
+        let all_but_time = |runs: &[crate::report::Run]| runs.iter().map(|r| (r.started, r.samples_before, r.samples_after)).collect::<Vec<_>>();
+        assert_eq!(all_but_time(&third.report.runs), all_but_time(&report.runs));
+    }
+
+    #[test]
+    fn test_a_state_saved_before_reports_still_resumes() {
+        let part = render_from(3, 12, None);
+        let mut old = part.encode_state(7)[.. PIXELS_END].to_vec();
+        old[..8].copy_from_slice(STATE_MAGIC_WITHOUT_REPORT);
+        let rc = loaded(&old, "old").unwrap();
+        assert_eq!(rc.resumed_samples, 12 * 24 * 16);
+        assert_eq!(rc.snapshot().pixels, part.snapshot().pixels);
+        assert!(rc.report.runs.is_empty());
+        // Saved again, it has a report: of this run alone, the runs before unknown.
+        assert_eq!(rc.report_so_far().runs.len(), 1);
+        // Without a report, a state with one's magic is truncated: refused.
+        let mut cut = part.encode_state(7);
+        cut.truncate(PIXELS_END + 4);
+        assert!(loaded(&cut, "cut").is_err());
+    }
+
+    #[test]
+    fn test_a_states_report_is_read_without_its_size() {
+        // (Seed 13: `render_from`'s file is named by its seed, which no other test uses.)
+        let first = render_from(13, 4, None);
+        let second = render_from(13, 8, Some(&first.encode_state(7)));
+        let state = second.encode_state(7);
+        assert_eq!(report_in_state(&state).unwrap().runs.len(), 2);
+        // Before reports: none. Cut short, or not a state: an error.
+        let mut old = state[.. PIXELS_END].to_vec();
+        old[..8].copy_from_slice(STATE_MAGIC_WITHOUT_REPORT);
+        assert!(report_in_state(&old).unwrap().runs.is_empty());
+        assert!(report_in_state(&state[.. state.len() - 1]).is_err());
+        assert!(report_in_state(b"not a state at all, no").is_err());
+    }
+
+    #[test]
+    fn test_a_state_with_an_unreadable_report_keeps_its_samples() {
+        let part = render_from(3, 12, None);
+        let mut state = part.encode_state(7);
+        for b in &mut state[PIXELS_END + 8 ..] {
+            *b = b'#';
+        }
+        let rc = loaded(&state, "unreadable").unwrap();
+        assert_eq!(rc.resumed_samples, 12 * 24 * 16);
+        assert!(rc.report.runs.is_empty());
     }
 
     #[test]

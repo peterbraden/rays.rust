@@ -199,6 +199,14 @@ impl Prism {
         Prism { outline, low, high, sweep, open }
     }
 
+    /// The outline's point `a` lifted to height `h`.
+    fn lift(&self, a: &P2, h: f64) -> Vector3<f64> {
+        match self.sweep {
+            Sweep::Linear => Vector3::new(a.x, h, a.y),
+            Sweep::Conic => Vector3::new(a.x * h, h, a.y * h),
+        }
+    }
+
     /// The outline's point under (x, y, z) at height y.
     fn flat(&self, p: &Vector3<f64>) -> P2 {
         match self.sweep {
@@ -208,7 +216,75 @@ impl Prism {
     }
 }
 
+/// The outline as one loop, if its edges are one, in order.
+fn single_loop(edges: &[(P2, P2)]) -> Option<Vec<P2>> {
+    let closes = edges.windows(2).all(|w| w[0].1 == w[1].0) && edges.last()?.1 == edges[0].0;
+    closes.then(|| edges.iter().map(|e| e.0).collect())
+}
+
+/// A simple polygon's triangles, by clipping its ears.
+fn ear_clip(points: &[P2]) -> Option<Vec<[P2; 3]>> {
+    let cross = |o: &P2, a: &P2, b: &P2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut left: Vec<P2> = points.to_vec();
+    // Counter-clockwise, so an ear turns left.
+    let area: f64 = (0..left.len()).map(|i| cross(&P2::zeros(), &left[i], &left[(i + 1) % left.len()])).sum();
+    if area < 0. {
+        left.reverse();
+    }
+    let mut out = Vec::new();
+    while left.len() > 3 {
+        let n = left.len();
+        let ear = (0..n).find(|&i| {
+            let (a, b, c) = (left[(i + n - 1) % n], left[i], left[(i + 1) % n]);
+            cross(&a, &b, &c) > 0. && !left.iter().any(|p| {
+                *p != a && *p != b && *p != c && cross(&a, &b, p) >= 0. && cross(&b, &c, p) >= 0. && cross(&c, &a, p) >= 0.
+            })
+        })?;
+        out.push([left[(ear + n - 1) % n], left[ear], left[(ear + 1) % n]]);
+        left.remove(ear);
+    }
+    out.push([left[0], left[1], left[2]]);
+    Some(out)
+}
+
 impl Geometry for Prism {
+    /// Exactly triangles, sides and caps, where the outline is one loop (holes aren't cut).
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        use crate::wavefront::flat::Prim;
+        let points = single_loop(&self.outline.edges)?;
+        let mut out = Vec::new();
+        let mut push = |mut v: [Vector3<f64>; 3], out_dir: Vector3<f64>| {
+            let normal = (v[1] - v[0]).cross(&(v[2] - v[0]));
+            if normal.norm() == 0. {
+                return;
+            }
+            if normal.dot(&out_dir) < 0. {
+                v.swap(1, 2);
+            }
+            out.push(Prim::Triangle { v, n: None });
+        };
+        let mid = (self.low + self.high) / 2.;
+        for (a, b) in &self.outline.edges {
+            let n2 = self.outline.outward(a, b, &((a + b) / 2.));
+            // Outwards at the middle of the side (below a conic prism's apex, the outline turned
+            // about, as `crossings` has it).
+            let out_dir = match self.sweep {
+                Sweep::Linear => Vector3::new(n2.x, 0., n2.y),
+                Sweep::Conic => Vector3::new(n2.x, 0., n2.y) * mid.signum(),
+            };
+            let (p, q, r, t) = (self.lift(a, self.low), self.lift(b, self.low), self.lift(b, self.high), self.lift(a, self.high));
+            push([p, q, r], out_dir);
+            push([p, r, t], out_dir);
+        }
+        if !self.open {
+            for tri in ear_clip(&points)? {
+                push(tri.map(|a| self.lift(&a, self.low)), -Vector3::y());
+                push(tri.map(|a| self.lift(&a, self.high)), Vector3::y());
+            }
+        }
+        Some(out)
+    }
+
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
         self.crossings(r).into_iter().next()
     }

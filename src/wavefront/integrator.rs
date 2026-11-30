@@ -113,15 +113,21 @@ pub struct Samples {
 }
 
 /// A flat scene laid out for the kernels, with the scene whose own code answers for what they
-/// lack: what a pass on the CPU runs over.
+/// lack: what a pass on the CPU runs over. What it owns is its `Layout`, which a holder of the
+/// scene (the browser's `Preview`) keeps between passes and lends to a `Kernels` each time.
 pub struct Kernels<'a> {
     s: &'a Scene,
     flat: &'a FlatScene,
-    pub buffers: Buffers,
+    layout: std::sync::Arc<Layout>,
     /// Whether the host's vertices leave their shadow rays to the kernels' next round
     /// (`kernels::host::shade`), as the GPU's do: here no faster, the kernels being on the
     /// same processor, but the same picture, which tests compare.
     pub defer_shadows: bool,
+}
+
+/// The kernels' buffers for a flat scene, and what the host keeps beside them.
+pub struct Layout {
+    pub buffers: Buffers,
     /// Whether the host walks some of the scene's media by their own code
     /// (`FlatScene::shapes`): its paths' state there is resumed for each (`host_path`).
     host_media: bool,
@@ -130,6 +136,39 @@ pub struct Kernels<'a> {
     /// thousands (a forest's trees, each a set of instances), which every ray tested in turn.
     host_tree: (crate::bvh::Bvh, Vec<usize>),
     host_unbounded: Vec<usize>,
+}
+
+impl Layout {
+    /// The layout of `flat`, laid out as `buffers` (`Buffers::build`).
+    pub fn new(flat: &FlatScene, buffers: Buffers) -> Layout {
+        let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
+        let bounds = |k: usize| flat.shapes[k].0.geometry.bounds();
+        let bounded = |b: &crate::shapes::bbox::BBox| (b.min.coords - b.max.coords).iter().all(|d| d.is_finite() && *d <= 0.);
+        let (finite, host_unbounded): (Vec<usize>, Vec<usize>) = buffers.host_shapes.iter().partition(|&&k| bounded(&bounds(k)));
+        let host_tree = crate::bvh::Bvh::build(finite, |&k| bounds(k));
+        Layout { buffers, host_media, host_tree, host_unbounded }
+    }
+}
+
+/// `s` laid out for the kernels on the CPU: shaded by them where they can, or else by the host
+/// throughout, they finding the hits (`FlatScene::build_host`); why not, if neither can.
+pub fn lay_out(s: &Scene) -> Result<(FlatScene, std::sync::Arc<Layout>), String> {
+    let laid = |flat: FlatScene| -> Result<(FlatScene, std::sync::Arc<Layout>), String> {
+        let buffers = Buffers::build(s, &flat)?;
+        let layout = std::sync::Arc::new(Layout::new(&flat, buffers));
+        Ok((flat, layout))
+    };
+    match FlatScene::build(s).and_then(laid) {
+        Ok(laid_out) => Ok(laid_out),
+        Err(why) => FlatScene::build_host(s).and_then(laid).map_err(|e| format!("{}; {}", why, e)),
+    }
+}
+
+impl std::ops::Deref for Kernels<'_> {
+    type Target = Layout;
+    fn deref(&self) -> &Layout {
+        &self.layout
+    }
 }
 
 /// A kernel's ray (in the frame about `origin`), as the scene's own code takes one.
@@ -277,12 +316,12 @@ impl<'a> Kernels<'a> {
 
     /// As `new`, with the scene's buffers already laid out (`Buffers::build`).
     pub fn with(s: &'a Scene, flat: &'a FlatScene, buffers: Buffers) -> Kernels<'a> {
-        let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
-        let bounds = |k: usize| flat.shapes[k].0.geometry.bounds();
-        let bounded = |b: &crate::shapes::bbox::BBox| (b.min.coords - b.max.coords).iter().all(|d| d.is_finite() && *d <= 0.);
-        let (finite, host_unbounded): (Vec<usize>, Vec<usize>) = buffers.host_shapes.iter().partition(|&&k| bounded(&bounds(k)));
-        let host_tree = crate::bvh::Bvh::build(finite, |&k| bounds(k));
-        Kernels { s, flat, buffers, defer_shadows: false, host_media, host_tree, host_unbounded }
+        Kernels::laid_out(s, flat, std::sync::Arc::new(Layout::new(flat, buffers)))
+    }
+
+    /// As `new`, with `flat`'s layout kept from before (`Layout::new`).
+    pub fn laid_out(s: &'a Scene, flat: &'a FlatScene, layout: std::sync::Arc<Layout>) -> Kernels<'a> {
+        Kernels { s, flat, layout, defer_shadows: false }
     }
 
     /// Before the kernels trace a path's rays, where the host walks media by their own code
@@ -931,7 +970,7 @@ pub mod tests {
         let film = |s: &Scene, rc: RenderContext| {
             let flat = FlatScene::build(s).unwrap();
             let rc = Mutex::new(rc);
-            crate::rendercontext::render(s, &rc, Some(&Kernels::new(s, &flat).unwrap()), |_| None::<()>, |_| ());
+            crate::rendercontext::render(s, &rc, &Kernels::new(s, &flat).unwrap(), |_| None::<()>, |_| ());
             rc.into_inner().unwrap()
         };
         // A scene set up twice is laid out the same, to the bit.

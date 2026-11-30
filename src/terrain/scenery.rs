@@ -255,12 +255,23 @@ pub struct Layer {
     /// The prevailing wind, a unit vector in the patch's tangent plane at its centre, and the
     /// direction across it there (None for no wind, or a whole planet): the dunes' trend.
     wind: Option<(Vector3<f64>, Vector3<f64>)>,
+    /// Each cell's mean discharge, m³/s, for the patches nested in it to take in.
+    discharge: Vec<f64>,
 }
 
 impl Layer {
     pub fn new(t: Terrain, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Layer {
+        Layer::nested(t, min_river_width, hydraulics, None)
+    }
+
+    /// As `new`, for a patch nested in `around`: its rivers carrying the water `around`'s bring
+    /// in across its edge (`Terrain::inflow`).
+    pub fn nested(t: Terrain, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams, around: Option<&Layer>) -> Layer {
         let corners = corner_heights(&t);
-        let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics);
+        let inflow: Vec<(usize, f64)> = around.map_or(vec![], |a| t.inflow.iter()
+            .filter_map(|&(cell, from, _)| a.discharge.get(from as usize).map(|&q| (cell as usize, q))).collect());
+        let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics).with_inflow(&t, &inflow, hydraulics);
+        let discharge = water.mean.clone();
         let fields = crate::terrain::fields::SimFields::with_hydraulics(&t, &water);
         let rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water));
         let water = map::water_lines(&t, min_river_width);
@@ -287,7 +298,7 @@ impl Layer {
             }
             _ => None,
         };
-        Layer { spacing, corners, class, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
+        Layer { spacing, corners, class, water, rivers, min_river_width, blend, fields, wind, discharge, domain: t.domain }
     }
 
     /// Tangent coordinates of `d` on a patch, if it is on the patch's side of the planet.
@@ -360,7 +371,13 @@ impl Layer {
     /// (`SimFields::take_basins`).
     pub fn of_world(patches: Vec<Terrain>, globe: Option<Terrain>, close: bool, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Vec<Layer> {
         let n = patches.len();
-        let mut layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, min_river_width, hydraulics)).collect();
+        // Coarsest first, each patch taking in the rivers of the one around it.
+        let mut layers: Vec<Layer> = vec![];
+        for t in patches.into_iter().chain(globe).rev() {
+            let layer = Layer::nested(t, min_river_width, hydraulics, layers.last());
+            layers.push(layer);
+        }
+        layers.reverse();
         if close && n >= 2 {
             let (fine, around) = layers.split_at_mut(1);
             fine[0].fields.take_basins(&fine[0].domain, &around[0].fields, &around[0].domain);

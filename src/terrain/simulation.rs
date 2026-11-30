@@ -284,6 +284,13 @@ pub struct Terrain {
     /// in a coarser simulation, the change the coarser one went through there, so the patch's
     /// base level follows its surroundings.
     pub boundary_rate: Vec<f64>,
+    /// The water a patch nested in a coarser simulation takes in across its edge from outside:
+    /// (its cell the water enters by, the coarser simulation's cell it comes from, the
+    /// drainage it brings, square metres weighted by the rain as `drainage` is). Rivers that
+    /// rise outside a patch and cross it carry their whole catchment's water through it, and
+    /// cut their valleys for it; with none, a river entering began again from nothing at the
+    /// edge, and the finest patch, a few kilometres wide, drew none of its largest rivers.
+    pub inflow: Vec<(u32, u32, f64)>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -353,7 +360,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -514,7 +521,12 @@ impl Terrain {
     }
 
     fn route(&self) -> Flow {
-        let rain = self.rain_factor();
+        let mut rain = self.rain_factor();
+        // The water coming in from outside the patch, as rain on the cells it enters by.
+        for &(cell, _, area) in &self.inflow {
+            let i = cell as usize;
+            rain[i] += area / self.domain.area[i];
+        }
         let mut flow = route(&self.domain, &self.surface(), &self.outlets(), &rain);
         let persisted = self.persist(&mut flow);
         if self.one_exit(&mut flow) || persisted { crate::terrain::flow::accumulate(&self.domain, &mut flow, &rain); }
@@ -671,6 +683,18 @@ impl Terrain {
             if r != i { area[r] -= flow.area[i]; }
         }
         let mut water = net.clone();
+        // And the water coming in across a patch's edge: its drainage, weighted by the rain as
+        // the cells' is, at the runoff land where it enters would have for its rain (not the
+        // cell's own, which in a lake is its rain less what it evaporates: taken so, a river
+        // flowing into a lake at the patch's edge brought nothing, and the lake, never
+        // spilling, cut the river off).
+        let factor = self.rain_factor();
+        for &(cell, _, inflow) in &self.inflow {
+            let i = cell as usize;
+            let (p, e) = (self.precipitation[i].max(0.) / 1000., evaporation[i]);
+            let land = if e <= 0. { p } else { p - e * (1. - (-p / e).exp()) };
+            if factor[i] > 0. && p > 0. { water[i] += inflow * land / factor[i]; }
+        }
         // What each lake passes to the cell it spills into: water and drainage.
         let mut pending: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
         for &i in flow.stack.iter().rev() {
@@ -1248,7 +1272,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?}", self.params, key, self.boundary_rate).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()

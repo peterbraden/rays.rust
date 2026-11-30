@@ -804,6 +804,14 @@ impl Carve {
             .map(|v| (v.node.p, v.level, v.node))
     }
 
+    /// The river node carrying the most water among those `keep` accepts, not in a lake: its
+    /// point, level and node.
+    pub fn largest(&self, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {
+        self.courses.iter().flatten().filter(|v| v.kind == Kind::River && keep(v.node.p))
+            .max_by(|a, b| a.node.discharge.total_cmp(&b.node.discharge))
+            .map(|v| (v.node.p, v.level, v.node))
+    }
+
     /// The water's surface as triangles: for each course, a strip a little wider than the
     /// water, at its level, over the vertices `keep` accepts (by point and half width), each
     /// vertex as (patch point, level).

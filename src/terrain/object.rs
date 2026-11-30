@@ -844,7 +844,7 @@ pub fn survey(o: &Value) -> Survey {
     let finest = finest_spacing(o, &world.patches);
     let found = features_of(&world.patches);
     let World { planet, globe, patches, .. } = world;
-    let layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, p.min_river_width, &p.hydraulics)).collect();
+    let layers = Layer::of_world(patches, globe, false, p.min_river_width, &p.hydraulics);
     let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
     let found = view_features(&found, &relief, radius, finest, lens(o));
     Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus }
@@ -1117,11 +1117,10 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         let length: f64 = r.courses.iter().map(|c| c.nodes.windows(2).map(|w| crate::terrain::rivers::dist(w[0].p, w[1].p)).sum::<f64>()).sum();
         say(format!("Landscape: the {:.0} m patch has {} river courses, {:.0} km of them", l.spacing, r.courses.len(), length / 1000.));
     }
-    // Where the nearest river is, to frame it.
-    let near = relief.layers.iter().filter_map(|l| {
+    // Where the nearest river is, and the largest the finest patch draws, to frame them.
+    type Pick<'a> = &'a dyn Fn(&crate::terrain::rivers::Carve, &dyn Fn(crate::terrain::channel::Point) -> bool) -> Option<(crate::terrain::channel::Point, f64, crate::terrain::rivers::Node)>;
+    let river_view = |l: &Layer, pick: Pick| {
         let carve = l.rivers.as_ref()?.carve.get()?;
-        let (foot, _) = frame.on_planet(&view.location);
-        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
         // Only rivers drawn: where this layer is the finest. (Taking each layer's nearest and
         // dropping it where a finer layer covers it passed over the rivers a layer draws for
         // one a coarser layer drew hundreds of kilometres away.)
@@ -1129,18 +1128,20 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             let d = patch_dir(&l.domain, p);
             relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l))
         };
-        let (p, level, node) = carve.nearest(q, drawn)?;
+        let (p, level, node) = pick(carve, &drawn)?;
         let at = frame.to_scene(&patch_dir(&l.domain, p), level);
         // A place to see it from: on a bank a few metres from the water, eyes 1.7 m above the
-        // ground, looking along it 150 m, where the relief doesn't hide the water.
+        // ground, looking along it 150 m, where the relief doesn't hide the water; or further
+        // back, or higher (a wide river's banks hid it from standing height).
         let (_, along, _) = carve.water_at(p)?;
         let across = [-along[1], along[0]];
         let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
         let shift = |o: crate::terrain::channel::Point, a: f64, c: f64| [o[0] + along[0] * a + across[0] * c, o[1] + along[1] * a + across[1] * c];
-        let views = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter().flat_map(|(dir, side)| [4., 10., 25.].map(|off| (dir, side * (node.half + off))));
-        let seen = views.filter_map(|(dir, side)| {
+        let views = [1.7, 6., 20.].into_iter().flat_map(|up| [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter()
+            .flat_map(move |(dir, side)| [4., 10., 25., 60.].map(|off| (up, dir, side * (node.half + off)))));
+        let seen = views.filter_map(|(up, dir, side)| {
             let eye_q = shift(p, 0., side);
-            let eye = ground(eye_q) + 1.7;
+            let eye = ground(eye_q) + up;
             let target = shift(p, 150. * dir, 0.);
             let clear = (1..30).all(|k| {
                 let t = k as f64 / 30.;
@@ -1150,7 +1151,13 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             clear.then(|| (frame.to_scene(&patch_dir(&l.domain, eye_q), eye), frame.to_scene(&patch_dir(&l.domain, target), level)))
         }).next();
         Some(((at - view.location).norm(), at, node, seen))
+    };
+    let near = relief.layers.iter().filter_map(|l| {
+        let (foot, _) = frame.on_planet(&view.location);
+        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
+        river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.nearest(q, keep))
     }).min_by(|a, b| a.0.total_cmp(&b.0));
+    let largest = relief.layers.first().and_then(|l| river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.largest(keep)));
     // The nearest lake, and a place on its shore to look across it from: walking out from
     // one of its stretches of water until the ground rises above it, eyes 1.7 m above the
     // ground there, looking back across.
@@ -1222,11 +1229,12 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {} (seen from {} looking at {}); the nearest, {:.0} m, is {:.0} m away at {} (seen from {} looking at {})",
             falls.len(), tallest.0, tallest.1, v(&tallest.2), v(&tallest.4), v(&tallest.3), nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), v(&nearest.4), v(&nearest.3)));
     }
-    if let Some((distance, at, n, seen)) = near {
-        say(format!("Landscape: the nearest river, {:.0} m wide and {:.2} m deep (Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
-            2. * n.half, 1.5 * n.depth, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
+    for (which, found) in [("nearest", near), ("largest near", largest)] {
+        let Some((distance, at, n, seen)) = found else { continue };
+        say(format!("Landscape: the {} river, {:.0} m wide and {:.2} m deep ({:.1} m³/s, Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
+            which, 2. * n.half, 1.5 * n.depth, n.discharge, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
         if let Some((from, to)) = seen {
-            say(format!("Landscape: see the river from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", from.x, from.y, from.z, to.x, to.y, to.z));
+            say(format!("Landscape: see it from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", from.x, from.y, from.z, to.x, to.y, to.z));
         }
     }
     if triangles.is_empty() { return None; }

@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 14;
+pub const FORMAT: u32 = 15;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -608,6 +608,8 @@ impl Builder<'_> {
                 (scenery::sample(&around.domain, &after, &d) - scenery::sample(&around.domain, before, &d)) / time
             }).collect();
         }
+        // And takes in the rivers that cross its edge from outside (in the stage around's key).
+        if let Some(around) = built.last() { t.inflow = inflow(&t, around); }
         *outer = Some((name.to_string(), initial));
         built.push(self.evolve(name, &key, reads, t, time, begun)?);
         Ok(())
@@ -863,6 +865,45 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
     Ok(World { site, frame, planet, climate, globe, patches, close, manifest: b.manifest, manifest_path })
 }
 
+/// The water the patch `t` takes in across its edge from `around`, the simulation it is
+/// nested in (`Terrain::inflow`): wherever water in `around` flows from a cell outside the
+/// patch to one inside it, that cell's drainage enters the patch where the flow crosses into
+/// it, by the lowest of the patch's cells within half of `around`'s spacing of the crossing,
+/// just inside the patch's edge cells (which drain out): the coarser simulation's river is
+/// within a cell of it of where the patch's own valley runs, and the water should start down
+/// that valley.
+fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
+    let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = t.domain.layout else { return vec![] };
+    let half = 0.5 * n as f64 * spacing;
+    let margin = 2. * spacing;
+    let inside = |p: (f64, f64)| p.0.abs() < half - margin && p.1.abs() < half - margin;
+    let at = |d: &Vector3<f64>| (d.dot(&up) > 0.5).then(|| Domain::tangent(up, east, north, t.domain.radius, d));
+    let outlets = around.outlets();
+    let reach = (0.5 * around.domain.min_spacing()).max(spacing);
+    let steps = (reach / spacing).ceil() as i64;
+    let mut found = vec![];
+    for j in 0..around.domain.len() {
+        let r = around.receiver[j];
+        // (A cell's own drainage alone is no river.)
+        if r == j || outlets[j] || around.drainage[j] <= 2. * around.domain.area[j] { continue; }
+        let (Some(a), Some(b)) = (at(&around.domain.dirs[j]), at(&around.domain.dirs[r])) else { continue };
+        if inside(a) || !inside(b) { continue; }
+        let mut entry = b;
+        for k in 1..=64 {
+            let s = k as f64 / 64.;
+            let p = (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
+            if inside(p) { entry = p; break; }
+        }
+        let lowest = (-steps..=steps).flat_map(|x| (-steps..=steps).map(move |z| (x, z)))
+            .map(|(x, z)| (entry.0 + x as f64 * spacing, entry.1 + z as f64 * spacing))
+            .filter(|&p| inside(p) && (p.0 - entry.0).hypot(p.1 - entry.1) <= reach)
+            .map(|p| crate::terrain::channel::point_cell(&t.domain, [p.0, p.1]))
+            .min_by(|&x, &y| t.bed[x].total_cmp(&t.bed[y]).then(x.cmp(&y)));
+        if let Some(cell) = lowest { found.push((cell as u32, j as u32, around.drainage[j])); }
+    }
+    found
+}
+
 /// The close level `d` adds (`Description::close_level`), if its focus is a camera within
 /// `CLOSE_HEIGHT` of the ground of `finest`, the finest patch built: as many cells as the finest
 /// level, `CLOSE_FINER` times finer.
@@ -1065,6 +1106,26 @@ mod tests {
         assert!(whole.abs() < 3. && edges.abs() < 0.01, "{} {}", whole, edges);
         // A constant is its own average.
         assert!(box_filter(&vec![2.; 25], 5, 2).iter().all(|&v| (v - 2.).abs() < 1e-12));
+    }
+
+    /// The rivers crossing into a patch from the simulation around it carry their water
+    /// through it: every cell from where one enters to where the patch's water leaves drains
+    /// at least what it brought.
+    #[test]
+    fn test_rivers_carry_their_water_into_the_patches_nested_in_them() {
+        let w = quietly(&tiny(5), None);
+        let entries: usize = w.patches.iter().map(|t| t.inflow.len()).sum();
+        assert!(entries > 0, "no river crosses into a patch");
+        for t in &w.patches {
+            for &(cell, _, area) in &t.inflow {
+                let mut i = cell as usize;
+                for _ in 0..t.domain.len() {
+                    assert!(t.drainage[i] >= area * (1. - 1e-9), "cell {} drains {} of the {} that came in", i, t.drainage[i], area);
+                    if t.receiver[i] == i { break; }
+                    i = t.receiver[i];
+                }
+            }
+        }
     }
 
     #[test]

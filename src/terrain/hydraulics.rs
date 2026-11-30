@@ -569,6 +569,19 @@ pub fn discharge(area: &[f64], runoff: &[f64], receiver: &[usize], drainage: &[f
     q
 }
 
+/// The flow through cell `i` of `t` for a mean discharge `q`, m³/s, down the slope to its
+/// receiver.
+fn reach_at(t: &Terrain, i: usize, q: f64, p: &HydraulicParams) -> Reach {
+    let d = &t.domain;
+    let r = t.receiver[i];
+    let slope = if r == i { MIN_SLOPE } else {
+        let dist = d.links(i).iter().find(|l| l.to == r).map_or_else(
+            || d.dirs[i].angle(&d.dirs[r]) * d.radius, |l| l.dist);
+        (t.bed[i] - t.bed[r]) / dist.max(1e-9)
+    };
+    alluvial(q, slope, t.sediment[i] < BARE, p)
+}
+
 /// Sediment thinner than this (metres) leaves the bed bare rock.
 const BARE: f64 = 0.1;
 
@@ -584,16 +597,28 @@ impl Hydraulics {
             runoff(&local, t.latitude[i], p.budyko_w)
         }).collect();
         let q = discharge(&d.area, &runoff, &t.receiver, &t.drainage);
-        let reaches = (0..n).map(|i| {
-            let r = t.receiver[i];
-            let slope = if r == i { MIN_SLOPE } else {
-                let dist = d.links(i).iter().find(|l| l.to == r).map_or_else(
-                    || d.dirs[i].angle(&d.dirs[r]) * d.radius, |l| l.dist);
-                (t.bed[i] - t.bed[r]) / dist.max(1e-9)
-            };
-            alluvial(q[i], slope, t.sediment[i] < BARE, p)
-        }).collect();
+        let reaches = (0..n).map(|i| reach_at(t, i, q[i], p)).collect();
         Hydraulics { runoff, reaches, mean: q }
+    }
+
+    /// With the water a nested patch takes in across its edge (`Terrain::inflow`): each entry's
+    /// discharge, m³/s, the coarser simulation's at the cell it comes from, added from the
+    /// cell it enters by down to where the patch's water leaves it.
+    pub fn with_inflow(mut self, t: &Terrain, inflow: &[(usize, f64)], p: &HydraulicParams) -> Hydraulics {
+        let n = t.domain.len();
+        let mut touched = std::collections::BTreeSet::new();
+        for &(cell, q) in inflow {
+            let mut i = cell;
+            for _ in 0..n {
+                self.mean[i] += q;
+                touched.insert(i);
+                let r = t.receiver[i];
+                if r == i { break; }
+                i = r;
+            }
+        }
+        for i in touched { self.reaches[i] = reach_at(t, i, self.mean[i], p); }
+        self
     }
 
     /// As `new`, with the terrain's own climate model if it has one.

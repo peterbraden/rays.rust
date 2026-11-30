@@ -1419,7 +1419,7 @@ mod host_kernel_tests {
     /// Opaque water, which the kernels have a record of; or water they don't (transparent).
     fn water(opaque: bool) -> Box<PhysicalOcean> {
         Box::new(PhysicalOcean { water: crate::color::Color::new(0.01, 0.02, 0.02), roughness: 0.01, center: None,
-            absorption: (!opaque).then(|| crate::color::Color::new(0.1, 0.1, 0.1)), foam: None })
+            absorption: (!opaque).then(|| crate::color::Color::new(0.1, 0.1, 0.1)), foam: None, surf: None })
     }
 
     #[test]

@@ -398,7 +398,19 @@ impl GpuRenderer {
             }
         });
         lap(&mut setup, "the device");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source });
+        let descriptor = wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source };
+        let module = if ray_query {
+            // Without wgpu's checks of each ray query, which on Metal test flags and trackers at
+            // every call (`pathtrace::ray_query::traverse` keeps to the rules they enforce); its
+            // bounds checks and the rest as for any shader.
+            // SAFETY: the shader initializes every query before it proceeds, reads, confirms or
+            // generates candidates only while `proceed` returns true, reads what is committed
+            // only once it has returned false, and its rays are finite.
+            let checks = wgpu::ShaderRuntimeChecks { ray_query_initialization_tracking: false, ..wgpu::ShaderRuntimeChecks::checked() };
+            unsafe { device.create_shader_module_trusted(descriptor, checks) }
+        } else {
+            device.create_shader_module(descriptor)
+        };
         lap(&mut setup, "the shader");
         // One layout for both kernels, so they share a bind group: the parameters, the scene's
         // buffers (read only), the paths, the image and the sky queries.

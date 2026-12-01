@@ -21,6 +21,10 @@ pub const BINDING: u32 = 9;
 /// The instance custom index of the triangles' structure, and of the boxes'.
 pub const TRIANGLES: u32 = 0;
 pub const BOXES: u32 = 1;
+/// The custom index of the first copy of a prototype (`super::PRIM_INSTANCE`): instance k is
+/// `INSTANCES + k`, its own structure the prototype's triangles in its space, its hits'
+/// primitives the prototype's (from its first, in the instance's record).
+pub const INSTANCES: u32 = 2;
 
 /// Where the map from the hardware's primitives to `prims` is in `tables`: `Params::origin.w`
 /// holds its offset plus one, as bits (0: none, and the shader traces by the BVH). The table is
@@ -35,9 +39,19 @@ fn map_base(s: &super::Scene) -> u32 {
 
 #[cfg(all(target_arch = "spirv", feature = "ray_query"))]
 fn map(s: &super::Scene, instance: u32, primitive: u32) -> u32 {
+    if instance >= INSTANCES {
+        let record = s.params.shadows.z + (instance - INSTANCES) * super::INSTANCE_SIZE;
+        return super::at(s.tables, record + super::INSTANCE_FIRST).to_bits() + primitive;
+    }
     let base = map_base(s);
     let skip = if instance == BOXES { super::at(s.tables, base).to_bits() } else { 0 };
     super::at(s.tables, base + MAP_HEADER + skip + primitive).to_bits()
+}
+
+/// A hit's `w` (`super::hit_instance`): 2 + the copy it is in, or 1.
+#[cfg(all(target_arch = "spirv", feature = "ray_query"))]
+fn hit_w(instance: u32) -> f32 {
+    if instance >= INSTANCES { (2 + instance - INSTANCES) as f32 } else { 1.0 }
 }
 
 /// `OpRayQueryGenerateIntersectionKHR`, which spirv-std 0.11 lacks: commit a hit at `t` with
@@ -113,7 +127,7 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
                     unsafe { q.confirm_intersection() };
                     best_t = t;
                     best_prim = map(s, instance, primitive);
-                    best_h = Vec4::new(t, b.x, b.y, 1.0);
+                    best_h = Vec4::new(t, b.x, b.y, hit_w(instance));
                     if any_hit {
                         unsafe { q.terminate() };
                         return (best_prim, best_h);
@@ -147,7 +161,7 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
         let primitive: u32 = unsafe { q.get_committed_intersection_primitive_index() };
         let t: f32 = unsafe { q.get_committed_intersection_t() };
         let b: super::Vec2 = unsafe { q.get_committed_intersection_barycentrics() };
-        return (map(s, instance, primitive), Vec4::new(t, b.x, b.y, 1.0));
+        return (map(s, instance, primitive), Vec4::new(t, b.x, b.y, hit_w(instance)));
     }
     (best_prim, best_h)
 }

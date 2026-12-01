@@ -758,7 +758,8 @@ impl Buffers {
                 tables.extend((0..4).map(|c| m[(row, c)] as f32));
             }
             tables.push(f32::from_bits(roots[i.prototype as usize]));
-            tables.extend([0f32; 3]);
+            // (`pathtrace::INSTANCE_FIRST`.)
+            tables.extend([f32::from_bits(flat.prototype_start[i.prototype as usize]), 0., 0.]);
         }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();

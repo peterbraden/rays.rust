@@ -197,6 +197,9 @@ pub const PRIM_INSTANCE: u32 = 5;
 /// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
 /// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
 pub const INSTANCE_SIZE: u32 = 16;
+/// Where in an instance's record its prototype's first triangle is (its index in `prims`, as
+/// bits): for the hardware's hits (`ray_query`).
+pub const INSTANCE_FIRST: u32 = 13;
 
 /// The traversal's stack entry that leaves the instance it went into (`traverse`): no interior
 /// node or leaf is that.

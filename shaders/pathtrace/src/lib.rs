@@ -142,7 +142,7 @@ pub struct Material {
 #[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[repr(C)]
 pub struct Light {
-    /// Position, and kind (0 point, 1 spot).
+    /// Position, and kind (0 point, 1 spot, 2 a flat emitter's cosine lobe about `axis`).
     pub pos: Vec4,
     pub intensity: Vec4,
     /// A spot's axis, and the cos at the start of its falloff.
@@ -2614,10 +2614,14 @@ fn sun_disc_pdf(s: &Scene, d: Vec3) -> f32 {
     if sun_angle(s, d) >= s.params.sun_irr.w { 0.0 } else { 1.0 / sun_solid_angle(s) }
 }
 
-/// A spot light's falloff towards `towards` (pbrt's smoothstep); one for a point light.
+/// A spot light's falloff towards `towards` (pbrt's smoothstep); one for a point light; the
+/// cosine from its axis for a flat emitter's (`light::Profile::Cosine`).
 fn spot(light: &Light, towards: Vec3) -> f32 {
     if light.pos.w < 0.5 {
         return 1.0;
+    }
+    if light.pos.w > 1.5 {
+        return light.axis.xyz().dot(towards).max(0.0);
     }
     let (a, b) = (light.extra.x, light.axis.w);
     let x = light.axis.xyz().dot(towards);
@@ -3541,7 +3545,10 @@ fn probe_glitter(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, V
         return none;
     }
     let h = (sun + wo).normalize();
-    let glint = water_fresnel(h.dot(wo)) * ripple_density(n, h, mat.p.y) / (4.0 * n.dot(wo));
+    // (Regularised as `PhysicalOcean::glint` is: the probe is sent from a vertex in a medium,
+    // so its path has scattered.)
+    let floor = s.params.misc.x;
+    let glint = water_fresnel(h.dot(wo)) * ripple_density(n, h, mat.p.y.max(floor * floor)) / (4.0 * n.dot(wo));
     if glint <= 1e-6 {
         return none;
     }
@@ -3912,7 +3919,9 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                 // With the sun, its glitter: F D / (4 cos θv).
                 if k == n_lights && wi.dot(water_up) > 0.0 && water_n.dot(wi) > 0.0 {
                     let h = (wi + wo).normalize();
-                    let glint = water_fresnel(h.dot(wo)) * ripple_density(water_n, h, mat.p.y) / (4.0 * water_n.dot(wo));
+                    // (Regularised after the path has scattered, as `PhysicalOcean::glint` is.)
+                    let roughness = mat.p.y.max(floor_alpha * floor_alpha);
+                    let glint = water_fresnel(h.dot(wo)) * ripple_density(water_n, h, roughness) / (4.0 * water_n.dot(wo));
                     if glint > 1e-6 {
                         f += Vec3::splat(glint * glint_share);
                     }

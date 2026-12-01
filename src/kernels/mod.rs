@@ -580,6 +580,7 @@ impl Buffers {
             let (kind, axis, start, end) = match &l.profile {
                 Profile::Isotropic => (0., Vector3::z(), 1., 1.),
                 Profile::Spot { axis, cos_falloff_start, cos_total } => (1., *axis, *cos_falloff_start, *cos_total),
+                Profile::Cosine { axis } => (2., *axis, 0., 0.),
                 // (Where the host shades every vertex, it samples the lights: the kernels never do.)
                 _ if flat.all_host => (0., Vector3::z(), 1., 1.),
                 _ => return Err("goniometric and projection lights".into()),

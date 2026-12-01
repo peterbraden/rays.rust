@@ -54,6 +54,9 @@ pub trait Medium : Sync{
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { None }
     /// The eruption in progress on the surface, if any (a landscape's, `terrain::eruption`).
     fn eruption(&self) -> Option<&std::sync::Arc<crate::terrain::eruption::Eruption>> { None }
+    /// Lights standing in for what glows on the surface, sampled at every vertex as the
+    /// scene's point lights are (an erupting landscape's lava lakes, `ActiveLava::lights`).
+    fn lights(&self) -> Vec<crate::light::Light> { Vec::new() }
 }
 
 /// The media of an object whose parts have their own: `base` for the object itself (and parts
@@ -82,6 +85,7 @@ impl Medium for PartMedia {
 
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { self.base.fields() }
     fn eruption(&self) -> Option<&std::sync::Arc<crate::terrain::eruption::Eruption>> { self.base.eruption() }
+    fn lights(&self) -> Vec<crate::light::Light> { self.base.lights() }
 }
 
 /// A medium whose surface is normal mapped (`textures::NormalMap`).
@@ -106,6 +110,7 @@ impl Medium for NormalMapped {
 
     fn fields(&self) -> Option<&dyn crate::graph::Fields> { self.inner.fields() }
     fn eruption(&self) -> Option<&std::sync::Arc<crate::terrain::eruption::Eruption>> { self.inner.eruption() }
+    fn lights(&self) -> Vec<crate::light::Light> { self.inner.lights() }
 }
 
 pub struct Solid {

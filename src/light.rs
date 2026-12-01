@@ -29,6 +29,10 @@ pub enum Profile {
     /// projector: nothing outside the frustum whose half-extents on the plane z = 1 are
     /// `half` (x, y).
     Projection { frame: Matrix3<f64>, image: Arc<Image>, half: Vector2<f64> },
+    /// A small flat emitter facing along `axis` (unit), seen from afar: its intensity falls
+    /// as the cosine from the axis (Lambert's law: a disc of area A and radiance L has
+    /// intensity L A cos θ), and none behind it.
+    Cosine { axis: Vector3<f64> },
 }
 
 impl Light {
@@ -46,6 +50,7 @@ impl Light {
             Profile::Spot { axis, cos_falloff_start, cos_total } => {
                 base * smoothstep(*cos_total, *cos_falloff_start, axis.dot(towards))
             },
+            Profile::Cosine { axis } => base * axis.dot(towards).max(0.),
             Profile::Goniometric { frame, image } => {
                 let w = frame * towards;
                 let phi = w.x.atan2(w.z).rem_euclid(2. * PI);
@@ -77,6 +82,7 @@ impl Light {
             Profile::Isotropic => 4. * PI * i,
             // The cone to half-way through the falloff.
             Profile::Spot { cos_falloff_start, cos_total, .. } => 2. * PI * i * (1. - 0.5 * (cos_falloff_start + cos_total)),
+            Profile::Cosine { .. } => PI * i,
             Profile::Goniometric { image, .. } => 4. * PI * i * crate::color::luminance(&image.average()),
             Profile::Projection { image, half, .. } => {
                 // The frustum's solid angle, near enough: its area on the plane at z = 1 for

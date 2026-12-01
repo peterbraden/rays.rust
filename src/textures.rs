@@ -384,13 +384,51 @@ pub enum Interpolation {
 /// picks a place among the map's entries, sorted by value, and the colour there is blended
 /// from the two entries about it. An entry may itself be any colour texture, a pattern too
 /// (POV-Ray's `pigment_map`): only the two entries about the value are evaluated.
+///
+/// Filtering the pattern's value doesn't filter its colours where the map isn't linear (a
+/// cell's id choosing each pebble's colour by steps: its value filtered is a middling id, one
+/// colour, not the mean of the pebbles'), so where the footprint is wider than the pattern's
+/// coarsest detail its colour fades to the pattern's mean colour over its surface (`mean`):
+/// sampled one value a pixel, such a pattern seen from afar was speckle.
 pub struct PatternTexture {
     pub pattern: crate::graph::Graph,
     pub map: Vec<(f64, ColorTexture)>,
     pub interpolation: Interpolation,
+    /// The mean colour over the surface, found when first wanted.
+    mean: std::sync::OnceLock<Color>,
 }
 
 impl PatternTexture {
+    pub fn new(pattern: crate::graph::Graph, map: Vec<(f64, ColorTexture)>, interpolation: Interpolation) -> PatternTexture {
+        PatternTexture { pattern, map, interpolation, mean: std::sync::OnceLock::new() }
+    }
+
+    /// The mean colour over a surface of the pattern (with its entries' means,
+    /// `ColorTexture::average`), from its values at points spread over a region many times its
+    /// coarsest detail; for a pattern that changes over any distance, over its range of values.
+    fn mean(&self) -> Color {
+        *self.mean.get_or_init(|| {
+            let size = self.pattern.coarsest();
+            if !size.is_finite() {
+                return self.over_range();
+            }
+            // A jittered grid over a square of the plane x-z 32 of its coarsest detail across,
+            // spread as far in y (solid patterns vary with height too).
+            const N: usize = 48;
+            let side = 32. * size.max(1e-6);
+            let mut rng = crate::geometry::Pcg32::new(0x6d65616e, 3);
+            let mut sum = Color::black();
+            for i in 0..N {
+                for j in 0..N {
+                    let (u, w, v) = (rng.next_f64(), rng.next_f64(), rng.next_f64());
+                    let p = Vector3::new((i as f64 + u) / N as f64 * side, (w - 0.5) * side, (j as f64 + v) / N as f64 * side);
+                    sum = sum + self.at_value(self.pattern.eval(&crate::graph::Context::new(p, Vector3::y(), 0.)));
+                }
+            }
+            sum * (1. / (N * N) as f64)
+        })
+    }
+
     /// The two entries about `v` and the blend between them.
     fn place(&self, v: f64) -> (usize, usize, f64) {
         let n = self.map.len();
@@ -412,15 +450,24 @@ impl PatternTexture {
     }
 
     pub fn eval(&self, i: &Intersection, s: &Scene) -> Color {
-        let v = self.pattern.eval(&crate::graph::Context::at_hit_in_object(i, s));
-        let (a, b, t) = self.place(v);
-        if t <= 0. || a == b {
+        let c = crate::graph::Context::at_hit_in_object(i, s);
+        // How far the footprint has outgrown the pattern's coarsest detail.
+        let size = self.pattern.coarsest();
+        let far = if c.filter > 0. && size.is_finite() {
+            crate::procedural::nubis_clouds::smoothstep(2. * size, 8. * size, c.filter)
+        } else { 0. };
+        if far >= 1. {
+            return self.mean();
+        }
+        let (a, b, t) = self.place(self.pattern.eval(&c));
+        let near = if t <= 0. || a == b {
             self.map[a].1.eval(i, s)
         } else if t >= 1. {
             self.map[b].1.eval(i, s)
         } else {
             self.map[a].1.eval(i, s).blend(&self.map[b].1.eval(i, s), t)
-        }
+        };
+        if far > 0. { near.blend(&self.mean(), far) } else { near }
     }
 
     /// The map's colour at a value, with its entries' mean colours.
@@ -430,6 +477,10 @@ impl PatternTexture {
     }
 
     fn average(&self) -> Color {
+        self.mean()
+    }
+
+    fn over_range(&self) -> Color {
         // The map's mean over the pattern's range, or its entries' if that is unbounded.
         let (lo, hi) = self.pattern.range();
         let (lo, hi) = if lo.is_finite() && hi.is_finite() && hi > lo { (lo, hi) } else {
@@ -662,11 +713,11 @@ mod pattern_tests {
 
     #[test]
     fn test_color_maps_blend_between_entries() {
-        let map = |interpolation| PatternTexture {
-            pattern: crate::graph::Graph::parse(&serde_json::json!({"node": "gradient"})).unwrap(),
-            map: vec![(0., Color::black().into()), (1., Color::white().into()), (2., Color::new(1., 0., 0.).into())],
+        let map = |interpolation| PatternTexture::new(
+            crate::graph::Graph::parse(&serde_json::json!({"node": "gradient"})).unwrap(),
+            vec![(0., Color::black().into()), (1., Color::white().into()), (2., Color::new(1., 0., 0.).into())],
             interpolation,
-        };
+        );
         let linear = map(Interpolation::Linear);
         assert_eq!(linear.at_value(-5.), Color::black());
         assert_eq!(linear.at_value(0.25), Color::new(0.25, 0.25, 0.25));
@@ -675,5 +726,18 @@ mod pattern_tests {
         assert_eq!(map(Interpolation::Step).at_value(0.9), Color::black());
         let smooth = map(Interpolation::Smooth).at_value(0.25).rgb.x;
         assert!(smooth > 0. && smooth < 0.25);
+    }
+
+    #[test]
+    fn test_a_pattern_from_afar_is_its_mean_colour() {
+        // Cells coloured by their ids in steps, a quarter black and the rest white: from afar,
+        // three quarters grey, though its value filtered would be one colour or the other.
+        let cells = crate::graph::Graph::parse(&serde_json::json!({"node": "cells", "style": "id", "scale": 0.1})).unwrap();
+        assert_eq!(cells.coarsest(), 0.1);
+        let t = PatternTexture::new(cells, vec![(0., Color::black().into()), (0.25, Color::white().into())], Interpolation::Step);
+        let mean = t.mean().rgb.x;
+        assert!((mean - 0.75).abs() < 0.04, "{}", mean);
+        // A gradient changes over any distance: it never fades.
+        assert!(crate::graph::Graph::parse(&serde_json::json!({"node": "gradient"})).unwrap().coarsest().is_infinite());
     }
 }

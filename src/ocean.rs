@@ -2128,14 +2128,15 @@ impl PhysicalOcean {
         (n - a * (r * phi.cos()) - b * (r * phi.sin())).normalize()
     }
 
-    /// Beckmann's distribution of microfacet normals `m` about `n`, per steradian of `m`.
-    fn ripple_density(&self, n: &Vector3<f64>, m: &Vector3<f64>) -> f64 {
+    /// Beckmann's distribution of microfacet normals `m` about `n`, per steradian of `m`, for
+    /// a mean square slope `roughness`.
+    fn ripple_density(n: &Vector3<f64>, m: &Vector3<f64>, roughness: f64) -> f64 {
         let c = n.dot(m);
         if c <= 0. {
             return 0.;
         }
         let tan2 = (1. - c * c) / (c * c);
-        (-tan2 / self.roughness).exp() / (std::f64::consts::PI * self.roughness * c.powi(4))
+        (-tan2 / roughness).exp() / (std::f64::consts::PI * roughness * c.powi(4))
     }
 }
 
@@ -2150,15 +2151,21 @@ impl PhysicalOcean {
 
     /// The glitter of `sun` (the sun, or moonlight) through the ripples seen along `rd`:
     /// F D / (4 cos θv) per unit irradiance, Smith's shadowing left out (it matters only at
-    /// grazing angles).
-    fn glint(&self, rd: &Vector3<f64>, intersection: &Intersection, s: &Scene, sun: &crate::light::Sun) -> Color {
+    /// grazing angles). After the path has scattered, regularised as a GGX vertex is
+    /// (`ggx::regularised`): the ripples' mean square slope at least the scene's floor squared
+    /// (a Beckmann α's square is its mean square slope). The glitter that sunlit ground or
+    /// cloud gets from calm water is a caustic, which a bounce off the ground otherwise finds
+    /// rarely and brightly, as fireflies.
+    /// `scattered`: whether the path had scattered before this vertex.
+    fn glint(&self, rd: &Vector3<f64>, intersection: &Intersection, s: &Scene, sun: &crate::light::Sun, scattered: bool) -> Color {
         let (up, n) = self.shading_frame(rd, intersection);
         let (v, l) = (-rd.normalize(), sun.direction);
         if l.dot(&up) <= 0. || n.dot(&l) <= 0. {
             return Color::black();
         }
         let h = (l + v).normalize();
-        let glint = fresnel(h.dot(&v)) * self.ripple_density(&n, &h) / (4. * n.dot(&v));
+        let roughness = if scattered { self.roughness.max(s.render.regularise * s.render.regularise) } else { self.roughness };
+        let glint = fresnel(h.dot(&v)) * PhysicalOcean::ripple_density(&n, &h, roughness) / (4. * n.dot(&v));
         if glint <= 1e-6 {
             return Color::black();
         }
@@ -2320,11 +2327,13 @@ impl MaterialModel for PhysicalOcean {
     }
 
     fn sun_glint(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> Option<Color> {
-        Some(s.sun.as_ref().map_or(Color::black(), |sun| self.glint(&r.rd, intersection, s, sun)))
+        Some(s.sun.as_ref().map_or(Color::black(), |sun| self.glint(&r.rd, intersection, s, sun, crate::material::ggx::has_scattered())))
     }
 
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let v = -r.rd.normalize();
+        // (Before lighting the water body below marks the path as scattered.)
+        let scattered = crate::material::ggx::has_scattered();
         // A ray from under transparent water, leaving it.
         if let Some(a) = &self.absorption {
             if r.rd.dot(&intersection.normal) > 0. {
@@ -2377,7 +2386,7 @@ impl MaterialModel for PhysicalOcean {
         let mut glitter = Color::black();
         for (k, light) in s.directional_lights().enumerate() {
             let weight = if k == 0 && s.sun.is_some() { crate::volume::glint_weight_for(r) } else { 1. };
-            glitter = glitter + self.glint(&r.rd, intersection, s, light) * weight;
+            glitter = glitter + self.glint(&r.rd, intersection, s, light, scattered) * weight;
         }
         // Everything else reflected from a sampled ripple, weighted by Fresnel's equations.
         // Only ripples facing the viewer are seen: at grazing angles half the slopes drawn face
@@ -2418,13 +2427,20 @@ impl MaterialModel for PhysicalOcean {
             // Deep water: its own colour, and the reflection.
             None => (glitter + body, Color::white() * if reflects { f } else { 0. }, reflects.then_some(mirror)),
             // The deep water's colour only from the water in front of what is seen; then
-            // reflect, or go down to it, by Fresnel's odds.
+            // reflect, or go down to it, chosen by the share of light each path carries:
+            // Fresnel's reflectance against what gets in and back out of the water. (By
+            // Fresnel's odds alone, a lake's few reflected rays of a bright sky stood as white
+            // speckle over its dark depths, which most rays went down to and found nothing.)
             Some((down, through)) => {
                 let emit = glitter + body * (Color::white() - through);
-                if reflects && geometry::rand() < f {
-                    (emit, Color::white(), Some(mirror))
+                let (by_mirror, by_bed) = if reflects { (f, (1. - f) * crate::color::luminance(&through)) } else { (0., 1. - f) };
+                let p = if by_mirror + by_bed > 0. { by_mirror / (by_mirror + by_bed) } else { 0. };
+                if p > 0. && geometry::rand() < p {
+                    (emit, Color::white() * (f / p), Some(mirror))
+                } else if p < 1. {
+                    (emit, through * ((1. - f) / (1. - p)), Some(down))
                 } else {
-                    (emit, through * if reflects { 1. } else { 1. - f }, Some(down))
+                    (emit, Color::black(), None)
                 }
             }
         };

@@ -87,6 +87,46 @@ pub fn power_heuristic(p: f64, q: f64) -> f64 {
     if p2 + q2 == 0. { 0. } else { p2 / (p2 + q2) }
 }
 
+/// A surface covered by several others in shares too fine to see (snow lying in patches,
+/// debris on ice): each part's share of the light it scatters, `parts` (share, BSDF) with the
+/// shares adding to one. Directions are sampled from one part chosen by its share, and
+/// weighted by the mixture's density (Veach's one-sample model with the balance heuristic), so
+/// that next-event estimation sees every part at once: choosing one part per sample left the
+/// parts that differ most from the rest (dark debris on bright ice) as speckle.
+pub struct MixBSDF<'a> {
+    pub parts: &'a [(f64, &'a dyn BSDF)],
+}
+
+impl BSDF for MixBSDF<'_> {
+    fn eval(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> Color {
+        self.parts.iter().fold(Color::black(), |sum, &(w, b)| sum + b.eval(wo, wi) * w)
+    }
+
+    fn pdf(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> f64 {
+        self.parts.iter().map(|&(w, b)| w * b.pdf(wo, wi)).sum()
+    }
+
+    fn sample(&self, wo: &Vector3<f64>, u: [f64; 3]) -> Option<BSDFSample> {
+        // The part whose share u[2] falls in, u[2] rescaled within it for the part's own use.
+        let mut x = u[2];
+        let mut chosen = self.parts.len().checked_sub(1)?;
+        for (k, &(w, _)) in self.parts.iter().enumerate() {
+            if x < w || k + 1 == self.parts.len() {
+                chosen = k;
+                x = if w > 0. { (x / w).clamp(0., 1. - f64::EPSILON) } else { 0. };
+                break;
+            }
+            x -= w;
+        }
+        let one = self.parts[chosen].1.sample(wo, [u[0], u[1], x])?;
+        let pdf = self.pdf(wo, &one.wi);
+        if pdf.is_nan() || pdf <= 0. || pdf.is_infinite() {
+            return None;
+        }
+        Some(BSDFSample { wi: one.wi, weight: self.eval(wo, &one.wi) / pdf, pdf })
+    }
+}
+
 /// Ideal diffuse reflection: f = albedo / π on the side the normal faces, nothing through it.
 pub struct LambertianBSDF {
     pub albedo: Color,
@@ -117,6 +157,62 @@ impl BSDF for LambertianBSDF {
             return None;
         }
         Some(BSDFSample { wi, weight: self.albedo, pdf })
+    }
+}
+
+/// Diffuse reflection from a rough surface (Oren and Nayar, "Generalization of Lambert's
+/// reflectance model", SIGGRAPH 1994; their qualitative model, as pbrt's `OrenNayar`): a
+/// surface of Lambertian facets, V-shaped grooves whose slopes are spread `sigma` radians.
+/// The facets shadow and mask one another and light one another, so the surface looks flatter
+/// than a smooth one, falling off less towards its limb and its terminator, and brighter back
+/// towards the light (sand, soil, rock, plaster, the full Moon). At `sigma` 0 it is Lambertian.
+pub struct OrenNayarBSDF {
+    pub albedo: Color,
+    /// Unit normal, on the side the light arrives from.
+    pub normal: Vector3<f64>,
+    pub sigma: f64,
+}
+
+impl OrenNayarBSDF {
+    /// f / (albedo / π): A + B max(0, cos(φ_i - φ_o)) sin α tan β, α and β the larger and
+    /// smaller of the two directions' angles from the normal.
+    fn factor(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> f64 {
+        let s2 = self.sigma * self.sigma;
+        let a = 1. - s2 / (2. * (s2 + 0.33));
+        let b = 0.45 * s2 / (s2 + 0.09);
+        let n = self.normal;
+        let (cos_i, cos_o) = (wi.dot(&n).clamp(-1., 1.), wo.dot(&n).clamp(-1., 1.));
+        let (sin_i, sin_o) = ((1. - cos_i * cos_i).max(0.).sqrt(), (1. - cos_o * cos_o).max(0.).sqrt());
+        // cos(φ_i - φ_o): the directions' projections onto the surface.
+        let (pi, po) = (wi - n * cos_i, wo - n * cos_o);
+        let cos_phi = if sin_i > 1e-4 && sin_o > 1e-4 { (pi.dot(&po) / (sin_i * sin_o)).max(0.) } else { 0. };
+        let (sin_alpha, tan_beta) = if cos_i.abs() > cos_o.abs() {
+            (sin_o, sin_i / cos_i.abs().max(1e-9))
+        } else {
+            (sin_i, sin_o / cos_o.abs().max(1e-9))
+        };
+        a + b * cos_phi * sin_alpha * tan_beta
+    }
+}
+
+impl BSDF for OrenNayarBSDF {
+    fn eval(&self, wo: &Vector3<f64>, wi: &Vector3<f64>) -> Color {
+        let cos = wi.dot(&self.normal);
+        if cos <= 0. { Color::black() } else { self.albedo * (cos / PI * self.factor(wo, wi)) }
+    }
+
+    fn pdf(&self, _wo: &Vector3<f64>, wi: &Vector3<f64>) -> f64 {
+        wi.dot(&self.normal).max(0.) / PI
+    }
+
+    /// Cosine-weighted, as Lambertian (`LambertianBSDF::sample`): the weight is the albedo
+    /// times the factor.
+    fn sample(&self, wo: &Vector3<f64>, u: [f64; 3]) -> Option<BSDFSample> {
+        let d = self.normal + point_on_unit_sphere(u[0], u[1]);
+        let wi = if d.norm() < 1e-9 { self.normal } else { d.normalize() };
+        let pdf = self.pdf(wo, &wi);
+        if pdf <= 0. { return None; }
+        Some(BSDFSample { wi, weight: self.albedo * self.factor(wo, &wi), pdf })
     }
 }
 
@@ -175,6 +271,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_a_mixture_is_its_parts_by_their_shares() {
+        let n = Vector3::new(0., 1., 0.);
+        let rough = OrenNayarBSDF { albedo: Color::new(0.3, 0.25, 0.2), normal: n, sigma: 0.5 };
+        let blue = LambertianBSDF { albedo: Color::new(0.1, 0.4, 0.9), normal: n };
+        let parts: [(f64, &dyn BSDF); 2] = [(0.15, &rough), (0.85, &blue)];
+        let mix = MixBSDF { parts: &parts };
+        let wo = Vector3::new(0.3, 0.8, 0.1).normalize();
+        check_bsdf(&mix, &wo, 0.01);
+        let wi = Vector3::new(-0.2, 0.9, 0.3).normalize();
+        let want = rough.eval(&wo, &wi) * 0.15 + blue.eval(&wo, &wi) * 0.85;
+        assert!((mix.eval(&wo, &wi).rgb - want.rgb).norm() < 1e-12);
+    }
+
+    #[test]
     fn test_lambertian_bsdf() {
         let b = LambertianBSDF { albedo: Color::new(0.2, 0.5, 0.9), normal: Vector3::new(0., 0.6, 0.8) };
         check_bsdf(&b, &Vector3::new(0., 1., 0.), 0.01);
@@ -186,5 +296,23 @@ pub(crate) mod tests {
             a + b.eval(&Vector3::zeros(), &wi) * (4. * PI)
         }) / n as f64;
         assert!((mean.rgb.z - 0.9).abs() < 0.01, "{:?}", mean);
+    }
+
+    #[test]
+    fn test_oren_nayar_bsdf() {
+        let n = Vector3::new(0., 1., 0.);
+        let rough = OrenNayarBSDF { albedo: Color::new(0.2, 0.5, 0.9), normal: n, sigma: 0.5 };
+        check_bsdf(&rough, &Vector3::new(0.3, 0.8, 0.1).normalize(), 0.01);
+        // Smooth, it is Lambertian.
+        let smooth = OrenNayarBSDF { albedo: Color::white(), normal: n, sigma: 0. };
+        let lambert = LambertianBSDF { albedo: Color::white(), normal: n };
+        let (wo, wi) = (Vector3::new(0.6, 0.8, 0.), Vector3::new(-0.3, 0.7, 0.5).normalize());
+        assert!((smooth.eval(&wo, &wi).rgb.x - lambert.eval(&wo, &wi).rgb.x).abs() < 1e-12);
+        // Rough, it is brighter back towards the light than away from it, at a grazing view.
+        let light = Vector3::new(0.8, 0.6, 0.).normalize();
+        let back = Vector3::new(0.9, 0.44, 0.).normalize();
+        let forward = Vector3::new(-0.9, 0.44, 0.).normalize();
+        let rough = OrenNayarBSDF { albedo: Color::white(), normal: n, sigma: 0.5 };
+        assert!(rough.eval(&back, &light).rgb.x > 1.3 * rough.eval(&forward, &light).rgb.x);
     }
 }

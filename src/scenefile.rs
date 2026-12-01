@@ -533,7 +533,7 @@ impl SceneFile {
                 "step" => Interpolation::Step,
                 s => panic!("a color_map's interpolation is linear, smooth or step, not \"{}\"", s),
             };
-            return crate::textures::ColorTexture::Pattern(Box::new(PatternTexture { pattern, map, interpolation }));
+            return crate::textures::ColorTexture::Pattern(Box::new(PatternTexture::new(pattern, map, interpolation)));
         }
         if v.get("node").is_some() {
             return crate::textures::ColorTexture::Graph(Arc::new(crate::graph::Graph::parse(v)
@@ -1666,7 +1666,7 @@ impl SceneFile {
         // The trees' crowns, for the landscape to draw forest floor under (`terrain::canopy`), and
         // how far out they were planted about the camera.
         let mut crowns: Vec<crate::terrain::canopy::Crown> = vec![];
-        let mut planted: f64 = 0.;
+        let (mut planted, mut shrubs): (f64, f64) = (0., 0.);
         for (k, p) in populations.iter().enumerate() {
             let (kind, spec) = ["forest", "scatter", "grass"].iter().find_map(|kind| p.get(*kind).map(|s| (*kind, s)))
                 .unwrap_or_else(|| panic!("an ecosystem's population is a \"forest\", \"scatter\" or \"grass\": {}", p));
@@ -1697,7 +1697,11 @@ impl SceneFile {
                     spec["area"] = area;
                     let (made, placed) = SceneFile::forest_in(&spec, materials, media, geometries, landscape, Some(&room));
                     let (base, canopy, shade) = (num("base", 0.25), num("canopy", 1.3), num("shade", 0.6));
-                    if about { planted = planted.max(reach); }
+                    // (Shrubs, planted less far than trees, apart: beyond them the ground draws
+                    // scrub of its own.)
+                    let shrub = spec["species"][0]["species"].as_str().and_then(crate::terrain::flora::plant_named)
+                        .is_some_and(|p| p.stratum == crate::terrain::flora::Stratum::Shrub);
+                    if about { if shrub { shrubs = shrubs.max(reach); } else { planted = planted.max(reach); } }
                     // Conifers drop needles; whether this forest's trees are conifers, by its first species.
                     let needles = spec["species"][0]["species"].as_str().is_some_and(crate::terrain::flora::conifer);
                     crowns.extend(placed.iter().map(|(p, r)| crate::terrain::canopy::Crown { x: p.x, z: p.z, radius: canopy * r, needles }));
@@ -1722,6 +1726,7 @@ impl SceneFile {
         if o["surface"].as_str() == Some("landscape") && let Some(slot) = landscape.and_then(|l| l.medium.fields()).and_then(|f| f.canopy()) {
             slot.add(&crowns);
             if planted > 0. { slot.planted_about(camera.x, camera.z, planted); }
+            if shrubs > 0. { slot.shrubs_about(camera.x, camera.z, shrubs); }
         }
         objects
     }
@@ -3851,6 +3856,13 @@ impl SceneFile {
         }
 
         if t == "lambertian" {
+            // `"roughness"`: the spread of its facets' slopes, degrees (Oren-Nayar); 0 smooth.
+            let roughness = SceneFile::parse_number(&o["roughness"], 0.).clamp(0., 90.);
+            if roughness > 0. {
+                return Some(Box::new(crate::material::lambertian::RoughLambertian {
+                    albedo: SceneFile::parse_color_texture(&o["albedo"]), sigma: roughness.to_radians(),
+                }));
+            }
             let d:Lambertian = Lambertian {
                 albedo: SceneFile::parse_color_texture(&o["albedo"]),
             };
@@ -4911,14 +4923,14 @@ impl SceneFile {
             l["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
             l["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
             match crate::terrain::object::feature_camera(&l, &choice) {
-                Some((camera, focus, description)) => {
+                Ok((camera, focus, description)) => {
                     println!("Camera: looking at the {}", description);
                     println!("Camera: {}", camera);
                     for (key, value) in camera.as_object().unwrap() { s.camera[key] = value.clone(); }
                     // The landscape keeps its patches where the survey found the feature.
                     if let Some(f) = focus { s.objects[k]["focus"] = serde_json::json!([f.x, f.y, f.z]); }
                 },
-                None => println!("Camera: the landscape has no feature {:?} to look at; the camera stays where it is", choice),
+                Err(why) => println!("Camera: WARNING: no view of the feature asked for: {}. The camera stays where the scene put it", why),
             }
         }
         // A camera `"above_ground"` stands, and looks, at heights above a landscape's ground.
@@ -5100,7 +5112,9 @@ impl SceneFile {
             },
             footprint,
             camera: SceneFile::parse_camera(s.camera, width as u32, height as u32),
-            lights: SceneFile::parse_lights(&s.lights),
+            // The scene's lights, and those standing in for what glows on its surfaces (lava
+            // lakes, `Medium::lights`).
+            lights: SceneFile::parse_lights(&s.lights).into_iter().chain(o.items().iter().chain(o.infinite_items.iter()).flat_map(|x| x.medium.lights())).collect(),
             objects: o,
             max_bounding,
             black_threshold: SceneFile::parse_number(&s.black_threshold, 1e-7f64),
@@ -5186,6 +5200,7 @@ impl SceneFile {
             let phi = 4. * std::f64::consts::PI * luminance(light.emission.srgb()) * light.intensity * image;
             bounds.push(match &light.profile {
                 Profile::Spot { axis, cos_total, .. } => LightBounds { cos_theta_o: *cos_total, cos_theta_e: beam_spread, w: *axis, ..LightBounds::point(light.position, phi) },
+                Profile::Cosine { axis } => LightBounds { cos_theta_o: 1., cos_theta_e: 0., w: *axis, ..LightBounds::point(light.position, phi) },
                 Profile::Projection { frame, half, .. } => {
                     let w = Vector3::new(frame[(2, 0)], frame[(2, 1)], frame[(2, 2)]);
                     LightBounds { cos_theta_o: half.norm().atan().cos(), cos_theta_e: beam_spread, w, ..LightBounds::point(light.position, phi) }

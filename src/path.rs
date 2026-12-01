@@ -9,15 +9,15 @@
 //! (`test_every_thread_local_is_accounted_for`).
 //!
 //! The wavefront's host takes up paths the kernels keep (`wavefront::integrator`): what it
-//! lends the thread for each is rebuilt from the kernels' record (`PathState`) and, for state
-//! only the host has, from `HostOnly`, which the host keeps beside the record. The kernels'
-//! record stays the truth for what it holds: on the GPU a path takes bounces on the device
-//! between the host's visits, which change it.
+//! lends the thread for each is rebuilt from the kernels' record (`PathState`), its flags
+//! decoded and encoded back in one place (`kernels::host::Flags`, tested by the round trip),
+//! and, for state only the host has, from `HostOnly`, which the host keeps beside the record.
+//! The kernels' record stays the truth for what it holds: on the GPU a path takes bounces on
+//! the device between the host's visits, which change it.
 //!
 //! Where this is going (plan.md section 15, step 3): the hand-offs between one vertex and the
 //! next (`HANDOFFS`) become values the integrator carries, as the kernels' record already
-//! carries them, and what the host lends a thread is decoded from that record in one function
-//! and encoded back after, tested by the round trip.
+//! carries them.
 
 use crate::geometry::Pcg32;
 use crate::sampler::SampleState;

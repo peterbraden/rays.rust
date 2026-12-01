@@ -59,6 +59,34 @@ pub fn state() -> (Option<usize>, [f64; 3]) {
     (HERO.with(|h| h.get()), RATIOS.with(|r| r.get()))
 }
 
+/// All a path's chromatic state, its tentative collisions too (`path::save`).
+#[derive(Clone, Debug)]
+pub struct Chroma {
+    hero: Option<usize>,
+    ratios: [f64; 3],
+    pending: Vec<Collision>,
+}
+
+impl PartialEq for Chroma {
+    fn eq(&self, o: &Chroma) -> bool {
+        let key = |c: &Collision| (c.t, c.ratios, c.real);
+        self.hero == o.hero && self.ratios == o.ratios
+            && self.pending.iter().map(key).eq(o.pending.iter().map(key))
+    }
+}
+
+/// This thread's path's chromatic state, whole (`path::save`).
+pub fn save() -> Chroma {
+    Chroma { hero: HERO.with(|h| h.get()), ratios: RATIOS.with(|r| r.get()), pending: PENDING.with(|p| p.borrow().clone()) }
+}
+
+/// Put back a path's chromatic state as `save` gave it (`path::restore`).
+pub fn restore(c: &Chroma) {
+    HERO.with(|h| h.set(c.hero));
+    RATIOS.with(|r| r.set(c.ratios));
+    PENDING.with(|p| p.borrow_mut().clone_from(&c.pending));
+}
+
 /// Take up a path kept elsewhere, as `state` left it.
 pub fn resume(hero: Option<usize>, ratios: [f64; 3]) {
     HERO.with(|h| h.set(hero));

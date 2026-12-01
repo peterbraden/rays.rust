@@ -324,15 +324,34 @@ impl<'a> Kernels<'a> {
         Kernels { s, flat, layout, defer_shadows: false }
     }
 
-    /// Before the kernels trace a path's rays, where the host walks media by their own code
-    /// (`host_media`): the thread's path state there as the path left it, and its numbers
-    /// for them its own, keyed by its pixel, sample and round, so the picture is the same
-    /// whichever thread traces it. `shadows` for a vertex's shadow rays, which leave it.
-    fn host_path(&self, p: &PathState, pixel: u32, sample: u32, round: usize, shadows: bool) {
-        let left = shadows || p.state.y & pathtrace::PATH_SCATTERED != 0;
-        crate::kernels::host::resume_path(self.flat, p.state.y, left);
-        let stream = crate::sobol::hash(self.s.render.seed ^ 0x6d65_6469, ((pixel as u64) << 20) | ((sample as u64) << 1) | shadows as u64);
-        crate::geometry::seed_rand(stream, round as u64);
+    /// Lend this thread path `p`'s state (`path`) before the host's code runs on it, all of it
+    /// that the host reads, in one place: the sample's time; with `media` (where the host walks
+    /// media by their own code, `host_media`, or shades throughout), its state in media as the
+    /// kernels' record keeps it and numbers for them its own, keyed by its pixel, sample and
+    /// round, so the picture is the same whichever thread traces it; and what the host keeps
+    /// of it beside the record (`host_only`). `shadows` for a vertex's shadow rays, which
+    /// leave it.
+    #[allow(clippy::too_many_arguments)]
+    fn lend(&self, p: &PathState, pixel: u32, sample: u32, round: usize, shadows: bool, media: bool,
+            host_only: Option<&crate::path::HostOnly>) {
+        if self.s.render.motion {
+            crate::motion::begin_sample(crate::kernels::sample_time(self.s, pixel as usize, sample as usize));
+        }
+        if let Some(h) = host_only {
+            match h.wavelengths {
+                Some(w) => crate::spectrum::begin_sample(w),
+                None => { crate::spectrum::end_sample(); },
+            }
+        }
+        if media {
+            let left = shadows || p.state.y & pathtrace::PATH_SCATTERED != 0;
+            crate::kernels::host::resume_path(self.flat, p.state.y, left);
+            let stream = crate::sobol::hash(self.s.render.seed ^ 0x6d65_6469, ((pixel as u64) << 20) | ((sample as u64) << 1) | shadows as u64);
+            crate::geometry::seed_rand(stream, round as u64);
+        }
+        if let Some(h) = host_only {
+            crate::volume::chromatic::resume(h.chroma.0, h.chroma.1);
+        }
     }
 
     /// Render sample `k` of every pixel: each pixel's radiance (times its weight), the number
@@ -431,13 +450,9 @@ impl<'a> Kernels<'a> {
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
             for (((place, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
-                if s.render.motion {
-                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *k as usize));
-                }
+                let own = self.host_media.then(|| crate::path::HostOnly { wavelengths: None, chroma: chroma.get(place).copied().unwrap_or((None, [1.; 3])) });
+                self.lend(p, *pixel, *k, round, false, self.host_media, own.as_ref());
                 if self.host_media {
-                    self.host_path(p, *pixel, *k, round, false);
-                    let (hero, ratios) = chroma.get(place).copied().unwrap_or((None, [1.; 3]));
-                    crate::volume::chromatic::resume(hero, ratios);
                     finder.own.set(true);
                 }
                 *p = crate::shapes::leaving::with(*vertex, || pathtrace::find_all(&scene, p, &finder));
@@ -469,12 +484,7 @@ impl<'a> Kernels<'a> {
             }
             lap(&mut stats, Stage::Shade, paths.len());
             for (i, (((_, pixel, sample), p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
-                if s.render.motion {
-                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *sample as usize));
-                }
-                if self.host_media {
-                    self.host_path(p, *pixel, *sample, round, true);
-                }
+                self.lend(p, *pixel, *sample, round, true, self.host_media, None);
                 *p = pathtrace::trace_shadows::<M>(&scene, p, &shadows, i * k, q1);
                 if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
                     queries.push((i, *q0, *q1));
@@ -534,8 +544,7 @@ struct HostPath {
     pixel: u32,
     sample: u32,
     p: PathState,
-    wavelengths: Option<crate::spectrum::Wavelengths>,
-    chroma: (Option<usize>, [f64; 3]),
+    own: crate::path::HostOnly,
 }
 
 impl Kernels<'_> {
@@ -558,11 +567,6 @@ impl Kernels<'_> {
             stats.record(stage, items as u64, (now - clock).as_secs_f64());
             clock = now;
         };
-        let at = |pixel: u32, k: u32| {
-            if s.render.motion {
-                crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, k as usize));
-            }
-        };
         let mut paths: Vec<HostPath> = wanted.iter().filter_map(|&(place, pixel, k)| {
             let wavelengths = s.render.spectral.then(|| crate::kernels::sample_wavelengths(s, pixel as usize, k as usize));
             match wavelengths {
@@ -570,7 +574,7 @@ impl Kernels<'_> {
                 None => { crate::spectrum::end_sample(); },
             }
             let ray = crate::kernels::camera_ray(s, pixel as usize, k as usize, &origin);
-            (ray.d.w >= 0.5).then(|| HostPath { place, pixel, sample: k, p: PathState::start(pixel, k, self.buffers.params.seed.x, &ray), wavelengths, chroma: (None, [1.; 3]) })
+            (ray.d.w >= 0.5).then(|| HostPath { place, pixel, sample: k, p: PathState::start(pixel, k, self.buffers.params.seed.x, &ray), own: crate::path::HostOnly::new(wavelengths) })
         }).collect();
         lap(&mut stats, Stage::Generate, paths.len());
         let finder = WithHost::<pathtrace::NoMedia> { kernels: self, host_shapes: &self.buffers.host_shapes, listed, media: std::marker::PhantomData, own: std::cell::Cell::new(false) };
@@ -580,29 +584,23 @@ impl Kernels<'_> {
             stats.round(round, paths.len() as u64);
             for h in paths.iter_mut() {
                 let vertex = crate::kernels::host::leaving(&h.p, &origin);
-                at(h.pixel, h.sample);
-                match h.wavelengths {
-                    Some(w) => crate::spectrum::begin_sample(w),
-                    None => { crate::spectrum::end_sample(); },
-                }
-                self.host_path(&h.p, h.pixel, h.sample, round, false);
-                crate::volume::chromatic::resume(h.chroma.0, h.chroma.1);
+                self.lend(&h.p, h.pixel, h.sample, round, false, true, Some(&h.own));
                 finder.own.set(true);
                 let ray = host_ray(h.p.o.truncate(), h.p.d.truncate(), &origin);
                 let found = crate::shapes::leaving::with(vertex, || pathtrace::find_all(&scene, &h.p, &finder));
                 // A chromatic walk's ratios' weight, into the throughput (as `batch`).
                 let (hero, ratios) = crate::volume::chromatic::state();
                 let mut p = found;
-                if ratios != h.chroma.1 {
-                    let (w0, w1) = (crate::volume::chromatic::weight_of(h.chroma.1), crate::volume::chromatic::weight_of(ratios));
+                if ratios != h.own.chroma.1 {
+                    let (w0, w1) = (crate::volume::chromatic::weight_of(h.own.chroma.1), crate::volume::chromatic::weight_of(ratios));
                     let by = |k: usize| if w0.rgb[k] > 0. { (w1.rgb[k] / w0.rgb[k]) as f32 } else { 0. };
                     p.beta = Vec4::new(p.beta.x * by(0), p.beta.y * by(1), p.beta.z * by(2), p.beta.w);
                 }
-                h.chroma = (hero, ratios);
+                h.own.chroma = (hero, ratios);
                 h.p = self.host_step(&p, &ray, h.pixel, h.sample, vertex);
                 // (Dispersive glass may have left the hero wavelength alone.)
-                if h.wavelengths.is_some() {
-                    h.wavelengths = crate::spectrum::current();
+                if h.own.wavelengths.is_some() {
+                    h.own.wavelengths = crate::spectrum::current();
                 }
             }
             round += 1;
@@ -614,7 +612,7 @@ impl Kernels<'_> {
                 let sum = pathtrace::path_sum(&h.p);
                 let c = Color::new(sum.x as f64, sum.y as f64, sum.z as f64);
                 // A spectral sample's radiance becomes a colour (`rendercontext`'s pixels).
-                let c = match h.wavelengths {
+                let c = match h.own.wavelengths {
                     Some(w) => w.to_srgb(&c),
                     None => c,
                 };

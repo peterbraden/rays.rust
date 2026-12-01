@@ -94,6 +94,39 @@ pub fn resume_path(scatterings: u32, scale: f64, left: bool) {
     VERTICES.with(|v| v.set(left as u32));
 }
 
+/// All a path's state in media on this thread, for `path::save` and `path::restore`: its
+/// scatterings and density scale (`PATH`), the vertices it has left (`VERTICES`), whether it
+/// has gathered diffused sunlight (`DIFFUSED`), and the ray last sampled equi-angularly
+/// (`EQUIANGULAR_RAY`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathMedia {
+    pub scatterings: u32,
+    pub scale: f64,
+    pub vertices: u32,
+    pub diffused: bool,
+    pub equiangular: Option<(Vector3<f64>, Vector3<f64>, f64)>,
+}
+
+/// This thread's path's state in media (`path::save`).
+pub fn save_path() -> PathMedia {
+    let (scatterings, scale) = PATH.with(|p| p.get());
+    PathMedia {
+        scatterings,
+        scale,
+        vertices: VERTICES.with(|v| v.get()),
+        diffused: DIFFUSED.with(|d| d.get()),
+        equiangular: EQUIANGULAR_RAY.with(|e| e.get()),
+    }
+}
+
+/// Put back a path's state in media as `save_path` gave it (`path::restore`).
+pub fn restore_path(m: &PathMedia) {
+    PATH.with(|p| p.set((m.scatterings, m.scale)));
+    VERTICES.with(|v| v.set(m.vertices));
+    DIFFUSED.with(|d| d.set(m.diffused));
+    EQUIANGULAR_RAY.with(|e| e.set(m.equiangular));
+}
+
 /// What the path has done in media, as `resume_path` takes it: how many times it has scattered
 /// there, and the factor on densities its last scattering left.
 pub fn path_state() -> (u32, f64) {

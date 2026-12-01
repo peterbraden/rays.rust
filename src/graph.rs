@@ -194,6 +194,10 @@ pub enum Field {
     /// How much of that lava is ʻaʻā, rubble of clinker, rather than pāhoehoe, its smooth,
     /// ropy skin unbroken, 0 to 1.
     Aa,
+    /// How much of the ground is under the sea, 0 to 1: ground below sea level joined to the
+    /// open sea in the simulation (`Terrain::sea_cells`). Ground below sea level that the sea
+    /// can't reach (a basin behind a ridge, the floor of a rift) is not, and holds a lake.
+    Sea,
 }
 
 /// The `lava_age` field where no lava has flowed, years.
@@ -229,7 +233,8 @@ impl Field {
             "canopy" => Field::Canopy,
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            "sea" => Field::Sea,
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand, sea or canopy", s)),
         })
     }
 }

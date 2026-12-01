@@ -45,6 +45,8 @@ pub struct SimFields {
     /// Closed basins: playas (1 on their floors) and the depth of their terminal lakes, m.
     playa: Vec<f64>,
     salt_lake: Vec<f64>,
+    /// The sea (`Terrain::sea_cells`): 1 at a corner among sea cells only.
+    sea: Vec<f64>,
     /// Glacial sediment and wind-blown sand, m.
     till: Vec<f64>,
     sand: Vec<f64>,
@@ -113,7 +115,9 @@ impl SimFields {
         };
         let structure = std::array::from_fn(|k| average(&|c| t.structure[c].to_array()[k]));
         let basins = t.basins();
+        let sea = t.sea_cells();
         SimFields {
+            sea: average(&|c| if sea[c] { 1. } else { 0. }),
             sediment: corners(Field::Sediment),
             ice: corners(Field::Ice),
             lava: corners(Field::Lava),
@@ -215,6 +219,7 @@ impl SimFields {
             Field::Sand => s(&self.sand).max(0.),
             Field::LavaAge => s(&self.lava_age).clamp(0., LAVA_NEVER),
             Field::Aa => s(&self.aa).clamp(0., 1.),
+            Field::Sea => s(&self.sea).clamp(0., 1.),
             Field::Temperature | Field::Canopy | Field::River | Field::Channel => return None,
         })
     }

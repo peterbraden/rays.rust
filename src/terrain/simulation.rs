@@ -201,10 +201,6 @@ const SEA_POCKET: usize = 64;
 /// Ice thinner than this (metres) counts as ice-free ground.
 pub const ICE_FREE: f64 = 1.;
 
-/// The least fall along a coarser simulation's river course across a patch, metres per metre
-/// (`Terrain::keep_courses`): a lowland river's.
-const COURSE_FALL: f64 = 1e-4;
-
 pub struct Terrain {
     pub domain: Domain,
     pub params: TerrainParams,
@@ -295,12 +291,11 @@ pub struct Terrain {
     /// cut their valleys for it; with none, a river entering began again from nothing at the
     /// edge, and the finest patch, a few kilometres wide, drew none of its largest rivers.
     pub inflow: Vec<(u32, u32, f64)>,
-    /// The courses of the rivers of the simulation a patch is nested in, across the patch: runs
-    /// of cross-sections of a corridor (sets of its cells), each downstream of the one before,
-    /// upstream runs first, kept falling at every step (`keep_courses`). With none, a patch's rivers took their own ways over gentle
-    /// ground within a few thousand years, hundreds of metres from the coarser simulation's,
-    /// and differently wherever the patch was placed.
-    pub courses: Vec<Vec<Vec<u32>>>,
+    /// A nested patch's edge cells where the water of the simulation around it flows in, not
+    /// out (empty for none): not outlets, so hollows beside them fill and spill on into the
+    /// patch as there. (Every edge cell draining out, a river crossing in through a hollow at
+    /// the edge ran straight back out over it.)
+    pub inlets: Vec<bool>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -370,7 +365,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], courses: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], inlets: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -394,107 +389,9 @@ impl Terrain {
         t
     }
 
-    /// Keep the rivers of the simulation around a patch in their corridors (`courses`): the
-    /// water is routed within each corridor alone, over its own ground with its hollows filled,
-    /// to its last cross-section, and the path it takes from where the river comes in (where
-    /// the stretch upstream ended, or the water enters over the patch's edge, or the lowest of
-    /// the first cross-section) is kept falling by a gentle fall (`COURSE_FALL`), and more
-    /// steeply than any other way from each cell on it, cut down through whatever has risen across it, the
-    /// sediment first. So the patch's river always has a way down the corridor and doesn't
-    /// leave it, as an antecedent river keeps its course through ground that rises across it,
-    /// but its way within the corridor is the patch's own valley, where the water runs. (A path
-    /// walked to the lowest of each next cross-section's new cells marched straight down the
-    /// corridor's middle.) Not into the sea (where a course reaches it, it ends), but through
-    /// the patch's edge where it leaves, which, held where the simulation around has its
-    /// ground, stood hundreds of metres above the river and dammed it.
-    pub fn keep_courses(&mut self) {
-        use std::cmp::Reverse;
-        use std::collections::{BinaryHeap, HashMap, HashSet};
-        if self.courses.is_empty() { return; }
-        let outlets = self.outlets();
-        let level = self.sea_level();
-        let open = |c: usize, bed: &[f64]| !outlets[c] || (self.domain.boundary[c] && bed[c] >= level);
-        // Where each stretch's paths ended, by its last cross-section: the next stretch of the
-        // river (whose first cross-section that is) goes on from each of them, or a gap between
-        // the two dammed it (and where tributaries join, from all: from the lowest alone, the
-        // others were dammed).
-        let mut ends: HashMap<&[u32], Vec<usize>> = HashMap::new();
-        for course in &self.courses {
-            let (Some(first), Some(last)) = (course.first(), course.last()) else { continue };
-            let corridor: HashSet<usize> = course.iter().flatten().map(|&c| c as usize).filter(|&c| open(c, &self.bed)).collect();
-            let exits: Vec<usize> = last.iter().map(|&c| c as usize).filter(|c| corridor.contains(c)).collect();
-            if exits.is_empty() { continue; }
-            let lowest = |cells: &mut dyn Iterator<Item = usize>| cells.min_by(|&x, &y| self.bed[x].total_cmp(&self.bed[y]).then(x.cmp(&y)));
-            // Where the river comes in.
-            let edge = first.iter().any(|&c| self.domain.boundary[c as usize]);
-            let starts: Vec<usize> = match ends.get(first.as_slice()) {
-                Some(e) => e.clone(),
-                // (Anywhere in the corridor: just beyond its first cross-section, the water came
-                // in where nothing kept it, and left.)
-                None => self.inflow.iter().filter(|e| edge && corridor.contains(&(e.0 as usize))).max_by(|x, y| x.2.total_cmp(&y.2)).map(|e| e.0 as usize)
-                    .or_else(|| lowest(&mut first.iter().map(|&c| c as usize).filter(|&c| !outlets[c]))).into_iter().collect(),
-            };
-            let starts: Vec<usize> = starts.into_iter().filter(|s| corridor.contains(s)).collect();
-            if starts.is_empty() { continue; }
-            // The water routed within the corridor to its last cross-section, its hollows filled
-            // (Priority-Flood): each cell's way out.
-            let mut towards: HashMap<usize, usize> = HashMap::new();
-            let mut done: HashSet<usize> = HashSet::new();
-            let mut heap = BinaryHeap::new();
-            for &e in &exits {
-                heap.push(Reverse(crate::terrain::flow::Entry(self.bed[e], e)));
-            }
-            while let Some(Reverse(crate::terrain::flow::Entry(h, c))) = heap.pop() {
-                if !done.insert(c) { continue; }
-                for l in self.domain.links(c) {
-                    if corridor.contains(&l.to) && !done.contains(&l.to) && !towards.contains_key(&l.to) && !exits.contains(&l.to) {
-                        towards.insert(l.to, c);
-                        heap.push(Reverse(crate::terrain::flow::Entry(self.bed[l.to].max(h), l.to)));
-                    }
-                }
-            }
-            // Its paths from where the river comes in, kept falling.
-            let mut finished = vec![];
-            for start in starts {
-                let mut a = start;
-                let mut before = usize::MAX;
-                let mut end = start;
-                for _ in 0..corridor.len() {
-                    let Some(&b) = towards.get(&a) else { break };
-                    if !open(b, &self.bed) { break; }
-                    let reach = self.domain.links(a).iter().find(|l| l.to == b).map_or_else(
-                        || self.domain.dirs[a].angle(&self.domain.dirs[b]) * self.domain.radius, |l| l.dist);
-                    // The steepest way down from it (steepest descent): within the corridor too, as
-                    // water off the path left the corridor further on; and out over the patch's edge
-                    // (a river entering beside it ran along the edge and out of the patch at once).
-                    // Not into the sea, whose floor would drag it down.
-                    let outward = self.domain.links(a).iter().filter(|l| l.to != b && l.to != before && open(l.to, &self.bed))
-                        .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
-                    // (Never below the sea: kept the steepest way down step after step, a river
-                    // near the coast was cut into a trench tens of metres below sea level, which
-                    // the sea then drowned.)
-                    let limit = (self.bed[a] - reach * (outward + COURSE_FALL)).max(level);
-                    if self.bed[b] > limit {
-                        let cut = self.bed[b] - limit;
-                        self.bed[b] = limit;
-                        self.sediment[b] = (self.sediment[b] - cut).max(0.);
-                    }
-                    end = b;
-                    before = a;
-                    a = b;
-                }
-                if !finished.contains(&end) { finished.push(end); }
-            }
-            let e = ends.entry(last.as_slice()).or_default();
-            for end in finished { if !e.contains(&end) { e.push(end); } }
-        }
-    }
-
-    /// Set the courses the rivers of the simulation around a patch take across it
-    /// (`courses`), and cut them into its first ground.
-    pub fn set_courses(&mut self, courses: Vec<Vec<Vec<u32>>>) {
-        self.courses = courses;
-        self.keep_courses();
+    /// Work out again what follows from the first ground (the sea, the rain, the drainage),
+    /// after it was set from outside (`world::start_from`).
+    pub fn restart(&mut self) {
         for i in 0..self.domain.len() { self.sea[i] = self.bed[i] < 0.; }
         self.ground0 = self.bed.clone();
         self.rain();
@@ -522,7 +419,7 @@ impl Terrain {
         let n = self.domain.len();
         let level = self.sea_level();
         let wet: Vec<bool> = (0..n).map(|i| self.bed[i] < level).collect();
-        let mut outlet: Vec<bool> = (0..n).map(|i| self.domain.boundary[i]).collect();
+        let mut outlet: Vec<bool> = (0..n).map(|i| self.domain.boundary[i] && !self.inlets.get(i).copied().unwrap_or(false)).collect();
         let sphere = matches!(self.domain.layout, Layout::Sphere { .. });
         let mut seen = vec![false; n];
         for start in 0..n {
@@ -546,6 +443,14 @@ impl Terrain {
             }
         }
         outlet
+    }
+
+    /// The sea: cells below sea level among the outlets (`outlets`), so joined to the open
+    /// sea (or, on a patch, to its edge). Ground below sea level elsewhere is a basin the sea
+    /// can't reach, where water stands as a lake.
+    pub fn sea_cells(&self) -> Vec<bool> {
+        let level = self.sea_level();
+        self.outlets().into_iter().enumerate().map(|(i, o)| o && self.bed[i] < level).collect()
     }
 
     /// The lava at cell `i` erupted in the landscape's time, metres, beyond what it started
@@ -946,8 +851,6 @@ impl Terrain {
             glacial = self.glaciate(&g, &fixed, dt);
         }
 
-        // (Here, after what moves the ground about above, so the water is routed along them.)
-        self.keep_courses();
         let flow = self.route();
         let surface = self.surface();
         // Lakes are where water stands over the surface, but not those dammed only by ice: a
@@ -1044,8 +947,6 @@ impl Terrain {
         self.channel = (0..self.domain.len()).map(|i| if flow.area[i] >= AVULSION_AREA { flow.receiver[i] as u32 } else { u32::MAX }).collect();
         self.drainage = flow.area;
         self.compensate(&fixed, dt);
-        // (And once more after landslides and creep, which fill a narrow channel.)
-        self.keep_courses();
         self.time += dt;
     }
 
@@ -1395,7 +1296,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.courses).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.inlets).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()

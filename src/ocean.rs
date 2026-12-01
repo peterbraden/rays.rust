@@ -1032,7 +1032,14 @@ pub struct Ocean {
     /// The waves breaking over the shallows, drawn in relief where the surf has a grid
     /// (`Surf::with_grid`), in place of the open sea's waves there.
     pub surf: Option<Surf>,
+    /// Over a landscape, whether a point of the surface is over its sea (`graph::Field::Sea`):
+    /// the sea is drawn only there, so ground below sea level that the landscape's sea doesn't
+    /// reach is land (or holds a lake of its own), not flooded.
+    pub sea: Option<SeaMask>,
 }
+
+/// Whether a point is over the sea (`Ocean::sea`).
+pub type SeaMask = std::sync::Arc<dyn Fn(&Vector3<f64>) -> bool + Send + Sync>;
 
 impl Ocean {
     fn center(&self) -> Option<Vector3<f64>> {
@@ -1276,11 +1283,16 @@ impl Geometry for Ocean {
             },
             _ => None,
         };
-        match (displaced, smooth) {
+        let found = match (displaced, smooth) {
             (Some(a), Some(b)) => hit(a.min(b)),
             (Some(a), None) => hit(a),
             (None, Some(b)) => hit(b),
             (None, None) => None,
+        };
+        // Not over the landscape's sea: the ray goes on to the ground.
+        match (&self.sea, found) {
+            (Some(sea), Some(h)) if !sea(&h.point) => None,
+            (_, found) => found,
         }
     }
 
@@ -2484,6 +2496,10 @@ pub fn create_ocean_over(opts: &Value, ground: Option<std::sync::Arc<crate::scen
     let planet_radius = (radius > 0.).then_some(radius);
     let detail_center = SceneFile::parse_vec2_def(opts, "detail_center", Vector2::zeros());
     let detail_distance = SceneFile::parse_number(&opts["detail_distance"], 300.).max(1.);
+    // The sea is where the landscape's is: ground below sea level elsewhere is dry, or a lake.
+    let sea: Option<SeaMask> = ground.clone().map(|ground| std::sync::Arc::new(move |p: &Vector3<f64>| {
+        ground.medium.fields().and_then(|f| f.field(crate::graph::Field::Sea, p)).is_none_or(|s| s > 0.)
+    }) as SeaMask);
     let surf = ground.map(|ground| {
         // The waves' height as they arrive: the open sea's significant height, four times
         // its surface's standard deviation; H_rms = H_s / √2 for Rayleigh-distributed waves.
@@ -2542,7 +2558,7 @@ pub fn create_ocean_over(opts: &Value, ground: Option<std::sync::Arc<crate::scen
         m.surf = surf.clone();
         Box::new(m)
     };
-    let ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf };
+    let ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf, sea };
     SceneObject { geometry: Box::new(ocean), medium: Box::new(Solid { m: material }) }
 }
 
@@ -2564,6 +2580,7 @@ pub fn surface(opts: &Value) -> std::sync::Arc<Ocean> {
         detail_distance: SceneFile::parse_number(&opts["detail_distance"], 300.).max(1.),
         absorption: absorption(opts),
         surf: None,
+        sea: None,
     });
     cache.lock().unwrap().insert(key, ocean.clone());
     ocean
@@ -2590,7 +2607,21 @@ mod curved_tests {
             detail_distance: 300.,
             absorption: None,
             surf: None,
+            sea: None,
         }
+    }
+
+    /// Over a landscape the sea is only where the landscape's sea is: a ray coming down
+    /// elsewhere passes on to the ground.
+    #[test]
+    fn test_the_sea_is_only_where_the_landscapes_is() {
+        let mut ocean = ocean_with(None);
+        ocean.sea = Some(std::sync::Arc::new(|p: &Vector3<f64>| p.x > 1000.));
+        let down = |x: f64| Ray { ro: Vector3::new(x, 50., 0.), rd: Vector3::new(0., -1., 0.) };
+        assert!(ocean.intersects(&down(2000.)).is_some());
+        assert!(ocean.intersects(&down(-2000.)).is_none());
+        ocean.sea = None;
+        assert!(ocean.intersects(&down(-2000.)).is_some());
     }
 
     /// Transparent water lets light up through it from below, red least; light from above
@@ -2850,7 +2881,7 @@ mod curved_tests {
         assert!(surf.through(&Vector3::new(trough.0, trough.1 - 0.05, 3.), &-Vector3::y(), &level).is_none());
         // An ocean with it has the surf's relief, and is the CPU's.
         let ocean = Ocean { planet_radius: None, waves: WaveField::sea(Vector2::new(1., 0.), 0., 1, SeaState::default()),
-            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf) };
+            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf), sea: None };
         assert!(ocean.ocean().is_none());
         let hit = |x: f64| ocean.intersects(&Ray { ro: Vector3::new(x, 20., 3.), rd: -Vector3::y() }).map(|h| 20. - h.dist);
         let crest = heights.iter().filter(|h| h.0 > 20. && h.0 < 150.).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -2884,7 +2915,7 @@ mod curved_tests {
         }
         assert!(along > 3. * across, "{} {}", along, across);
         // And such a sea is the CPU's (the kernels have no swell).
-        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None };
+        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, sea: None };
         assert!(ocean.ocean().is_none());
     }
 

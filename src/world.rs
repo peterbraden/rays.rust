@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 19;
+pub const FORMAT: u32 = 21;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -574,11 +574,11 @@ impl Builder<'_> {
     }
 
 
-    /// Evolve the patch `name` of level `l` about `centre`, driven at its edge by the last of
-    /// `built` (named in `outer`, with its corners' heights before it evolved), and add it.
+    /// Evolve the patch `name` of level `l` about `centre`, refining the last of `built` (named
+    /// in `outer`) if that resolves it, and add it; whether it refined it.
     #[allow(clippy::too_many_arguments)]
     fn patch(&mut self, d: &Description, name: &str, l: &Level, (glaciers, channels): (bool, bool), centre: &Vector3<f64>, frame: &Frame,
-        outer: &mut Option<(String, Vec<f64>)>, built: &mut Vec<Terrain>) -> Result<(), Stopped>
+        outer: &mut Option<(String, Vec<f64>)>, built: &mut Vec<Terrain>) -> Result<bool, Stopped>
     {
         let (params, time, radius) = (&d.params, d.time, d.params.planet.radius);
         let (fx, fz) = frame.tangent(centre);
@@ -599,24 +599,29 @@ impl Builder<'_> {
         let (key, reads) = self.chain(&["patch", &own], &around);
         let mut t = Terrain::new(Domain::patch(lat, lon, l.cells, l.spacing, radius), lp);
         let initial = scenery::corner_heights(&t);
-        if let (Some(around), Some((_, before)), true) = (built.last(), &*outer, time > 0.) {
-            // The edge follows the change the simulation around it went through there.
-            let after = scenery::corner_heights(around);
-            t.boundary_rate = (0..t.domain.len()).map(|i| {
-                if !t.domain.boundary[i] { return 0.; }
-                let d = t.domain.dirs[i];
-                (scenery::sample(&around.domain, &after, &d) - scenery::sample(&around.domain, before, &d)) / time
-            }).collect();
+        // A patch nested in a simulation refines it (plan.md section 25): it starts from that
+        // simulation's evolved ground, with its own relief at the scales that one's cells don't
+        // resolve, takes in the water crossing its edge, and ends with that one's shape at its
+        // scale; its edges stay at that one's ground (no `boundary_rate`). Simulated on their
+        // own from time zero, the levels were two landscapes sharing an edge, rivers and coasts
+        // hundreds of metres apart. (All from the stage around, in its key.)
+        // (Only where that simulation's cells resolve the patch's shape, `REFINED_CELLS`
+        // across it: a patch inside one or two of a coarse planet's cells, refined from it, lost
+        // the mountains the site was chosen for under a level sea.)
+        let finer = built.last().map(|around| (around.domain.min_spacing() / l.spacing).max(1.))
+            .filter(|&f| l.cells as f64 / f >= REFINED_CELLS);
+        if let Some(around) = built.last() { t.inlets = inlets(&t, around); }
+        if let (Some(around), Some(finer)) = (built.last(), finer) {
+            start_from(&mut t, around, finer);
         }
-        // Its rivers keep to the courses of the simulation around it's, and it takes
-        // in those that cross its edge from outside (both from the stage around, in its key).
-        if let Some(around) = built.last() {
-            t.set_courses(courses(&t, around));
-            t.inflow = inflow(&t, around);
-        }
+        if let Some(around) = built.last() { t.inflow = inflow(&t, around); }
         *outer = Some((name.to_string(), initial));
-        built.push(self.evolve(name, &key, reads, t, time, begun)?);
-        Ok(())
+        let mut evolved = self.evolve(name, &key, reads, t, time, begun)?;
+        if let (Some(around), Some(finer)) = (built.last(), finer) {
+            take_shape(&mut evolved, around, finer);
+        }
+        built.push(evolved);
+        Ok(finer.is_some())
     }
 
     /// The planet: its plates, from the directory or simulated.
@@ -862,10 +867,11 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
         // Its glaciers are the finest level's: ice moving over cells this fine needs steps
         // too short to run (25 times as many as there for the same cells), and the ice's
         // surface is smooth at a few hundred metres anyway.
-        b.patch(d, &format!("patch {} m", l.spacing), &l, (false, true), &centre, &frame, &mut outer, &mut built)?;
+        let refined = b.patch(d, &format!("patch {} m", l.spacing), &l, (false, true), &centre, &frame, &mut outer, &mut built)?;
         let n = built.len();
         let (around, close) = built.split_at_mut(n - 1);
-        take_shape(&mut close[0], &around[n - 2], CLOSE_FINER);
+        // (A close level too small for the patch around to resolve still takes its shape.)
+        if !refined { take_shape(&mut close[0], &around[n - 2], CLOSE_FINER); }
         take_glaciers(&mut close[0], &around[n - 2]);
     }
     let mut patches = built;
@@ -875,61 +881,97 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
     Ok(World { site, frame, planet, climate, globe, patches, close, manifest: b.manifest, manifest_path })
 }
 
-/// The streams of the simulation a patch is nested in whose courses the patch keeps
-/// (`courses`): those draining more than this many of its cells.
-const COURSE_CELLS: f64 = 4.;
+/// The edge cells of the patch `t` where the water of `around`, the simulation it is nested in,
+/// flows into the patch rather than out of it (`Terrain::inlets`): where `around`'s cell there
+/// drains towards the patch's inside.
+fn inlets(t: &Terrain, around: &Terrain) -> Vec<bool> {
+    let crate::terrain::domain::Layout::Patch { up, east, north, .. } = t.domain.layout else { return vec![] };
+    let at = |d: &Vector3<f64>| Domain::tangent(up, east, north, t.domain.radius, d);
+    (0..t.domain.len()).map(|i| {
+        if !t.domain.boundary[i] { return false; }
+        let c = around.domain.cell_at(&t.domain.dirs[i]);
+        let r = around.receiver[c];
+        if r == c || around.domain.dirs[r].dot(&up) <= 0.5 { return false; }
+        let p = at(&t.domain.dirs[i]);
+        let (from, to) = (at(&around.domain.dirs[c]), at(&around.domain.dirs[r]));
+        // Out of the patch: away from its middle across the edge it is on.
+        let outward = if p.0.abs() >= p.1.abs() { (p.0.signum(), 0.) } else { (0., p.1.signum()) };
+        (to.0 - from.0) * outward.0 + (to.1 - from.1) * outward.1 < 0.
+    }).collect()
+}
 
-/// The courses of the rivers of `around`, the simulation the patch `t` is nested in, across
-/// the patch (`Terrain::courses`): for each of `around`'s streams' cells, upstream ones first,
-/// the cross-sections of a corridor along its path to the cell it drains to, each the patch's
-/// cells within half of `around`'s spacing of a point on the path, a cell's spacing apart. The
-/// corridor is as wide as `around` knows where its river runs; within it the patch finds its
-/// own course (the line of `around`'s cell centres, kept exactly, drew a staircase of straight
-/// runs and diagonal turns). The corridors of a river's successive cells meet end to end.
-fn courses(t: &Terrain, around: &Terrain) -> Vec<Vec<Vec<u32>>> {
-    let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = t.domain.layout else { return vec![] };
+/// The streams of the simulation a patch is nested in that it starts with laid in its ground
+/// (`start_from`): those draining at least this many of that simulation's cells.
+const STREAM_CELLS: f64 = 2.;
+
+/// A patch refines the simulation it is nested in (`start_from`, `take_shape`) only if it spans
+/// this many of that simulation's cells, so that they resolve its shape.
+const REFINED_CELLS: f64 = 8.;
+
+/// Start the patch `t` from `around`, the simulation it is nested in, `finer` times coarser:
+/// its ground and sediment `around`'s at the end of its run, interpolated, plus `t`'s own noise
+/// relief at the scales `around`'s cells don't resolve (its first ground less that smoothed over
+/// one of `around`'s cells), fading to none at the patch's edge, which is `around`'s ground,
+/// and on the floors of `around`'s valleys, from two of its cells' drainage to twenty.
+fn start_from(t: &mut Terrain, around: &Terrain, finer: f64) {
+    let crate::terrain::domain::Layout::Patch { n, .. } = t.domain.layout else { return };
+    let corners = |v: &[f64]| scenery::corner_values(around, v);
+    let (bed, sediment) = (corners(&around.bed), corners(&around.sediment));
+    // How much of `around`'s cells' water drains through each place (in their logarithm, cells'
+    // worth): its own relief is laid on the hillsides, not on the floors of `around`'s valleys,
+    // which its rivers have planed (laid on them, it stood higher than the fall along the
+    // valley, and the patch's rivers left the valleys for its hollows).
+    let cell = around.domain.area.iter().sum::<f64>() / around.domain.len() as f64;
+    let cells: Vec<f64> = around.drainage.iter().map(|a| (a / cell).max(1.).log10()).collect();
+    let cells = corners(&cells);
+    let r = (finer / 2.).round().max(1.) as isize;
+    let mut smooth = t.bed.clone();
+    for _ in 0..2 {
+        smooth = box_filter(&smooth, n, r);
+    }
+    let fade = 2. * finer;
+    for i in 0..t.domain.len() {
+        let d = t.domain.dirs[i];
+        let (x, z) = (i % n, i / n);
+        let edge = x.min(z).min(n - 1 - x).min(n - 1 - z) as f64;
+        let own = crate::procedural::nubis_clouds::smoothstep(0., fade, edge);
+        let floor = crate::procedural::nubis_clouds::smoothstep(0.3, 1.3, scenery::sample(&around.domain, &cells, &d));
+        t.bed[i] = scenery::sample(&around.domain, &bed, &d) + own * (1. - floor) * (t.bed[i] - smooth[i]);
+        t.sediment[i] = scenery::sample(&around.domain, &sediment, &d).max(0.);
+    }
+    // And `around`'s streams laid in it at their own beds' heights, from each cell to the one it
+    // drains to: interpolated from its cells' corners (each the mean of the cells about it), a
+    // stream a cell wide was smeared into its banks, and dammed where it runs diagonally.
+    let crate::terrain::domain::Layout::Patch { up, east, north, spacing, .. } = t.domain.layout else { return };
     let half = 0.5 * n as f64 * spacing;
-    let within = |p: (f64, f64)| p.0.abs() < half && p.1.abs() < half;
     let at = |d: &Vector3<f64>| (d.dot(&up) > 0.5).then(|| Domain::tangent(up, east, north, t.domain.radius, d));
     let outlets = around.outlets();
-    let radius = (0.5 * around.domain.min_spacing()).max(spacing);
-    let cells = (radius / spacing).ceil() as i64;
-    // Its streams down to `COURSE_CELLS` of its cells' drainage, so the patch keeps its
-    // network, the tributaries feeding its rivers as they do there (with its rivers alone kept,
-    // the patch sent their catchments' water down valleys of its own, and the rivers ran on
-    // their courses nearly dry).
-    let stream = |j: usize| around.drainage[j] > COURSE_CELLS * around.domain.area[j] && !outlets[j] && around.receiver[j] != j;
-    let mut order: Vec<usize> = (0..around.domain.len()).filter(|&j| stream(j)).collect();
-    order.sort_by(|&a, &b| around.drainage[a].total_cmp(&around.drainage[b]).then(a.cmp(&b)));
-    order.into_iter().filter_map(|j| {
+    for j in 0..around.domain.len() {
         let r = around.receiver[j];
-        let (a, b) = (at(&around.domain.dirs[j])?, at(&around.domain.dirs[r])?);
-        let steps = ((b.0 - a.0).hypot(b.1 - a.1) / spacing).ceil().max(1.) as usize;
-        let mut sections: Vec<Vec<u32>> = vec![];
+        if r == j || outlets[j] || around.drainage[j] < STREAM_CELLS * cell { continue; }
+        let (Some(a), Some(b)) = (at(&around.domain.dirs[j]), at(&around.domain.dirs[r])) else { continue };
+        let steps = ((b.0 - a.0).hypot(b.1 - a.1) / (0.4 * spacing)).ceil().max(1.) as usize;
         for k in 0..=steps {
             let s = k as f64 / steps as f64;
-            // (The ends exactly: the next stretch's first cross-section is about the same point,
-            // and its walk goes on from this one's by matching them; a + (b - a) differs from b
-            // in the last bit, a cell came in or out, and the river was dammed between.)
-            let p = if k == 0 { a } else if k == steps { b } else { (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s) };
-            if !within(p) { continue; }
-            let mut section: Vec<u32> = (-cells..=cells).flat_map(|x| (-cells..=cells).map(move |z| (x, z)))
-                .map(|(x, z)| (p.0 + x as f64 * spacing, p.1 + z as f64 * spacing))
-                .filter(|&q| within(q) && (q.0 - p.0).hypot(q.1 - p.1) <= radius)
-                .map(|q| crate::terrain::channel::point_cell(&t.domain, [q.0, q.1]) as u32).collect();
-            section.sort_unstable();
-            section.dedup();
-            if !section.is_empty() && sections.last() != Some(&section) { sections.push(section); }
+            let p = [a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s];
+            if p[0].abs() >= half || p[1].abs() >= half { continue; }
+            let c = crate::terrain::channel::point_cell(&t.domain, p);
+            let h = around.bed[j] + (around.bed[r] - around.bed[j]) * s;
+            if h < t.bed[c] {
+                t.sediment[c] = (t.sediment[c] - (t.bed[c] - h)).max(0.);
+                t.bed[c] = h;
+            }
         }
-        (sections.len() >= 2).then_some(sections)
-    }).collect()
+    }
+    t.restart();
 }
 
 /// The water the patch `t` takes in across its edge from `around`, the simulation it is
 /// nested in (`Terrain::inflow`): wherever water in `around` flows from a cell outside the
 /// patch to one inside it, that cell's drainage enters the patch where the flow crosses into
 /// it, by the lowest of the patch's cells within a cell and a half of the crossing, just
-/// inside the patch's edge cells (which drain out): on the river's course (`courses`).
+/// inside the patch's edge cells (which drain out): in the river's valley, which the patch
+/// starts with (`start_from`).
 fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
     let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = t.domain.layout else { return vec![] };
     let half = 0.5 * n as f64 * spacing;
@@ -938,7 +980,7 @@ fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
     let at = |d: &Vector3<f64>| (d.dot(&up) > 0.5).then(|| Domain::tangent(up, east, north, t.domain.radius, d));
     let outlets = around.outlets();
     // (Over half of `around`'s cell, the lowest was often another valley's, and the water left
-    // the river's course at once.)
+    // the river's valley at once.)
     let reach = 1.5 * spacing;
     let steps = (reach / spacing).ceil() as i64;
     let mut found = vec![];
@@ -1183,7 +1225,7 @@ mod tests {
         let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = fine.domain.layout else { panic!() };
         let half = 0.5 * n as f64 * spacing - 2. * spacing;
         let reach = coarse.domain.min_spacing();
-        let sea = fine.outlets();
+        let sea = fine.sea_cells();
         let (mut stretches, mut followed) = (0, 0);
         for j in 0..coarse.domain.len() {
             let r = coarse.receiver[j];

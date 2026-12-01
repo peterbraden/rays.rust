@@ -64,6 +64,7 @@ value otherwise; either moved first by a `breakup`; `default`, 0, on surfaces wi
 | `flow` | log10 of the area draining through the point, m² |
 | `wetness` | Topographic wetness index, ln(a / tan β): high in hollows and on flats, low on ridges |
 | `convexity` | Metres above the mean of the neighbouring cells: ridges positive, gullies negative (depends on the simulation's cell size) |
+| `sea` | 0 to 1: under the simulation's sea, ground below sea level joined to the open sea (a hollow below sea level the sea can't reach is not, and holds a lake); an `ocean` after the landscape is drawn only there |
 | `elevation` | Metres above sea level, the planet's curvature and the scale taken out |
 | `snowline`, `treeline` | Metres above the snowline and treeline, from the climate model (or by latitude) |
 | `temperature`, `precipitation` | The climate's mean annual °C and mm a year (full scale only; on a scaled landscape, `precipitation` is the simulation's, with the rain the terrain makes) |

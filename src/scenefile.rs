@@ -4923,14 +4923,14 @@ impl SceneFile {
             l["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
             l["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
             match crate::terrain::object::feature_camera(&l, &choice) {
-                Some((camera, focus, description)) => {
+                Ok((camera, focus, description)) => {
                     println!("Camera: looking at the {}", description);
                     println!("Camera: {}", camera);
                     for (key, value) in camera.as_object().unwrap() { s.camera[key] = value.clone(); }
                     // The landscape keeps its patches where the survey found the feature.
                     if let Some(f) = focus { s.objects[k]["focus"] = serde_json::json!([f.x, f.y, f.z]); }
                 },
-                None => println!("Camera: the landscape has no feature {:?} to look at; the camera stays where it is", choice),
+                Err(why) => println!("Camera: WARNING: no view of the feature asked for: {}. The camera stays where the scene put it", why),
             }
         }
         // A camera `"above_ground"` stands, and looks, at heights above a landscape's ground.

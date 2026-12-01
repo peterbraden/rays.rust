@@ -933,12 +933,24 @@ fn report_features(o: &Value, survey: &Survey) {
 /// A camera's `"feature"` (`features::Choice`) on the landscape `o` (with the scene's camera as
 /// `camera`): the camera's `location`, `lookat` (and `above_ground`) for the view chosen, the
 /// `focus` the landscape should keep its patches at (when it has none), and a description of
-/// what it sees. None if the landscape has no such feature, or no view of it.
-pub fn feature_camera(o: &Value, choice: &features::Choice) -> Option<(Value, Option<Vector3<f64>>, String)> {
+/// what it sees. An error saying what it has if it has no such feature, or no view of it.
+pub fn feature_camera(o: &Value, choice: &features::Choice) -> Result<(Value, Option<Vector3<f64>>, String), String> {
     let survey = survey(o);
-    let (found, shot) = choice.pick(&survey.found)?;
+    let Some((found, shot)) = choice.pick(&survey.found) else {
+        let mut kinds: Vec<&str> = vec![];
+        for f in &survey.found {
+            if !kinds.contains(&f.feature.kind.name()) { kinds.push(f.feature.kind.name()); }
+        }
+        let what = choice.kind.map_or("any feature".to_string(), |k| format!("a {}", k.name()));
+        return Err(if kinds.is_empty() {
+            format!("the landscape has no features with views, so not {}", what)
+        } else {
+            let n = survey.found.iter().filter(|f| choice.kind.is_none_or(|k| f.feature.kind == k)).count();
+            format!("the landscape has {} of {} with views (rank {} asked for); it has: {}", n, what, choice.rank, kinds.join(", "))
+        });
+    };
     let camera = features::camera(shot, &*survey.to_scene, survey.above_ground);
-    Some((camera, survey.focus, features::describe(&features::Found { feature: found.feature.clone(), shots: vec![shot.clone()] }, &*survey.to_scene)))
+    Ok((camera, survey.focus, features::describe(&features::Found { feature: found.feature.clone(), shots: vec![shot.clone()] }, &*survey.to_scene)))
 }
 
 /// The scenery's parameters from a landscape object.
@@ -1045,7 +1057,11 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let view = Viewpoint { location: SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.)) };
     let (foot, height) = frame.on_planet(&view.location);
     let ground = relief.height(&foot, &relief.slope(&foot), 1.);
-    say(format!("Landscape: the camera is {:.1} m above the ground under it (the ground {:.1} m above sea level)", height - ground, ground));
+    if height < ground {
+        say(format!("Landscape: WARNING: the camera is {:.1} m below the ground under it (the ground {:.1} m above sea level); \"above_ground\": true puts it above", ground - height, ground));
+    } else {
+        say(format!("Landscape: the camera is {:.1} m above the ground under it (the ground {:.1} m above sea level)", height - ground, ground));
+    }
     let (o, displacement) = &procedural_displacement(o, height - ground, params.planet.seed);
     if let (Some(path), Some(c)) = (o["climate_map"].as_str(), &climate) { crate::terrain::map::write_climate_map(&planet, c, path, 2048); }
     // Built first, so the displacement's graphs can read its fields.
@@ -1068,6 +1084,13 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     say(format!("Landscape: {} triangles in {:.1?}", geometry.primitives(), start.elapsed()));
     let _ = ground_for_water.clipmap.set(Clipmap::new(&relief, &frame, &view, &p));
     let water = river_water(&relief, &frame, &view, &p, params.planet.seed);
+    // The viewpoints it found (`river_water`) are on the patches as nested now: to keep them so
+    // when the camera moves there, the landscape keeps its focus.
+    if o.get("focus").is_none() {
+        let half = description.levels.first().map_or(0., |l| l.cells as f64 * l.spacing / 2.);
+        let f = frame.to_scene(&description.focus.centre(&frame, 0.5 * half), 0.);
+        say(format!("Landscape: its patches are nested about [{:.0}, 0, {:.0}]; to keep them there for a viewpoint above, give the landscape \"focus\": [{:.0}, 0, {:.0}]", f.x, f.z, f.x, f.z));
+    }
     let falls = waterfalls(&relief, &frame, params.planet.seed);
     let mut medium = LandscapeMedium::with_ground(ground, material);
     let mut lakes = vec![];
@@ -1220,6 +1243,20 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
     out
 }
 
+/// A camera at scene point `eye` looking at `at`, as a scene gives it: heights above the
+/// ground (`"above_ground": true`), which stay right however the patches are drawn about the
+/// camera (in absolute heights a viewpoint found on a coarse patch was hundreds of metres
+/// underground once the patches nested about the camera there).
+fn viewpoint(relief: &Relief, frame: &Frame, eye: &Vector3<f64>, at: &Vector3<f64>) -> String {
+    let above = |p: &Vector3<f64>| {
+        let (d, h) = frame.on_planet(p);
+        let ground = relief.height(&d, &relief.slope(&d), 1.);
+        let q = frame.to_scene(&d, 0.);
+        format!("[{:.0}, {:.1}, {:.0}]", q.x, h - ground, q.z)
+    };
+    format!("\"location\": {}, \"lookat\": {}, \"above_ground\": true", above(eye), above(at))
+}
+
 fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &SceneryParams, seed: u64) -> Option<SceneObject> {
     use crate::shapes::mesh::{IndexedMesh, SmoothMesh};
     use crate::terrain::rivers::patch_dir;
@@ -1323,7 +1360,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         })
     }).min_by(|a, b| a.0.total_cmp(&b.0));
     if let Some((distance, eye, at)) = lake {
-        say(format!("Landscape: the nearest lake is {:.0} m away; see it from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", distance, eye.x, eye.y, eye.z, at.x, at.y, at.z));
+        say(format!("Landscape: the nearest lake is {:.0} m away; see it with {}", distance, viewpoint(relief, frame, &eye, &at)));
     }
     // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
     // tallest from: downstream and to one side, a little above the ground.
@@ -1358,14 +1395,16 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
         let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
         let v = |p: &Vector3<f64>| format!("[{:.0}, {:.1}, {:.0}]", p.x, p.y, p.z);
-        say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {} (seen from {} looking at {}); the nearest, {:.0} m, is {:.0} m away at {} (seen from {} looking at {})",
-            falls.len(), tallest.0, tallest.1, v(&tallest.2), v(&tallest.4), v(&tallest.3), nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), v(&nearest.4), v(&nearest.3)));
+        say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {}, {:.0} m away: see it with {}",
+            falls.len(), tallest.0, tallest.1, v(&tallest.2), (tallest.2 - view.location).norm(), viewpoint(relief, frame, &tallest.4, &tallest.3)));
+        say(format!("Landscape: the nearest waterfall, {:.0} m, is {:.0} m away at {}: see it with {}",
+            nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), viewpoint(relief, frame, &nearest.4, &nearest.3)));
     }
     if let Some((distance, at, n, seen)) = near {
         say(format!("Landscape: the nearest river, {:.0} m wide and {:.2} m deep (Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
             2. * n.half, 1.5 * n.depth, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
         if let Some((from, to)) = seen {
-            say(format!("Landscape: see the river from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", from.x, from.y, from.z, to.x, to.y, to.z));
+            say(format!("Landscape: see the river with {}", viewpoint(relief, frame, &from, &to)));
         }
     }
     if triangles.is_empty() { return None; }

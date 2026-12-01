@@ -386,17 +386,20 @@ pub fn merge(lists: Vec<Vec<Feature>>, radius: f64) -> Vec<Feature> {
     thin(lists.into_iter().flatten().collect(), radius)
 }
 
+/// A height at any direction from the planet's centre, metres.
+pub type HeightAt<'a> = &'a (dyn Fn(&Vector3<f64>) -> f64 + Sync);
+
 /// The ground views are judged against: its height at any direction (the large-scale surface
 /// is enough to tell what hides what), on a planet of `radius`.
 pub struct Surface<'a> {
-    pub height: &'a (dyn Fn(&Vector3<f64>) -> f64 + Sync),
+    pub height: HeightAt<'a>,
     pub radius: f64,
     /// How far apart the height is worth sampling along a ray, metres.
     pub step: f64,
     /// How high what stands on the ground (trees) reaches above it at any direction, metres,
     /// if anything does: it hides what is behind it, a camera stands above it, and what is
     /// looked at is its top.
-    pub cover: Option<&'a (dyn Fn(&Vector3<f64>) -> f64 + Sync)>,
+    pub cover: Option<HeightAt<'a>>,
 }
 
 impl Surface<'_> {

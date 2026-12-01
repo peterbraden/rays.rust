@@ -212,42 +212,36 @@ impl Basins {
     }
 
     /// The lakes' water as flat rectangles (patch coordinates: least corner, greatest corner,
-    /// level): each lake sample's cell, and each cell of the ring about a lake at the level of
-    /// the lake beside it, runs of equal level along a row joined into one.
-    /// Only samples `keep` accepts are covered (a coarse patch's lakes stop where a finer
-    /// patch draws the ground).
+    /// level): the squares between samples (the dual grid's cells) with a lake sample at any of
+    /// their four corners, at the level of the highest lake among them, runs of equal level
+    /// along a row joined into one. So the water reaches the samples about a lake, whose ground
+    /// stands at or above its level (else the fill would have flooded them), and no further:
+    /// between them and the lake's own samples is the shore, and water only shows where the
+    /// ground between samples dips below the level. (Squares about each sample, the ring's
+    /// included, reached half a sample beyond it: on a hillside, over ground falling away
+    /// below the level, the water hung over the slope in straight-edged bands.)
+    /// Only squares whose middles `keep` accepts are covered (a coarse patch's lakes stop where
+    /// a finer patch draws the ground).
     pub fn water(&self, keep: impl Fn(Point) -> bool) -> Vec<(Point, Point, f64)> {
         let n = self.n;
-        let mut level = vec![f64::NAN; n * n];
-        for k in 0..n * n {
-            let Some(l) = self.lake_level(k) else { continue };
-            let (x, z) = ((k % n) as i64, (k / n) as i64);
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    let (a, b) = (x + dx, z + dz);
-                    if a < 0 || b < 0 || a >= n as i64 || b >= n as i64 { continue; }
-                    let j = b as usize * n + a as usize;
-                    // A lake's own sample at its own level; a ring's at its neighbour's.
-                    let l = self.lake_level(j).unwrap_or(l);
-                    if level[j].is_nan() || l > level[j] { level[j] = l; }
-                }
-            }
-        }
-        for (k, l) in level.iter_mut().enumerate() {
-            if !l.is_nan() && !keep([self.origin[0] + (k % n) as f64 * self.step, self.origin[1] + (k / n) as f64 * self.step]) { *l = f64::NAN; }
-        }
+        let m = n - 1;
+        let level: Vec<f64> = (0..m * m).map(|c| {
+            let (x, z) = (c % m, c / m);
+            let middle = [self.origin[0] + (x as f64 + 0.5) * self.step, self.origin[1] + (z as f64 + 0.5) * self.step];
+            let l = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().filter_map(|&(a, b)| self.lake_level((z + b) * n + x + a)).fold(f64::NAN, f64::max);
+            if !l.is_nan() && keep(middle) { l } else { f64::NAN }
+        }).collect();
         let mut out = vec![];
-        let h = 0.5 * self.step;
-        for z in 0..n {
+        for z in 0..m {
             let mut x = 0;
-            while x < n {
-                let l = level[z * n + x];
+            while x < m {
+                let l = level[z * m + x];
                 if l.is_nan() { x += 1; continue; }
                 let start = x;
-                while x + 1 < n && level[z * n + x + 1] == l { x += 1; }
-                let (x0, x1) = (self.origin[0] + start as f64 * self.step - h, self.origin[0] + x as f64 * self.step + h);
-                let zc = self.origin[1] + z as f64 * self.step;
-                out.push(([x0, zc - h], [x1, zc + h], l));
+                while x + 1 < m && level[z * m + x + 1] == l { x += 1; }
+                let (x0, x1) = (self.origin[0] + start as f64 * self.step, self.origin[0] + (x + 1) as f64 * self.step);
+                let (z0, z1) = (self.origin[1] + z as f64 * self.step, self.origin[1] + (z + 1) as f64 * self.step);
+                out.push(([x0, z0], [x1, z1], l));
                 x += 1;
             }
         }
@@ -286,6 +280,13 @@ mod tests {
         let w = b.water(|_| true);
         assert!(w.iter().all(|r| (r.2 - level).abs() < 0.1));
         assert!(w.iter().any(|r| r.0[0] <= 0. && r.1[0] >= 0. && r.0[1] <= 0. && r.1[1] >= 0.));
+        // And none beyond its shore: every sample at the corners of its water is under it or
+        // stands at or above its level (the ground of the samples about it).
+        for r in &w {
+            for q in [r.0, r.1, [r.0[0], r.1[1]], [r.1[0], r.0[1]]] {
+                assert!(b.lake(q).is_some() || ground(q) >= r.2 - 1e-3, "water at {:?} over ground {} below its level {}", q, ground(q), r.2);
+            }
+        }
         // A tilted plain drains off its edge: no lakes.
         let tilted = Basins::build(500., 25., 0., |q| 10. + 0.01 * q[0], |_| true, &[]);
         // A river's channel cut through the rim, out onto the plain, drains the bowl down to

@@ -1375,7 +1375,7 @@ pub const BOULDER_MATERIAL: &str = "landscape boulders";
 ///   sediment lies thinly over rock, thickest at the foot of steep ground;
 /// - erratics and boulder fields on till, in patches (moraines are strewn with boulders the ice
 ///   carried, sorted by nothing);
-/// - none on sand, playas, alluvial flats or ice.
+/// - none on sand, playas, water (lakes, rivers, the sea), alluvial flats or ice.
 ///
 /// They are the bedrock most common about the camera (beneath any sediment, which the scree
 /// broke from; found by rays cast down onto the ground in a grid over the area), in its `rock` material style and shape: granite and gneiss rounded by
@@ -1441,6 +1441,7 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
                 3.]}]},
         none_on("sand", 2., 0.5),
         none_on("playa", 0.5, 0.1),
+        none_on("water", 0.5, 0.1),
         none_on("ice", 5., 1.)]});
     let scatter = json!({
         "type": "scatter", "seed": seed.wrapping_add(17), "surface": "landscape",

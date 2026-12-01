@@ -2420,6 +2420,11 @@ impl crate::graph::Fields for Ground {
                     })
                     .map_or(far, |e| e.min(far)));
             },
+            Field::Water => {
+                // Under the sea: ground below its level where the sea is (`sea`).
+                let sea = h < 0. && self.layer_at(&d).is_some_and(|l| l.class_at(&d) == SEA_FLOOR);
+                return Some(if sea || self.river_at(p) != RiverAt::Land { 1. } else { 0. });
+            },
             Field::Grain => {
                 // Near a river drawn at full scale, its bed's; else the simulation's.
                 if let Some(g) = self.layer_at(&d).and_then(|l| l.rivers.as_ref()?.carve.get()?.nearest_bed(l.carve_point(&d)?)) {

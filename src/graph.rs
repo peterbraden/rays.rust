@@ -163,6 +163,10 @@ pub enum Field {
     /// floods scour too often for plants to hold (`Carve::channel`); far from rivers, as
     /// `river`.
     Channel,
+    /// Whether water covers the point, 1, or not, 0: a lake, a river or its bars (the bed
+    /// floods scour), the sea or its swash (a full-scale landscape's, as it draws them; 0
+    /// elsewhere). For keeping what grows or lies on the ground out of the water.
+    Water,
     /// The rock exposed (`terrain::geology::Rock`), by number: 0 sediment, 1 shale,
     /// 2 sandstone, 3 limestone, 4 quartzite, 5 schist, 6 gneiss, 7 granite, 8 basalt. The
     /// bedrock is that at the point's own height, so beds show as bands across slopes.
@@ -220,6 +224,7 @@ impl Field {
             "grain" => Field::Grain,
             "river" => Field::River,
             "channel" => Field::Channel,
+            "water" => Field::Water,
             "rock" => Field::Rock,
             "hardness" => Field::Hardness,
             "playa" => Field::Playa,
@@ -229,7 +234,7 @@ impl Field {
             "canopy" => Field::Canopy,
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, rock, bedrock, hardness, playa, till, sand or canopy", s)),
         })
     }
 }

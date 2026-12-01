@@ -1683,6 +1683,52 @@ pub mod tests {
         }
     }
 
+    /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
+    /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
+    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
+    /// and a ray leaving a card passes its cluster's other cards in the kernels
+    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
+    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
+    /// stop another 9% bright. The picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_a_forest_of_cards_agrees_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 8, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },
+            "camera": { "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.45, 0.5, 0.4], "transmittance": [0.45, 0.45, 0.4] } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": { "pixels": 16 },
+                "area": { "min": [-8, -4], "max": [8, 8] },
+                "species": [ { "species": "hazel", "bark": "B", "leaves": "L" } ] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let own = flat.clusters.iter().filter(|c| c.own).count();
+        assert!(!flat.prototypes.is_empty() && own > 0, "{} prototypes, {} clusters, {} of them own, {} shapes", flat.prototypes.len(), flat.clusters.len(), own, flat.shapes.len());
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        // (Each pixel clamped to three times its tile's median: the sun through a gap in the
+        // leaves is a rare firefly of either renderer.)
+        let clamped = |image: Vec<Color>| {
+            let tile = |i: usize| ((i / w) * 2 / h) * 3 + (i % w) * 3 / w;
+            let medians: Vec<Vector3<f64>> = (0..6).map(|t| Vector3::from_fn(|ch, _| {
+                let mut v: Vec<f64> = image.iter().enumerate().filter(|(i, _)| tile(*i) == t).map(|(_, c)| c.rgb[ch]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            })).collect();
+            image.iter().enumerate().map(|(i, c)| Color { rgb: c.rgb.zip_map(&medians[tile(i)], |x, m| x.min(3. * m)) }).collect::<Vec<_>>()
+        };
+        let (a, b) = (tiles(&clamped(mean_image(&s, n)), w, h, 3, 2), tiles(&clamped(path_image(&s, n)), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// A cloud over a sea, lit from above by the sun and from below by its glitter: the
     /// kernels' vertices in the cloud send sun probes and glitter probes
     /// (`pathtrace::send_probe`, `send_glitter_probe`) as the path tracer's do, and share the

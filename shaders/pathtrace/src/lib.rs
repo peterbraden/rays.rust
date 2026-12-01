@@ -10,7 +10,7 @@
 
 // (Some are used only by the kernels' entry points, which the CPU build leaves out.)
 #[allow(unused_imports)]
-use spirv_std::glam::{UVec3, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use spirv_std::glam::{UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 #[allow(unused_imports)]
 use spirv_std::num_traits::Float;
 #[allow(unused_imports)]
@@ -1204,22 +1204,33 @@ fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
 /// The nearest hit beyond `tmin`, or with `any_hit`, whether anything lies before `tmax`: the
 /// primitive (`NONE` for none) and (t, b1, b2, 1) as `intersect_prim` gives them. Its normals
 /// are `normals`' to find, where it is shaded.
-fn trace(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (u32, Vec4) {
+fn trace(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, skip: UVec2) -> (u32, Vec4) {
     #[cfg(all(not(target_arch = "spirv"), feature = "stats"))]
     if stats::TIMED.with(|t| t.get()) {
         let start = std::time::Instant::now();
-        let found = traverse(s, ro, rd, tmin, tmax, any_hit);
+        let found = traverse(s, ro, rd, tmin, tmax, any_hit, skip);
         stats::TRACE_NS.with(|c| c.set(c.get() + start.elapsed().as_nanos() as u64));
         return found;
     }
     #[cfg(all(target_arch = "spirv", feature = "ray_query"))]
-    return ray_query::traverse(s, ro, rd, tmin, tmax, any_hit);
+    return ray_query::traverse(s, ro, rd, tmin, tmax, any_hit, skip);
     #[cfg(not(all(target_arch = "spirv", feature = "ray_query")))]
-    traverse(s, ro, rd, tmin, tmax, any_hit)
+    traverse(s, ro, rd, tmin, tmax, any_hit, skip)
+}
+
+/// `trace`'s `skip` for a ray that passes no cards (`PathState::leave`).
+pub const NO_SKIP: UVec2 = UVec2::new(NONE, 0);
+
+/// Whether primitive `j`, met in copy `instance`, is a card of the cluster `skip` names
+/// (`PathState::leave`): a prototype's card keeps its cluster plus one in its first vertex's
+/// `w` (0 for a triangle that is no card).
+#[inline(always)]
+fn skipped(s: &Scene, j: u32, instance: u32, skip: UVec2) -> bool {
+    skip.y != 0 && instance == skip.x && at(s.prims, PRIM_TEST * j).w as u32 == skip.y
 }
 
 #[inline(always)]
-fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (u32, Vec4) {
+fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, skip: UVec2) -> (u32, Vec4) {
     let mut best = Hit { t: tmax, prim: NONE };
     let mut best_h = Vec4::ZERO;
     let np = s.params.counts.x;
@@ -1269,6 +1280,10 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
                     end = j;
                     continue;
                 }
+                j += 1;
+                continue;
+            }
+            if skipped(s, j, instance, skip) {
                 j += 1;
                 continue;
             }
@@ -1337,14 +1352,14 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
 /// primitive (`u32::MAX` for none) in (tmin, tmax), or any hit's.
 #[cfg(not(target_arch = "spirv"))]
 pub fn nearest(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (f32, u32) {
-    let (prim, h) = trace(s, ro, rd, tmin, tmax, any_hit);
+    let (prim, h) = trace(s, ro, rd, tmin, tmax, any_hit, NO_SKIP);
     (if prim == NONE { tmax } else { h.x }, prim)
 }
 
 /// The light in each channel that gets past what is in the way of a shadow ray: none if a
 /// primitive is, otherwise what the host's shapes let through.
 fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
-    if trace(s, ro, rd, 0.0, tmax, true).0 != NONE {
+    if trace(s, ro, rd, 0.0, tmax, true, NO_SKIP).0 != NONE {
         return Vec3::ZERO;
     }
     #[cfg(not(target_arch = "spirv"))]
@@ -2756,6 +2771,11 @@ pub struct PathState {
     pub state: UVec4,
     /// That hit: its distance and barycentric coordinates (`intersect_prim`).
     pub hit: Vec4,
+    /// The cards its ray and the shadow rays it carries pass (`Skip`): those of cluster
+    /// `leave.y` - 1 in copy `leave.x`, the cluster of the card its last vertex lies on, which
+    /// stand for leaves seen from outside it (the renderer's `lod::CardSet`); none if `leave.y`
+    /// is 0. Set by the host, which shades every card; `z` and `w` unused.
+    pub leave: UVec4,
 }
 
 /// `PathState::state.y`: still tracing; its last bounce was specular; it has scattered off a
@@ -2940,6 +2960,7 @@ impl PathState {
             o: ray.o, d: d.extend(0.0), beta: Vec4::new(1.0, 1.0, 1.0, 0.0), l: Vec4::ZERO,
             state: UVec4::new(path_seed(index, pass, seed), if live { PATH_ACTIVE | PATH_SPECULAR } else { PATH_ADDED }, 0, pass),
             hit: Vec4::ZERO,
+            leave: UVec4::ZERO,
         }
     }
 }
@@ -3124,7 +3145,7 @@ pub fn shadowed(found: &PathState, hit: &PathState, light: Vec3, weight: f32) ->
 /// The path with a new ray, still tracing.
 #[allow(clippy::too_many_arguments)]
 fn carry_on(p: &PathState, o: Vec3, d: Vec3, beta: Vec3, l: Vec3, rays: u32, rng: u32, flags: u32, prev_pdf: f32, depth: u32, q0: SkyQuery, q1: SkyQuery) -> (PathState, SkyQuery, SkyQuery) {
-    (PathState { o: o.extend(p.o.w), d: d.extend(prev_pdf), beta: beta.extend(depth as f32), l: l.extend(rays as f32), state: UVec4::new(rng, flags, 0, p.state.w), hit: Vec4::ZERO }, q0, q1)
+    (PathState { o: o.extend(p.o.w), d: d.extend(prev_pdf), beta: beta.extend(depth as f32), l: l.extend(rays as f32), state: UVec4::new(rng, flags, 0, p.state.w), hit: Vec4::ZERO, leave: UVec4::ZERO }, q0, q1)
 }
 
 /// The path, ended at this vertex (its sky queries still to be answered).
@@ -3413,7 +3434,7 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
 
 /// The surface the path's ray hits, of those the kernels test.
 pub fn intersect_surface(s: &Scene, p: &PathState) -> PathState {
-    let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false);
+    let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false, p.leave.xy());
     let mut found = *p;
     found.state.z = prim;
     found.hit = h;

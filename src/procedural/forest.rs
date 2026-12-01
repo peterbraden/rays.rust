@@ -79,6 +79,11 @@ impl<T: Geometry> Geometry for PartOf<T> {
         Some(self.flatten_faces()?.into_iter().map(|(p, face)| (p, face, 0)).collect())
     }
 
+    // Its item's primitives and cards, the faces of both this part's.
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> {
+        Some(self.item.flatten_cards()?.map_faces(|face| (self.part << PART_SHIFT) | (face & ((1 << PART_SHIFT) - 1))))
+    }
+
     // Its item's copy, its faces this part's (as `own`).
     fn instance(&self) -> Option<crate::shapes::geometry::Instanced> {
         let mask = (1 << PART_SHIFT) - 1;

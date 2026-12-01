@@ -658,12 +658,17 @@ impl Buffers {
         let mut prototype_prims = 0usize;
         for p in &flat.prototypes {
             let m = material_index[p.material as usize];
-            for prim in &p.prims {
+            for (prim, &cluster) in p.prims.iter().zip(&p.cluster) {
                 let Prim::Triangle { v, n } = prim else { unreachable!("a prototype is triangles") };
                 let mut g = GpuPrim::zeroed();
                 g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, m, 0, 0);
                 let at = |v: &Vector3<f64>| Vec4::new(v.x as f32, v.y as f32, v.z as f32, 0.);
                 (g.v0, g.v1, g.v2) = (at(&v[0]), at(&v[1]), at(&v[2]));
+                // A card of a cluster a ray leaving it passes: the cluster, plus one
+                // (`pathtrace::skipped`).
+                if cluster != crate::wavefront::flat::NOT_CARD && flat.clusters[cluster as usize].own {
+                    g.v0.w = (cluster + 1) as f32;
+                }
                 if let Some(n) = n {
                     (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
                     g.info.w = 1;
@@ -684,6 +689,9 @@ impl Buffers {
         let depth = bvh_depth(&exported) + prototype_depth;
         if depth > pathtrace::STACK {
             return Err(format!("a BVH {} levels deep (the shader's stack holds {})", depth, pathtrace::STACK));
+        }
+        if flat.clusters.len() >= pathtrace::MAX_PACKED_INDEX as usize {
+            return Err(format!("{} clusters of cards (a card names its own in a float, exact to {})", flat.clusters.len(), pathtrace::MAX_PACKED_INDEX));
         }
         if flat.instances.len() >= pathtrace::MAX_PACKED_INDEX as usize {
             return Err(format!("{} instances (a hit names one in a float, exact to {})", flat.instances.len(), pathtrace::MAX_PACKED_INDEX));

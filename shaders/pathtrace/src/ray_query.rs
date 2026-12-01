@@ -75,7 +75,7 @@ unsafe fn generate_intersection(q: &spirv_std::ray_tracing::RayQuery, t: f32) {
 /// it confirms those nearer than the nearest it has kept, which bounds the boxes' hits.
 #[cfg(all(target_arch = "spirv", feature = "ray_query"))]
 #[inline(always)]
-pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (u32, super::Vec4) {
+pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin: f32, tmax: f32, any_hit: bool, skip: super::UVec2) -> (u32, super::Vec4) {
     use spirv_std::ray_tracing::{CandidateIntersection, CommittedIntersection, RayFlags, RayQuery};
     use super::{intersect_prim, NONE, Vec4};
 
@@ -87,6 +87,9 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
     let mut j = np;
     let end = np + s.params.counts.y;
     let boxes = np > 0 && super::at(s.tables, map_base(s) + 1).to_bits() > 0;
+    // A ray passing a cluster's cards (`PathState::leave`) sees the triangles as candidates
+    // too, to pass those.
+    let candidates = boxes || skip.y != 0;
     spirv_std::ray_query!(let mut q);
     let mut querying = false;
     // One loop, and one call of `intersect_prim` (inlined, the sea and all), as in `traverse`:
@@ -108,7 +111,7 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
                 if np == 0 || !(largest < 1e30) {
                     break;
                 }
-                let kind = if boxes { RayFlags::NO_OPAQUE } else { RayFlags::OPAQUE };
+                let kind = if candidates { RayFlags::NO_OPAQUE } else { RayFlags::OPAQUE };
                 let flags = if any_hit { kind | RayFlags::TERMINATE_ON_FIRST_HIT } else { kind };
                 unsafe { q.initialize(s.acs, flags, 0xff, ro, tmin, rd, best_t) };
                 querying = true;
@@ -119,14 +122,17 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
             let instance: u32 = unsafe { q.get_candidate_intersection_instance_custom_index() };
             let primitive: u32 = unsafe { q.get_candidate_intersection_primitive_index() };
             if unsafe { q.get_candidate_intersection_type() } == CandidateIntersection::Triangle {
-                // (Only with boxes: otherwise the hardware commits triangles itself.)
+                // (Only with boxes or cards to pass: otherwise the hardware commits triangles
+                // itself.)
                 let t: f32 = unsafe { q.get_candidate_intersection_t() };
-                if t < best_t {
+                let prim = map(s, instance, primitive);
+                let copy = if instance >= INSTANCES { instance - INSTANCES } else { NONE };
+                if t < best_t && !super::skipped(s, prim, copy, skip) {
                     // (Read before confirming, which changes the query: one read for both.)
                     let b: super::Vec2 = unsafe { q.get_candidate_intersection_barycentrics() };
                     unsafe { q.confirm_intersection() };
                     best_t = t;
-                    best_prim = map(s, instance, primitive);
+                    best_prim = prim;
                     best_h = Vec4::new(t, b.x, b.y, hit_w(instance));
                     if any_hit {
                         unsafe { q.terminate() };
@@ -154,9 +160,9 @@ pub(super) fn traverse(s: &super::Scene, ro: super::Vec3, rd: super::Vec3, tmin:
             }
         }
     }
-    // Without boxes, a triangle the hardware committed is nearer than any plane kept above,
+    // Without boxes or cards to pass, a triangle the hardware committed is nearer than any plane kept above,
     // which bounded the query. (With them, whatever it committed is kept already.)
-    if querying && !boxes && unsafe { q.get_committed_intersection_type() } == CommittedIntersection::Triangle {
+    if querying && !candidates && unsafe { q.get_committed_intersection_type() } == CommittedIntersection::Triangle {
         let instance: u32 = unsafe { q.get_committed_intersection_instance_custom_index() };
         let primitive: u32 = unsafe { q.get_committed_intersection_primitive_index() };
         let t: f32 = unsafe { q.get_committed_intersection_t() };

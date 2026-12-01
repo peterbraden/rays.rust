@@ -104,6 +104,14 @@ impl<T: Geometry + Sync + Send> Geometry for GeometrySet<T> {
         self.items.iter().map(|i| i.instance()).collect()
     }
 
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> {
+        let mut all = crate::wavefront::flat::FlatCards::default();
+        for item in &self.items {
+            all.append(item.flatten_cards()?);
+        }
+        Some(all)
+    }
+
     fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
         let mut all = Vec::new();
         for item in &self.items {

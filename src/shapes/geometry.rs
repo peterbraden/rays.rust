@@ -155,6 +155,13 @@ pub trait Geometry: Sync{
         Some(self.flatten_faces()?.into_iter().map(|(p, face)| (p, face, 0)).collect())
     }
 
+    // As `flatten_faces`, with the cards among them (`shapes::lod::CardSet`): which cluster
+    // each primitive stands for, if any, and the clusters, whose constituents a hit is shaded
+    // as (`wavefront::flat::FlatCards`). Implemented by the card sets and what holds them.
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> {
+        Some(crate::wavefront::flat::FlatCards::plain(self.flatten_faces()?))
+    }
+
     fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         let by_face = self.faces_are_primitives();
         Some(self.flatten()?.into_iter().enumerate().map(|(i, p)| (p, if by_face { i as u32 } else { 0 })).collect())
@@ -295,6 +302,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> { (**self).flatten_tagged() }
     fn instance(&self) -> Option<Instanced> { (**self).instance() }
     fn instances(&self) -> Option<Vec<Instanced>> { (**self).instances() }
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> { (**self).flatten_cards() }
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_parts() }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }

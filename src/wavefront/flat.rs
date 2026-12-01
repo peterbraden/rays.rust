@@ -56,6 +56,8 @@ pub enum Prim {
 pub struct Prototype {
     pub prims: Vec<Prim>,
     pub faces: Vec<u32>,
+    /// Each triangle's cluster in `FlatScene::clusters`, if it is a card, else `NOT_CARD`.
+    pub cluster: Vec<u32>,
     pub material: u32,
     pub bvh: BinaryBvh,
 }
@@ -68,6 +70,61 @@ pub struct Instance {
     pub to_world: crate::na::Affine3<f64>,
     pub keep: u32,
     pub add: u32,
+}
+
+/// `FlatCards::cluster` of a primitive that is no card.
+pub const NOT_CARD: u32 = u32::MAX;
+
+/// A cluster of pieces a card stands for (`shapes::lod::CardSet`): a hit on one of its cards is
+/// shaded as one of its constituents, chosen by the area each shows the ray
+/// (`lod::choose_among`); and if it is `own`, a ray leaving one of its cards passes its other
+/// cards, unless its leaves stop it first, with the chance 1 - `lit` (`CardSet::stopped`).
+#[derive(Clone, Debug)]
+pub struct FlatCluster {
+    pub lit: f64,
+    pub own: bool,
+    pub items: Vec<crate::shapes::lod::Constituent>,
+}
+
+/// A shape's primitives with their faces (as `Geometry::flatten_faces`), which of them are
+/// cards (`cluster`: an index into `clusters` or `NOT_CARD`), and the clusters.
+#[derive(Default)]
+pub struct FlatCards {
+    pub prims: Vec<(Prim, u32)>,
+    pub cluster: Vec<u32>,
+    pub clusters: Vec<FlatCluster>,
+}
+
+impl FlatCards {
+    /// Primitives none of which is a card.
+    pub fn plain(prims: Vec<(Prim, u32)>) -> FlatCards {
+        FlatCards { cluster: vec![NOT_CARD; prims.len()], prims, clusters: Vec::new() }
+    }
+
+    /// `other`'s after these, its clusters numbered after these'.
+    pub fn append(&mut self, other: FlatCards) {
+        let first = self.clusters.len() as u32;
+        self.prims.extend(other.prims);
+        self.cluster.extend(other.cluster.into_iter().map(|c| if c == NOT_CARD { c } else { c + first }));
+        self.clusters.extend(other.clusters);
+    }
+
+    /// With every face, the primitives' and the constituents', changed by `f`.
+    pub fn map_faces(mut self, f: impl Fn(u32) -> u32) -> FlatCards {
+        for (_, face) in &mut self.prims {
+            *face = f(*face);
+        }
+        for c in &mut self.clusters {
+            for k in &mut c.items {
+                k.face = f(k.face);
+            }
+        }
+        self
+    }
+
+    pub fn has_cards(&self) -> bool {
+        !self.clusters.is_empty()
+    }
 }
 
 /// How many segments around a tessellated circle (`Geometry::tessellate`): its chords are
@@ -478,13 +535,15 @@ pub struct FlatScene {
     pub prototypes: Vec<Prototype>,
     pub instances: Vec<Instance>,
     pub prototype_start: Vec<u32>,
+    /// The clusters the prototypes' cards stand for (`Prototype::cluster`).
+    pub clusters: Vec<FlatCluster>,
 }
 
 /// A set's copies sorted into prototypes: each distinct shape's triangles with their faces,
 /// and which each copy is of. None unless every shape flattens to triangles and some are shared
 /// (otherwise the set flattens whole, as before).
 struct Shared {
-    prototypes: Vec<Vec<(Prim, u32)>>,
+    prototypes: Vec<FlatCards>,
     of: Vec<u32>,
 }
 
@@ -505,8 +564,8 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
         let k = match seen.get(&key) {
             Some(&k) => k,
             None => {
-                let prims = c.shape.flatten_faces()?;
-                if prims.is_empty() || prims.iter().any(|(p, _)| !matches!(p, Prim::Triangle { .. })) {
+                let prims = c.shape.flatten_cards()?;
+                if prims.prims.is_empty() || prims.prims.iter().any(|(p, _)| !matches!(p, Prim::Triangle { .. })) {
                     return None;
                 }
                 prototypes.push(prims);
@@ -516,7 +575,8 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
         };
         of.push(k);
     }
-    (prototypes.len() < copies.len()).then_some(Shared { prototypes, of })
+    // (Cards flatten only as prototypes: a set of them is kept so though nothing is shared.)
+    (prototypes.len() < copies.len() || prototypes.iter().any(FlatCards::has_cards)).then_some(Shared { prototypes, of })
 }
 
 impl FlatScene {
@@ -554,6 +614,7 @@ impl FlatScene {
         let mut host_media: Vec<String> = Vec::new();
         let mut host_emitters = 0;
         let mut prototypes: Vec<Prototype> = Vec::new();
+        let mut clusters: Vec<FlatCluster> = Vec::new();
         let mut instances: Vec<Instance> = Vec::new();
         // The shapes (their places in `shapes`) that are lights the host samples.
         let mut host_lights: Vec<usize> = Vec::new();
@@ -666,17 +727,29 @@ impl FlatScene {
             if let Some(copies) = o.geometry.instances().filter(|_| o.medium.part(1).is_none())
                 && !o.medium.material_at(Vector3::zeros()).is_emitter()
                 && let Some(shared) = prototypes_of(&copies) {
-                let m = o.medium.flat_material().unwrap_or_else(|| {
+                // (A card is shaded as one of its cluster's constituents, which the host
+                // chooses: `FlatScene::card_hit`.)
+                let cards = shared.prototypes.iter().any(FlatCards::has_cards);
+                let m = o.medium.flat_material().filter(|_| !cards).unwrap_or_else(|| {
                     hosts.push(o.clone());
                     FlatMaterial::Host { object: hosts.len() as u32 - 1 }
                 });
                 let index = materials.len() as u32;
                 materials.push(m);
                 let first = prototypes.len() as u32;
-                for prims in shared.prototypes {
-                    let (bvh, ordered) = BinaryBvh::build(prims, |(p, _)| p.bounds());
-                    let (prims, faces): (Vec<Prim>, Vec<u32>) = ordered.into_iter().unzip();
-                    prototypes.push(Prototype { prims, faces, material: index, bvh });
+                for flat in shared.prototypes {
+                    let base = clusters.len() as u32;
+                    clusters.extend(flat.clusters);
+                    let tagged: Vec<(Prim, u32, u32)> = flat.prims.into_iter().zip(flat.cluster)
+                        .map(|((p, face), c)| (p, face, if c == NOT_CARD { c } else { base + c })).collect();
+                    let (bvh, ordered) = BinaryBvh::build(tagged, |(p, _, _)| p.bounds());
+                    let (mut prims, mut faces, mut cluster) = (Vec::new(), Vec::new(), Vec::new());
+                    for (p, face, c) in ordered {
+                        prims.push(p);
+                        faces.push(face);
+                        cluster.push(c);
+                    }
+                    prototypes.push(Prototype { prims, faces, cluster, material: index, bvh });
                 }
                 for (k, copy) in copies.iter().enumerate() {
                     let prototype = first + shared.of[k];
@@ -866,7 +939,7 @@ impl FlatScene {
             prototype_start.push(at);
             at += p.prims.len() as u32;
         }
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -909,6 +982,15 @@ impl FlatScene {
             let into = Ray { ro: inverse.transform_point(&crate::na::Point3::from(r.ro)).coords, rd: inverse.transform_vector(&r.rd) };
             let prototype = &self.prototypes[p];
             let (dist, geometric, shading) = prototype.prims[local].intersect(&into, 0., f64::INFINITY)?;
+            let point = r.ro + r.rd * dist;
+            // A card: as the constituent its cluster shows the ray (as `CardSet::shade`),
+            // chosen by the ray and where on the card it hits.
+            if self.card(prim).is_some() {
+                let at = into.ro + into.rd * dist;
+                let u = crate::shapes::lod::hash01(&into, at.x, at.y + at.z);
+                let (normal, face) = self.constituent(prim, instance, &r.rd, u)?;
+                return Some(Hit { dist, point, geometric: normal, shading: normal, prim, face, part: 0 });
+            }
             let out = |n: Vector3<f64>| inverse.matrix().fixed_view::<3, 3>(0, 0).transpose() * n;
             let face = (prototype.faces[local] & copy.keep) | copy.add;
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric: out(geometric).normalize(), shading: out(shading).normalize(), prim, face, part: 0 });
@@ -969,6 +1051,26 @@ impl FlatScene {
         let p = self.prototype_start.partition_point(|&start| start <= prim).checked_sub(1)?;
         let local = (prim - self.prototype_start[p]) as usize;
         (local < self.prototypes[p].prims.len()).then_some((p, local))
+    }
+
+    /// The cluster a hit's primitive is a card of (`Prototype::cluster`), if it is one: its
+    /// number in `clusters`, and it.
+    pub fn card(&self, prim: u32) -> Option<(u32, &FlatCluster)> {
+        let (p, local) = self.prototype_of(prim)?;
+        let c = *self.prototypes[p].cluster.get(local)?;
+        (c != NOT_CARD).then(|| (c, &self.clusters[c as usize]))
+    }
+
+    /// The constituent of card `prim`'s cluster, in copy `instance`, that a ray along `d` (in the
+    /// world) sees, chosen by `u` uniform in [0, 1) (`lod::choose_among`, in the prototype's
+    /// space, where its normals are): its normal in the world, and its face as the copy's.
+    pub fn constituent(&self, prim: u32, instance: u32, d: &Vector3<f64>, u: f64) -> Option<(Vector3<f64>, u32)> {
+        let (_, cluster) = self.card(prim)?;
+        let copy = self.instances.get(instance as usize)?;
+        let inverse = copy.to_world.try_inverse()?;
+        let k = crate::shapes::lod::choose_among(&cluster.items, &inverse.transform_vector(d).normalize(), u);
+        let normal = (inverse.matrix().fixed_view::<3, 3>(0, 0).transpose() * k.normal()).normalize();
+        Some((normal, (k.face & copy.keep) | copy.add))
     }
 
     /// A primitive by a hit's index: bounded, or after those a plane.

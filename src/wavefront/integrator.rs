@@ -1156,12 +1156,17 @@ pub mod tests {
 
     /// The recursive tracer's mean image over `n` samples a pixel.
     pub fn path_image(s: &Scene, n: usize) -> Vec<Color> {
+        path_image_seeded(s, n, 9)
+    }
+
+    /// `path_image`, its samples' numbers from `seed`'s streams.
+    pub fn path_image_seeded(s: &Scene, n: usize, seed: u64) -> Vec<Color> {
         let (w, h) = (s.image.width, s.image.height);
         let mut path = vec![Color::black(); w * h];
         for (index, p) in path.iter_mut().enumerate() {
             let (x, y) = (index % w, index / w);
             for k in 0..n {
-                crate::geometry::seed_rand(9, (k * w * h + index) as u64);
+                crate::geometry::seed_rand(seed, (k * w * h + index) as u64);
                 let (u, v) = (crate::geometry::rand(), crate::geometry::rand());
                 // (A time and wavelengths for each sample, as `rendercontext` draws them.)
                 if s.render.motion {
@@ -1683,16 +1688,28 @@ pub mod tests {
         }
     }
 
-    /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
-    /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
-    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
-    /// and a ray leaving a card passes its cluster's other cards in the kernels
-    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
-    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
-    /// stop another 9% bright. The picture is the path tracer's, tile by tile.
-    #[test]
-    fn test_a_forest_of_cards_agrees_with_the_path_tracer() {
-        let s = SceneFile::from_string(r#"{
+    /// `image` without its fireflies: each pixel over four times the median of its eight
+    /// neighbours (in a channel) replaced by that median, so that a rare path's light doesn't
+    /// decide a comparison of tiles. Light that is spread, as a bias is, it leaves alone.
+    pub fn despeckled(image: &[Color], w: usize, h: usize) -> Vec<Color> {
+        (0..w * h).map(|i| {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            Color { rgb: Vector3::from_fn(|ch, _| {
+                let mut around: Vec<f64> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+                    .filter(|&(u, v)| (u, v) != (x, y) && u >= 0 && v >= 0 && u < w as i64 && v < h as i64)
+                    .map(|(u, v)| image[v as usize * w + u as usize].rgb[ch]).collect();
+                around.sort_by(f64::total_cmp);
+                let median = around[around.len() / 2];
+                let own = image[i].rgb[ch];
+                if own > 4. * median { median } else { own }
+            }) }
+        }).collect()
+    }
+
+    /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
+    /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
+    fn cards_scene() -> Scene {
+        SceneFile::from_string(r#"{
             "width": 24, "height": 16, "max_depth": 8, "background": [0.4, 0.5, 0.7],
             "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },
             "camera": { "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 },
@@ -1704,27 +1721,76 @@ pub mod tests {
                 { "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": { "pixels": 16 },
                 "area": { "min": [-8, -4], "max": [8, 8] },
                 "species": [ { "species": "hazel", "bark": "B", "leaves": "L" } ] } ]
-        }"#.to_string());
+        }"#.to_string())
+    }
+
+    /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
+    /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
+    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
+    /// and a ray leaving a card passes its cluster's other cards in the kernels
+    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
+    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
+    /// stop another 9% bright. The picture is the path tracer's, tile by tile, to 1.5%: a
+    /// render's tiles vary by 0.2-0.6% with its random numbers, and the two differ by at most
+    /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`).
+    #[test]
+    fn test_a_forest_of_cards_agrees_with_the_path_tracer() {
+        let s = cards_scene();
         let flat = FlatScene::build(&s).unwrap();
         let own = flat.clusters.iter().filter(|c| c.own).count();
         assert!(!flat.prototypes.is_empty() && own > 0, "{} prototypes, {} clusters, {} of them own, {} shapes", flat.prototypes.len(), flat.clusters.len(), own, flat.shapes.len());
         let n = 512;
         let (w, h) = (s.image.width, s.image.height);
-        // (Each pixel clamped to three times its tile's median: the sun through a gap in the
-        // leaves is a rare firefly of either renderer.)
-        let clamped = |image: Vec<Color>| {
-            let tile = |i: usize| ((i / w) * 2 / h) * 3 + (i % w) * 3 / w;
-            let medians: Vec<Vector3<f64>> = (0..6).map(|t| Vector3::from_fn(|ch, _| {
-                let mut v: Vec<f64> = image.iter().enumerate().filter(|(i, _)| tile(*i) == t).map(|(_, c)| c.rgb[ch]).collect();
-                v.sort_by(f64::total_cmp);
-                v[v.len() / 2]
-            })).collect();
-            image.iter().enumerate().map(|(i, c)| Color { rgb: c.rgb.zip_map(&medians[tile(i)], |x, m| x.min(3. * m)) }).collect::<Vec<_>>()
-        };
-        let (a, b) = (tiles(&clamped(mean_image(&s, n)), w, h, 3, 2), tiles(&clamped(path_image(&s, n)), w, h, 3, 2));
+        // (Without fireflies, `despeckled`: the path tracer's render has a pixel 130 times its
+        // neighbours, the sun through a gap, which alone would move its tile by 3%.)
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
         for t in 0..6 {
             for ch in 0..3 {
-                assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch], "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// How far the kernels' forest of cards is from the path tracer's, against how far two
+    /// renders of either differ by their random numbers alone: `replicates` independent renders
+    /// of each (the kernels by their render seed, the path tracer by its streams), and each
+    /// tile's difference of means over its standard error, raw and without fireflies, as the
+    /// test compares them (`despeckled`).
+    /// Run with `--ignored --nocapture` (`RAYS_REPLICATES`, `RAYS_SAMPLES`).
+    #[test]
+    #[ignore]
+    fn measure_cards_against_the_path_tracer() {
+        let replicates: usize = std::env::var("RAYS_REPLICATES").map_or(8, |v| v.parse().unwrap());
+        let n: usize = std::env::var("RAYS_SAMPLES").map_or(512, |v| v.parse().unwrap());
+        let mut s = cards_scene();
+        let (w, h) = (s.image.width, s.image.height);
+        // Each replicate's tiles, raw and clamped, for each renderer.
+        let mut runs: [[Vec<Vec<Vector3<f64>>>; 2]; 2] = Default::default();
+        for r in 0..replicates {
+            s.render.seed = 1000 + r as u64;
+            let a = mean_image(&s, n);
+            let b = path_image_seeded(&s, n, 1000 + r as u64);
+            for (k, image) in [a, b].iter().enumerate() {
+                runs[k][0].push(tiles(image, w, h, 3, 2));
+                runs[k][1].push(tiles(&despeckled(image, w, h), w, h, 3, 2));
+            }
+        }
+        let stats = |xs: &[Vec<Vector3<f64>>], t: usize, ch: usize| {
+            let m = xs.iter().map(|x| x[t][ch]).sum::<f64>() / xs.len() as f64;
+            let var = xs.iter().map(|x| (x[t][ch] - m).powi(2)).sum::<f64>() / (xs.len() - 1) as f64;
+            (m, (var / xs.len() as f64).sqrt())
+        };
+        for (c, name) in ["raw", "despeckled"].iter().enumerate() {
+            eprintln!("{} ({} renders of {} samples each):", name, replicates, n);
+            eprintln!("  tile ch   kernels  ±se      path     ±se      diff     z     one render's sd/mean");
+            for t in 0..6 {
+                for ch in 0..3 {
+                    let (ma, sa) = stats(&runs[0][c], t, ch);
+                    let (mb, sb) = stats(&runs[1][c], t, ch);
+                    let se = (sa * sa + sb * sb).sqrt();
+                    eprintln!("  {}    {}   {:.5} {:.5}  {:.5} {:.5}  {:+.2}%  {:+.1}   {:.1}% / {:.1}%", t, ch, ma, sa, mb, sb,
+                              100. * (ma - mb) / mb, (ma - mb) / se, 100. * sa * (replicates as f64).sqrt() / ma, 100. * sb * (replicates as f64).sqrt() / mb);
+                }
             }
         }
     }

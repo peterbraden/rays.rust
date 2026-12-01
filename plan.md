@@ -3585,7 +3585,7 @@ are the tests' reference only (section 15), so:
   against, not a second renderer.
 - Architecture 7 is mostly done: CI now runs the GPU tests on lavapipe and checks the library
   for `wasm32-unknown-unknown`; clippy is still `-D errors`.
-- Architecture 1 to 3 have grown: 18 `thread_local!`s, `Geometry` 34 methods,
+- Architecture 1 to 3 have grown: 18 `thread_local!`s (item 1 since taken up), `Geometry` 34 methods,
   `MaterialModel` 15, `scenefile.rs` 6,145 lines.
 
 ### Bugs
@@ -3673,14 +3673,35 @@ path traversal, the `.accum` write (temp file and rename), the `world.rs` stage 
 
 Each: what is known, why it matters, and a suggestion. All pending a decision.
 
-1. **Path state in thread-locals** (pending a decision). About 12 `thread_local!`s carry a
+1. **Path state in thread-locals** (taken up; step 1 done). About 12 `thread_local!`s carry a
    path's state (`volume::PATH`, `VERTICES`, `DIFFUSED`, `NEXT_SUN_WEIGHT`,
    `NEXT_GLINT_WEIGHT`, `chromatic::PENDING`, the sampler's state, wavelengths, time).
    `NEXT_SUN_WEIGHT` passes a weight to the next vertex by matching the continuation ray
    exactly, so code that rebuilds or nudges that ray loses it silently. It is what section
-   15's step 3 has to undo. Suggested: a `PathContext` passed through `scatter` and the
-   medium and shadow-ray calls, migrating one thread-local at a time with images unchanged;
-   and no new thread-locals meanwhile.
+   15's step 3 has to undo. They are four kinds: a path's state; hand-offs from one vertex to
+   the next; settings scoped to a call; caches and statistics. Only the first two are the
+   problem. On the GPU the kernels' record (`PathState`, 96 bytes) is the truth for what it
+   holds, since a path takes bounces on the device between the host's visits, so the host
+   rebuilds its state from that record at each visit rather than keeping a copy; what only
+   the host has (wavelengths, chromatic state) occurs only in scenes the GPU refuses. Steps,
+   each leaving the pictures the same bits:
+   1. *Done (#191).* `src/path.rs`: a path's state named whole (`path::State`, `save`,
+      `restore`, `begin`), what the host keeps beside the record (`path::HostOnly`), the
+      host's restores in one place (`Kernels::lend`), and a test that classifies every
+      `thread_local!` in `src/` (path state, hand-off, or neither), so none is added unnoticed.
+   2. The host's state decoded from the kernels' record in one function and encoded back in
+      another, tested by the round trip (flags in, flags out); `kernels::host::volume_state`,
+      `resume_path` and `host_bounce_deferring`'s restore through them.
+   3. The hand-offs (`path::HANDOFFS`: `NEXT_SUN_WEIGHT`, `NEXT_GLINT_WEIGHT`,
+      `leaving::FROM`, `DEFERRED`, `LIGHTS_SAMPLED`) returned by a vertex's shading as values
+      the integrator carries, as the kernels' record already carries them (`PATH_SUN_SHARED`,
+      `pack_shares`, `PATH_DEFERRED`); then whether scenes whose media the host walks can keep
+      their sun and glitter probes (`volume::without_probes`).
+   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`, `NO_PROBES`) as arguments.
+   5. An explicit context only where code moves into `shaders/shared`, which can't hold
+      thread-locals anyway.
+   To check, open: whether anything a vertex calls waits on rayon (a thread stealing another
+   path's work would overwrite this one's state).
 2. **The core traits grow a getter per feature** (pending a decision). `Geometry` has 28
    methods, many asking what kind of thing it is (`flatten`, `ocean`, `medium`,
    `faces_are_primitives`, `kind`, `transmits`, `undisplaced`, `tangent`); `MaterialModel`

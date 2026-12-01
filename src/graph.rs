@@ -198,6 +198,9 @@ pub enum Field {
     /// open sea in the simulation (`Terrain::sea_cells`). Ground below sea level that the sea
     /// can't reach (a basin behind a ridge, the floor of a rift) is not, and holds a lake.
     Sea,
+    /// How deep a lake's water stands over the ground, metres (0 where there is none): the
+    /// lakes a full-scale landscape draws on its ground (`terrain::basins`).
+    Lake,
 }
 
 /// The `lava_age` field where no lava has flowed, years.
@@ -234,7 +237,8 @@ impl Field {
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
             "sea" => Field::Sea,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand, sea or canopy", s)),
+            "lake" => Field::Lake,
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand, sea, lake or canopy", s)),
         })
     }
 }

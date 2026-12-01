@@ -1950,6 +1950,9 @@ impl crate::graph::Fields for Ground {
                 .map(|l| l.fields.bedrock(&l.domain, &d, h).index() as f64),
             Field::Hardness => return self.rock(&d, h).map(|r| -r.scores().0),
             Field::Canopy => return Some(self.canopy.under(p.x, p.z).0),
+            Field::Lake => return Some(self.layer_at(&d)
+                .and_then(|l| l.rivers.as_ref()?.basins.get()?.lake(l.carve_point(&d)?))
+                .map_or(0., |level| (level - h).max(0.))),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);

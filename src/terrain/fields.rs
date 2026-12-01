@@ -220,7 +220,7 @@ impl SimFields {
             Field::LavaAge => s(&self.lava_age).clamp(0., LAVA_NEVER),
             Field::Aa => s(&self.aa).clamp(0., 1.),
             Field::Sea => s(&self.sea).clamp(0., 1.),
-            Field::Temperature | Field::Canopy | Field::River | Field::Channel => return None,
+            Field::Temperature | Field::Canopy | Field::River | Field::Channel | Field::Lake => return None,
         })
     }
 }

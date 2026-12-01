@@ -29,6 +29,10 @@ pub struct Leaving {
     pub reach: f64,
 }
 
+/// How far beyond its bias a material may start a vertex's rays: a leaf's far side, from which
+/// its transmitted rays leave (`leaf::THROUGH`), with room to spare. A vertex's `reach` adds it.
+pub const MATERIAL_OFFSET: f64 = 2. * crate::material::leaf::THROUGH;
+
 impl Leaving {
     /// Whether `r` leaves this vertex: starts within `reach` of it.
     pub fn of(&self, r: &Ray) -> bool {

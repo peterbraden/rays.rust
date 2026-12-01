@@ -215,7 +215,7 @@ impl SimFields {
             Field::Sand => s(&self.sand).max(0.),
             Field::LavaAge => s(&self.lava_age).clamp(0., LAVA_NEVER),
             Field::Aa => s(&self.aa).clamp(0., 1.),
-            Field::Temperature | Field::Canopy | Field::River | Field::Channel => return None,
+            Field::Temperature | Field::Canopy | Field::River | Field::Channel | Field::Water => return None,
         })
     }
 }

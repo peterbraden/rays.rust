@@ -68,6 +68,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     next.state.y = flags;
     next.state.z = 0;
     next.hit = Vec4::ZERO;
+    next.leave = pathtrace::glam::UVec4::ZERO;
     let f64s = |v: Vec3| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
     // (The kernels' frame is about `origin`; the scene's own code is in the world's.)
     let ray = Ray { ro: f64s(p.o.truncate()) + origin, rd: f64s(p.d.truncate()).normalize() };
@@ -75,7 +76,10 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     // the precision the renderer's materials offset their rays by. (A ray that grazed the
     // primitive in f32 and misses it in f64 ends here: its vertex was an edge's.)
     let prim = p.state.z;
-    let Some(hit) = crate::shapes::leaving::with(from, || flat.refine(prim, &ray, p.hit.x as f64)) else { return next };
+    let instance = pathtrace::hit_instance(p.hit);
+    let Some(mut hit) = crate::shapes::leaving::with(from, || flat.refine_in(prim, instance, &ray, p.hit.x as f64)) else { return next };
+    // A card whose cluster's leaves its rays may meet before they leave it (`lod::CardSet`).
+    let own = flat.card(prim).filter(|(_, c)| c.own).map(|(c, cluster)| (c, cluster.lit));
     let depth = p.beta.w as u32;
     let mut v = HostVertex {
         ray,
@@ -93,7 +97,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         defer: defer && !host_shapes(flat),
         deferred: Vec::new(),
     };
-    let stream = crate::sobol::hash(s.render.seed ^ 0x686f_7374, ((pixel as u64) << 16) | depth as u64);
+    let stream = |depth: u32| crate::sobol::hash(s.render.seed ^ 0x686f_7374, ((pixel as u64) << 16) | depth as u64);
     // Its shadow rays, traced here by the scene's own code, leave this vertex
     // (`shapes::leaving`), as does its next ray, traced in the next round (`HOST_VERTEX`).
     // (Its rays start off it by the scene's shadow bias, or its rounding error if larger, as
@@ -101,9 +105,39 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     let vertex = crate::shapes::leaving::Leaving {
         point: hit.point,
         tolerance: 1e-7 * (1. + hit.point.amax()),
-        reach: 10. * s.render.shadow_bias + 1e-5 * (1. + hit.point.amax() + hit.dist),
+        reach: 10. * s.render.shadow_bias + crate::shapes::leaving::MATERIAL_OFFSET + 1e-5 * (1. + hit.point.amax() + hit.dist),
     };
-    crate::shapes::leaving::with(Some(vertex), || host_vertex(s, flat, &mut v, &hit, crate::sobol::SampleState::new(stream, sample)));
+    crate::shapes::leaving::with(Some(vertex), || loop {
+        let sampler = crate::sobol::SampleState::new(stream(v.depth), sample);
+        host_vertex(s, flat, &mut v, &hit, sampler);
+        // On a card, its next ray meets the leaves of its own cluster before it leaves the
+        // cluster with the chance they stop light (`CardSet::stopped`): then it scatters off
+        // one of them, here, and the path goes on from that vertex. (The shadow rays of this
+        // one, kept for the next round, are traced here first: its rays are the last's.)
+        let Some((_, lit)) = own else { break };
+        if v.done || crate::shapes::lod::hash01(&v.ray, hit.point.x, hit.point.y) < lit {
+            break;
+        }
+        for d in v.deferred.drain(..) {
+            let through = s.objects.transmittance(&d.ray, d.distance, f64::MIN_POSITIVE);
+            v.l = v.l - d.light * (Color::white() - through);
+        }
+        let Some((normal, face)) = flat.constituent(prim, instance, &v.ray.rd, crate::shapes::lod::hash01(&v.ray, hit.point.y, hit.point.x)) else { break };
+        hit = Hit { dist: (hit.point - v.ray.ro).norm(), geometric: normal, shading: normal, face, part: 0, ..hit };
+    });
+    // Its shadow rays kept for the next round pass its cluster's cards there (`leave`), and
+    // are stopped by its leaves here, as `CardSet::occludes` stops them: light taken back.
+    if let Some((c, lit)) = own {
+        next.leave = pathtrace::glam::UVec4::new(instance, c + 1, 0, 0);
+        let point = hit.point;
+        v.deferred.retain(|d| {
+            let stopped = crate::shapes::lod::hash01(&d.ray, point.y, point.z) >= lit;
+            if stopped {
+                v.l = v.l - d.light;
+            }
+            !stopped
+        });
+    }
     let f32s = |v: &Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
     // The kept rays as the next round reads them; one whose light can't be packed traced here.
     let mut kept = [(0u32, 0u32); crate::material::functions::DEFERRED_MOST];
@@ -161,9 +195,8 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
     // (A surface leaves what the path has done in media as it was; a collision in a medium
     // the host walks counts there.)
-    let listed = (flat.prims.len() + flat.planes.len()) as u32;
-    let media = match prim.checked_sub(listed) {
-        Some(k) if flat.shapes[k as usize].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k as usize, v.volume.0),
+    let media = match flat.shape_of(prim) {
+        Some(k) if flat.shapes[k].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k, v.volume.0),
         _ => p.state.y,
     };
     next.state.y = (media & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
@@ -182,9 +215,8 @@ pub fn deferred_rays(p: &PathState) -> u64 {
 /// (`scheduler::ObjectStats`): an object whose material isn't data by its place in
 /// `FlatScene::hosts`; a shape the host intersects after them, by its place in `shapes`.
 pub fn object_key(flat: &FlatScene, prim: u32) -> Option<usize> {
-    let listed = flat.prims.len() + flat.planes.len();
-    if prim as usize >= listed {
-        return Some(shape_key(flat, prim as usize - listed));
+    if let Some(k) = flat.shape_of(prim) {
+        return Some(shape_key(flat, k));
     }
     match flat.hit_material(prim) {
         crate::wavefront::flat::FlatMaterial::Host { object } => Some(*object as usize),

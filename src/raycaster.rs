@@ -191,8 +191,7 @@ impl<'s> SkyLattice<'s> {
 /// `Shading::Headlight`. `lattice`, the pixel and the frame's sky, to take the sky from.
 fn headlight(r: &Ray, s: &Scene, lattice: Option<(usize, usize, &mut SkyLattice)>) -> Color {
     // As `trace` begins a path: nothing carried over from the last one.
-    crate::volume::begin_path();
-    crate::material::ggx::begin_path();
+    crate::path::begin();
     let Some(hit) = s.objects.nearest_intersection(r, f64::INFINITY, 0f64) else {
         return s.render.background.radiance(&r.rd);
     };

@@ -1178,6 +1178,9 @@ impl Terrain {
     }
 }
 
+/// The most triangles a terrain flattens to (`Terrain::flatten`).
+const FLATTEN_MOST: usize = 2_000_000;
+
 impl Geometry for Terrain {
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
         self.nearest(r, 0., f64::INFINITY)
@@ -1201,6 +1204,29 @@ impl Geometry for Terrain {
 
     fn primitives(&self) -> u64 {
         (self.grid.nx * self.grid.nz * 2) as u64
+    }
+
+    /// Exactly its triangles, two a cell as `intersect_cell` tests them, with its vertices'
+    /// normals, wound to face up: so the wavefront's kernels (and the GPU) intersect it. Not a
+    /// grid of more than `FLATTEN_MOST` triangles, which its own walk over the grid holds in a
+    /// fraction of the memory (a desert's 33 million were gigabytes as primitives).
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        use crate::wavefront::flat::Prim;
+        let g = &self.grid;
+        if g.nx * g.nz * 2 > FLATTEN_MOST {
+            return None;
+        }
+        let mut out = Vec::with_capacity(g.nx * g.nz * 2);
+        for iz in 0..g.nz {
+            for ix in 0..g.nx {
+                let [a, b, c, d] = g.cell_corners(ix, iz);
+                let [na, nb, nc, nd] = [g.vertex_normal(ix, iz), g.vertex_normal(ix + 1, iz), g.vertex_normal(ix, iz + 1), g.vertex_normal(ix + 1, iz + 1)];
+                // ((b - a) × (c - a) faces down: a, c, b faces up.)
+                out.push(Prim::Triangle { v: [a, c, b], n: Some([na, nc, nb]) });
+                out.push(Prim::Triangle { v: [d, b, c], n: Some([nd, nb, nc]) });
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1252,6 +1278,39 @@ mod tests {
             hits += a.is_some() as usize;
         }
         assert!(hits > 200, "{} hits", hits);
+    }
+
+    /// Flattened, a terrain is its own triangles: each ray hits the same point with the same
+    /// shading normal, and the triangles face up.
+    #[test]
+    fn test_a_flattened_terrain_is_the_terrain() {
+        struct Hills;
+        impl HeightSource for Hills {
+            fn height(&self, x: f64, z: f64) -> f64 { (x * 0.7).sin() * 0.6 + (z * 0.9 + x * 0.3).cos() * 0.4 }
+        }
+        let t = Terrain { grid: Arc::new(HeightGrid::sample(&Hills, (-4., -3.), (4., 5.), 0.37)) };
+        let prims = t.flatten().unwrap();
+        assert_eq!(prims.len() as u64, t.primitives());
+        crate::geometry::seed_rand(4, 0);
+        let mut hits = 0;
+        for _ in 0..3000 {
+            let ro = Vector3::new(crate::geometry::rand() * 10. - 5., 3. + crate::geometry::rand() * 2., crate::geometry::rand() * 10. - 4.);
+            let rd = Vector3::new(crate::geometry::rand() - 0.5, -0.3 - crate::geometry::rand(), crate::geometry::rand() - 0.5).normalize();
+            let r = Ray { ro, rd };
+            let original = t.intersects(&r);
+            let flat = prims.iter().filter_map(|p| p.intersect(&r, 1e-9, f64::INFINITY)).min_by(|a, b| a.0.total_cmp(&b.0));
+            match (original, flat) {
+                (None, None) => (),
+                (Some(o), Some((dist, geometric, shading))) => {
+                    hits += 1;
+                    assert!((o.dist - dist).abs() < 1e-6 * (1. + dist), "{} vs {}", o.dist, dist);
+                    assert!((o.normal - shading).norm() < 1e-6, "{:?} vs {:?}", o.normal, shading);
+                    assert!(geometric.y > 0., "a triangle faces down");
+                },
+                (o, f) => panic!("{:?} vs {:?}", o.map(|o| o.dist), f.map(|f| f.0)),
+            }
+        }
+        assert!(hits > 1000, "{}", hits);
     }
 
     #[test]

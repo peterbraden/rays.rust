@@ -97,7 +97,7 @@ The tundra's shrubs are stunted (to 0.6 m on the heath, 1.5 m as krummholz).
 
 Each community's trees are one forest, its species weighted by their abundance there, so they
 mix as the community says and stand as thickly as its woods; its rule is the community's weight,
-on ground no steeper than its trees hold, off ice, dunes and playas, sparser where thin soil on a
+on ground no steeper than its trees hold, off ice, dunes, playas and water, sparser where thin soil on a
 steep slope shows rock, and below the treeline. Each community's shrubs are another (below the
 snow; by darts out to half the trees' reach and on a grid out to half their `far`), and plants
 of wet ground one each. Trees come first, then shrubs, then each community's

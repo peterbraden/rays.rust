@@ -719,8 +719,9 @@ pub fn world_manifest(o: &Value, above_ground: bool) -> Option<String> {
 /// Scene points `y` metres above the ground under each (`x`, `y`, `z`) of `points`, on the
 /// full-scale landscape `o` (a camera's `"above_ground"`, `SceneFile::from_scenefile`): its
 /// world is built (from its `cache`, if it has one and was built before; a landscape without a
-/// cache is simulated twice), and its surface with the planet's detail found under each point.
-/// None for a scaled landscape.
+/// cache is simulated twice), and its surface with the planet's detail found under each point,
+/// and the displacement the landscape will have about the camera (the first point) where the
+/// points are within its reach (`ground_under`). None for a scaled landscape.
 pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f64>>> {
     let params = full_scale_params(o)?;
     let p = scenery_params(o);
@@ -728,15 +729,76 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
     let description = world_description(o, &params, true);
     let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
     let frame = world.frame.clone();
-    let World { planet, globe, patches, close: close_level, .. } = world;
+    let World { planet, climate, globe, patches, close: close_level, .. } = world;
     let finest = finest_spacing(o, &patches);
-    let layers = Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics);
-    let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
-    Some(points.iter().map(|q| {
+    let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
+    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
+    let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
-        let h = relief.height(&d, &relief.slope(&d), 1.);
-        frame.to_scene(&d, h + q.y)
+        (d, relief.height(&d, &relief.slope(&d), 1.))
+    };
+    // The displacement is the one the landscape will be drawn with for a camera at the first
+    // point's height above the ground (`procedural_displacement`).
+    let camera = points.first().copied().unwrap_or_default();
+    let (o, displacement) = procedural_displacement(o, camera.y, params.planet.seed);
+    let ground = displacement.as_ref().map(|_| Arc::new(Ground::new(layers.clone(), climate, params.glacier.clone().unwrap_or_default(),
+        description.time, params.planet.seed, frame.clone(), &p)));
+    let reach = number(&o, "displacement_reach", 1000.);
+    Some(points.iter().map(|q| {
+        let (d, h) = undisplaced(q);
+        let near = (q.x - camera.x).hypot(q.z - camera.z) < 0.9 * reach;
+        let top = match (&displacement, &ground) {
+            (Some(g), Some(ground)) if near => {
+                let top = ground_under(&o, g, &relief, &frame, &p, ground.clone(), &d, h);
+                if top > h + 0.05 {
+                    say(format!("Landscape: the ground's detail stands {:.2} m higher under [{:.0}, {:.0}]", top - h, q.x, q.z));
+                }
+                top
+            }
+            _ => h,
+        };
+        frame.to_scene(&d, top + q.y)
     }).collect())
+}
+
+/// The height (metres above sea level) of the landscape's displaced ground (`displacement`,
+/// as `displaced_patches` draws it with `o`'s settings) at direction `d`, where the relief
+/// is `h`: found by building the displaced surface over a few metres about `d` and casting a
+/// ray down onto it, so that a camera put above it isn't inside a ledge or a dome of rock
+/// (the relief alone leaves the detail out, metres of it on bare rock, `terrain::detail`).
+/// Never below the highest point of the surface within a few centimetres, so a camera clears
+/// the ground's roughness about it as well.
+#[allow(clippy::too_many_arguments)]
+fn ground_under(o: &Value, displacement: &Value, relief: &Relief, frame: &Frame, p: &SceneryParams, ground: Arc<Ground>, d: &Vector3<f64>, h: f64) -> f64 {
+    use crate::procedural::heightmap::HeightGrid;
+    use crate::shapes::displaced::DisplacedTerrain;
+    let (tx, tz) = frame.tangent(d);
+    let local = Local::under(frame, tx, tz);
+    let view = Viewpoint { location: frame.to_scene(d, h + 2.) };
+    let clipmap = Clipmap::new(relief, frame, &view, p);
+    // Wide enough for the detail's sideways reach on the steepest ground (it moves the ground
+    // along its normal), in cells fine enough for its relief.
+    let half = 2. * crate::terrain::detail::REACH;
+    let cell = number(o, "displacement_spacing", 2.).clamp(0.1, 0.25);
+    let surface = Surface { relief, frame, local: &local, clipmap: &clipmap, cell };
+    let grid = Arc::new(HeightGrid::sample(&surface, (-half, -half), (half, half), cell));
+    let mut po = o.clone();
+    po["displacement_detail"] = serde_json::json!({"level": 1});
+    po["displacement_falloff"] = 0.into();
+    po["camera"] = Value::Null;
+    let displacement = SceneFile::parse_displacement(displacement, &po);
+    let Ok(terrain) = DisplacedTerrain::of(grid, displacement, None, None) else { return h };
+    let terrain = terrain.placed(local.origin, local.axes).with_fields(ground);
+    let below = |x: f64, z: f64| terrain.intersects(&Ray { ro: Vector3::new(x, 1e4, z), rd: -Vector3::y() }).map(|i| i.point.y);
+    // Under the point, and about it within a few centimetres.
+    let r = 0.1;
+    let around = [(0., 0.), (r, 0.), (-r, 0.), (0., r), (0., -r)];
+    let top = around.iter().filter_map(|&(x, z)| below(x, z)).fold(f64::NEG_INFINITY, f64::max);
+    if top.is_finite() {
+        // Heights in the local frame are above sea level under the point.
+        let (_, above) = frame.on_planet(&local.to_scene(&Vector3::new(0., top, 0.)));
+        above
+    } else { h }
 }
 
 /// How many of each kind of feature are given views, and how many views of each are written.
@@ -844,7 +906,7 @@ pub fn survey(o: &Value) -> Survey {
     let finest = finest_spacing(o, &world.patches);
     let found = features_of(&world.patches);
     let World { planet, globe, patches, .. } = world;
-    let layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, p.min_river_width, &p.hydraulics)).collect();
+    let layers = Layer::of_world(patches, globe, false, p.min_river_width, &p.hydraulics);
     let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
     let found = view_features(&found, &relief, radius, finest, lens(o));
     Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus }
@@ -871,12 +933,24 @@ fn report_features(o: &Value, survey: &Survey) {
 /// A camera's `"feature"` (`features::Choice`) on the landscape `o` (with the scene's camera as
 /// `camera`): the camera's `location`, `lookat` (and `above_ground`) for the view chosen, the
 /// `focus` the landscape should keep its patches at (when it has none), and a description of
-/// what it sees. None if the landscape has no such feature, or no view of it.
-pub fn feature_camera(o: &Value, choice: &features::Choice) -> Option<(Value, Option<Vector3<f64>>, String)> {
+/// what it sees. An error saying what it has if it has no such feature, or no view of it.
+pub fn feature_camera(o: &Value, choice: &features::Choice) -> Result<(Value, Option<Vector3<f64>>, String), String> {
     let survey = survey(o);
-    let (found, shot) = choice.pick(&survey.found)?;
+    let Some((found, shot)) = choice.pick(&survey.found) else {
+        let mut kinds: Vec<&str> = vec![];
+        for f in &survey.found {
+            if !kinds.contains(&f.feature.kind.name()) { kinds.push(f.feature.kind.name()); }
+        }
+        let what = choice.kind.map_or("any feature".to_string(), |k| format!("a {}", k.name()));
+        return Err(if kinds.is_empty() {
+            format!("the landscape has no features with views, so not {}", what)
+        } else {
+            let n = survey.found.iter().filter(|f| choice.kind.is_none_or(|k| f.feature.kind == k)).count();
+            format!("the landscape has {} of {} with views (rank {} asked for); it has: {}", n, what, choice.rank, kinds.join(", "))
+        });
+    };
     let camera = features::camera(shot, &*survey.to_scene, survey.above_ground);
-    Some((camera, survey.focus, features::describe(&features::Found { feature: found.feature.clone(), shots: vec![shot.clone()] }, &*survey.to_scene)))
+    Ok((camera, survey.focus, features::describe(&features::Found { feature: found.feature.clone(), shots: vec![shot.clone()] }, &*survey.to_scene)))
 }
 
 /// The scenery's parameters from a landscape object.
@@ -967,7 +1041,14 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let start = web_time::Instant::now();
     if let Some(path) = o["planet_map"].as_str() { crate::terrain::map::write_planet_map(&planet, path, 2048); }
     let layers = Arc::new(built);
-    let relief = Arc::new(Relief::new(layers.clone(), &planet, radius, p.roughness, finest));
+    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest).with_climate(climate.clone(), p.treeline);
+    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
+    let erupting = o["eruption"].as_bool().unwrap_or(false)
+        .then(|| eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default()));
+    let relief = Arc::new(match &erupting {
+        Some((_, pits)) => relief.with_pits(pits.clone()),
+        None => relief,
+    });
     if let Some(features) = features {
         let found = view_features(&features, &relief, radius, finest, lens(o));
         let frame = frame.clone();
@@ -976,7 +1057,11 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let view = Viewpoint { location: SceneFile::parse_vec3_def(&o["camera"], "location", Vector3::new(0., 2., 0.)) };
     let (foot, height) = frame.on_planet(&view.location);
     let ground = relief.height(&foot, &relief.slope(&foot), 1.);
-    say(format!("Landscape: the camera is {:.1} m above the ground under it (the ground {:.1} m above sea level)", height - ground, ground));
+    if height < ground {
+        say(format!("Landscape: WARNING: the camera is {:.1} m below the ground under it (the ground {:.1} m above sea level); \"above_ground\": true puts it above", ground - height, ground));
+    } else {
+        say(format!("Landscape: the camera is {:.1} m above the ground under it (the ground {:.1} m above sea level)", height - ground, ground));
+    }
     let (o, displacement) = &procedural_displacement(o, height - ground, params.planet.seed);
     if let (Some(path), Some(c)) = (o["climate_map"].as_str(), &climate) { crate::terrain::map::write_climate_map(&planet, c, path, 2048); }
     // Built first, so the displacement's graphs can read its fields.
@@ -999,21 +1084,60 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     say(format!("Landscape: {} triangles in {:.1?}", geometry.primitives(), start.elapsed()));
     let _ = ground_for_water.clipmap.set(Clipmap::new(&relief, &frame, &view, &p));
     let water = river_water(&relief, &frame, &view, &p, params.planet.seed);
+    // The viewpoints it found (`river_water`) are on the patches as nested now: to keep them so
+    // when the camera moves there, the landscape keeps its focus.
+    if o.get("focus").is_none() {
+        let half = description.levels.first().map_or(0., |l| l.cells as f64 * l.spacing / 2.);
+        let f = frame.to_scene(&description.focus.centre(&frame, 0.5 * half), 0.);
+        say(format!("Landscape: its patches are nested about [{:.0}, 0, {:.0}]; to keep them there for a viewpoint above, give the landscape \"focus\": [{:.0}, 0, {:.0}]", f.x, f.z, f.x, f.z));
+    }
     let falls = waterfalls(&relief, &frame, params.planet.seed);
     let mut medium = LandscapeMedium::with_ground(ground, material);
-    if o["eruption"].as_bool().unwrap_or(false) {
-        let e = eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default());
+    let mut lakes = vec![];
+    if let Some((e, pits)) = erupting {
         let at: Vec<String> = e.lakes.iter().map(|(c, _)| format!("[{:.0}, {:.0}, {:.0}]", c.x, c.y, c.z)).collect();
         say(format!("Landscape: erupting, {} lava lakes (at {}) and {} channels", e.lakes.len(), at.join(", "), e.channels.len()));
-        medium = medium.with_eruption(Arc::new(e), params.planet.seed, o["sun_intensity"].as_f64().unwrap_or(1.));
+        let (e, seed, sun) = (Arc::new(e), params.planet.seed, o["sun_intensity"].as_f64().unwrap_or(1.));
+        lakes = lava_lakes(&e, &pits, &frame, seed, sun);
+        medium = medium.with_eruption(e, seed, sun);
     }
-    (SceneObject { geometry, medium: Box::new(medium) }, water.into_iter().chain(falls).collect())
+    (SceneObject { geometry, medium: Box::new(medium) }, water.into_iter().chain(falls).chain(lakes).collect())
+}
+
+/// How far a lava lake stands below the lowest of its crater's rim, and its pit's floor below
+/// the lake, metres; and the steepness of the pit's walls (rise over run).
+const LAKE_BELOW_RIM: f64 = 25.;
+const LAKE_DEPTH: f64 = 5.;
+const PIT_WALL: f64 = 3.;
+
+/// How far beyond a lava lake's edge the vent of the channel below it opens, metres: clear of
+/// its pit's walls (which reach out tens of metres) and of the rim's own slope.
+const VENT_BEYOND_RIM: f64 = 200.;
+/// How far from a lava lake's edge a channel running into its pit ends, metres: at the rim,
+/// beyond the pit's walls.
+const VENT_CLEAR: f64 = 40.;
+
+/// The surface of each of `eruption`'s lava lakes, level over the floor of its pit (`pits`,
+/// in the same order): a disc reaching into the pit's walls, its crust black glass glowing as
+/// the lava does on the ground (`ActiveLava`, from the landscape's `seed`, with the sun's
+/// intensity `sun`).
+fn lava_lakes(eruption: &Arc<crate::terrain::eruption::Eruption>, pits: &[crate::terrain::scenery::Pit], frame: &Frame, seed: u64, sun: f64) -> Vec<SceneObject> {
+    use crate::terrain::eruption::ActiveLava;
+    eruption.lakes.iter().zip(pits).map(|(&(c, r), pit)| {
+        let up = (frame.to_scene(&pit.centre, 0.) - frame.centre()).normalize();
+        let centre = frame.to_scene(&pit.centre, c.y);
+        // Out to where the wall stands as high above the lake as the floor is below it.
+        let disc = crate::shapes::disc::Disc::new(centre, up, r + LAKE_DEPTH / PIT_WALL, 0.);
+        let crust = crate::material::lambertian::Lambertian { albedo: crate::textures::ColorTexture::Constant(Color::new(0.05, 0.05, 0.05)) };
+        let lava = ActiveLava::new(eruption.clone(), Box::new(crust), seed, sun);
+        SceneObject { geometry: Box::new(disc), medium: Box::new(crate::material::texture::Solid { m: Box::new(lava) }) }
+    }).collect()
 }
 
 /// The eruption in progress about the scene (`terrain::eruption`): each young shield still
 /// building within 200 km (`hotspot::activity` over a fifth), a lava lake in its summit crater
 /// and channels from there and from a rift zone.
-fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &crate::terrain::scenery::Frame, climate: &crate::terrain::climate::ClimateParams) -> crate::terrain::eruption::Eruption {
+fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &crate::terrain::scenery::Frame, climate: &crate::terrain::climate::ClimateParams) -> (crate::terrain::eruption::Eruption, Vec<crate::terrain::scenery::Pit>) {
     use crate::terrain::{eruption, hotspot};
     let radius = planet.params.radius;
     // (Heights above the sea: the channels and lakes are read in plan, and stop at the sea.)
@@ -1021,7 +1145,7 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let d = frame.dir(x, z);
         relief.height(&d, &relief.slope(&d), 10.)
     };
-    let (mut lakes, mut channels) = (vec![], vec![]);
+    let (mut lakes, mut channels, mut pits, mut vents) = (vec![], vec![], vec![], vec![]);
     let shields = &planet.shields().list;
     let origin = frame.dir(0., 0.);
     for (i, s) in shields.iter().enumerate() {
@@ -1033,12 +1157,54 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
         let low = (ground(summit.x, summit.z), summit.x, summit.z);
         // (A shield still beneath the sea erupts there, unseen.)
         if low.0 <= 0. { continue; }
-        let crater = Vector3::new(low.1, low.0, low.2);
-        lakes.push((crater, 150.));
-        channels.push(eruption::channel(crater, &ground, 6000., 25., i as u64));
+        // The lake is level, ponded in a pit crater (as Halemaʻumaʻu's and Nyiragongo's are)
+        // whose rim is the ground about it (which over the lake's breadth rises and falls tens
+        // of metres): `LAKE_BELOW_RIM` under the lowest of the rim, the pit's floor under the
+        // lake, its walls steep from the lake's edge out to the ground.
+        let r = 150.;
+        let rim = (0..3).flat_map(|k| (0..32).map(move |a| (r * (1. + 0.15 * k as f64), a as f64 * std::f64::consts::TAU / 32.)))
+            .map(|(s, a)| ground(low.1 + s * a.cos(), low.2 + s * a.sin()))
+            .fold(f64::INFINITY, f64::min);
+        let level = rim - LAKE_BELOW_RIM;
+        let floor = level - LAKE_DEPTH;
+        // (None where the crater's rim is breached by the sea.)
+        if level > 1. {
+            pits.push(crate::terrain::scenery::Pit { centre: frame.dir(low.1, low.2), radius: r - LAKE_DEPTH / PIT_WALL, floor, wall: PIT_WALL });
+            lakes.push((Vector3::new(low.1, level, low.2), r));
+        }
+        vents.push((i, low));
+    }
+    // Their channels, found over the ground with the pits cut into it, so that none crosses a
+    // lake's pit (its walls are deeper than a channel spills across, `eruption::channel`): one
+    // runs into a pit and ends at its rim, pouring over it. Where there is a lake, the
+    // summit's channel starts from a vent on the flank below the pit (the lake, 25 m down its
+    // walls, doesn't overflow: lava breaks out lower down, as Kīlauea's from Puʻu ʻŌʻō while
+    // Halemaʻumaʻu's lake stood), `VENT_BEYOND_RIM` beyond its edge.
+    let pitted = |x: f64, z: f64| {
+        let d = frame.dir(x, z);
+        pits.iter().fold(ground(x, z), |h, pit| pit.cut(radius * (d - pit.centre).norm(), h))
+    };
+    let clear = |c: eruption::Channel| -> Option<eruption::Channel> {
+        let end = c.points.iter().position(|q| lakes.iter().any(|&(l, r): &(Vector3<f64>, f64)| (q.x - l.x).hypot(q.z - l.z) < r + VENT_CLEAR)).unwrap_or(c.points.len());
+        (end >= 3).then(|| eruption::Channel { points: c.points[..end].to_vec(), widths: c.widths[..end].to_vec() })
+    };
+    for (i, low) in vents {
+        let s = &shields[i];
+        let start = match lakes.iter().find(|(c, _)| (c.x - low.1).hypot(c.z - low.2) < 1.) {
+            // (On the side where the ground falls away furthest over the next kilometre: the
+            // shield's flank, not a hollow of its summit.)
+            Some(&(c, r)) => (0..64).map(|k| {
+                let a = k as f64 * std::f64::consts::TAU / 64.;
+                let at = |d: f64| (c.x + d * a.cos(), c.z + d * a.sin());
+                let ((x, z), beyond) = (at(r + VENT_BEYOND_RIM), at(r + VENT_BEYOND_RIM + 1000.));
+                (Vector3::new(x, pitted(x, z), z), pitted(beyond.0, beyond.1))
+            }).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0,
+            None => Vector3::new(low.1, low.0, low.2),
+        };
+        channels.extend(clear(eruption::channel(start, &pitted, 6000., 25., i as u64)));
         if let Some(rift) = s.rift_points(radius).get(2) {
             let r = frame.to_scene(rift, 0.);
-            channels.push(eruption::channel(Vector3::new(r.x, 0., r.z), &ground, 8000., 35., i as u64 + 7));
+            channels.extend(clear(eruption::channel(Vector3::new(r.x, 0., r.z), &pitted, 8000., 35., i as u64 + 7)));
         }
     }
     // Its plumes carried by the climate's surface wind at the scene's latitude (the scene's x
@@ -1046,7 +1212,7 @@ fn eruption(planet: &crate::terrain::planet::Planet, relief: &Relief, frame: &cr
     let lat = origin.y.clamp(-1., 1.).asin();
     let (east, north) = crate::terrain::climate::wind(climate, lat);
     let strength = east.hypot(north);
-    eruption::Eruption::new(lakes, channels).with_wind(crate::na::Vector2::new(east, -north), 1. + 6. * strength)
+    (eruption::Eruption::new(lakes, channels).with_wind(crate::na::Vector2::new(east, -north), 1. + 6. * strength), pits)
 }
 
 /// The rivers' water near the camera, where the mesh is fine enough to carve their channels
@@ -1075,6 +1241,20 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
         }
     }
     out
+}
+
+/// A camera at scene point `eye` looking at `at`, as a scene gives it: heights above the
+/// ground (`"above_ground": true`), which stay right however the patches are drawn about the
+/// camera (in absolute heights a viewpoint found on a coarse patch was hundreds of metres
+/// underground once the patches nested about the camera there).
+fn viewpoint(relief: &Relief, frame: &Frame, eye: &Vector3<f64>, at: &Vector3<f64>) -> String {
+    let above = |p: &Vector3<f64>| {
+        let (d, h) = frame.on_planet(p);
+        let ground = relief.height(&d, &relief.slope(&d), 1.);
+        let q = frame.to_scene(&d, 0.);
+        format!("[{:.0}, {:.1}, {:.0}]", q.x, h - ground, q.z)
+    };
+    format!("\"location\": {}, \"lookat\": {}, \"above_ground\": true", above(eye), above(at))
 }
 
 fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &SceneryParams, seed: u64) -> Option<SceneObject> {
@@ -1180,7 +1360,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         })
     }).min_by(|a, b| a.0.total_cmp(&b.0));
     if let Some((distance, eye, at)) = lake {
-        say(format!("Landscape: the nearest lake is {:.0} m away; see it from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", distance, eye.x, eye.y, eye.z, at.x, at.y, at.z));
+        say(format!("Landscape: the nearest lake is {:.0} m away; see it with {}", distance, viewpoint(relief, frame, &eye, &at)));
     }
     // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
     // tallest from: downstream and to one side, a little above the ground.
@@ -1215,14 +1395,16 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
         let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
         let v = |p: &Vector3<f64>| format!("[{:.0}, {:.1}, {:.0}]", p.x, p.y, p.z);
-        say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {} (seen from {} looking at {}); the nearest, {:.0} m, is {:.0} m away at {} (seen from {} looking at {})",
-            falls.len(), tallest.0, tallest.1, v(&tallest.2), v(&tallest.4), v(&tallest.3), nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), v(&nearest.4), v(&nearest.3)));
+        say(format!("Landscape: {} waterfalls; the tallest falls {:.0} m ({:.1} m³/s) from {}, {:.0} m away: see it with {}",
+            falls.len(), tallest.0, tallest.1, v(&tallest.2), (tallest.2 - view.location).norm(), viewpoint(relief, frame, &tallest.4, &tallest.3)));
+        say(format!("Landscape: the nearest waterfall, {:.0} m, is {:.0} m away at {}: see it with {}",
+            nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), viewpoint(relief, frame, &nearest.4, &nearest.3)));
     }
     if let Some((distance, at, n, seen)) = near {
         say(format!("Landscape: the nearest river, {:.0} m wide and {:.2} m deep (Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
             2. * n.half, 1.5 * n.depth, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
         if let Some((from, to)) = seen {
-            say(format!("Landscape: see the river from [{:.0}, {:.1}, {:.0}] looking at [{:.0}, {:.1}, {:.0}]", from.x, from.y, from.z, to.x, to.y, to.z));
+            say(format!("Landscape: see the river with {}", viewpoint(relief, frame, &from, &to)));
         }
     }
     if triangles.is_empty() { return None; }
@@ -1294,7 +1476,7 @@ pub const BOULDER_MATERIAL: &str = "landscape boulders";
 ///   sediment lies thinly over rock, thickest at the foot of steep ground;
 /// - erratics and boulder fields on till, in patches (moraines are strewn with boulders the ice
 ///   carried, sorted by nothing);
-/// - none on sand, playas, alluvial flats or ice.
+/// - none on sand, playas, water (lakes, rivers, the sea), alluvial flats or ice.
 ///
 /// They are the bedrock most common about the camera (beneath any sediment, which the scree
 /// broke from; found by rays cast down onto the ground in a grid over the area), in its `rock` material style and shape: granite and gneiss rounded by
@@ -1360,6 +1542,7 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
                 3.]}]},
         none_on("sand", 2., 0.5),
         none_on("playa", 0.5, 0.1),
+        none_on("water", 0.5, 0.1),
         none_on("ice", 5., 1.)]});
     let scatter = json!({
         "type": "scatter", "seed": seed.wrapping_add(17), "surface": "landscape",
@@ -1672,3 +1855,4 @@ mod tests {
         assert!(obj.geometry.intersects(&r).is_some());
     }
 }
+

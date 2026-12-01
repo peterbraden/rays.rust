@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 22;
+pub const FORMAT: u32 = 23;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -615,6 +615,17 @@ impl Builder<'_> {
             start_from(&mut t, around, finer);
         }
         if let Some(around) = built.last() { t.inflow = inflow(&t, around); t.restart(); }
+        // A refined patch starts from ground the simulation around it has already worn down
+        // through the whole span: run again from time zero, its rivers cut that much deeper
+        // a second time (on a coast world's close level, gorges 85 m below the beds of the
+        // rivers about it, which taking its shape, a cell's average, barely touches). So it
+        // runs only the last `1 / finer` of the span, to the same present (sea level,
+        // glaciers): the time its own features, `finer` times smaller, take to form, as
+        // knickpoints retreat and valleys widen at speeds that don't depend on their size.
+        if let Some(finer) = finer {
+            let step = t.params.step;
+            t.time = ((time - time / finer) / step).floor().max(0.) * step;
+        }
         *outer = Some((name.to_string(), initial));
         let mut evolved = self.evolve(name, &key, reads, t, time, begun)?;
         if let (Some(around), Some(finer)) = (built.last(), finer) {

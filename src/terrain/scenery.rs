@@ -667,6 +667,12 @@ const CRAG_GULLIES: f64 = 3.;
 const CRAG_HEIGHT: f64 = 0.25;
 const CRAG_LONGEST: f64 = 600.;
 
+/// How far apart each lattice point's gullies run, relative to their octave's wavelength (from
+/// the first to the second), and how far off the fall line they may turn, degrees
+/// (`Relief::gullies`).
+const GULLY_SPACING: (f64, f64) = (0.6, 1.6);
+const GULLY_TURN: f64 = 25.;
+
 /// The longest wavelength of bare rock's shading relief (`Ground::rough_rock`), metres, and how
 /// much of it tilts the normal.
 const ROUGH_ROCK: f64 = 32.;
@@ -818,12 +824,15 @@ impl Relief {
             let w = (1. - resolved) * carried * cleared;
             if w > 0. {
                 let amplitude = w * self.roughness * wavelength;
-                let (g, dg) = self.gullies(&p, d, &gradient, wavelength, octave);
+                let (g, dg, v) = self.gullies(&p, d, &gradient, wavelength, octave);
                 // As deep as their slope allows: on a slope s, gullies a wavelength apart are
                 // about a tenth of it deep per unit of slope; none on the flat.
                 let depth = 0.1 * amplitude * slope.steepness * (1. + CRAG_GULLIES * rocky);
-                // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded spurs.
-                let g = if rocky > 0. { g + rocky * (g.signum() * g.abs().sqrt() - g) } else { g };
+                // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded
+                // spurs: straight sides, by the waves' phase (a triangle wave where they are
+                // one wave), sharp only at the beds and the ribs. (Raised to a power, the
+                // profile stood as a step half way up every side: square flutes.)
+                let g = if rocky > 0. { g + rocky * (1. - 2. * v.clamp(-1., 1.).acos() / std::f64::consts::PI - g) } else { g };
                 sum += depth * g;
                 gradient += dg * depth;
                 // Noise everywhere, a little more on slopes, to break the gullies' lines.
@@ -853,16 +862,18 @@ impl Relief {
 
     /// Gullies `wavelength` apart running down a surface of slope `gradient` (uphill, metres per
     /// metre) at `p` (`d` from the planet's centre), from -1 in their beds to 1 on the spurs
-    /// between, and their gradient (per metre). Erosion's pattern (as in Fewes's "erosion
+    /// between, their gradient (per metre), and the sum of the waves before it was shaped into
+    /// that profile, -1 to 1. Erosion's pattern (as in Fewes's "erosion
     /// noise", after Clay John's): waves across the slope from points scattered on a lattice of
     /// the wavelength, each fading with distance, so they run straight down the slope and are
     /// broken where one point's waves give way to another's. The beds are narrow and the spurs
     /// broad and rounded, as creep leaves them.
-    fn gullies(&self, p: &Vector3<f64>, d: &Vector3<f64>, gradient: &Vector3<f64>, wavelength: f64, octave: f64) -> (f64, Vector3<f64>) {
+    fn gullies(&self, p: &Vector3<f64>, d: &Vector3<f64>, gradient: &Vector3<f64>, wavelength: f64, octave: f64) -> (f64, Vector3<f64>, f64) {
         let g = gradient - d * d.dot(gradient);
         let steep = g.norm();
-        if steep < 1e-6 { return (0., Vector3::zeros()); }
-        let across = d.cross(&(g / steep));
+        if steep < 1e-6 { return (0., Vector3::zeros(), 0.); }
+        let down = g / steep;
+        let across = d.cross(&down);
         let q = p / wavelength;
         let cell = q.map(f64::floor);
         let (mut v, mut dv, mut total) = (0., Vector3::zeros(), 0.);
@@ -878,19 +889,28 @@ impl Relief {
                     let o = q - at;
                     let weight = (-2. * o.norm_squared()).exp();
                     if weight < 1e-4 { continue; }
-                    let phase = std::f64::consts::TAU * (o.dot(&across) + r(48));
+                    // Each point's waves at a spacing and a heading of their own (a share of
+                    // a wavelength either way, and up to `GULLY_TURN` off the fall line): with
+                    // one spacing and heading for all, their sum was one wave at exactly the
+                    // wavelength everywhere, straight parallel flutes, corduroy.
+                    let h2 = (h ^ (h >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    let (u, t) = (((h2 >> 16) & 0xffff) as f64 / 65535., ((h2 >> 40) & 0xffff) as f64 / 65535.);
+                    let spacing = GULLY_SPACING.0 * (GULLY_SPACING.1 / GULLY_SPACING.0).powf(u);
+                    let turn = GULLY_TURN.to_radians() * (2. * t - 1.);
+                    let heading = (across * turn.cos() + down * turn.sin()) / spacing;
+                    let phase = std::f64::consts::TAU * (o.dot(&heading) + r(48));
                     v += weight * phase.cos();
-                    dv -= across * (weight * phase.sin() * std::f64::consts::TAU / wavelength);
+                    dv -= heading * (weight * phase.sin() * std::f64::consts::TAU / wavelength);
                     total += weight;
                 }
             }
         }
-        if total <= 0. { return (0., Vector3::zeros()); }
+        if total <= 0. { return (0., Vector3::zeros(), 0.); }
         let (v, dv) = (v / total, dv / total);
         // Narrow beds, broad spurs: a profile rising steeply out of each bed.
         let shaped = 1. - 2. * (1. - (0.5 + 0.5 * v).clamp(0., 1.)).powf(1.5);
         let slope = 1.5 * (1. - (0.5 + 0.5 * v).clamp(0., 1.)).sqrt();
-        (shaped, dv * slope)
+        (shaped, dv * slope, v)
     }
 
     /// How much of the ground at `d` is a closed basin's floor (`graph::Field::Playa`), 0 to 1,
@@ -2978,6 +2998,39 @@ mod tests {
         assert!(lines >= 6, "dunes on {} lines of 12", lines);
         // Too coarse a mesh carries none.
         assert_eq!(relief.dunes(&frame.dir(0., 0.), 500.), 0.);
+    }
+
+    #[test]
+    fn test_gullies_are_not_one_wave() {
+        // Across a uniform slope, gullies wander: not one wave at the octave's wavelength and
+        // heading everywhere, straight parallel flutes, corduroy (`GULLY_SPACING`, `GULLY_TURN`).
+        // Measured by how much their slopes share one direction (the coherence of the
+        // structure tensor of their gradient, 1 for parallel lines).
+        let params = TerrainParams::default();
+        let planet = Planet::new(params.planet.clone());
+        let t = Terrain::new(Domain::patch(20., 10., 16, 1000., 6.36e6), params.clone());
+        let relief = Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, 6.36e6, 1., 1000.);
+        let frame = Frame::new(20., 10., 6.36e6, 1.);
+        let wavelength = 64.;
+        let uphill = (frame.dir(0., 1.) - frame.dir(0., 0.)).normalize() * 0.5;
+        let at = |x: f64, z: f64| {
+            let d = frame.dir(x, z);
+            relief.gullies(&(d * 6.36e6), &d, &uphill, wavelength, 3.).2
+        };
+        let (n, step) = (200, 4.);
+        let v: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| at(i as f64 * step, j as f64 * step)).collect()).collect();
+        let (mut xx, mut xz, mut zz) = (0., 0., 0.);
+        for i in 1..n - 1 {
+            for j in 1..n - 1 {
+                let (gx, gz) = (v[i + 1][j] - v[i - 1][j], v[i][j + 1] - v[i][j - 1]);
+                xx += gx * gx;
+                xz += gx * gz;
+                zz += gz * gz;
+            }
+        }
+        let coherence = ((xx - zz) * (xx - zz) + 4. * xz * xz).sqrt() / (xx + zz);
+        println!("gullies' coherence {}", coherence);
+        assert!(coherence < 0.85, "the gullies are parallel lines: coherence {}", coherence);
     }
 
     #[test]

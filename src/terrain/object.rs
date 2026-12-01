@@ -725,14 +725,13 @@ pub fn world_manifest(o: &Value, above_ground: bool) -> Option<String> {
 pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f64>>> {
     let params = full_scale_params(o)?;
     let p = scenery_params(o);
-    let radius = params.planet.radius;
     let description = world_description(o, &params, true);
     let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
     let frame = world.frame.clone();
     let World { planet, climate, globe, patches, close: close_level, .. } = world;
     let finest = finest_spacing(o, &patches);
     let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
-    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
+    let (relief, _) = drawn_relief(o, &params, &p, layers.clone(), &planet, climate.clone(), &frame, finest);
     let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
         (d, relief.height(&d, &relief.slope(&d), 1.))
@@ -759,6 +758,26 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
         };
         frame.to_scene(&d, top + q.y)
     }).collect())
+}
+
+/// The relief a full-scale landscape `o` is drawn with, over its world's `layers`: with the
+/// climate and treeline its bare rock is found by (`Relief::with_climate`: crags above the
+/// trees), and an eruption's lava lakes in their pits (`"eruption"`), returned too. One
+/// constructor for the landscape and for the ground a camera `"above_ground"` is put above
+/// (`above_ground`), so the two are the same ground.
+#[allow(clippy::too_many_arguments)]
+fn drawn_relief(o: &Value, params: &TerrainParams, p: &SceneryParams, layers: Arc<Vec<Layer>>, planet: &Planet,
+    climate: Option<Arc<crate::terrain::climate::Climate>>, frame: &Frame, finest: f64)
+    -> (Relief, Option<(crate::terrain::eruption::Eruption, Vec<crate::terrain::scenery::Pit>)>)
+{
+    let relief = Relief::new(layers, planet, params.planet.radius, p.roughness, finest).with_climate(climate, p.treeline);
+    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
+    let erupting = o["eruption"].as_bool().unwrap_or(false)
+        .then(|| eruption(planet, &relief, frame, &params.climate.clone().unwrap_or_default()));
+    match erupting {
+        Some((e, pits)) => (relief.with_pits(pits.clone()), Some((e, pits))),
+        None => (relief, None),
+    }
 }
 
 /// The height (metres above sea level) of the landscape's displaced ground (`displacement`,
@@ -1041,14 +1060,8 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     let start = web_time::Instant::now();
     if let Some(path) = o["planet_map"].as_str() { crate::terrain::map::write_planet_map(&planet, path, 2048); }
     let layers = Arc::new(built);
-    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest).with_climate(climate.clone(), p.treeline);
-    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
-    let erupting = o["eruption"].as_bool().unwrap_or(false)
-        .then(|| eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default()));
-    let relief = Arc::new(match &erupting {
-        Some((_, pits)) => relief.with_pits(pits.clone()),
-        None => relief,
-    });
+    let (relief, erupting) = drawn_relief(o, &params, &p, layers.clone(), &planet, climate.clone(), &frame, finest);
+    let relief = Arc::new(relief);
     if let Some(features) = features {
         let found = view_features(&features, &relief, radius, finest, lens(o));
         let frame = frame.clone();

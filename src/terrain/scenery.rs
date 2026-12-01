@@ -673,6 +673,12 @@ const CRAG_LONGEST: f64 = 600.;
 const GULLY_SPACING: (f64, f64) = (0.6, 1.6);
 const GULLY_TURN: f64 = 25.;
 
+/// Lava erupted in the landscape's time from which ground counts as a volcano's young cone
+/// (`Relief::constructional`), to where it wholly does, metres; and how much shallower its
+/// gullies are there.
+const CONSTRUCTED: (f64, f64) = (10., 60.);
+const YOUNG_GULLIES: f64 = 0.7;
+
 /// The longest wavelength of bare rock's shading relief (`Ground::rough_rock`), metres, and how
 /// much of it tilts the normal.
 const ROUGH_ROCK: f64 = 32.;
@@ -810,6 +816,9 @@ impl Relief {
         // How much of it is bare, steep rock (`rocky`): there the gullies are cut deeper into
         // couloirs between sharp ribs, and the faces between are broken into crags.
         let rocky = self.rocky(d, slope);
+        // A volcano's cone built in the landscape's time is a constructional surface, of flows
+        // and tephra laid over it, not dissected rock: smooth, its gullies shallow.
+        let built = self.constructional(d);
         // The slope as the gullies so far leave it: each octave's run down the sides of the
         // coarser ones, so they branch.
         let mut gradient = slope.gradient;
@@ -827,7 +836,7 @@ impl Relief {
                 let (g, dg, v) = self.gullies(&p, d, &gradient, wavelength, octave);
                 // As deep as their slope allows: on a slope s, gullies a wavelength apart are
                 // about a tenth of it deep per unit of slope; none on the flat.
-                let depth = 0.1 * amplitude * slope.steepness * (1. + CRAG_GULLIES * rocky);
+                let depth = 0.1 * amplitude * slope.steepness * (1. + CRAG_GULLIES * rocky) * (1. - YOUNG_GULLIES * built);
                 // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded
                 // spurs: straight sides, by the waves' phase (a triangle wave where they are
                 // one wave), sharp only at the beds and the ribs. (Raised to a power, the
@@ -857,7 +866,25 @@ impl Relief {
         // (Crags rise from slopes: on a gentle ridge, bare or not, the rock lies in slabs.)
         let steep = smoothstep(0.1, 0.4, slope.steepness);
         if steep <= 0. { return 0.; }
-        steep * exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare)
+        steep * exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare) * (1. - self.constructional(d))
+    }
+
+    /// How much the ground at `d` is a volcano's cone built in the landscape's time, 0 to 1:
+    /// by the thickness of the lava and tephra erupted there (`graph::Field::Lava`), blended
+    /// between the layers as their surfaces are. A young cone's slopes are its flows' and its
+    /// ash's, smooth and barely gullied (Fuji's, Mayon's), not the crags and couloirs frost and
+    /// ice cut into old rock above the trees.
+    fn constructional(&self, d: &Vector3<f64>) -> f64 {
+        let (mut rest, mut lava) = (1., 0.);
+        for l in self.layers.iter() {
+            let w = l.weight(d) * rest;
+            if w > 0. {
+                lava += w * l.fields.at(&l.domain, crate::graph::Field::Lava, d, 0.).unwrap_or(0.);
+                rest -= w;
+            }
+            if rest <= 1e-12 { break; }
+        }
+        smoothstep(CONSTRUCTED.0, CONSTRUCTED.1, lava)
     }
 
     /// Gullies `wavelength` apart running down a surface of slope `gradient` (uphill, metres per
@@ -3031,6 +3058,36 @@ mod tests {
         let coherence = ((xx - zz) * (xx - zz) + 4. * xz * xz).sqrt() / (xx + zz);
         println!("gullies' coherence {}", coherence);
         assert!(coherence < 0.85, "the gullies are parallel lines: coherence {}", coherence);
+    }
+
+    #[test]
+    fn test_a_young_volcanic_cone_is_smooth_not_craggy() {
+        // A steep slope far above the treeline: bare rock, cragged and gullied as couloirs;
+        // the same slope built of lava in the landscape's time is a young cone's, smooth.
+        let mut params = TerrainParams::default();
+        params.planet.radius = 6.36e6;
+        let planet = Planet::new(params.planet.clone());
+        let (lat, lon) = (20., 10.);
+        let relief = |lava: f64| {
+            let mut t = Terrain::new(Domain::patch(lat, lon, 16, 1000., params.planet.radius), params.clone());
+            let n = t.domain.len();
+            t.bed = (0..n).map(|k| 3000. + 600. * (k % 16) as f64).collect();
+            t.lava = vec![lava; n];
+            Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, params.planet.radius, 0.3, 100.)
+                .with_climate(None, Some(0.))
+        };
+        let frame = Frame::new(lat, lon, params.planet.radius, 1.);
+        let (old, young) = (relief(0.), relief(200.));
+        let spread = |r: &Relief| {
+            let h: Vec<f64> = (0..400).map(|k| { let d = frame.dir(-2000. + 10. * k as f64, 1000.); r.detail(&d, &r.slope(&d), 10.) }).collect();
+            let mean = h.iter().sum::<f64>() / h.len() as f64;
+            (h.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / h.len() as f64).sqrt()
+        };
+        let d = frame.dir(0., 1000.);
+        assert!(old.rocky(&d, &old.slope(&d)) > 0.5, "old rock is bare: {}", old.rocky(&d, &old.slope(&d)));
+        assert_eq!(young.rocky(&d, &young.slope(&d)), 0.);
+        let (a, b) = (spread(&old), spread(&young));
+        assert!(b < 0.5 * a, "young cone's relief {} m, old rock's {} m", b, a);
     }
 
     #[test]

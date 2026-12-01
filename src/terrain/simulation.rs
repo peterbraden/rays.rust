@@ -470,7 +470,10 @@ impl Terrain {
                     // Not into the sea, whose floor would drag it down.
                     let outward = self.domain.links(a).iter().filter(|l| l.to != b && l.to != before && open(l.to, &self.bed))
                         .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
-                    let limit = self.bed[a] - reach * (outward + COURSE_FALL);
+                    // (Never below the sea: kept the steepest way down step after step, a river
+                    // near the coast was cut into a trench tens of metres below sea level, which
+                    // the sea then drowned.)
+                    let limit = (self.bed[a] - reach * (outward + COURSE_FALL)).max(level);
                     if self.bed[b] > limit {
                         let cut = self.bed[b] - limit;
                         self.bed[b] = limit;

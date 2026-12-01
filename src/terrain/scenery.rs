@@ -230,6 +230,36 @@ pub fn sample(domain: &Domain, corners: &[f64], d: &Vector3<f64>) -> f64 {
     }
 }
 
+/// Which of `t`'s cells are the sea, drawn as sea floor and shore: ground below sea level
+/// joined, through ground below it, to the sea of the simulation around it (`around`: its
+/// domain and its sea), or for the coarsest, to its own simulation's sea (`Terrain::outlets`).
+///
+/// A nested patch's simulation starts from its own first topography and keeps as sea every
+/// body below sea level that held some sea then (`Terrain::outlets`), so where the coarser
+/// simulation around it has since filled the coast in, the patch keeps pockets of "sea" tens
+/// of kilometres inland, walled off from the coast: drawn as sea floor and beach, they were
+/// sandy patches far from the sea (and an ocean flooded them). Ground below sea level that
+/// isn't joined to the sea is ground like any other, its hollows filled as lakes where the
+/// drawn ground holds water (`terrain::basins`).
+pub fn sea(t: &Terrain, around: Option<(&Domain, &[bool])>) -> Vec<bool> {
+    let n = t.domain.len();
+    let wet: Vec<bool> = (0..n).map(|i| t.bed[i] < 0.).collect();
+    let mut sea: Vec<bool> = match around {
+        Some((domain, theirs)) => (0..n).map(|i| wet[i] && theirs[domain.cell_at(&t.domain.dirs[i])]).collect(),
+        None => {
+            let outlets = t.outlets();
+            (0..n).map(|i| wet[i] && outlets[i] && t.sea.get(i).copied().unwrap_or(true)).collect()
+        }
+    };
+    let mut stack: Vec<usize> = (0..n).filter(|&i| sea[i]).collect();
+    while let Some(c) = stack.pop() {
+        for l in t.domain.edges(c) {
+            if wet[l.to] && !sea[l.to] { sea[l.to] = true; stack.push(l.to); }
+        }
+    }
+    sea
+}
+
 const ICE: u8 = 0;
 const SEA_FLOOR: u8 = 1;
 const ALLUVIUM: u8 = 2;
@@ -244,6 +274,8 @@ pub struct Layer {
     pub spacing: f64,
     corners: Vec<f64>,
     class: Vec<u8>,
+    /// Which of its cells are the sea (`sea`).
+    sea: Vec<bool>,
     /// Whether its ground's classes are read from the layer around it instead (a close level:
     /// `Layer::of_world`).
     borrowed_class: bool,
@@ -264,17 +296,25 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// The layer drawn from `t` alone: its sea is its simulation's (`sea`).
     pub fn new(t: Terrain, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Layer {
+        Layer::within(t, None, min_river_width, hydraulics)
+    }
+
+    /// The layer drawn from `t`, nested in the layer `around` (the next coarser), whose sea
+    /// decides where its own is (`sea`).
+    pub fn within(t: Terrain, around: Option<&Layer>, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Layer {
         let corners = corner_heights(&t);
+        let sea = sea(&t, around.map(|l| (&l.domain, &l.sea[..])));
         let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics);
         let fields = crate::terrain::fields::SimFields::with_hydraulics(&t, &water);
-        let rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water));
+        let rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water, &sea));
         let water = map::water_lines(&t, min_river_width);
         let class = (0..t.domain.len()).map(|i| {
             if t.ice[i] >= ICE_FREE { ICE }
             // (Where the sea reaches: ground below its level inland, a depression it doesn't
             // flood, was drawn as sea floor and beach, sandy patches far from the coast.)
-            else if t.bed[i] < 0. && t.sea.get(i).copied().unwrap_or(true) { SEA_FLOOR }
+            else if sea[i] { SEA_FLOOR }
             else if t.fresh_lava(i) > 1. && t.sediment[i] < map::ALLUVIUM { LAVA }
             else if map::is_till(&t, i) { TILL }
             else if t.sediment[i] > map::ALLUVIUM { ALLUVIUM }
@@ -295,7 +335,7 @@ impl Layer {
             }
             _ => None,
         };
-        Layer { spacing, corners, class, borrowed_class: false, basin_spacing: spacing, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
+        Layer { spacing, corners, class, sea, borrowed_class: false, basin_spacing: spacing, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
     }
 
     /// Tangent coordinates of `d` on a patch, if it is on the patch's side of the planet.
@@ -387,7 +427,13 @@ impl Layer {
     /// (`SimFields::take_basins`), and its ground classes.
     pub fn of_world(patches: Vec<Terrain>, globe: Option<Terrain>, close: bool, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Vec<Layer> {
         let n = patches.len();
-        let mut layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, min_river_width, hydraulics)).collect();
+        // Coarsest first, each finer one's sea joined to the one around it.
+        let mut layers: Vec<Layer> = vec![];
+        for t in patches.into_iter().chain(globe).rev() {
+            let layer = Layer::within(t, layers.last(), min_river_width, hydraulics);
+            layers.push(layer);
+        }
+        layers.reverse();
         if close && n >= 2 {
             let (fine, around) = layers.split_at_mut(1);
             fine[0].fields.take_basins(&fine[0].domain, &around[0].fields, &around[0].domain);
@@ -2705,6 +2751,30 @@ impl Medium for LandscapeMedium {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_sea_is_what_joins_the_sea_around() {
+        // A coarse patch, land but for a strip of sea along its west side, and a fine patch
+        // in it reaching the strip; the fine one below sea level in a channel from its west
+        // edge and in a pocket inland, both sea at its time zero.
+        let params = TerrainParams::default();
+        let radius = 6.371e6;
+        let mut coarse = Terrain::new(Domain::patch(40., 10., 16, 1000., radius), params.clone());
+        let mut fine = Terrain::new(Domain::patch(40., 10., 16, 500., radius), params);
+        let n = 16;
+        for k in 0..coarse.domain.len() { coarse.bed[k] = if k % n < 5 { -20. } else { 30. }; }
+        for k in 0..fine.domain.len() { fine.bed[k] = 30.; }
+        for i in 0..6 { fine.bed[8 * n + i] = -5.; }
+        for i in 10..13 { for j in 10..13 { fine.bed[j * n + i] = -5.; } }
+        fine.sea = fine.bed.iter().map(|&b| b < 0.).collect();
+        coarse.sea = coarse.bed.iter().map(|&b| b < 0.).collect();
+        let theirs = sea(&coarse, None);
+        assert!(theirs[5 * n] && !theirs[5 * n + 5]);
+        let ours = sea(&fine, Some((&coarse.domain, &theirs)));
+        assert!(ours[8 * n] && ours[8 * n + 5], "the channel joined to the sea isn't sea");
+        assert!(!ours[11 * n + 11], "the pocket inland is sea");
+        assert!(!ours[3 * n + 3], "land is sea");
+    }
 
     #[test]
     fn test_rock_takes_its_lithologys_hue_keeping_its_lightness() {

@@ -931,6 +931,9 @@ pub struct Rivers {
     /// to their rims, so lakes there are dropped (`level`). With them the cells lava flowed
     /// over in the run, which drain.
     terminal: std::collections::HashSet<(i64, i64)>,
+    /// The cells that are the sea (`scenery::sea`), keyed as `terminal`: the drawn ground below
+    /// sea level drains into them, and fills as lakes elsewhere.
+    sea: std::collections::HashSet<(i64, i64)>,
     spacing: f64,
 }
 
@@ -957,7 +960,9 @@ fn flow_paths(t: &Terrain, spacing: f64) -> Vec<(Point, f64)> {
 }
 
 impl Rivers {
-    pub fn new(t: &Terrain, h: &Hydraulics) -> Rivers {
+    /// The rivers of `t`, whose cells `sea` are the sea (`scenery::sea`): where the drawn
+    /// ground below sea level drains to.
+    pub fn new(t: &Terrain, h: &Hydraulics, sea: &[bool]) -> Rivers {
         let courses = courses(t, h);
         let (extent, step) = match t.domain.layout {
             Layout::Patch { n, spacing, .. } => (0.5 * n as f64 * spacing, spacing / 8.),
@@ -974,7 +979,9 @@ impl Rivers {
                 ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64)
             }).collect()
         } else { Default::default() };
-        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, spacing }
+        let key = |i: usize| { let q = cell_point(&t.domain, i); ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64) };
+        let sea = if extent > 0. { (0..t.domain.len()).filter(|&i| sea[i]).map(key).collect() } else { Default::default() };
+        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, sea, spacing }
     }
 
     /// Level the courses over `ground` (patch point, spacing → height, metres, as drawn),
@@ -1015,8 +1022,14 @@ impl Rivers {
             .chain(self.paths.iter().copied())
             .collect();
         let basins = self.basins.get_or_init(|| {
-            let mut b = crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), &channels);
             let s = self.spacing;
+            // (Within a cell of the sea's: the drawn ground dips below sea level between the
+            // cells along the shore.)
+            let sea = |q: Point| {
+                let (i, j) = ((q[0] / s).round() as i64, (q[1] / s).round() as i64);
+                (-1..=1).any(|a| (-1..=1).any(|b| self.sea.contains(&(i + a, j + b))))
+            };
+            let mut b = crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), sea, &channels);
             b.drop_lakes(|q| self.terminal.contains(&((q[0] / s).round() as i64, (q[1] / s).round() as i64)));
             b
         });
@@ -1316,7 +1329,7 @@ mod tests {
         }
         assert!(cs.windows(2).all(|w| w[0].area <= w[1].area));
         // Levelled over the simulation's own surface, no course rises downstream.
-        let r = Rivers::new(&t, &h);
+        let r = Rivers::new(&t, &h, &crate::terrain::scenery::sea(&t, None));
         let corners = crate::terrain::scenery::corner_heights(&t);
         r.level(|q, _| crate::terrain::scenery::sample(&t.domain, &corners, &patch_dir(&t.domain, q)));
         let carve = r.carve.get().unwrap();

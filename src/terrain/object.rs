@@ -844,7 +844,7 @@ pub fn survey(o: &Value) -> Survey {
     let finest = finest_spacing(o, &world.patches);
     let found = features_of(&world.patches);
     let World { planet, globe, patches, .. } = world;
-    let layers: Vec<Layer> = patches.into_iter().chain(globe).map(|t| Layer::new(t, p.min_river_width, &p.hydraulics)).collect();
+    let layers = Layer::of_world(patches, globe, false, p.min_river_width, &p.hydraulics);
     let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
     let found = view_features(&found, &relief, radius, finest, lens(o));
     Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus }

@@ -3559,3 +3559,65 @@ Bibliographic details checked by search, from abstracts or secondary sources unl
 - Optics: Twomey, Bohren, Mergenthaler, Applied Optics 25(3), 1986, doi:10.1364/AO.25.000431;
   Lekner and Dorf, Applied Optics 27(7), 1988, doi:10.1364/AO.27.001278; Frouin, Schwindling,
   Deschamps, JGR 101(C6), 1996, doi:10.1029/96JC00629 (sea foam's reflectance).
+
+
+## 25. Nested patches refine the coarser simulation, not re-simulate it (December 2026)
+
+Status: begun. The problem it answers, and the design.
+
+### What went wrong
+
+A full-scale landscape is simulated at nested scales: the planet, then patches 18.75 km, 3.75
+km, 750 m and (near the ground) 150 m a cell, each about the camera or a pinned focus. Each
+finer patch was a simulation of its own: it started at time zero from its own noise
+topography and ran the whole span (100 000 years), the patch around it only holding its edge
+cells at its heights. So two levels were two landscapes that happened to share an edge, and
+over gentle ground they diverged: a river 300 to 500 m from where the coarser one had it,
+valleys hundreds of metres deeper, coasts in other places; a close level about the camera
+drew a different river at each camera move. Rendering showed it as rivers missing or
+moving between levels, walls where a finer patch's ground met the coarser one's at its edge,
+and drowned basins.
+
+What was tried, in order, each a constraint added afterwards to pull the levels together,
+each exposing the next mismatch: water flowing in across a patch's edge (`Terrain::inflow`,
+kept: rivers rising outside a patch must carry their catchment through it); the coarser
+rivers' courses kept as lines (staircases of cell centres), then as corridors walked or
+routed within (fragile at junctions, edges, coasts and basins); course cuts clamped above the
+sea. The lesson: consistency between levels has to come by construction, not by constraint.
+
+### Land below sea level
+
+Two definitions of the sea disagreed. The simulation's sea is what lies below the sea level
+of its time and is connected to the open sea (`Terrain::outlets`): a closed basin below sea
+level is land or a lake (the Dead Sea, Death Valley). The renderer's `ocean` was a surface at
+sea level everywhere, flooding such basins. And sea level falls 120 m in the ice ages
+(`Terrain::sea_level`), so rivers rightly cut below today's level; where those valleys
+connect to the sea today they are drowned, as rias and fjords are, which is the sea's, not
+the land's.
+
+### The design
+
+- A finer patch starts from the coarser simulation's evolved landscape: its ground at each
+  cell interpolated from the coarser one's at the end of its run, plus the finer patch's own
+  noise relief at the scales the coarser cells don't resolve (the noise topography less its
+  smoothing over a coarser cell). Its sediment likewise from the coarser one's. Its edges
+  stay where the coarser one's ground is.
+- It then runs its simulation as before, which grows the detail of its scale (banks,
+  gullies, meanders, its own small valleys) on valleys that are already there, so its rivers
+  run where the coarser one's do without being forced to.
+- At the end it takes the coarser one's shape at the coarser scale (`world::take_shape`, as
+  the close level already did): its ground raised or lowered by the difference between the
+  two smoothed over a coarser cell, its own finer relief kept. So the levels agree on all
+  that the coarser one resolves, and patches meet at their edges.
+- Water still flows in across edges (`Terrain::inflow`).
+- One sea: the renderer's ocean is the simulation's sea, not a level surface everywhere;
+  ground below sea level that the simulation counts as land is drawn as land (its lakes as
+  lakes).
+
+### Checks
+
+Before rendering: the finer patch's rivers along each coarser river (the test of
+`world::tests::test_a_patchs_rivers_run_where_the_coarser_patchs_do`); the ground's
+mismatch along patch edges at the coarser scale (near zero, as the close level's test has
+it); two cameras' close levels drawing the same rivers (the overlay of their courses). Then
+renders of rivers, a lake and a waterfall in the coast world.

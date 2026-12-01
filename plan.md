@@ -3640,6 +3640,13 @@ renders of rivers, a lake and a waterfall in the coast world.
   leaving the patch only on the far side.
 - Inflow enters at the lowest cell along the coarser river's line within a cell and a half of
   where it crosses into the patch (off the line was often another valley's).
+- It runs only the last `1 / finer` of the span, to the same present
+  (`Terrain::time` set before `evolve`). Run from time zero, it wore down ground the
+  simulation around it had already worn down through the whole span, and cut its rivers a
+  second time: on the coast world's close level, beds 85 m below those of the rivers about
+  them, which `take_shape` (a coarser cell's mean) barely moved, drawn by `Relief::base` as
+  trenches with 55° walls. With the shorter run the same valley is a V of slopes under 25°,
+  the close level's river along the 750 m patch's (its bed still some 50 m lower: to watch).
 - `world::take_shape` after the run, for every refined patch and the close level.
 - One sea: `Terrain::sea_cells` (below sea level among the outlets), a `sea` field, and an
   `ocean` after a landscape drawn only where it is above 0 (`Ocean::sea`); the drawn ground's

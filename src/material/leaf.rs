@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Distance to move a transmitted ray's origin, and the point its lights are sampled from,
 /// through the surface. As for dielectrics, it must exceed the scene's shadow bias, which has
 /// already moved the intersection point towards the side the ray arrived from.
-const THROUGH: f64 = 0.001;
+pub const THROUGH: f64 = 0.001;
 
 /// A thin, translucent surface, such as a leaf or a sheet of paper: it reflects light diffusely
 /// on the side it arrives at and transmits it diffusely out of the other side, under a thin,

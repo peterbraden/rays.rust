@@ -10,7 +10,7 @@
 
 // (Some are used only by the kernels' entry points, which the CPU build leaves out.)
 #[allow(unused_imports)]
-use spirv_std::glam::{UVec3, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use spirv_std::glam::{UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 #[allow(unused_imports)]
 use spirv_std::num_traits::Float;
 #[allow(unused_imports)]
@@ -188,6 +188,47 @@ pub const PRIM_OCEAN: u32 = 3;
 /// `intersect_surface` and `intersect_media`, and `HostShapes` for shadow rays), and shades
 /// it (`MAT_HOST`). Only where the host can be asked at each ray: on the CPU.
 pub const PRIM_HOST: u32 = 4;
+/// A copy of a prototype (a scatter's boulder, a set's shared shape): its test record's
+/// `v0.x` is its index among the instances, as bits (`instance_record`), and its box is the
+/// top tree's. The traversal goes into the prototype's own tree, its ray in the prototype's
+/// space (`traverse`); a hit inside one has `hit.w` = 2 + the instance (`hit_instance`).
+pub const PRIM_INSTANCE: u32 = 5;
+
+/// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
+/// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
+pub const INSTANCE_SIZE: u32 = 16;
+/// Where in an instance's record its prototype's first triangle is (its index in `prims`, as
+/// bits): for the hardware's hits (`ray_query`).
+pub const INSTANCE_FIRST: u32 = 13;
+
+/// The traversal's stack entry that leaves the instance it went into (`traverse`): no interior
+/// node or leaf is that.
+const INSTANCE_EXIT: u32 = 0x7fff_fffe;
+
+/// The instance a hit is inside, from its `hit.w` (1 outside any; 2 + the instance inside one).
+pub fn hit_instance(h: Vec4) -> u32 {
+    if h.w >= 2.0 { (h.w - 2.0) as u32 } else { NONE }
+}
+
+/// Instance `k`'s map into its prototype's space (three rows of an affine map) and its
+/// prototype's root node.
+fn instance_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, u32) {
+    let base = s.params.shadows.z + k * INSTANCE_SIZE;
+    // (Not a closure over the tables: naga can't take one that holds a slice of a buffer.)
+    (table_vec4(s.tables, base), table_vec4(s.tables, base + 4), table_vec4(s.tables, base + 8), at(s.tables, base + 12).to_bits())
+}
+
+/// Four floats of `tables` from `at`.
+fn table_vec4(tables: &[f32], i: u32) -> Vec4 {
+    Vec4::new(at(tables, i), at(tables, i + 1), at(tables, i + 2), at(tables, i + 3))
+}
+
+/// A direction from a prototype's space back out, as normals go: by the transpose of the map
+/// into it (the inverse transpose of the instance's own map), normalised.
+fn instance_normal(s: &Scene, k: u32, n: Vec3) -> Vec3 {
+    let (r0, r1, r2, _) = instance_record(s, k);
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
+}
 /// The sea's record: the planet's radius (0 for the plane y = 0), where its waves displace the
 /// surface (the centre's x and z, and how far from it), the waves' greatest height and slope,
 /// how many tiles of waves there are and how many of them displace (the rest only tilt the
@@ -601,7 +642,8 @@ pub const MAX_PACKED_INDEX: u32 = 1 << 24;
 /// A primitive whole again, from both parts: for shading, where the test's saving doesn't
 /// matter and the original vertices do (an edge added back to a vertex isn't the vertex).
 fn whole_prim(s: &Scene, i: u32) -> Prim {
-    let count = s.params.counts.x + s.params.counts.y;
+    // (Every primitive: the bounded, the planes and shapes, then the prototypes' triangles.)
+    let count = s.params.counts.x + s.params.counts.y + s.params.shadows.y;
     let v0 = at(s.prims, PRIM_TEST * i);
     let kind = at(s.prims, PRIM_TEST * i + 1).w as u32;
     let at_shading = PRIM_TEST * count + PRIM_SHADING * i;
@@ -1109,6 +1151,11 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
                 n = i.normalize();
             }
         }
+        // A prototype's triangle, in an instance: its normals out of the prototype's space.
+        let k = hit_instance(h);
+        if k != NONE {
+            return (instance_normal(s, k, g), instance_normal(s, k, n));
+        }
         (g, n)
     } else if kind == PRIM_SPHERE {
         let n = (ro + rd * h.x - p.v0.xyz()) / p.v0.w;
@@ -1157,22 +1204,33 @@ fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
 /// The nearest hit beyond `tmin`, or with `any_hit`, whether anything lies before `tmax`: the
 /// primitive (`NONE` for none) and (t, b1, b2, 1) as `intersect_prim` gives them. Its normals
 /// are `normals`' to find, where it is shaded.
-fn trace(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (u32, Vec4) {
+fn trace(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, skip: UVec2) -> (u32, Vec4) {
     #[cfg(all(not(target_arch = "spirv"), feature = "stats"))]
     if stats::TIMED.with(|t| t.get()) {
         let start = std::time::Instant::now();
-        let found = traverse(s, ro, rd, tmin, tmax, any_hit);
+        let found = traverse(s, ro, rd, tmin, tmax, any_hit, skip);
         stats::TRACE_NS.with(|c| c.set(c.get() + start.elapsed().as_nanos() as u64));
         return found;
     }
     #[cfg(all(target_arch = "spirv", feature = "ray_query"))]
-    return ray_query::traverse(s, ro, rd, tmin, tmax, any_hit);
+    return ray_query::traverse(s, ro, rd, tmin, tmax, any_hit, skip);
     #[cfg(not(all(target_arch = "spirv", feature = "ray_query")))]
-    traverse(s, ro, rd, tmin, tmax, any_hit)
+    traverse(s, ro, rd, tmin, tmax, any_hit, skip)
+}
+
+/// `trace`'s `skip` for a ray that passes no cards (`PathState::leave`).
+pub const NO_SKIP: UVec2 = UVec2::new(NONE, 0);
+
+/// Whether primitive `j`, met in copy `instance`, is a card of the cluster `skip` names
+/// (`PathState::leave`): a prototype's card keeps its cluster plus one in its first vertex's
+/// `w` (0 for a triangle that is no card).
+#[inline(always)]
+fn skipped(s: &Scene, j: u32, instance: u32, skip: UVec2) -> bool {
+    skip.y != 0 && instance == skip.x && at(s.prims, PRIM_TEST * j).w as u32 == skip.y
 }
 
 #[inline(always)]
-fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (u32, Vec4) {
+fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, skip: UVec2) -> (u32, Vec4) {
     let mut best = Hit { t: tmax, prim: NONE };
     let mut best_h = Vec4::ZERO;
     let np = s.params.counts.x;
@@ -1184,7 +1242,13 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
     // time it comes off.
     let mut j = np;
     let mut end = np + s.params.counts.y;
-    let inv = Vec3::ONE / rd;
+    // The ray as the tree being traversed sees it: the scene's, or inside an instance
+    // (`instance`), its prototype's. Its direction isn't normalised there, so distances along
+    // it are the same in both.
+    let (world_ro, world_rd) = (ro, rd);
+    let (mut ro, mut rd) = (ro, rd);
+    let mut inv = Vec3::ONE / rd;
+    let mut instance = NONE;
     let mut stack = [0u32; STACK];
     let mut entered = [0f32; STACK];
     let mut sp = 0usize;
@@ -1193,11 +1257,41 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
     loop {
         if j < end {
             count_prim();
+            // An instance: into its prototype's tree, the rest of this leaf and the way back
+            // out kept on the stack beneath it (where there is room for both).
+            if instance == NONE && at(s.prims, PRIM_TEST * j + 1).w as u32 == PRIM_INSTANCE {
+                if sp + 2 <= STACK {
+                    let k = at(s.prims, PRIM_TEST * j).x.to_bits();
+                    let (r0, r1, r2, root) = instance_record(s, k);
+                    if j + 1 < end {
+                        stack[sp] = child(j + 1, end - j - 1);
+                        entered[sp] = -INF;
+                        sp += 1;
+                    }
+                    stack[sp] = INSTANCE_EXIT;
+                    entered[sp] = -INF;
+                    sp += 1;
+                    let o = world_ro.extend(1.0);
+                    ro = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+                    rd = Vec3::new(r0.xyz().dot(world_rd), r1.xyz().dot(world_rd), r2.xyz().dot(world_rd));
+                    inv = Vec3::ONE / rd;
+                    instance = k;
+                    node = root;
+                    end = j;
+                    continue;
+                }
+                j += 1;
+                continue;
+            }
+            if skipped(s, j, instance, skip) {
+                j += 1;
+                continue;
+            }
             let h = intersect_prim(s, j, ro, rd, tmin, best.t);
             if h.w > 0.0 {
                 best.t = h.x;
                 best.prim = j;
-                best_h = h;
+                best_h = if instance == NONE { h } else { h.truncate().extend(2.0 + instance as f32) };
                 if any_hit {
                     return (best.prim, best_h);
                 }
@@ -1217,6 +1311,14 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
                 continue;
             }
             next = stack[sp];
+        }
+        if next == INSTANCE_EXIT {
+            // Back out of the instance, to the scene's ray.
+            ro = world_ro;
+            rd = world_rd;
+            inv = Vec3::ONE / rd;
+            instance = NONE;
+            continue;
         }
         if next & LEAF != 0 {
             j = next & (MAX_LEAF_ITEMS - 1);
@@ -1250,14 +1352,14 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) 
 /// primitive (`u32::MAX` for none) in (tmin, tmax), or any hit's.
 #[cfg(not(target_arch = "spirv"))]
 pub fn nearest(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool) -> (f32, u32) {
-    let (prim, h) = trace(s, ro, rd, tmin, tmax, any_hit);
+    let (prim, h) = trace(s, ro, rd, tmin, tmax, any_hit, NO_SKIP);
     (if prim == NONE { tmax } else { h.x }, prim)
 }
 
 /// The light in each channel that gets past what is in the way of a shadow ray: none if a
 /// primitive is, otherwise what the host's shapes let through.
 fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
-    if trace(s, ro, rd, 0.0, tmax, true).0 != NONE {
+    if trace(s, ro, rd, 0.0, tmax, true, NO_SKIP).0 != NONE {
         return Vec3::ZERO;
     }
     #[cfg(not(target_arch = "spirv"))]
@@ -2673,6 +2775,11 @@ pub struct PathState {
     pub state: UVec4,
     /// That hit: its distance and barycentric coordinates (`intersect_prim`).
     pub hit: Vec4,
+    /// The cards its ray and the shadow rays it carries pass (`Skip`): those of cluster
+    /// `leave.y` - 1 in copy `leave.x`, the cluster of the card its last vertex lies on, which
+    /// stand for leaves seen from outside it (the renderer's `lod::CardSet`); none if `leave.y`
+    /// is 0. Set by the host, which shades every card; `z` and `w` unused.
+    pub leave: UVec4,
 }
 
 /// `PathState::state.y`: still tracing; its last bounce was specular; it has scattered off a
@@ -2857,6 +2964,7 @@ impl PathState {
             o: ray.o, d: d.extend(0.0), beta: Vec4::new(1.0, 1.0, 1.0, 0.0), l: Vec4::ZERO,
             state: UVec4::new(path_seed(index, pass, seed), if live { PATH_ACTIVE | PATH_SPECULAR } else { PATH_ADDED }, 0, pass),
             hit: Vec4::ZERO,
+            leave: UVec4::ZERO,
         }
     }
 }
@@ -3041,7 +3149,7 @@ pub fn shadowed(found: &PathState, hit: &PathState, light: Vec3, weight: f32) ->
 /// The path with a new ray, still tracing.
 #[allow(clippy::too_many_arguments)]
 fn carry_on(p: &PathState, o: Vec3, d: Vec3, beta: Vec3, l: Vec3, rays: u32, rng: u32, flags: u32, prev_pdf: f32, depth: u32, q0: SkyQuery, q1: SkyQuery) -> (PathState, SkyQuery, SkyQuery) {
-    (PathState { o: o.extend(p.o.w), d: d.extend(prev_pdf), beta: beta.extend(depth as f32), l: l.extend(rays as f32), state: UVec4::new(rng, flags, 0, p.state.w), hit: Vec4::ZERO }, q0, q1)
+    (PathState { o: o.extend(p.o.w), d: d.extend(prev_pdf), beta: beta.extend(depth as f32), l: l.extend(rays as f32), state: UVec4::new(rng, flags, 0, p.state.w), hit: Vec4::ZERO, leave: UVec4::ZERO }, q0, q1)
 }
 
 /// The path, ended at this vertex (its sky queries still to be answered).
@@ -3330,7 +3438,7 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
 
 /// The surface the path's ray hits, of those the kernels test.
 pub fn intersect_surface(s: &Scene, p: &PathState) -> PathState {
-    let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false);
+    let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false, p.leave.xy());
     let mut found = *p;
     found.state.z = prim;
     found.hit = h;

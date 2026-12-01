@@ -394,80 +394,96 @@ impl Terrain {
         t
     }
 
-    /// Keep the rivers of the simulation around a patch in their corridors (`courses`): a path
-    /// is walked down each corridor, from the lowest cell of its first cross-section, each step
-    /// to the lowest neighbour in the next cross-section, and each cell on it kept below the one
-    /// before by a gentle fall (`COURSE_FALL`), and falling to it more steeply than out of the
-    /// corridor, cut down through whatever has risen across it, the sediment first. So the
-    /// patch's river always has a way down the corridor and doesn't leave it, as an antecedent
-    /// river keeps its course through ground that rises across it, but its way within the
-    /// corridor is the patch's own lowest ground, at the patch's scale. Not into the sea (where
-    /// a course reaches it, it ends), but through the patch's edge where it leaves, which, held
-    /// where the simulation around has its ground, stood hundreds of metres above the river
-    /// and dammed it.
+    /// Keep the rivers of the simulation around a patch in their corridors (`courses`): the
+    /// water is routed within each corridor alone, over its own ground with its hollows filled,
+    /// to its last cross-section, and the path it takes from where the river comes in (where
+    /// the stretch upstream ended, or the water enters over the patch's edge, or the lowest of
+    /// the first cross-section) is kept falling by a gentle fall (`COURSE_FALL`), and more
+    /// steeply than any other way from each cell on it, cut down through whatever has risen across it, the
+    /// sediment first. So the patch's river always has a way down the corridor and doesn't
+    /// leave it, as an antecedent river keeps its course through ground that rises across it,
+    /// but its way within the corridor is the patch's own valley, where the water runs. (A path
+    /// walked to the lowest of each next cross-section's new cells marched straight down the
+    /// corridor's middle.) Not into the sea (where a course reaches it, it ends), but through
+    /// the patch's edge where it leaves, which, held where the simulation around has its
+    /// ground, stood hundreds of metres above the river and dammed it.
     pub fn keep_courses(&mut self) {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashMap, HashSet};
         if self.courses.is_empty() { return; }
         let outlets = self.outlets();
         let level = self.sea_level();
-        // Where each walk ended, by its last cross-section: the next stretch of the river (whose
-        // first cross-section that is) walks on from there (from the lowest, where tributaries
-        // join), or a gap between the two dammed it.
-        let mut ends: std::collections::HashMap<&[u32], usize> = std::collections::HashMap::new();
+        let open = |c: usize, bed: &[f64]| !outlets[c] || (self.domain.boundary[c] && bed[c] >= level);
+        // Where each stretch's paths ended, by its last cross-section: the next stretch of the
+        // river (whose first cross-section that is) goes on from each of them, or a gap between
+        // the two dammed it (and where tributaries join, from all: from the lowest alone, the
+        // others were dammed).
+        let mut ends: HashMap<&[u32], Vec<usize>> = HashMap::new();
         for course in &self.courses {
-            let mut previous: Option<usize> = course.first().and_then(|first| ends.get(first.as_slice()).copied());
-            let mut visited: Vec<usize> = previous.into_iter().collect();
-            for (k, section) in course.iter().enumerate() {
-                // (The sea's cells aren't the corridor's: a corridor brushing the coast is still
-                // a river's.)
-                let open = |c: usize| !outlets[c] || (self.domain.boundary[c] && self.bed[c] >= level);
-                let lowest = |cells: &mut dyn Iterator<Item = usize>| cells.min_by(|&x, &y| self.bed[x].total_cmp(&self.bed[y]).then(x.cmp(&y)));
-                // (Walking on from the stretch upstream, already in the first.)
-                if k == 0 && previous.is_some() { continue; }
-                let Some(a) = previous else {
-                    // Where water comes in across the patch's edge, from there (from the
-                    // corridor's lowest cell, the water entering beside it ran straight back out
-                    // over the edge; and only for a corridor coming in over the edge: one rising
-                    // inside the patch started from another river's inflow beside it); else from
-                    // the lowest inside the patch (from an edge cell the water leaves it).
-                    let edge = section.iter().any(|&c| self.domain.boundary[c as usize]);
-                    let entering = self.inflow.iter().filter(|e| edge && section.binary_search(&e.0).is_ok())
-                        .max_by(|x, y| x.2.total_cmp(&y.2)).map(|e| e.0 as usize);
-                    previous = entering.or_else(|| lowest(&mut section.iter().map(|&c| c as usize).filter(|&c| !outlets[c])))
-                        .or_else(|| lowest(&mut section.iter().map(|&c| c as usize).filter(|&c| open(c))));
-                    visited.extend(previous);
-                    continue;
-                };
-                let inside = |c: usize| section.binary_search(&(c as u32)).is_ok() || course[k - 1].binary_search(&(c as u32)).is_ok();
-                // Onward: to a neighbour new in this cross-section if there is one, else any of
-                // it, never back to one walked (the cross-sections overlap, and the lowest
-                // neighbour in the next was often behind, the walk going back and forth).
-                let here = |c: usize| section.binary_search(&(c as u32)).is_ok() && !visited.contains(&c);
-                let new = |c: usize| course[k - 1].binary_search(&(c as u32)).is_err();
-                let b = lowest(&mut self.domain.links(a).iter().map(|l| l.to).filter(|&c| here(c) && new(c)))
-                    .or_else(|| lowest(&mut self.domain.links(a).iter().map(|l| l.to).filter(|&c| here(c))));
-                let Some(b) = b else { continue };
-                if b == a { continue; }
-                // Where it reaches the sea, it ends.
-                if !open(b) { break; }
-                let reach = self.domain.links(a).iter().find(|l| l.to == b).map_or_else(
-                    || self.domain.dirs[a].angle(&self.domain.dirs[b]) * self.domain.radius, |l| l.dist);
-                // (Out over the patch's edge too: a river entering beside it ran along the edge and
-                // out of the patch at once. Not into the sea, whose floor would drag it down.)
-                let outward = self.domain.links(a).iter().filter(|l| !inside(l.to) && open(l.to))
-                    .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
-                let limit = self.bed[a] - reach * (outward + COURSE_FALL);
-                if self.bed[b] > limit {
-                    let cut = self.bed[b] - limit;
-                    self.bed[b] = limit;
-                    self.sediment[b] = (self.sediment[b] - cut).max(0.);
+            let (Some(first), Some(last)) = (course.first(), course.last()) else { continue };
+            let corridor: HashSet<usize> = course.iter().flatten().map(|&c| c as usize).filter(|&c| open(c, &self.bed)).collect();
+            let exits: Vec<usize> = last.iter().map(|&c| c as usize).filter(|c| corridor.contains(c)).collect();
+            if exits.is_empty() { continue; }
+            let lowest = |cells: &mut dyn Iterator<Item = usize>| cells.min_by(|&x, &y| self.bed[x].total_cmp(&self.bed[y]).then(x.cmp(&y)));
+            // Where the river comes in.
+            let edge = first.iter().any(|&c| self.domain.boundary[c as usize]);
+            let starts: Vec<usize> = match ends.get(first.as_slice()) {
+                Some(e) => e.clone(),
+                // (Anywhere in the corridor: just beyond its first cross-section, the water came
+                // in where nothing kept it, and left.)
+                None => self.inflow.iter().filter(|e| edge && corridor.contains(&(e.0 as usize))).max_by(|x, y| x.2.total_cmp(&y.2)).map(|e| e.0 as usize)
+                    .or_else(|| lowest(&mut first.iter().map(|&c| c as usize).filter(|&c| !outlets[c]))).into_iter().collect(),
+            };
+            let starts: Vec<usize> = starts.into_iter().filter(|s| corridor.contains(s)).collect();
+            if starts.is_empty() { continue; }
+            // The water routed within the corridor to its last cross-section, its hollows filled
+            // (Priority-Flood): each cell's way out.
+            let mut towards: HashMap<usize, usize> = HashMap::new();
+            let mut done: HashSet<usize> = HashSet::new();
+            let mut heap = BinaryHeap::new();
+            for &e in &exits {
+                heap.push(Reverse(crate::terrain::flow::Entry(self.bed[e], e)));
+            }
+            while let Some(Reverse(crate::terrain::flow::Entry(h, c))) = heap.pop() {
+                if !done.insert(c) { continue; }
+                for l in self.domain.links(c) {
+                    if corridor.contains(&l.to) && !done.contains(&l.to) && !towards.contains_key(&l.to) && !exits.contains(&l.to) {
+                        towards.insert(l.to, c);
+                        heap.push(Reverse(crate::terrain::flow::Entry(self.bed[l.to].max(h), l.to)));
+                    }
                 }
-                previous = Some(b);
-                visited.push(b);
             }
-            if let (Some(last), Some(end)) = (course.last(), previous) {
-                let e = ends.entry(last.as_slice()).or_insert(end);
-                if self.bed[end] < self.bed[*e] { *e = end; }
+            // Its paths from where the river comes in, kept falling.
+            let mut finished = vec![];
+            for start in starts {
+                let mut a = start;
+                let mut before = usize::MAX;
+                let mut end = start;
+                for _ in 0..corridor.len() {
+                    let Some(&b) = towards.get(&a) else { break };
+                    if !open(b, &self.bed) { break; }
+                    let reach = self.domain.links(a).iter().find(|l| l.to == b).map_or_else(
+                        || self.domain.dirs[a].angle(&self.domain.dirs[b]) * self.domain.radius, |l| l.dist);
+                    // The steepest way down from it (steepest descent): within the corridor too, as
+                    // water off the path left the corridor further on; and out over the patch's edge
+                    // (a river entering beside it ran along the edge and out of the patch at once).
+                    // Not into the sea, whose floor would drag it down.
+                    let outward = self.domain.links(a).iter().filter(|l| l.to != b && l.to != before && open(l.to, &self.bed))
+                        .map(|l| (self.bed[a] - self.bed[l.to]) / l.dist).fold(0f64, f64::max);
+                    let limit = self.bed[a] - reach * (outward + COURSE_FALL);
+                    if self.bed[b] > limit {
+                        let cut = self.bed[b] - limit;
+                        self.bed[b] = limit;
+                        self.sediment[b] = (self.sediment[b] - cut).max(0.);
+                    }
+                    end = b;
+                    before = a;
+                    a = b;
+                }
+                if !finished.contains(&end) { finished.push(end); }
             }
+            let e = ends.entry(last.as_slice()).or_default();
+            for end in finished { if !e.contains(&end) { e.push(end); } }
         }
     }
 

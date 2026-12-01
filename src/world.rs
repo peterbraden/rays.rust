@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 18;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -908,7 +908,10 @@ fn courses(t: &Terrain, around: &Terrain) -> Vec<Vec<Vec<u32>>> {
         let mut sections: Vec<Vec<u32>> = vec![];
         for k in 0..=steps {
             let s = k as f64 / steps as f64;
-            let p = (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
+            // (The ends exactly: the next stretch's first cross-section is about the same point,
+            // and its walk goes on from this one's by matching them; a + (b - a) differs from b
+            // in the last bit, a cell came in or out, and the river was dammed between.)
+            let p = if k == 0 { a } else if k == steps { b } else { (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s) };
             if !within(p) { continue; }
             let mut section: Vec<u32> = (-cells..=cells).flat_map(|x| (-cells..=cells).map(move |z| (x, z)))
                 .map(|(x, z)| (p.0 + x as f64 * spacing, p.1 + z as f64 * spacing))

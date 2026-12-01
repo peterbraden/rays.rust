@@ -50,7 +50,7 @@ pub struct Flow {
 }
 
 #[derive(PartialEq)]
-struct Entry(f64, usize);
+pub(crate) struct Entry(pub f64, pub usize);
 impl Eq for Entry {}
 impl PartialOrd for Entry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }

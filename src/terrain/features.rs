@@ -181,6 +181,12 @@ fn towards(a: &Vector3<f64>, b: &Vector3<f64>) -> Option<Vector3<f64>> {
 
 /// The features of `t` in the cells `mask` keeps, the most salient of each kind first.
 pub fn find(t: &Terrain, mask: &Mask) -> Vec<Feature> {
+    find_by_the_sea(t, mask, &crate::terrain::scenery::sea(t, None))
+}
+
+/// The features of `t` (`find`), with `sea` its cells that are the sea as the landscape
+/// draws it (`scenery::sea`: joined to the sea around, not every hollow below sea level).
+pub fn find_by_the_sea(t: &Terrain, mask: &Mask, sea_cells: &[bool]) -> Vec<Feature> {
     let d = &t.domain;
     let n = d.len();
     let radius = d.radius;
@@ -266,7 +272,9 @@ pub fn find(t: &Terrain, mask: &Mask) -> Vec<Feature> {
     for i in 0..n {
         if !keep[i] || !land(i) || s[i] < sea + 20. { continue; }
         let links = d.links(i);
-        let wet: Vec<usize> = links.iter().filter(|l| t.bed[l.to] < sea).map(|l| l.to).collect();
+        // (The sea that is drawn: once, any ground below sea level counted, and a ridge
+        // between closed hollows inland was a "headland" with no sea in sight.)
+        let wet: Vec<usize> = links.iter().filter(|l| sea_cells[l.to]).map(|l| l.to).collect();
         if wet.len() * 8 < links.len() * 3 { continue; }
         let mean = wet.iter().fold(Vector3::zeros(), |a, &j| a + d.dirs[j]);
         let faces = towards(&d.dirs[i], &(mean / wet.len() as f64));
@@ -385,15 +393,26 @@ pub struct Surface<'a> {
     pub radius: f64,
     /// How far apart the height is worth sampling along a ray, metres.
     pub step: f64,
+    /// How high what stands on the ground (trees) reaches above it at any direction, metres,
+    /// if anything does: it hides what is behind it, a camera stands above it, and what is
+    /// looked at is its top.
+    pub cover: Option<&'a (dyn Fn(&Vector3<f64>) -> f64 + Sync)>,
 }
 
 impl Surface<'_> {
     fn point(&self, d: &Vector3<f64>, h: f64) -> Vector3<f64> { d * (self.radius + h) }
 
-    /// The height of `p` (planet-centred, metres) above the ground under it.
+    /// The height of what stands on the ground at `d` (`cover`).
+    fn cover_at(&self, d: &Vector3<f64>) -> f64 {
+        self.cover.map_or(0., |c| c(d).max(0.))
+    }
+
+    /// The height of `p` (planet-centred, metres) above the ground under it and what stands
+    /// on it.
     fn above(&self, p: &Vector3<f64>) -> f64 {
         let r = p.norm();
-        r - self.radius - (self.height)(&(p / r))
+        let d = p / r;
+        r - self.radius - (self.height)(&d) - self.cover_at(&d)
     }
 
     /// The least angle (radians, roughly) by which the segment from `a` to `b` clears the
@@ -551,6 +570,8 @@ impl Viewer<'_> {
         let mut shots: Vec<Shot> = candidates.par_iter().filter_map(|&(angle, dist, eye_height)| {
             let eye = offset(&f.dir, &e, &n, s.radius, dist * angle.sin(), dist * angle.cos());
             let eye_ground = (s.height)(&eye);
+            // Above the trees, if any stand there: its height is above the ground.
+            let eye_height = eye_height + s.cover_at(&eye);
             let target_height = self.aim(f, target_ground, dist);
             let mut shot = Shot {
                 eye, eye_height, eye_ground, target: f.dir, target_height, target_ground, distance: dist,
@@ -558,7 +579,7 @@ impl Viewer<'_> {
                 score: f64::NEG_INFINITY,
             };
             let a = s.point(&eye, eye_ground + eye_height);
-            let centre = s.point(&f.dir, target_ground + 1. + 0.02 * f.relief);
+            let centre = s.point(&f.dir, target_ground + s.cover_at(&f.dir) + 1. + 0.02 * f.relief);
             shot.terms.clearance = s.clearance(&a, &centre, (0.5 * f.spacing / dist).min(0.1));
             (shot.terms.clearance > 0.).then_some(shot)
         }).collect();
@@ -590,7 +611,7 @@ impl Viewer<'_> {
         // above it by a third of its relief.
         let side = forward.cross(&up).normalize();
         let lift = 1. + 0.02 * f.relief;
-        let base = s.point(&f.dir, shot.target_ground + lift);
+        let base = s.point(&f.dir, shot.target_ground + s.cover_at(&f.dir) + lift);
         let centre_up = base.normalize();
         let points = [
             base,
@@ -602,12 +623,13 @@ impl Viewer<'_> {
         let skip = (0.5 * f.spacing / shot.distance).min(0.1);
         let seen = points.iter().map(|p| {
             // A point off the feature's centre is on the ground under it, or above.
-            let q = p.normalize() * (s.radius + (s.height)(&p.normalize()).max(p.norm() - s.radius) + lift);
+            let n = p.normalize();
+            let q = n * (s.radius + ((s.height)(&n) + s.cover_at(&n)).max(p.norm() - s.radius) + lift);
             s.clearance(&a, &q, skip) > 0.
         }).filter(|&v| v).count();
         shot.terms.visible = seen as f64 / points.len() as f64;
         // Carried on past the feature's top, does the line of sight meet the ground?
-        let top = s.point(&f.dir, shot.target_ground + lift);
+        let top = s.point(&f.dir, shot.target_ground + s.cover_at(&f.dir) + lift);
         let dir = (top - a).normalize();
         let past = top + dir * 1.;
         shot.terms.skyline = s.depth(&past, &dir, 4. * shot.distance).is_none();
@@ -826,6 +848,40 @@ mod tests {
     }
 
     #[test]
+    fn test_a_headland_stands_in_the_sea_not_between_hollows_inland() {
+        // The sea to the west, with a narrow ridge running out into it; inland, a ridge
+        // between two closed hollows below sea level, which aren't the sea.
+        let ground = |x: f64, z: f64| {
+            if x < -2500. { return if x > -4000. && z.abs() < 100. { 30. } else { -60. }; }
+            if (x - 1500.).abs() < 600. && z.abs() < 500. { return if z.abs() <= 100. { 60. } else { -30. }; }
+            40.
+        };
+        let mut t = shaped(ground);
+        let Layout::Patch { up, east, north, .. } = t.domain.layout.clone() else { unreachable!() };
+        let at = |i: usize| Domain::tangent(up, east, north, t.domain.radius, &t.domain.dirs[i]);
+        t.sea = (0..t.domain.len()).map(|i| at(i).0 < -2500. && t.bed[i] < 0.).collect();
+        let headlands: Vec<(f64, f64)> = find(&t, &Mask::all()).into_iter().filter(|f| f.kind == Kind::Headland)
+            .map(|f| Domain::tangent(up, east, north, t.domain.radius, &f.dir)).collect();
+        assert!(headlands.iter().any(|&(x, z)| x < -2500. && z.abs() < 200.), "the ridge into the sea: {:?}", headlands);
+        assert!(headlands.iter().all(|&(x, _)| x < 0.), "a headland inland: {:?}", headlands);
+    }
+
+    #[test]
+    fn test_views_over_trees_stand_above_them() {
+        // A hill in woods 25 m tall: every camera stands above them, its height above the
+        // ground counting them, and still sees the hill.
+        let t = shaped(|x, z| hill(x, z, 0., 0., 500., 400.));
+        let corners = crate::terrain::scenery::corner_heights(&t);
+        let height = |d: &Vector3<f64>| crate::terrain::scenery::sample(&t.domain, &corners, d);
+        let trees = |_: &Vector3<f64>| 25.;
+        let peak = find(&t, &Mask::all()).into_iter().find(|f| f.kind == Kind::Peak).expect("the hill");
+        let viewer = Viewer { surface: Surface { height: &height, radius: t.domain.radius, step: 50., cover: Some(&trees) }, lens: Lens::default(), judge: &Heuristic };
+        let shots = viewer.views(&peak);
+        assert!(!shots.is_empty());
+        assert!(shots.iter().all(|s| s.eye_height > 25.), "{:?}", shots.iter().map(|s| s.eye_height).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn test_a_peak_is_seen_from_where_nothing_hides_it() {
         // A hill, with a wall to its south that hides it from there.
         let t = shaped(|x, z| hill(x, z, 0., 0., 500., 400.) + if (-1500. ..-1300.).contains(&z) && x.abs() < 2000. { 800. } else { 0. });
@@ -835,7 +891,7 @@ mod tests {
         let peak = find(&t, &Mask::all()).into_iter().filter(|f| f.kind == Kind::Peak)
             .min_by(|a, b| distance(&a.dir, &centre, 1.).total_cmp(&distance(&b.dir, &centre, 1.))).expect("the hill");
         assert!((peak.height - 500.).abs() < 30., "{:?}", peak);
-        let viewer = Viewer { surface: Surface { height: &height, radius: t.domain.radius, step: 50. }, lens: Lens::default(), judge: &Heuristic };
+        let viewer = Viewer { surface: Surface { height: &height, radius: t.domain.radius, step: 50., cover: None }, lens: Lens::default(), judge: &Heuristic };
         let shots = viewer.views(&peak);
         assert!(!shots.is_empty());
         let Layout::Patch { up, east, north, .. } = t.domain.layout.clone() else { unreachable!() };

@@ -4922,6 +4922,8 @@ impl SceneFile {
             l["camera"] = s.camera.clone();
             l["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
             l["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
+            // Views over the trees the scene plants, not among them (`object::Trees`).
+            if s.objects.iter().any(|o| matches!(o["type"].as_str(), Some("forest" | "ecosystem"))) { l["trees"] = true.into(); }
             match crate::terrain::object::feature_camera(&l, &choice) {
                 Ok((camera, focus, description)) => {
                     println!("Camera: looking at the {}", description);

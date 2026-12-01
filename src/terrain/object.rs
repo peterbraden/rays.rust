@@ -719,8 +719,9 @@ pub fn world_manifest(o: &Value, above_ground: bool) -> Option<String> {
 /// Scene points `y` metres above the ground under each (`x`, `y`, `z`) of `points`, on the
 /// full-scale landscape `o` (a camera's `"above_ground"`, `SceneFile::from_scenefile`): its
 /// world is built (from its `cache`, if it has one and was built before; a landscape without a
-/// cache is simulated twice), and its surface with the planet's detail found under each point.
-/// None for a scaled landscape.
+/// cache is simulated twice), and its surface with the planet's detail found under each point,
+/// and the displacement the landscape will have about the camera (the first point) where the
+/// points are within its reach (`ground_under`). None for a scaled landscape.
 pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f64>>> {
     let params = full_scale_params(o)?;
     let p = scenery_params(o);
@@ -728,15 +729,76 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
     let description = world_description(o, &params, true);
     let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
     let frame = world.frame.clone();
-    let World { planet, globe, patches, close: close_level, .. } = world;
+    let World { planet, climate, globe, patches, close: close_level, .. } = world;
     let finest = finest_spacing(o, &patches);
-    let layers = Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics);
-    let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
-    Some(points.iter().map(|q| {
+    let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
+    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
+    let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
-        let h = relief.height(&d, &relief.slope(&d), 1.);
-        frame.to_scene(&d, h + q.y)
+        (d, relief.height(&d, &relief.slope(&d), 1.))
+    };
+    // The displacement is the one the landscape will be drawn with for a camera at the first
+    // point's height above the ground (`procedural_displacement`).
+    let camera = points.first().copied().unwrap_or_default();
+    let (o, displacement) = procedural_displacement(o, camera.y, params.planet.seed);
+    let ground = displacement.as_ref().map(|_| Arc::new(Ground::new(layers.clone(), climate, params.glacier.clone().unwrap_or_default(),
+        description.time, params.planet.seed, frame.clone(), &p)));
+    let reach = number(&o, "displacement_reach", 1000.);
+    Some(points.iter().map(|q| {
+        let (d, h) = undisplaced(q);
+        let near = (q.x - camera.x).hypot(q.z - camera.z) < 0.9 * reach;
+        let top = match (&displacement, &ground) {
+            (Some(g), Some(ground)) if near => {
+                let top = ground_under(&o, g, &relief, &frame, &p, ground.clone(), &d, h);
+                if top > h + 0.05 {
+                    say(format!("Landscape: the ground's detail stands {:.2} m higher under [{:.0}, {:.0}]", top - h, q.x, q.z));
+                }
+                top
+            }
+            _ => h,
+        };
+        frame.to_scene(&d, top + q.y)
     }).collect())
+}
+
+/// The height (metres above sea level) of the landscape's displaced ground (`displacement`,
+/// as `displaced_patches` draws it with `o`'s settings) at direction `d`, where the relief
+/// is `h`: found by building the displaced surface over a few metres about `d` and casting a
+/// ray down onto it, so that a camera put above it isn't inside a ledge or a dome of rock
+/// (the relief alone leaves the detail out, metres of it on bare rock, `terrain::detail`).
+/// Never below the highest point of the surface within a few centimetres, so a camera clears
+/// the ground's roughness about it as well.
+#[allow(clippy::too_many_arguments)]
+fn ground_under(o: &Value, displacement: &Value, relief: &Relief, frame: &Frame, p: &SceneryParams, ground: Arc<Ground>, d: &Vector3<f64>, h: f64) -> f64 {
+    use crate::procedural::heightmap::HeightGrid;
+    use crate::shapes::displaced::DisplacedTerrain;
+    let (tx, tz) = frame.tangent(d);
+    let local = Local::under(frame, tx, tz);
+    let view = Viewpoint { location: frame.to_scene(d, h + 2.) };
+    let clipmap = Clipmap::new(relief, frame, &view, p);
+    // Wide enough for the detail's sideways reach on the steepest ground (it moves the ground
+    // along its normal), in cells fine enough for its relief.
+    let half = 2. * crate::terrain::detail::REACH;
+    let cell = number(o, "displacement_spacing", 2.).clamp(0.1, 0.25);
+    let surface = Surface { relief, frame, local: &local, clipmap: &clipmap, cell };
+    let grid = Arc::new(HeightGrid::sample(&surface, (-half, -half), (half, half), cell));
+    let mut po = o.clone();
+    po["displacement_detail"] = serde_json::json!({"level": 1});
+    po["displacement_falloff"] = 0.into();
+    po["camera"] = Value::Null;
+    let displacement = SceneFile::parse_displacement(displacement, &po);
+    let Ok(terrain) = DisplacedTerrain::of(grid, displacement, None, None) else { return h };
+    let terrain = terrain.placed(local.origin, local.axes).with_fields(ground);
+    let below = |x: f64, z: f64| terrain.intersects(&Ray { ro: Vector3::new(x, 1e4, z), rd: -Vector3::y() }).map(|i| i.point.y);
+    // Under the point, and about it within a few centimetres.
+    let r = 0.1;
+    let around = [(0., 0.), (r, 0.), (-r, 0.), (0., r), (0., -r)];
+    let top = around.iter().filter_map(|&(x, z)| below(x, z)).fold(f64::NEG_INFINITY, f64::max);
+    if top.is_finite() {
+        // Heights in the local frame are above sea level under the point.
+        let (_, above) = frame.on_planet(&local.to_scene(&Vector3::new(0., top, 0.)));
+        above
+    } else { h }
 }
 
 /// How many of each kind of feature are given views, and how many views of each are written.
@@ -1754,3 +1816,4 @@ mod tests {
         assert!(obj.geometry.intersects(&r).is_some());
     }
 }
+

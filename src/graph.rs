@@ -163,6 +163,10 @@ pub enum Field {
     /// floods scour too often for plants to hold (`Carve::channel`); far from rivers, as
     /// `river`.
     Channel,
+    /// Whether water covers the point, 1, or not, 0: a lake, a river or its bars (the bed
+    /// floods scour), the sea or its swash (a full-scale landscape's, as it draws them; 0
+    /// elsewhere). For keeping what grows or lies on the ground out of the water.
+    Water,
     /// The rock exposed (`terrain::geology::Rock`), by number: 0 sediment, 1 shale,
     /// 2 sandstone, 3 limestone, 4 quartzite, 5 schist, 6 gneiss, 7 granite, 8 basalt. The
     /// bedrock is that at the point's own height, so beds show as bands across slopes.
@@ -220,6 +224,7 @@ impl Field {
             "grain" => Field::Grain,
             "river" => Field::River,
             "channel" => Field::Channel,
+            "water" => Field::Water,
             "rock" => Field::Rock,
             "hardness" => Field::Hardness,
             "playa" => Field::Playa,
@@ -229,7 +234,7 @@ impl Field {
             "canopy" => Field::Canopy,
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, rock, bedrock, hardness, playa, till, sand or canopy", s)),
         })
     }
 }
@@ -647,6 +652,10 @@ impl Node {
     fn finest(&self) -> f64 {
         self.op.finest()
     }
+
+    fn coarsest(&self) -> f64 {
+        self.op.coarsest()
+    }
 }
 
 impl Op {
@@ -720,6 +729,35 @@ impl Op {
             Op::Warp { input, .. } => input.range(),
             Op::Talus(t) => t.range(),
         }
+    }
+
+    /// The size of the coarsest detail the node can make (metres): beyond a few times this,
+    /// its value at a point is a draw from the same distribution everywhere, so over a
+    /// footprint that much wider its mean is the pattern's mean. Infinite for a node that
+    /// changes over any distance (gradients, slopes, fields, expressions of the point), none
+    /// for a constant.
+    fn coarsest(&self) -> f64 {
+        let children: Vec<&Node> = match self {
+            Op::Const(_) => return 0.,
+            Op::Fractal { scale, .. } | Op::Cells { scale, .. } => return *scale,
+            Op::Gabor { noise, .. } => return (1. / noise.frequency).max(1. / noise.bandwidth),
+            Op::Checker { size, .. } => return *size,
+            Op::Brick { size, .. } => return size.max(),
+            Op::Bombing(b, _) => return b.cell.max(b.size.1),
+            Op::Transform { input, shrink, .. } => return input.coarsest() / shrink.max(1e-12),
+            // (Bands of a stationary input are stationary: a gradient's are not.)
+            Op::Wave { input, .. } => return input.coarsest(),
+            Op::Gradient { .. } | Op::Rings { .. } | Op::Spherical { .. } | Op::Occlusion { .. }
+                | Op::Slope { .. } | Op::Altitude { .. } | Op::Aspect { .. } | Op::Field { .. } | Op::Biome { .. }
+                | Op::Strata { .. } | Op::CrossBeds { .. } | Op::Ground { .. } | Op::Expr { .. } | Op::Talus(_) => return f64::INFINITY,
+            Op::Add(v) | Op::Multiply(v) | Op::Min(v) | Op::Max(v) => v.iter().collect(),
+            Op::Subtract(a, b) => vec![a, b],
+            Op::Blend { a, b, mask } => vec![a, b, mask],
+            Op::Clamp { input, .. } | Op::Abs(input) | Op::Power { input, .. } | Op::Smoothstep { input, .. }
+                | Op::Remap { input, .. } | Op::Terrace { input, .. } => vec![input],
+            Op::Warp { input, by } => vec![input, &by[0], &by[1], &by[2]],
+        };
+        children.into_iter().map(Node::coarsest).fold(0., f64::max)
     }
 
     /// The size of the finest detail the node can make (metres): fractals' `smallest`, cells'
@@ -967,6 +1005,12 @@ impl Graph {
     /// The size of the finest detail the graph makes, metres (infinite for none).
     pub fn finest(&self) -> f64 {
         self.root.finest()
+    }
+
+    /// The size of the coarsest detail the graph makes, metres (`Op::coarsest`: infinite for a
+    /// graph that changes over any distance).
+    pub fn coarsest(&self) -> f64 {
+        self.root.coarsest()
     }
 }
 

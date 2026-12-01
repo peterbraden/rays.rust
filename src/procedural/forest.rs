@@ -70,6 +70,26 @@ impl<T: Geometry> Geometry for PartOf<T> {
         self.item.occludes(r, min, max)
     }
 
+    // Its item's primitives, their faces this part's as its hits' are (`own`).
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        Some(self.item.flatten_faces()?.into_iter().map(|(p, face)| (p, (self.part << PART_SHIFT) | (face & ((1 << PART_SHIFT) - 1)))).collect())
+    }
+
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        Some(self.flatten_faces()?.into_iter().map(|(p, face)| (p, face, 0)).collect())
+    }
+
+    // Its item's primitives and cards, the faces of both this part's.
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> {
+        Some(self.item.flatten_cards()?.map_faces(|face| (self.part << PART_SHIFT) | (face & ((1 << PART_SHIFT) - 1))))
+    }
+
+    // Its item's copy, its faces this part's (as `own`).
+    fn instance(&self) -> Option<crate::shapes::geometry::Instanced> {
+        let mask = (1 << PART_SHIFT) - 1;
+        self.item.instance().map(|i| crate::shapes::geometry::Instanced { keep: i.keep & mask, add: (i.add & mask) | (self.part << PART_SHIFT), ..i })
+    }
+
     fn bounds(&self) -> BBox {
         self.item.bounds()
     }
@@ -213,16 +233,20 @@ impl Placed {
     /// crown. The trees' BVH is the forest's largest cost, and looser boxes are entered by
     /// more rays.
     pub fn bounds(&self, model: &Model) -> BBox {
+        model.transformed_bounds(&self.transform())
+    }
+
+    /// Its map from the model's frame to the world: as `world_point`, mirror, scale, turn
+    /// about the vertical, then move.
+    pub fn transform(&self) -> crate::na::Affine3<f64> {
         let (c, s) = self.turn();
         let (k, sx) = (self.scale(), self.sx());
         let at = self.at();
-        // As `world_point`: mirror, scale, turn about the vertical, then move.
-        let m = crate::na::Matrix4::new(
+        crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new(
             c * sx * k, 0., s * k, at.x,
             0., k, 0., at.y,
             -s * sx * k, 0., c * k, at.z,
-            0., 0., 0., 1.);
-        model.transformed_bounds(&crate::na::Affine3::from_matrix_unchecked(m))
+            0., 0., 0., 1.))
     }
 }
 
@@ -276,6 +300,14 @@ impl Geometry for Stand {
 
     fn primitives(&self) -> u64 {
         self.primitives
+    }
+
+    // Each tree, a copy of its model (`Placed::transform`): instances for the wavefront's
+    // kernels where every model flattens (`flat::prototypes_of`).
+    fn instances(&self) -> Option<Vec<crate::shapes::geometry::Instanced>> {
+        Some(self.trees.iter().map(|t| crate::shapes::geometry::Instanced {
+            shape: self.models[t.model()].clone(), transform: t.transform(), keep: u32::MAX, add: 0,
+        }).collect())
     }
 }
 

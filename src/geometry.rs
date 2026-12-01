@@ -89,6 +89,17 @@ pub fn take_sampler() -> Option<crate::sampler::SampleState> {
     SOBOL.with(|s| s.borrow_mut().take())
 }
 
+/// `rand()`'s state on this thread, the generator and the sampler (`path::save`).
+pub(crate) fn rand_state() -> (Pcg32, Option<crate::sampler::SampleState>) {
+    (RNG.with(|r| r.borrow().clone()), SOBOL.with(|s| s.borrow().clone()))
+}
+
+/// Put back `rand()`'s state as `rand_state` gave it (`path::restore`).
+pub(crate) fn restore_rand(rng: Pcg32, sampler: Option<crate::sampler::SampleState>) {
+    RNG.with(|r| *r.borrow_mut() = rng);
+    SOBOL.with(|s| *s.borrow_mut() = sampler);
+}
+
 /// Uniform in [0, 1): the next dimension of the current Sobol' sample, if there is one
 /// (`begin_sample`), and otherwise from this thread's generator.
 pub fn rand() -> f64 {

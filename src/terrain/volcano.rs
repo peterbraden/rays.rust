@@ -148,6 +148,14 @@ impl Form {
         }
     }
 
+    /// Its crater's radius, metres, if it has one.
+    fn crater(&self) -> Option<f64> {
+        match *self {
+            Form::Shield => None,
+            Form::Strato { crater } | Form::Cinder { crater } => Some(crater),
+        }
+    }
+
     /// The weights' integral over the whole cone (square metres, times its height), found
     /// numerically.
     fn integral(&self, r: f64) -> f64 {
@@ -389,12 +397,18 @@ fn place(vent: &mut Vent, domain: &Domain) {
     let caldera = vent.caldera.map_or(0., |(r, _)| r);
     let mut seen = BTreeSet::from([start]);
     let mut queue = VecDeque::from([start]);
+    // A crater narrower than the vent's cell isn't resolved: that cell is the summit, its rim.
+    let rim = vent.form.crater().map(|c| c.min(0.5 * vent.cone_radius)).filter(|&c| c < 0.5 * cell_size);
     while let Some(c) = queue.pop_front() {
         let d = distance(c);
-        let w = vent.form.weight(d, vent.cone_radius);
+        let mut w = vent.form.weight(d, vent.cone_radius);
+        if Some(c) == vent.cell {
+            // (Cells larger than the cone hold it all.)
+            if w <= 0. { w = 1.; }
+            if let Some(rim) = rim { w = w.max(vent.form.weight(rim, vent.cone_radius)); }
+        }
         if w > 0. { vent.cone.push((c, w)); }
         if w > SUMMIT { vent.summit.push(c); }
-        else if Some(c) == vent.cell { vent.cone.push((c, 1.)); } // cells larger than the cone
         if d < caldera { vent.collapse.push((c, d)); }
         if d >= vent.cone_radius { continue; }
         for l in domain.links(c) {
@@ -631,6 +645,22 @@ mod tests {
         for l in d.links(c) { assert!(cone[c] >= cone[l.to], "{} vs {}", cone[c], cone[l.to]); }
         // About each volcano, a field of cinder cones.
         assert!(vs.iter().filter(|v| matches!(v.form, Form::Cinder { .. })).count() >= 4 * inside.iter().filter(|v| matches!(v.form, Form::Strato { .. })).count());
+    }
+
+    #[test]
+    fn test_a_cinder_cone_on_a_fine_grid_is_a_cone() {
+        // On cells finer than its crater, a cinder cone is a ring of rim about a crater, its vent
+        // the crater's floor (once, the vent's cell standing as a spire hundreds of metres over
+        // it: counted both by its weight and as if the cone were smaller than its cell).
+        let planet = Planet::new(PlanetParams { seed: 5, ..PlanetParams::default() });
+        let d = Domain::patch(10., 20., 128, 30., planet.params.radius);
+        let centre = d.len() / 2 + 64;
+        let v = Vent::new(d.dirs[centre], (0., 100.), 3e5, 3, Form::Cinder { crater: 120. }, 400., 0., 8., None, &d);
+        assert_eq!(v.cone.iter().filter(|(c, _)| *c == centre).count(), 1);
+        let (mut ground, mut lava, fixed) = (vec![0.; d.len()], vec![0.; d.len()], vec![false; d.len()]);
+        erupt(&d, std::slice::from_ref(&v), &VolcanoParams::default(), 0., 100., &mut ground, &mut lava, &fixed, None);
+        let rim = (0..d.len()).filter(|&i| d.radius * d.dirs[i].angle(&d.dirs[centre]) > 60.).map(|i| ground[i]).fold(0., f64::max);
+        assert!(rim > 50. && ground[centre] < 0.8 * rim, "vent {} m, rim {} m", ground[centre], rim);
     }
 
     #[test]

@@ -259,6 +259,15 @@ impl Geometry for Tagged {
     fn sample_surface(&self, u: [f64; 3]) -> Option<(Vector3<f64>, Vector3<f64>)> {
         self.item.sample_surface(u)
     }
+
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        self.item.flatten_faces()
+    }
+
+    // Its item's primitives, of this part where the item doesn't name one (as `tag`).
+    fn flatten_tagged(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32, u32)>> {
+        Some(self.item.flatten_tagged()?.into_iter().map(|(p, face, part)| (p, face, if part == 0 { self.part } else { part })).collect())
+    }
 }
 
 /// Many shapes, each showing its nearest hit: a union of shapes that don't overlap, in a

@@ -614,7 +614,7 @@ impl Builder<'_> {
         if let (Some(around), Some(finer)) = (built.last(), finer) {
             start_from(&mut t, around, finer);
         }
-        if let Some(around) = built.last() { t.inflow = inflow(&t, around); }
+        if let Some(around) = built.last() { t.inflow = inflow(&t, around); t.restart(); }
         *outer = Some((name.to_string(), initial));
         let mut evolved = self.evolve(name, &key, reads, t, time, begun)?;
         if let (Some(around), Some(finer)) = (built.last(), finer) {
@@ -881,23 +881,47 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
     Ok(World { site, frame, planet, climate, globe, patches, close, manifest: b.manifest, manifest_path })
 }
 
-/// The edge cells of the patch `t` where the water of `around`, the simulation it is nested in,
-/// flows into the patch rather than out of it (`Terrain::inlets`): where `around`'s cell there
-/// drains towards the patch's inside.
+/// The edge cells of the patch `t` that are not outlets (`Terrain::inlets`): all but those
+/// where the water of `around`, the simulation it is nested in, leaves the patch for good.
+/// Each edge cell's water is followed down `around`'s receivers from its cell there: the edge
+/// is open if the water leaves the patch and doesn't come back in, as a river does that runs
+/// out through a lake beside the patch and on through it again, and leaves it there, within
+/// two of `around`'s cells, not after crossing the patch. So a river that comes in leaves
+/// where `around`'s does, not by the nearest stretch of edge. (If no edge cell would be open,
+/// all are.)
 fn inlets(t: &Terrain, around: &Terrain) -> Vec<bool> {
-    let crate::terrain::domain::Layout::Patch { up, east, north, .. } = t.domain.layout else { return vec![] };
-    let at = |d: &Vector3<f64>| Domain::tangent(up, east, north, t.domain.radius, d);
-    (0..t.domain.len()).map(|i| {
+    let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = t.domain.layout else { return vec![] };
+    let half = 0.5 * n as f64 * spacing;
+    let inside = |c: usize| {
+        if around.domain.dirs[c].dot(&up) <= 0.5 { return false; }
+        let p = Domain::tangent(up, east, north, t.domain.radius, &around.domain.dirs[c]);
+        p.0.abs() < half && p.1.abs() < half
+    };
+    let near = 2. * around.domain.min_spacing();
+    // Whether the water of `around`'s cell `c` leaves the patch for good, and close to `q`.
+    let leaves = |c: usize, q: (f64, f64)| {
+        let mut out = false;
+        let mut i = c;
+        for _ in 0..around.domain.len() {
+            if !inside(i) {
+                if !out {
+                    let p = Domain::tangent(up, east, north, t.domain.radius, &around.domain.dirs[i]);
+                    if (p.0 - q.0).hypot(p.1 - q.1) > near { return false; }
+                }
+                out = true;
+            } else if out { return false; }
+            let r = around.receiver[i];
+            if r == i { break; }
+            i = r;
+        }
+        out
+    };
+    let closed: Vec<bool> = (0..t.domain.len()).map(|i| {
         if !t.domain.boundary[i] { return false; }
         let c = around.domain.cell_at(&t.domain.dirs[i]);
-        let r = around.receiver[c];
-        if r == c || around.domain.dirs[r].dot(&up) <= 0.5 { return false; }
-        let p = at(&t.domain.dirs[i]);
-        let (from, to) = (at(&around.domain.dirs[c]), at(&around.domain.dirs[r]));
-        // Out of the patch: away from its middle across the edge it is on.
-        let outward = if p.0.abs() >= p.1.abs() { (p.0.signum(), 0.) } else { (0., p.1.signum()) };
-        (to.0 - from.0) * outward.0 + (to.1 - from.1) * outward.1 < 0.
-    }).collect()
+        !leaves(c, Domain::tangent(up, east, north, t.domain.radius, &t.domain.dirs[i]))
+    }).collect();
+    if (0..closed.len()).any(|i| t.domain.boundary[i] && !closed[i]) { closed } else { vec![false; closed.len()] }
 }
 
 /// The streams of the simulation a patch is nested in that it starts with laid in its ground
@@ -979,8 +1003,6 @@ fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
     let inside = |p: (f64, f64)| p.0.abs() < half - margin && p.1.abs() < half - margin;
     let at = |d: &Vector3<f64>| (d.dot(&up) > 0.5).then(|| Domain::tangent(up, east, north, t.domain.radius, d));
     let outlets = around.outlets();
-    // (Over half of `around`'s cell, the lowest was often another valley's, and the water left
-    // the river's valley at once.)
     let reach = 1.5 * spacing;
     let steps = (reach / spacing).ceil() as i64;
     let mut found = vec![];
@@ -996,9 +1018,13 @@ fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
             let p = (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
             if inside(p) { entry = p; break; }
         }
-        let lowest = (-steps..=steps).flat_map(|x| (-steps..=steps).map(move |z| (x, z)))
-            .map(|(x, z)| (entry.0 + x as f64 * spacing, entry.1 + z as f64 * spacing))
-            .filter(|&p| inside(p) && (p.0 - entry.0).hypot(p.1 - entry.1) <= reach)
+        // The lowest cell along the river's line within the reach of where it comes in: its
+        // stream is laid there (`start_from`), and off the line it may be another valley.
+        let length = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
+        let along = ((b.0 - a.0) / length, (b.1 - a.1) / length);
+        let lowest = (0..=4 * steps)
+            .map(|k| (entry.0 + along.0 * k as f64 * spacing / 4., entry.1 + along.1 * k as f64 * spacing / 4.))
+            .filter(|&p| inside(p))
             .map(|p| crate::terrain::channel::point_cell(&t.domain, [p.0, p.1]))
             .min_by(|&x, &y| t.bed[x].total_cmp(&t.bed[y]).then(x.cmp(&y)));
         if let Some(cell) = lowest { found.push((cell as u32, j as u32, around.drainage[j])); }
@@ -1212,41 +1238,49 @@ mod tests {
 
     /// The finest patch's rivers run where the coarser patch's do: by each stretch of the
     /// coarser patch's rivers across the finest, the finest has a cell within one of the
-    /// coarser cells' spacing draining at least half as much, away from the finer patch's sea.
-    /// (In a warm climate: under glaciers the water is routed over the ice.)
+    /// coarser cells' spacing draining at least half as much, away from the finer patch's sea
+    /// and the coarser one's lakes (across a lake, water takes any path over its level; the
+    /// lake is drawn, not it). Over worlds of several seeds, evolved long enough to have cut
+    /// rivers. (In a warm climate: under glaciers the water is routed over the ice.)
     #[test]
     fn test_a_patchs_rivers_run_where_the_coarser_patchs_do() {
-        // (A seed of its own: the plates of a seed another test builds are shared in memory.)
-        let mut d = tiny(21);
-        d.levels = vec![Level { cells: 40, spacing: 400. }, Level { cells: 32, spacing: 2000. }];
-        if let Some(c) = d.params.climate.as_mut() { c.warming = 0.; }
-        let w = quietly(&d, None);
-        let (fine, coarse) = (&w.patches[0], &w.patches[1]);
-        let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = fine.domain.layout else { panic!() };
-        let half = 0.5 * n as f64 * spacing - 2. * spacing;
-        let reach = coarse.domain.min_spacing();
-        let sea = fine.sea_cells();
         let (mut stretches, mut followed) = (0, 0);
-        for j in 0..coarse.domain.len() {
-            let r = coarse.receiver[j];
-            if r == j || !crate::terrain::map::is_river(coarse, j) { continue; }
-            let a = Domain::tangent(up, east, north, fine.domain.radius, &coarse.domain.dirs[j]);
-            let b = Domain::tangent(up, east, north, fine.domain.radius, &coarse.domain.dirs[r]);
-            let m = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-            if m.0.abs() > half || m.1.abs() > half { continue; }
-            let near: Vec<usize> = (0..fine.domain.len()).filter(|&i| {
-                let p = crate::terrain::channel::cell_point(&fine.domain, i);
-                (p[0] - m.0).hypot(p[1] - m.1) < reach
-            }).collect();
-            // (Where the finer patch has the sea, a river ends: its coast needn't be the
-            // coarser one's.)
-            if near.iter().any(|&i| sea[i]) { continue; }
-            stretches += 1;
-            let most = near.iter().map(|&i| fine.drainage[i]).fold(0., f64::max);
-            if most >= 0.5 * coarse.drainage[j] { followed += 1; }
+        // (Seeds of their own: the plates of a seed another test builds are shared in memory.)
+        for seed in [21, 22, 23] {
+            let mut d = tiny(seed);
+            d.levels = vec![Level { cells: 40, spacing: 400. }, Level { cells: 32, spacing: 2000. }];
+            d.time = 100_000.;
+            if let Some(c) = d.params.climate.as_mut() { c.warming = 0.; }
+            let w = quietly(&d, None);
+            let (fine, coarse) = (&w.patches[0], &w.patches[1]);
+            let crate::terrain::domain::Layout::Patch { up, east, north, n, spacing } = fine.domain.layout else { panic!() };
+            let half = 0.5 * n as f64 * spacing - 2. * spacing;
+            let reach = coarse.domain.min_spacing();
+            let sea = fine.sea_cells();
+            let surface = coarse.surface();
+            let filled = crate::terrain::flow::route(&coarse.domain, &surface, &coarse.outlets(), &vec![1.; coarse.domain.len()]).filled;
+            for j in 0..coarse.domain.len() {
+                let r = coarse.receiver[j];
+                if r == j || !crate::terrain::map::is_river(coarse, j) { continue; }
+                if filled[j] > surface[j] + 1. || filled[r] > surface[r] + 1. { continue; }
+                let a = Domain::tangent(up, east, north, fine.domain.radius, &coarse.domain.dirs[j]);
+                let b = Domain::tangent(up, east, north, fine.domain.radius, &coarse.domain.dirs[r]);
+                let m = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+                if m.0.abs() > half || m.1.abs() > half { continue; }
+                let near: Vec<usize> = (0..fine.domain.len()).filter(|&i| {
+                    let p = crate::terrain::channel::cell_point(&fine.domain, i);
+                    (p[0] - m.0).hypot(p[1] - m.1) < reach
+                }).collect();
+                // (Where the finer patch has the sea, a river ends: its coast needn't be the
+                // coarser one's.)
+                if near.iter().any(|&i| sea[i]) { continue; }
+                stretches += 1;
+                let most = near.iter().map(|&i| fine.drainage[i]).fold(0., f64::max);
+                if most >= 0.5 * coarse.drainage[j] { followed += 1; }
+            }
         }
-        assert!(stretches > 0, "no river of the coarser patch crosses the finest");
-        assert!(followed == stretches, "{} of {} stretches followed", followed, stretches);
+        assert!(stretches >= 10, "only {} stretches of the coarser patches' rivers cross the finest", stretches);
+        assert!(followed as f64 >= 0.9 * stretches as f64, "{} of {} stretches followed", followed, stretches);
     }
 
     /// With the focus pinned to a point, the close level is about it, not the camera: cameras

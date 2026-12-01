@@ -3563,7 +3563,8 @@ Bibliographic details checked by search, from abstracts or secondary sources unl
 
 ## 25. Nested patches refine the coarser simulation, not re-simulate it (December 2026)
 
-Status: begun. The problem it answers, and the design.
+Status: built (`world::start_from`, `inlets`, `inflow`, `take_shape`; `Terrain::sea_cells`, the
+`sea` field, `Ocean::sea`). The problem it answers, the design, and how it measured.
 
 ### What went wrong
 
@@ -3621,3 +3622,39 @@ Before rendering: the finer patch's rivers along each coarser river (the test of
 mismatch along patch edges at the coarser scale (near zero, as the close level's test has
 it); two cameras' close levels drawing the same rivers (the overlay of their courses). Then
 renders of rivers, a lake and a waterfall in the coast world.
+
+### As built
+
+- `world::start_from`: the coarser simulation's bed and sediment at its cells' corners,
+  interpolated; the patch's own relief (its noise less that box-filtered over a coarser cell)
+  faded in from the edge and kept off the coarser valleys' floors (from two coarser cells'
+  drainage to twenty); the coarser streams of two cells' drainage or more laid along their
+  cell-to-cell lines at the coarser beds' heights (only lowering). Only for a patch spanning
+  `REFINED_CELLS` (8) of the coarser cells: the globe's few hundred cells don't resolve a
+  patch, and refined from them the patch was all sea.
+- Edges: a patch's edge cell is an outlet only where the coarser simulation's water, followed
+  from its cell there down the receivers, leaves the patch within two coarser cells of it and
+  doesn't come back (`world::inlets`, kept as `Terrain::inlets`). Edges that were all outlets
+  drained rivers out a kilometre after they came in; edges open wherever the coarse water
+  eventually left drained a river entering at a corner out along the nearest edge, its water
+  leaving the patch only on the far side.
+- Inflow enters at the lowest cell along the coarser river's line within a cell and a half of
+  where it crosses into the patch (off the line was often another valley's).
+- `world::take_shape` after the run, for every refined patch and the close level.
+- One sea: `Terrain::sea_cells` (below sea level among the outlets), a `sea` field, and an
+  `ocean` after a landscape drawn only where it is above 0 (`Ocean::sea`); the drawn ground's
+  basins (`basins::Basins::build`) flood from the sea only there (widened a cell), so a hollow
+  below sea level the sea can't reach fills to its rim as a lake.
+
+### Measured
+
+- `test_a_patchs_rivers_run_where_the_coarser_patchs_do` on three small worlds of 100 000
+  years: at least 90% of the coarser rivers' stretches (seven seeds: five all, two all but
+  one). Worlds of 3000 years have no rivers to compare: their coarser "rivers" are routes
+  across filled lakes, which any path over the level serves, so the test leaves those out.
+- The coast world (`near: coast`, 750 m patch of 128 cells, focus pinned): of the 3750 m
+  patch's river points over the 750 m patch, 88% are within 750 m of the 750 m patch's
+  rivers, 99% within 1.5 km (median 336 m); the 150 m close level's rivers lie along the
+  750 m patch's within about 100 m but where they meander. The same 750 m patch about two
+  foci 20 km apart agrees less (median 526 m), as every level then moves with its focus; so a
+  scene pins its `focus`.

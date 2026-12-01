@@ -1384,15 +1384,18 @@ pub enum Bare {
     /// glassy skin, in lobes with ropy folds; fresh ʻaʻā, rubble of clinker, rusty where it
     /// oxidised; and old lava of either, its skin weathered off, browner, spotted with lichen.
     Pahoehoe, Aa, OldLava,
+    /// A desert's open ground between its plants: a hot desert's stones packed in an ochre
+    /// crust of fine soil, and a cold desert's dry gravelly soil, pale lime crust showing.
+    Pavement, Caliche,
     Rock(Rock),
 }
 
 impl Bare {
     /// The kinds that aren't a rock of their own, in the order of their indices.
-    const LOOSE: [Bare; 20] = [
+    const LOOSE: [Bare; 22] = [
         Bare::Plain, Bare::Scree, Bare::Sand, Bare::Gravel, Bare::Pebbles, Bare::Shingle, Bare::Rubble,
         Bare::Laterite, Bare::Dirt, Bare::Crust, Bare::Bedded, Bare::Foliated, Bare::Mossy, Bare::Lichened,
-        Bare::Floor, Bare::Woods, Bare::Conifers, Bare::Pahoehoe, Bare::Aa, Bare::OldLava,
+        Bare::Floor, Bare::Woods, Bare::Conifers, Bare::Pahoehoe, Bare::Aa, Bare::OldLava, Bare::Pavement, Bare::Caliche,
     ];
     const COUNT: usize = Bare::LOOSE.len() + 9;
 
@@ -1435,6 +1438,8 @@ impl Bare {
             Bare::Foliated => "foliated_rock",
             Bare::Mossy => "mossy_slab",
             Bare::Lichened => "lichened_ironstone",
+            Bare::Pavement => "desert_pavement",
+            Bare::Caliche => "caliche_ground",
             Bare::Floor | Bare::Woods | Bare::Conifers | Bare::Pahoehoe | Bare::Aa | Bare::OldLava => return None,
             Bare::Rock(r) => match r {
                 Rock::Sediment => "scree",
@@ -2067,7 +2072,7 @@ impl Ground {
         // a lawn.
         let planted = self.canopy.planted(p.x, p.z);
         let below = (1. - smoothstep(tree - 150., tree + 50., h)) * smoothstep(0.7, 0.8, flat);
-        let (mut ground, dry, tropical, wooded, trees, needles, shaded) = match &self.climate {
+        let (mut ground, dry, tropical, wooded, trees, needles, shaded, desert) = match &self.climate {
             Some(_) => {
                 let local = self.wandering_climate(&d, h, 2. * rand() - 1.).expect("a climate");
                 let biome = Biome::of(&local);
@@ -2099,20 +2104,24 @@ impl Ground {
                 let scrub = (self.regions.scrub(biome, &at) * (0.5 + 1.0 * n(150., 0.23))).clamp(0., 1.)
                     * (1. - self.canopy.shrubs_planted(p.x, p.z)) * (1. - smoothstep(snowline - 300., snowline, h)) * (1. - trees);
                 g = mix(g, colour(SCRUB), scrub);
-                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted)
+                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted,
+                    match biome { Biome::HotDesert => Some(Bare::Pavement), Biome::ColdDesert => Some(Bare::Caliche), _ => None })
             }
             None => {
                 let closed = smoothstep(0.38, 0.55, n(2500., 0.5) + 0.12 * n(60., 0.55) + 0.25 * (1. - flat)) * below;
                 let forest = closed * (1. - planted);
-                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3, closed * planted)
+                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3, closed * planted, None)
             }
         };
         // Alpine meadow from the treeline up, patchy as the open ground below, and broken by
         // stony ground where the soil thins.
         let meadow = mix(open_ground(colour(MEADOW), flat, &n), colour(SCREE) * (0.8 + 0.4 * n(45., 0.13)), 0.6 * smoothstep(0.5, 0.75, n(180., 0.91) + 0.3 * (1. - flat)));
         ground = mix(ground, meadow, smoothstep(tree - 100., tree + 200., h));
-        // The kinds of bare ground, blended as their colours are: the woods' canopy first.
-        let mut shares = Shares::of(Bare::Plain);
+        // The kinds of bare ground, blended as their colours are: the woods' canopy first. (A
+        // desert's open ground is stony soil, drawn by its material; elsewhere it is grass,
+        // its colour. Drawn as its colour in a desert too, it was a smooth putty.)
+        let open = desert.unwrap_or(Bare::Plain);
+        let mut shares = Shares::of(open);
         let mut canopy = Shares::of(Bare::Woods);
         canopy.mix(Shares::of(Bare::Conifers), needles);
         shares.mix(canopy, trees);
@@ -2125,7 +2134,7 @@ impl Ground {
             let g = grown * smoothstep(0.3, 0.6, n(200., 0.45));
             ground = mix(rubble, ground, g);
             shares = Shares::of(Bare::Rubble);
-            shares.mix(Shares::of(Bare::Plain), g);
+            shares.mix(Shares::of(open), g);
         }
         if class == ALLUVIUM {
             // Valley floors: fields and meadows where it is wet enough, gravel where it is too

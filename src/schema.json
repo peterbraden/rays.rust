@@ -8560,6 +8560,8 @@
         {"name": "convective", "kind": "json", "default": null, "doc": "Cumulus and cumulonimbus: false, or amount, cell_size, overshoot, anvil_depth and its look."},
         {"name": "high", "kind": "json", "default": null, "doc": "Cirrus: false, or amount and Hogan and Kew's cirrus parameters."},
         {"name": "rain", "kind": "json", "default": null, "doc": "Rain shafts: false, or shower_rate, streakiness, streak_size."},
+        {"name": "land", "kind": "number", "default": 0, "doc": "How much of the surface is land when there is no landscape (0 all sea).", "min": 0, "max": 1},
+        {"name": "fog", "kind": "json", "default": "auto", "doc": "Fog and haze over the scene's ground from the weather's boundary layer at the origin: auto where it is foggy, true, false, or a boundary_layer's settings."},
         {"name": "systems", "kind": "json", "default": null, "doc": "Systems to add: a list of {type: cyclone | anticyclone | tropical_cyclone, lat, lon or offset, radius, intensity, stage}."},
         {"name": "map", "kind": "path", "default": null, "doc": "Write a satellite's view of the weather to this PNG."}
       ]

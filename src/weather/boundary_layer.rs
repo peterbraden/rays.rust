@@ -150,6 +150,11 @@ impl Parcel {
 /// dew point (Gultepe et al. 2007: radiation fog's liquid water content 0.05 to 0.3 g/m³,
 /// seldom above 0.5).
 pub const FOG_WATER: f64 = 3e-4;
+/// How far below its dew point (K) mature fog holds its air, at its base (and three times as
+/// far at its top): the water it holds (`mature_fog`).
+const SUBSATURATION: f64 = 0.5;
+/// Over how many kelvin of the ground's air below its dew point fog matures.
+const MATURING: f64 = 1.5;
 /// Over how many metres above the cap the vapour thins by e.
 const MOISTURE_SCALE: f64 = 2500.;
 /// Over how many metres above the cap the aerosol thins by e, and the share left just above it.
@@ -187,9 +192,14 @@ impl BoundaryLayer {
     }
 
     /// How much colder the ground's air is than the mixed layer's, extrapolated down to it:
-    /// the surface inversion's warming plus the mixed layer's lapse over its depth.
+    /// the surface inversion's warming plus the mixed layer's lapse over its depth (once the
+    /// inversion is more than a degree or so).
     fn chill(&self) -> f64 {
-        if self.surface_inversion <= 0. { 0. } else { self.surface_inversion + self.lapse_rate * self.surface_depth }
+        // The layer of chilled air grows with the inversion, so a vanishing one leaves the mixed
+        // layer reaching the ground.
+        let s = self.surface_inversion.max(0.);
+        let grown = (s / 1.5).min(1.);
+        s + self.lapse_rate * self.surface_depth * grown * grown * (3. - 2. * grown)
     }
 
     /// The temperature (°C) at `h` m above the ground, without the surface layer: the mixed
@@ -208,20 +218,82 @@ impl BoundaryLayer {
         ti + self.inversion_strength - self.free_lapse * (h - zi - d)
     }
 
-    /// How much the surface layer chills the air `above` m over the floor its cold air pools
-    /// on, `pool` times as much as over open ground: most at the floor, none at its top.
-    pub fn surface_chill(&self, above: f64, pool: f64) -> f64 {
+    /// How deep the surface layer is over a pool `pool` times as cold as open ground.
+    fn layer_depth(&self, pool: f64) -> f64 {
+        self.surface_depth.max(1.) * pool.sqrt()
+    }
+
+    /// The dew point (°C) at altitude `z`.
+    pub fn dew_point_at(&self, z: f64) -> f64 {
+        thermo::dew_point(self.vapour_at(z - self.ground), BoundaryLayer::pressure(z)) - 273.15
+    }
+
+    /// Fog that has matured over a floor at altitude `floor`: how deep it is (m), and how far it
+    /// has matured (0 to 1).
+    ///
+    /// Fog that forms in the chilled air at the ground doesn't stay a film there: its top
+    /// radiates and cools, overturning it, and it deepens into a well-mixed saturated layer
+    /// with the inversion lifted to its top (R. J. Price, "Radiation fog. Part I: observations of
+    /// stability and drop size distributions", Boundary-Layer Meteorology 139, 2011). The cold
+    /// it holds is the surface layer's (its chill, over a third of its depth), now spread
+    /// through a layer at its dew point, so the fog is as deep as that cold, over how far the
+    /// mixed layer's air is from its dew point. It matures as the ground's air falls
+    /// `MATURING` K below its dew point.
+    pub fn mature_fog(&self, floor: f64, pool: f64) -> (f64, f64) {
+        if self.surface_inversion <= 0. {
+            return (0., 0.);
+        }
+        let chill = self.chill() * pool;
+        let deficit = self.background(floor - self.ground) - self.dew_point_at(floor);
+        let margin = chill - deficit;
+        if margin <= 0. {
+            return (0., 0.);
+        }
+        let x = (margin / MATURING).min(1.);
+        let content = chill * self.layer_depth(pool) / 3.;
+        let depth = (content / (deficit + SUBSATURATION).max(0.5)).min((self.inversion_base - (floor - self.ground)).max(0.));
+        (depth, x * x * (3. - 2. * x))
+    }
+
+    /// How much the surface layer chills the air at altitude `z`, `above` m over the floor its
+    /// cold air pools on, `pool` times as much as over open ground: as first chilled, most at
+    /// the floor and none at the layer's top; and as fog matures (`mature_fog`), the air through
+    /// the fog's depth held just below its dew point (by `SUBSATURATION`, more towards the top,
+    /// where mature fog holds most water), the inversion over its top.
+    pub fn surface_chill(&self, z: f64, above: f64, pool: f64) -> f64 {
         if self.surface_inversion <= 0. {
             return 0.;
         }
-        let depth = self.surface_depth.max(1.) * pool.sqrt();
+        let depth = self.layer_depth(pool);
         let x = (above / depth).clamp(0., 1.);
-        self.chill() * pool * (1. - x) * (1. - x)
+        let first = self.chill() * pool * (1. - x) * (1. - x);
+        let floor = z - above;
+        let (fog, maturity) = self.mature_fog(floor, pool);
+        if maturity <= 0. {
+            return first;
+        }
+        let held = |h: f64| {
+            let at = floor + h;
+            self.background(at - self.ground) - self.dew_point_at(at) + SUBSATURATION * (0.4 + 1.2 * (h / fog.max(1.)).min(1.))
+        };
+        let mature = if above < fog {
+            held(above.max(0.))
+        } else {
+            let w = (above - fog) / (0.5 * depth);
+            (held(fog) * (1. - w).max(0.).powi(2)).max(first)
+        };
+        first + (mature - first) * maturity
     }
 
     /// The temperature (°C) at altitude `z`, `above` m over the floor the cold air pools on.
     pub fn temperature_at(&self, z: f64, above: f64, pool: f64) -> f64 {
-        self.background(z - self.ground) - self.surface_chill(above, pool)
+        self.background(z - self.ground) - self.surface_chill(z, above, pool)
+    }
+
+    /// How high above its floor (m) the surface layer can chill the air at all.
+    pub fn chilled_height(&self, floor: f64, pool: f64) -> f64 {
+        let depth = self.layer_depth(pool);
+        depth.max(self.mature_fog(floor, pool).0 + 0.5 * depth)
     }
 
     /// Vapour (kg/kg) at `h` m above the ground: the mixed layer's, falling through the cap to
@@ -250,7 +322,7 @@ impl BoundaryLayer {
     /// the surface layer's chill condenses, beyond anything the mixed layer would hold there
     /// without it (which is the low cloud's: stratus, not fog).
     pub fn liquid_at(&self, z: f64, above: f64, pool: f64, warmth: f64) -> f64 {
-        let chill = self.surface_chill(above, pool);
+        let chill = self.surface_chill(z, above, pool);
         if chill <= 0. {
             return 0.;
         }
@@ -399,7 +471,8 @@ mod tests {
         let depth = b.fog_depth(0., 1., 0.);
         assert!(depth > 20. && depth < 150., "{}", depth);
         let at = |h: f64| b.fog_extinction(b.liquid_at(h, h, 1., 0.), h).0;
-        assert!(at(1.) > 0.01 && at(1.) > at(depth * 0.5) && at(depth + 5.) == 0., "{} {} {}", at(1.), at(depth * 0.5), at(depth + 5.));
+        // Mature fog: saturated through its depth, holding most water towards its top.
+        assert!(at(1.) > 0.01 && at(depth * 0.8) > at(1.) && at(depth + 5.) == 0., "{} {} {}", at(1.), at(depth * 0.8), at(depth + 5.));
         // Pooled in a valley, it is deeper.
         assert!(b.fog_depth(0., 2., 0.) > depth + 20.);
         // A drier night has none.

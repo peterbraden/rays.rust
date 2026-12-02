@@ -12,7 +12,8 @@
 //!   landscape's, else 45°N 0°; `sun_direction` (by default the skysphere's), which sets the
 //!   season by its declination and where it is afternoon, or else `day_of_year` (random by
 //!   default); `convection_lag` (hours after noon that convection peaks, 3); `earth_radius`.
-//! - The air: `humidity` and `instability` (scales, 1); `tropopause` ([equator, pole], m);
+//! - The air: `humidity` and `instability` (scales, 1); `land` (0 to 1: how much of the
+//!   surface is land when there is no landscape, by default none); `tropopause` ([equator, pole], m);
 //!   `synoptic_size` and `mesoscale_size` (m) of the variations; `itcz` and `storm_track`
 //!   (latitudes, degrees; by default from the climate and season); `climate`: overrides of the
 //!   climate (`tilt`, `solar`, `hadley`, `warming`) when there is no landscape to take it from.
@@ -41,8 +42,13 @@
 //!   a satellite's view of the weather, with its fronts and systems marked, to this PNG
 //!   (`map_width` pixels wide, 2048).
 //!
+//! - `fog`: the boundary layer's fog and haze over the scene's ground (`boundary_layer`,
+//!   `procedural::fog`), from the weather's sounding at the origin: by default where the
+//!   weather makes fog there (clear, calm nights; snowy winters; humid air over cool sea),
+//!   `true` always, `false` never, or an object of the `boundary_layer`'s settings.
+//!
 //! The object becomes one volume per family (`"type": "weather_layer"`), sharing one
-//! weather.
+//! weather, and a `boundary_layer` when there is fog.
 
 use crate::na::Vector3;
 use crate::planet::{GlobalMapping, Planet, EARTH_RADIUS};
@@ -86,6 +92,8 @@ pub fn expand(objects: Vec<Value>) -> Vec<Value> {
     let sun = objects.iter().find(|o| o["type"].as_str() == Some("skysphere"))
         .map(|sky| crate::skysphere::parse_sky_material(sky).sun_direction());
     let landscape = objects.iter().find(|o| o["type"].as_str() == Some("landscape") && o.get("scale").is_none()).cloned();
+    // The ground is a planet's: the boundary layer's heights are over its curve.
+    let planet = landscape.is_some() || objects.iter().any(|o| o["type"].as_str() == Some("planet"));
     let mut out = vec![];
     let mut weathers = vec![];
     for o in objects {
@@ -113,6 +121,9 @@ pub fn expand(objects: Vec<Value>) -> Vec<Value> {
             }
             out.push(serde_json::json!({ "type": "weather_layer", "family": family, "weather": w }));
         }
+        if let Some(air) = boundary_layer(&w, planet) {
+            out.push(air);
+        }
     }
     // A sea under the weather blows with its surface wind at the scene's origin: an ocean
     // with `"wind": "weather"` (`Weather::surface_wind`).
@@ -125,6 +136,44 @@ pub fn expand(objects: Vec<Value>) -> Vec<Value> {
         }
     }
     out
+}
+
+/// The boundary layer at the scene's origin, as a `boundary_layer` object (fog and haze over
+/// the scene's ground, `procedural::fog`), its sounding the weather's there: added where the
+/// weather makes fog (with `"fog"` absent or `"auto"`), always with `"fog": true` or an object
+/// (whose fields override the object's: `extent`, `resolution`, scattering...), never with
+/// `false`.
+pub fn boundary_layer(w: &Value, planet: bool) -> Option<Value> {
+    let spec = &w["fog"];
+    if *spec == Value::Bool(false) {
+        return None;
+    }
+    let weather = weather_of(w);
+    let c = weather.column(&weather.frame.up);
+    let depth = c.fog();
+    if !(spec.is_object() || *spec == Value::Bool(true)) && depth <= 0. {
+        return None;
+    }
+    let a = &c.air;
+    println!("Weather: fog {:.0} m deep over open ground at the origin", depth);
+    let mut o = serde_json::json!({
+        "type": "boundary_layer", "center": [0, 0], "extent": 15000, "resolution": 256,
+        "ground": a.ground, "temperature": a.temperature, "dew_point": a.dew_point,
+        "surface_inversion": a.surface_inversion, "surface_depth": a.surface_depth, "lapse_rate": a.lapse_rate * 1000.,
+        "inversion_base": a.inversion_base, "inversion_strength": a.inversion_strength, "inversion_depth": a.inversion_depth,
+        "free_lapse": a.free_lapse * 1000., "dryness": a.dryness, "trapping": a.trapping,
+        "aerosol": { "extinction": a.aerosol.extinction, "nuclei": a.aerosol.nuclei, "growth": a.aerosol.growth },
+        "seed": SceneFile::parse_seed(w).unwrap_or(0),
+    });
+    if planet {
+        o["planet_radius"] = Value::from(weather.params.radius);
+    }
+    if let Some(m) = spec.as_object() {
+        for (k, v) in m {
+            o[k] = v.clone();
+        }
+    }
+    Some(o)
 }
 
 fn number(o: &Value, k: &str, d: f64) -> f64 {
@@ -165,6 +214,7 @@ pub fn weather_params(o: &Value) -> (WeatherParams, Option<Ground>) {
     p.day_of_year = number(o, "day_of_year", p.day_of_year);
     p.convection_lag = number(o, "convection_lag", p.convection_lag);
     p.humidity = number(o, "humidity", p.humidity).max(0.);
+    p.land = number(o, "land", p.land).clamp(0., 1.);
     p.instability = number(o, "instability", p.instability).max(0.);
     for (k, f) in [("low", &mut p.low), ("mid", &mut p.mid), ("high", &mut p.high), ("convective", &mut p.deep)] {
         *f = number(&o[k], "amount", *f).max(0.);
@@ -376,12 +426,30 @@ mod tests {
     fn test_expand_into_families() {
         let objects = vec![
             serde_json::json!({ "type": "skysphere", "sun_direction": [0, 1, 1] }),
-            serde_json::json!({ "type": "weather", "seed": 3, "rain": false }),
+            serde_json::json!({ "type": "weather", "seed": 3, "rain": false, "fog": false }),
         ];
         let out = expand(objects);
         assert_eq!(out.len(), 5);
         assert!(out[1..].iter().all(|o| o["type"] == "weather_layer" && o["weather"]["sun_direction"].is_array()));
         assert!(out.iter().all(|o| o["family"] != "rain"));
+    }
+
+    #[test]
+    fn test_fog_becomes_a_boundary_layer() {
+        let objects = |fog: Value| vec![
+            serde_json::json!({ "type": "planet" }),
+            serde_json::json!({ "type": "weather", "seed": 3, "fog": fog }),
+        ];
+        let out = expand(objects(serde_json::json!({ "extent": 4000, "g": 0.8 })));
+        let air: Vec<&Value> = out.iter().filter(|o| o["type"] == "boundary_layer").collect();
+        assert_eq!(air.len(), 1);
+        assert_eq!(air[0]["extent"], 4000);
+        assert_eq!(air[0]["planet_radius"], EARTH_RADIUS);
+        assert!(air[0]["temperature"].is_number() && air[0]["aerosol"]["nuclei"].is_number());
+        // It parses as a sounding.
+        let b = SceneFile::parse_sounding(air[0]);
+        assert!(b.dew_point < b.background(0.));
+        assert!(!expand(objects(Value::Bool(false))).iter().any(|o| o["type"] == "boundary_layer"));
     }
 
     #[test]

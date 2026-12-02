@@ -98,6 +98,9 @@ pub struct WeatherParams {
     pub convection_lag: f64,
     /// Scales the moisture everywhere, and how unstable the air is.
     pub humidity: f64,
+    /// How much of the surface is land (0 to 1) when there is no landscape to say: by default
+    /// none, a planet of sea.
+    pub land: f64,
     pub instability: f64,
     /// Scales the cover of each family of cloud.
     pub low: f64,
@@ -157,7 +160,7 @@ impl WeatherParams {
         let day_of_year = Pcg32::new(seed, 8).next_f64() * 365.;
         WeatherParams {
             seed, site: (45., 0.), radius: crate::planet::EARTH_RADIUS, sun: None, day_of_year,
-            convection_lag: 3., humidity: 1., instability: 1., low: 1., mid: 1., high: 1., deep: 1.,
+            convection_lag: 3., humidity: 1., land: 0., instability: 1., low: 1., mid: 1., high: 1., deep: 1.,
             cyclones, anticyclones, tropical_cyclones, cyclone_size: 1.2e6, storm_track: None, itcz: None,
             systems: vec![], fronts: FrontalParams::default(), synoptic_size: 1.2e6, mesoscale_size: 2e5,
             tropopause: (16500., 9000.), climate: ClimateParams::default(), map_size: 512, cell_size: 20000.,
@@ -508,8 +511,9 @@ impl Weather {
                 }
             },
             None => {
-                let (t, p) = self.zonal_climate(lat, season, 0.);
-                (t, p, 0., 1., 0.)
+                let land = self.params.land;
+                let (t, p) = self.zonal_climate(lat, season, land);
+                (t, p, 0., 1. - land, land)
             },
         }
     }
@@ -592,7 +596,8 @@ impl Weather {
         let td = dew_point(q, p) - 273.15;
         let mut air = BoundaryLayer {
             ground, temperature: t, dew_point: td, surface_inversion, surface_depth: surface_depth.max(1.),
-            lapse_rate: DRY_LAPSE, inversion_base: inversion, inversion_strength: (0.8 + 5. * subsidence) * (1. - 0.7 * instability),
+            // The subsidence inversion lies on the surface layer's, where they meet.
+            lapse_rate: DRY_LAPSE, inversion_base: inversion.max(surface_depth + 100.), inversion_strength: (0.8 + 5. * subsidence) * (1. - 0.7 * instability),
             inversion_depth: 200., free_lapse: 0.006 + 0.0025 * instability, dryness: (0.6 - 0.4 * subsidence).clamp(0.1, 1.),
             aerosol: Aerosol::preset("maritime").unwrap(), trapping: 1.,
         };
@@ -765,7 +770,7 @@ impl Weather {
     /// winds (the trades blowing west and towards the equator, the westerlies under the storm
     /// tracks, the polar easterlies) and the systems' own circulation round their centres, which
     /// is already the flow near the ground (`System::circulation`: slowed by friction and turned
-    /// in across the isobars).
+    /// in across the isobars), the general circulation's dying away near a high's centre.
     pub fn surface_wind(&self, g: &Vector3<f64>) -> Vector3<f64> {
         let latd = g.y.clamp(-1., 1.).asin().to_degrees();
         let east = Vector3::y().cross(g);
@@ -777,7 +782,12 @@ impl Weather {
         let zonal = -7. * trades + 8. * bump(self.storm_track(latd), 10.) - 4. * bump(75., 8.);
         // Equatorward in the trades.
         let meridional = -latd.signum() * 3. * trades;
-        let mut w = east * zonal + north * meridional;
+        // Near a high's centre the pressure gradient, and with it the wind, dies away: the
+        // general circulation's winds are those of its highs and lows.
+        let calm = self.systems.iter().filter(|s| s.kind == Kind::Anticyclone)
+            .filter_map(|s| s.local(g, self.params.radius).map(|l| s.intensity * (-(l.norm() / s.radius).powi(2)).exp()))
+            .fold(0., f64::max);
+        let mut w = (east * zonal + north * meridional) * (1. - 0.9 * calm.clamp(0., 1.));
         for s in &self.systems {
             if let Some(local) = s.local(g, self.params.radius) {
                 w += s.to_geo(&s.circulation(&local));

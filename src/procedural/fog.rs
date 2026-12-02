@@ -40,6 +40,9 @@ use std::sync::OnceLock;
 /// How many grid texels a side the tiles bounding the fog's top are.
 const TILE: usize = 8;
 
+/// How deep (m) a valley is, rim over floor, to pool its cold air fully (`Fog::pooling`).
+const POOL_RELIEF: f64 = 500.;
+
 /// The share of the region's half-width over which the fog and haze fade out at its edge.
 const EDGE: f64 = 0.15;
 
@@ -47,7 +50,7 @@ pub struct Fog {
     pub air: BoundaryLayer,
     /// How much colder and deeper the surface layer is in a valley than over open ground: the
     /// chill times 1 + `pooling` (and its depth by the square root of that) where the valley's
-    /// rim stands four surface layers above its floor.
+    /// rim stands `POOL_RELIEF` above its floor.
     pub pooling: f64,
     /// How far the air heaves up and down (m), over billows `billow_size` m across.
     pub heave: f64,
@@ -83,6 +86,7 @@ impl Fog {
     /// The air of `air` over the square `extent` either side of `center` ([x, z]), on the
     /// ground found by `ground` on a grid `resolution` a side, its cold air pooling over hollows
     /// `pool_size` m across.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(air: BoundaryLayer, center: Vector2<f64>, extent: f64, resolution: usize, pool_size: f64, seed: u64,
                planet_radius: f64, ground: impl Fn(f64, f64) -> Option<f64> + Sync) -> Fog {
         let planet = (planet_radius > 0.).then(|| (Vector3::new(0., -planet_radius, 0.), planet_radius));
@@ -128,12 +132,16 @@ impl Fog {
     }
 
     fn pool_from(&self, relief: f64) -> f64 {
-        1. + self.pooling * smoothstep(relief / (4. * self.air.surface_depth.max(1.)))
+        1. + self.pooling * smoothstep(relief / POOL_RELIEF)
     }
 
     /// The lowest the ground is, and the highest the fog or haze reaches.
     pub fn bottom(&self) -> f64 {
         self.ground.values.iter().cloned().fold(f64::INFINITY, f64::min)
+    }
+
+    pub fn top_of_ground(&self) -> f64 {
+        self.ground.values.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
     }
 
     pub fn ceiling(&self) -> f64 {
@@ -160,7 +168,7 @@ impl Fog {
     fn saturated(&self, floor: f64, pool: f64) -> (f64, f64) {
         let a = &self.air;
         let step = 2.;
-        let surface = a.surface_depth * pool.sqrt();
+        let surface = a.chilled_height(floor, pool);
         let (mut top, mut most) = (0f64, 0f64);
         let mut h = 0.;
         while h <= surface + step {
@@ -389,3 +397,4 @@ mod tests {
         assert!(at(3000., 3.) > 0. && (at(3000., 3.) - at(0., 3.)).abs() < 0.2 * at(0., 3.));
     }
 }
+

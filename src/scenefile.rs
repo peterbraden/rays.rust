@@ -1185,7 +1185,8 @@ impl SceneFile {
         f.turbulence = num("turbulence", f.turbulence).max(0.);
         f.detail_size = num("detail_size", f.detail_size).max(1.);
         let (depth, densest) = f.deepest();
-        SceneFile::say(format!("- Boundary layer: {:.1} °C, dew point {:.1} °C; {}", f.air.temperature, f.air.dew_point,
+        SceneFile::say(format!("- Boundary layer over ground from {:.0} to {:.0} m: {:.1} °C at {:.0} m, dew point {:.1} °C, the cap at {:.0} m; {}",
+            f.bottom(), f.top_of_ground(), f.air.temperature, f.air.ground, f.air.dew_point, f.air.ground + f.air.inversion_base,
             if depth > 0. { format!("fog up to {:.0} m deep, {:.0} m visibility at its densest", depth, 3.912 / densest.max(1e-9)) } else { "no fog".into() }));
         let bounds = BBox::new(
             Vector3::new(center.x - extent, f.bottom() - f.heave - 1., center.y - extent),

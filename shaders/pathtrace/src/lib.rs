@@ -877,7 +877,10 @@ fn waves(s: &Scene, o: &Ocean, x: f32, z: f32, slopes: bool) -> Vec3 {
     let (p, j) = wave_source(s, o, x, z, slopes);
     let (mut w, mut ripples) = (Vec3::ZERO, Vec3::ZERO);
     let mut k = 0;
-    while k < o.tiles {
+    // (The tiles that don't displace only tilt the normals: a march, which asks for heights
+    // alone, needn't read them.)
+    let tiles = if slopes { o.tiles } else { o.displaced };
+    while k < tiles {
         let q = if k < o.displaced { p } else { Vec2::new(x, z) };
         let v = wave_tile(s, o, k, q.x, q.y);
         if k < o.displaced {

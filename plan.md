@@ -3668,6 +3668,19 @@ same to the bit:
 Left: #193 (instancing, forests' cards) made every GPU scene 7 to 20% slower than 956779d without
 changing what they execute, as #188 had; and 104c401's 16 s for ocean-boat against 24 s now.
 
+#193, bisected with ray queries (the GPU's own traversal here): only its leaf cards (55aa5a3)
+cost, 0.21 s of intersect at 600x600; instancing nothing. Looking a candidate's primitive up only
+when it is nearer made no difference (the compiler already does so). The sea is most of what is
+left: with the sea alone intersect is 0.89 s, the boat alone 0.35 s; each step of its march reads
+about 150 texels. A march no longer reads the tiles that only tilt normals: 2% of intersect.
+
+The "device" total is the time from a block's submission to its read, less the host's: idle gaps
+included, 15 to 40% of it at 600x600 (stages 1.4 s, total 1.6 to 2.3 s), 9% at full size.
+Compare kernels by their stage timers, and binaries by alternating runs.
+
+Next, to decide: a map of the sea's greatest slope by region, for longer steps where it is calm
+(as the clouds' majorant grids); and the GPU's idle gaps, which short renders feel most.
+
 Steps: bisect #188's branch by the stage table at a reduced size (600x600, 32 samples), then
 104c401..a636f59; for each step found, read what the kernel does that it didn't, and recover it
 for scenes that don't need it (as `5e6be966` left probe code out of scenes without media).

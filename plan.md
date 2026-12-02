@@ -3684,3 +3684,55 @@ Next, to decide: a map of the sea's greatest slope by region, for longer steps w
 Steps: bisect #188's branch by the stage table at a reduced size (600x600, 32 samples), then
 104c401..a636f59; for each step found, read what the kernel does that it didn't, and recover it
 for scenes that don't need it (as `5e6be966` left probe code out of scenes without media).
+
+## 27. The sea near the camera as triangles
+
+Why: the sea's march is most of ocean-boat's GPU time (section 26: intersect 0.89 s with the sea
+alone, 0.35 s with the boat alone, at 600x600). Each step inverts the choppy map (three rounds,
+two tiles, four texels of five values) and reads the heights: about 150 texels a step. Until
+2026-11-13 the sea was a mesh (one FFT tile, 131072 triangles, tiled by `RepeatingMesh`; 3cc19a3
+made it 1.3 s on 4 cores). The march came with the curved sea (4faa3a1: the planet's surface,
+waves standing against the horizon, two incommensurate tiles, wind-calibrated heights), and the
+mesh went when the two oceans became one (b2d0d31), for one sea's physics, not for speed. The
+backfill shows the cost: the CPU's ocean-boat 16.6 s at 9ea7d2f, 59 s at 9938bfd.
+
+Known:
+- The displaced surface is {P : altitude(P) = a(P) h(source(P))}: `a` fades the waves out from
+  half `detail_distance` to it, `source` inverts the choppy map p + λD(p) (three rounds),
+  `h` sums the displaced tiles (two: 487 m at 256 texels, 1.9 m apart, and 61.3 m at 128,
+  0.48 m apart). Beyond `detail_distance` the sea is smooth, its normals the waves' slopes.
+- A mesh needs no inversion: a vertex of the undisplaced grid at p is at p + λD(p), height h(p).
+- Shading reads only the hit point (`Ocean::normal_at`, `pathtrace::ocean_normal`): a mesh
+  can keep the march's normals, foam and glitter by shading where it is hit.
+- The kernels already trace triangles by the hardware (ray queries) and by the BVH; flattened
+  triangles go to both. The sea is one `PRIM_OCEAN`, outside the tree.
+- Displaced terrain already dices a surface to triangles about the camera
+  (`shapes::displaced`), and `scenery::Clipmap` nests grids: patterns to follow, not to share.
+
+Assumed, to check:
+- Vertices half the finest displaced texel apart near the centre (0.24 m), doubling with each
+  ring outwards (clipmap rings, square, the finer ring's edge vertices moved onto the coarser
+  ring's edges so there are no cracks), keep the silhouette within what the march resolves,
+  and come to several hundred thousand triangles within 300 m. Measure: hit distance against
+  the march over many camera rays, FLIP of renders.
+- The hardware traces those triangles much faster than the march: measure intersect.
+- Building them (one tile evaluation a vertex, no inversion, and a BVH) takes well under a
+  second.
+
+Decisions:
+- One sea, on both renderers: `Ocean` holds the mesh, which `intersects` uses within the
+  detail region (the CPU's path tracer), and the kernels take its triangles as primitives
+  marked to take the sea's normal (`PRIM_OCEAN` keeps the smooth sea beyond). Pictures change
+  by the mesh against the march; the CPU and the kernels still agree with each other.
+- The march stays where there is no mesh: swell or surf (which the kernels don't take), so
+  the CPU's shorebreak and swell scenes are unchanged.
+- The mesh is about `detail_center`, fixed by the scene: a camera moved far needs it moved.
+
+Steps:
+1. `ocean::SeaMesh`: rings of triangles about the centre, on the sphere or plane, faded as the
+   march is, crack-free; `Ocean::intersects` by it within the detail region. Tests: no cracks
+   (rays down through every ring's seams hit), the mesh within a tolerance of the march.
+2. The kernels: its triangles flattened with the sea's material, `normals` taking the sea's
+   normal for them (`info.w` 2), `ocean_hit` the smooth sea alone where there is a mesh.
+3. Measure (suite, ocean-boat stages), update the module's documentation (it still describes
+   the old tiled mesh), CLAUDE.md, and the stale imports.

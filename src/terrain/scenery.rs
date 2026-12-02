@@ -1420,6 +1420,18 @@ impl Bare {
         }
     }
 
+    /// How much of its library material's hue gives way to the cover's (`rock_hue`): rock's
+    /// mostly its lithology's (`ROCK_HUE`), and loose stony ground's and soil's half the
+    /// biome's, as the presets are each a scan's own colour. Not moss, woods or lava, whose
+    /// colours are their own.
+    fn hue(self) -> f64 {
+        match self {
+            Bare::Sand | Bare::Gravel | Bare::Pebbles | Bare::Shingle | Bare::Laterite | Bare::Dirt
+                | Bare::Pavement | Bare::Caliche => LOOSE_HUE,
+            s => ROCK_HUE * s.rocky(),
+        }
+    }
+
     /// The library's material for it: rocks by their lithology (slate for shale), the rest by
     /// what they are, many of them presets fitted to photographs (`scripts/fit-material.py`).
     fn library(self) -> Option<&'static str> {
@@ -2427,12 +2439,13 @@ impl Ground {
             let kind = c.surface.index();
             let material = *materials[kind].get_or_insert_with(|| self.materials.get(kind).and_then(|m| m.as_deref()).and_then(|m| m.bake(i, s)));
             let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
-            // Rock greyed and given its lithology's hue as a hit's is (`palest_rock`,
-            // `rock_hue`); its faceting and weathering are drawn where it is shaded
-            // (`LandscapeMedium::scatter_covered`).
+            // Rock greyed, and rock and loose ground given the cover's hue, as a hit's are
+            // (`palest_rock`, `Bare::hue`, `fresh_scree`); rock's faceting and weathering are
+            // drawn where it is shaded (`LandscapeMedium::scatter_covered`).
             let rock = c.surface.rocky();
-            let hue = rock_hue(c.ground, bare.albedo, ROCK_HUE * rock);
-            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface);
+            let hue = rock_hue(c.ground, bare.albedo, c.surface.hue());
+            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface)
+                * if rock > 0. { fresh_scree(c.surface) } else { 1. };
             crate::geometry::end_sample();
             let w = 1. / (k + 1) as f64;
             out = Covered {
@@ -2605,14 +2618,18 @@ impl MaterialModel for Land {
             sr.attenuate = sr.attenuate * tone;
             sr.emit = sr.emit * tone;
         }
-        if weathered > 0. {
-            // Rock's hue mostly the cover's for its lithology (`Ground::stone`), its
-            // preset's pattern of light and dark kept: the presets are fitted to close-up
-            // scans each with its own colour, and a sandstone cliff's stood orange
-            // against the grey of the same rock about it.
-            let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, ROCK_HUE * weathered);
-            let f = (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
-                * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface);
+        // Rock's hue mostly the cover's for its lithology (`Ground::stone`), and loose
+        // ground's partly its biome's (`Bare::hue`), the preset's pattern of light and dark
+        // kept: the presets are fitted to close-up scans each with its own colour, and a
+        // sandstone cliff's stood orange against the grey of the same rock about it, a cold
+        // desert's caliche salmon on its grey slopes.
+        let pull = c.surface.hue();
+        if weathered > 0. || pull > 0. {
+            let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, pull);
+            let f = if weathered > 0. {
+                (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
+                    * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface)
+            } else { 1. };
             sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
             sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
         }
@@ -2623,6 +2640,8 @@ impl MaterialModel for Land {
 /// How much of bare rock's hue is the cover's rather than its library material's
 /// (`rock_hue`).
 const ROCK_HUE: f64 = 0.7;
+/// And loose ground's (`Bare::hue`).
+const LOOSE_HUE: f64 = 0.5;
 
 /// Factors on each channel of `albedo` taking `amount` of the way to the hue (the colour over
 /// its luminance) of `cover`, its luminance kept; each within a factor of two.

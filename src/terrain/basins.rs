@@ -107,7 +107,7 @@ impl Basins {
     fn large(n: usize, ground: &[f32], filled: &[f32]) -> (Vec<u32>, Vec<Vec<u32>>) {
         let wet: Vec<bool> = (0..n * n).map(|k| (filled[k] - ground[k]) as f64 > LAKE_DEPTH).collect();
         let mut keep = vec![NONE; n * n];
-        let mut lakes = vec![];
+        let mut lakes: Vec<Vec<u32>> = vec![];
         let mut seen = vec![false; n * n];
         for start in 0..n * n {
             if !wet[start] || seen[start] { continue; }
@@ -128,6 +128,28 @@ impl Basins {
             if component.len() >= SMALLEST {
                 for &k in &component { keep[k] = lakes.len() as u32; }
                 lakes.push(component.into_iter().map(|k| k as u32).collect());
+            }
+        }
+        // Each lake out to its shore: the samples under its water less than `LAKE_DEPTH` deep
+        // about it, at its level. (Found by its deep samples alone, a lake's shallows, up to a
+        // metre deep, were left dry ground below its level, ending at its deep samples in
+        // straight edges.)
+        for (l, lake) in lakes.iter_mut().enumerate() {
+            let level = filled[lake[0] as usize];
+            let mut i = 0;
+            while i < lake.len() {
+                let k = lake[i] as usize;
+                i += 1;
+                let (x, z) = ((k % n) as i64, (k / n) as i64);
+                for (dx, dz) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let (a, b) = (x + dx, z + dz);
+                    if a < 0 || b < 0 || a >= n as i64 || b >= n as i64 { continue; }
+                    let j = b as usize * n + a as usize;
+                    if keep[j] == NONE && filled[j] > ground[j] + 1e-3 && (filled[j] - level).abs() < 1e-3 {
+                        keep[j] = l as u32;
+                        lake.push(j as u32);
+                    }
+                }
             }
         }
         (keep, lakes)
@@ -322,7 +344,8 @@ mod tests {
     #[test]
     fn test_lakes_where_water_cannot_stand_are_dropped() {
         // Two bowls; the one on the right a closed basin's, whose water evaporates.
-        let ground = |q: Point| 10. - 8. * (-((q[0] + 400.).powi(2) + q[1] * q[1]) / 40000.).exp() - 8. * (-((q[0] - 400.).powi(2) + q[1] * q[1]) / 40000.).exp();
+        let bowl = |q: Point, x: f64| { let r = (q[0] - x).hypot(q[1]); if r < 300. { -8. * (1. - (r / 300.).powi(2)) } else { 0. } };
+        let ground = |q: Point| 10. + bowl(q, -400.) + bowl(q, 400.);
         let mut b = Basins::build(1000., 20., 0., ground, |_| true, &[]);
         assert!(b.lake([-400., 0.]).is_some() && b.lake([400., 0.]).is_some());
         b.drop_lakes(|q| q[0] > 200.);

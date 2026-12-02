@@ -435,8 +435,9 @@ impl<'a> Kernels<'a> {
         // Where the host walks media, each path's hero channel and ratios for chromatic ones
         // (`volume::chromatic`), by its place, once it has met one.
         let mut chroma: std::collections::HashMap<u32, (Option<usize>, [f64; 3])> = std::collections::HashMap::new();
-        let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::new();
-        let mut shadows: Vec<SkyQuery> = Vec::new();
+        // (Sized for the first round, the largest, so they don't grow by copying.)
+        let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::with_capacity(paths.len());
+        let mut shadows: Vec<SkyQuery> = Vec::with_capacity(paths.len() * self.buffers.params.shadows.x as usize);
         let mut round = 0;
         while !paths.is_empty() {
             stats.round(round, paths.len() as u64);
@@ -671,7 +672,7 @@ impl Kernels<'_> {
             if let Some(sun) = &s.sun {
                 let w = match prior {
                     LightSampling::None => 1.,
-                    LightSampling::Exclusive | LightSampling::Directional => 0.,
+                    LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
                     LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, sun.disc_pdf(&ray.rd)),
                 };
                 if w > 0. {
@@ -801,7 +802,8 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // What the next vertex counts of a light it finds (`trace::light_weight`).
     (p.specular, p.lights_counted, p.prev_pdf) = match interaction.light_sampling {
         LightSampling::None => (true, false, 0.),
-        LightSampling::Exclusive | LightSampling::Directional => (false, true, 0.),
+        // (A host vertex sends no probes, `volume::without_probes`, so no shares to carry.)
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => (false, true, 0.),
         LightSampling::MIS { bsdf_pdf } => (false, false, bsdf_pdf),
     };
     p.directional = interaction.light_sampling == LightSampling::Directional;
@@ -1021,7 +1023,7 @@ pub mod tests {
     ///
     /// Only the kernels' part of a scene: what the scene's own code does, it does in the
     /// world's frame, in f64, and not all of it the same everywhere. Found with this test: a
-    /// torus (the host's to intersect: a quartic in the world's coordinates) and rough glass
+    /// torus (then the host's to intersect: a quartic in the world's coordinates) and rough glass
     /// (the host's to shade: its rays start off the surface by a fraction of the point's
     /// distance from the world's origin, `Intersection::spawn_offset`) each change a tenth of
     /// this picture's pixels out there. Moving a shape or a material into the kernels is what
@@ -1266,7 +1268,7 @@ pub mod tests {
         }
     }
 
-    /// Media beside vertices the host shades (a layered floor, a torus of its own code): the
+    /// Media beside vertices the host shades (a layered floor, a superellipsoid of its own code): the
     /// host's shadow rays cross the medium by the scene's own code with the path's state
     /// there (`kernels::host::volume_state`: truncated once the path has left a vertex, and as
     /// its last scattering in the medium left it), so the picture is the path tracer's, with
@@ -1286,7 +1288,7 @@ pub mod tests {
                 }},
                 "objects": [
                     {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
-                    {{ "type": "torus", "location": [1.5, 0.3, 0], "major": 0.5, "minor": 0.2, "material": "M" }},
+                    {{ "type": "transform", "item": {{ "type": "superellipsoid", "e": 0.5, "n": 0.5 }}, "scale": [0.6, 0.25, 0.6], "translate": [1.5, 0.3, 0], "material": "M" }},
                     {{ "type": "sphere", "location": [-0.3, 1.6, -0.2], "radius": 0.25, "material": "M" }},
                     {{ "type": "quad", "points": [[-0.5, 2.5, 0.5], [0.5, 2.5, 0.5], [-0.5, 2.5, 1.5], [0.5, 2.5, 1.5]], "material": "E" }},
                     {{ "type": "volume", "min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], {density}, "albedo": [0.9, 0.8, 0.7], "g": 0.8 }}
@@ -1659,8 +1661,9 @@ pub mod tests {
         }
     }
 
-    /// A forest's trees (`forest::Stand`) at full detail are instances of their models: the
-    /// picture is the path tracer's, tile by tile.
+    /// A forest's trees (`forest::Stand`) at full detail are instances of their models, their
+    /// bark and leaves shaded by the kernels, each triangle its part's material: the picture is
+    /// the path tracer's, tile by tile.
     #[test]
     fn test_a_forests_trees_as_instances_agree_with_the_path_tracer() {
         let s = SceneFile::from_string(r#"{
@@ -1678,6 +1681,8 @@ pub mod tests {
         }"#.to_string());
         let flat = FlatScene::build(&s).unwrap();
         assert!(!flat.prototypes.is_empty() && flat.instances.len() > flat.prototypes.len(), "{} prototypes, {} instances, {} shapes", flat.prototypes.len(), flat.instances.len(), flat.shapes.len());
+        // Its bark and leaves the kernels' own (`MaterialModel::face_parts`): no host's.
+        assert!(flat.hosts.is_empty() && flat.materials.iter().any(|m| matches!(m, FlatMaterial::Leaf { .. })), "{} host materials", flat.hosts.len());
         let n = 256;
         let (w, h) = (s.image.width, s.image.height);
         let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
@@ -1706,6 +1711,192 @@ pub mod tests {
         }).collect()
     }
 
+    /// Tori as the kernels' own primitives (`flat::Prim::Torus`, `pathtrace::PRIM_TORUS`), one
+    /// turned and stretched, in materials the kernels shade, casting shadows on each other and
+    /// the floor: the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_tori_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.7, "minor": 0.25, "material": "R" },
+                  "rotate": { "roll": 90, "yaw": 30 }, "translate": [-0.6, 0.95, 0.3] },
+                { "type": "transform", "item": { "type": "torus", "major": 0.5, "minor": 0.2, "material": "G" },
+                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| matches!(p, crate::wavefront::flat::Prim::Torus { .. })).count() == 2);
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Cones and cylinders as the kernels' own primitives (`flat::Prim::Cone`,
+    /// `pathtrace::PRIM_CONE`): a cone, a tilted closed cylinder and an open one lying down,
+    /// seen into, in materials the kernels shade, casting shadows: the picture is the path
+    /// tracer's, tile by tile.
+    #[test]
+    fn test_cones_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] },
+                           "B": { "type": "lambertian", "albedo": [0.2, 0.3, 0.8] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "cone", "base": [-0.9, 0, 0.3], "cap": [-0.9, 1.3, 0.3], "base_radius": 0.5, "cap_radius": 0.05, "material": "R" },
+                { "type": "cylinder", "base": [0.1, 0, 0.6], "cap": [0.5, 1.1, 0.8], "radius": 0.3, "material": "G" },
+                { "type": "cylinder", "base": [0.6, 0.31, -0.6], "cap": [1.3, 0.31, -0.1], "radius": 0.3, "open": true, "material": "B" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| matches!(p, crate::wavefront::flat::Prim::Cone { .. })).count() == 3);
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Leaves the kernels shade (`FlatMaterial::Leaf`, `pathtrace::MAT_LEAF`): sheets of leaf,
+    /// glossy and not, lit through from behind by the sun and a lamp and from in front by the
+    /// sky, one in front of another so light passes through both: the picture is the path
+    /// tracer's (`Leaf::scatter`), tile by tile.
+    #[test]
+    fn test_leaves_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.4, 1, 1.2], "intensity": 2 },
+            "lights": [ { "location": [-0.5, 1.2, 1.5], "intensity": 3 } ],
+            "camera": { "location": [0, 1.2, -3], "lookat": [0, 0.7, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "L": { "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.35, 0.45, 0.15], "refractive_index": 1.5, "roughness": 0.3 },
+                           "M": { "type": "leaf", "reflectance": [0.5, 0.3, 0.1], "transmittance": [0.4, 0.2, 0.05], "refractive_index": 1 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "quad", "points": [[-1.2, 0.2, 0.2], [0.1, 0.3, 0], [-1.1, 1.5, 0.4], [0.2, 1.6, 0.2]], "material": "L" },
+                { "type": "quad", "points": [[-0.3, 0.1, 0.9], [1.3, 0.2, 0.6], [-0.2, 1.6, 1.1], [1.4, 1.7, 0.8]], "material": "M" },
+                { "type": "quad", "points": [[0.3, 0.4, -0.3], [1.0, 0.5, -0.4], [0.2, 1.1, -0.1], [0.9, 1.2, -0.2]], "material": "L" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.hosts.is_empty() && flat.materials.iter().filter(|m| matches!(m, FlatMaterial::Leaf { .. })).count() == 3,
+                "{} shapes, {} hosts", flat.shapes.len(), flat.hosts.len());
+        let n = 1024;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// A forest in autumn (`test_an_autumn_forest_agrees_with_the_path_tracer`), seen at
+    /// levels of detail `lod` (a forest's `"lod"`).
+    pub fn autumn_scene(lod: &str) -> Scene {
+        SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+                "sun": {{ "direction": [0.3, 1, 1.5], "intensity": 2 }},
+                "camera": {{ "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 }},
+                "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.5, 0.5, 0.4] }},
+                               "B": {{ "type": "lambertian", "albedo": [0.3, 0.2, 0.1] }},
+                               "L": {{ "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.3, 0.45, 0.15],
+                                      "autumn": {{ "reflectance": [0.5, 0.4, 0.05], "transmittance": [0.4, 0.3, 0.02] }},
+                                      "autumn_sun": {{ "reflectance": [0.5, 0.15, 0.05], "transmittance": [0.4, 0.1, 0.02] }} }} }},
+                "geometries": {{ "ground": {{ "type": "plane", "y": 0 }} }},
+                "objects": [ {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": {lod}, "autumn": 0.6,
+                    "area": {{ "min": [-8, -4], "max": [8, 8] }},
+                    "species": [ {{ "species": "hazel", "bark": "B", "leaves": "L", "params": {{ "leaf_fall": 0 }} }} ] }} ]
+            }}"#, lod = lod))
+    }
+
+    /// A forest in autumn, at full detail and as cards: each leaf as far into autumn or death as
+    /// its state says (`FlatMaterial::Leaf`'s seasons, `pathtrace::leaf_colours`), by the face
+    /// of the triangle hit or of the leaf a card shows (`leaf_face`), the kernels' throughout:
+    /// the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_an_autumn_forest_agrees_with_the_path_tracer() {
+        for lod in ["false", r#"{ "pixels": 16 }"#] {
+            let s = autumn_scene(lod);
+            let flat = FlatScene::build(&s).unwrap();
+            assert!(flat.hosts.is_empty() && flat.materials.iter().any(|m| matches!(m, FlatMaterial::Leaf { seasons: Some(_), .. })),
+                    "lod {}: {} host materials", lod, flat.hosts.len());
+            let n = 512;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+            // (By luminance to 1.5%, and red and green to 3%. Not blue: little of it is these
+            // leaves', most comes through gaps from the sky, and it varies by up to 6% a tile
+            // from one render to another, where red and green vary by under 1%; over eight
+            // renders of each the two agree in blue too, to within the noise,
+            // `measure_autumn_cards_against_the_path_tracer`.)
+            let luminance = |c: &Vector3<f64>| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+            for t in 0..6 {
+                assert!((luminance(&a[t]) - luminance(&b[t])).abs() < 0.015 * luminance(&b[t]), "lod {}: tile {}: wavefront {} vs path {}", lod, t, luminance(&a[t]), luminance(&b[t]));
+                for ch in 0..2 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch], "lod {}: tile {} channel {}: wavefront {} vs path {}", lod, t, ch, a[t][ch], b[t][ch]);
+                }
+            }
+        }
+    }
+
+    /// Curves of every kind, in the kernels' materials and the host's
+    /// (`test_curves_agree_with_the_path_tracer`).
+    pub fn curves_scene() -> Scene {
+        SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1, -2.2], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] },
+                           "H": { "type": "hair", "eumelanin": 0.8 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "curves", "kind": "cylinder", "material": "R", "curves": [
+                    { "points": [[-1, 0.1, 0], [-0.5, 1.2, 0.2], [0, -0.2, 0.1], [0.4, 0.9, 0]], "width": 0.08 },
+                    { "points": [[-0.6, 0.2, 0.5], [-0.2, 0.9, 0.4], [0.3, 0.1, 0.6], [0.8, 0.8, 0.5]], "width": [0.1, 0.03] } ] },
+                { "type": "curves", "kind": "flat", "material": "G", "curves": [
+                    { "points": [[0.2, 0.05, -0.3], [0.5, 0.6, -0.2], [0.7, 0.1, -0.3], [1, 0.7, -0.2]], "width": 0.07 } ] },
+                { "type": "curves", "kind": "ribbon", "material": "G", "curves": [
+                    { "points": [[-1, 0.6, -0.4], [-0.6, 0.9, -0.3], [-0.3, 0.5, -0.4], [0, 0.8, -0.3]], "width": 0.12, "normals": [[0, 1, 0.3], [0.3, 0.5, -1]] } ] },
+                { "type": "curves", "kind": "cylinder", "material": "H", "curves": [
+                    { "points": [[0.6, 0.2, 0.3], [0.8, 0.6, 0.2], [0.6, 0.9, 0.4], [0.9, 1.1, 0.3]], "width": 0.05 } ] },
+                { "type": "fur", "center": [-0.3, 0.35, -0.6], "radius": 0.08, "count": 200, "length": 0.15, "width": [0.012, 0.004], "droop": 0.2, "curl": 0.3, "kind": "flat", "seed": 1, "material": "R" } ]
+        }"#.to_string())
+    }
+
+    /// Curves as the kernels' own primitives (`flat::Prim::Curve`, `pathtrace::PRIM_CURVE`):
+    /// round strands, flat ones facing the ray, a ribbon and a ball of fur, in materials the
+    /// kernels shade, casting shadows, and a strand of hair the host shades (by the curve's
+    /// tangent, found through its face): the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_curves_agree_with_the_path_tracer() {
+        let s = curves_scene();
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.hosts.len() == 1, "{} host shapes, {} host materials", flat.shapes.len(), flat.hosts.len());
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
     /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
     fn cards_scene() -> Scene {
@@ -1726,11 +1917,12 @@ pub mod tests {
 
     /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
     /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
-    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
-    /// and a ray leaving a card passes its cluster's other cards in the kernels
-    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
-    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
-    /// stop another 9% bright. The picture is the path tracer's, tile by tile, to 1.5%: a
+    /// (`FlatScene::clusters`); the kernels shade a hit as a leaf of the card's cluster
+    /// (`pathtrace::card_leaf`), and a ray leaving a card passes its cluster's other cards
+    /// (`PathState::leave`) unless its leaves stop it (`shade`). Bright leaves lit from behind,
+    /// so light through the clusters counts: without passing the cards a tile is 20% dark;
+    /// without the leaves' stop of the next ray 5% bright, of the shadow rays 11%; with the card's
+    /// own normal for its leaves' 2% out. The picture is the path tracer's, tile by tile, to 1.5%: a
     /// render's tiles vary by 0.2-0.6% with its random numbers, and the two differ by at most
     /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`).
     #[test]
@@ -1739,6 +1931,8 @@ pub mod tests {
         let flat = FlatScene::build(&s).unwrap();
         let own = flat.clusters.iter().filter(|c| c.own).count();
         assert!(!flat.prototypes.is_empty() && own > 0, "{} prototypes, {} clusters, {} of them own, {} shapes", flat.prototypes.len(), flat.clusters.len(), own, flat.shapes.len());
+        // Its leaves the kernels' (`pathtrace::card_leaf`, `shade`), and its bark: no host's.
+        assert!(flat.hosts.is_empty(), "{} host materials", flat.hosts.len());
         let n = 512;
         let (w, h) = (s.image.width, s.image.height);
         // (Without fireflies, `despeckled`: the path tracer's render has a pixel 130 times its
@@ -1760,9 +1954,22 @@ pub mod tests {
     #[test]
     #[ignore]
     fn measure_cards_against_the_path_tracer() {
+        measure_against_the_path_tracer(cards_scene());
+    }
+
+    /// `measure_cards_against_the_path_tracer` for the autumn forest as cards
+    /// (`test_an_autumn_forest_agrees_with_the_path_tracer`).
+    #[test]
+    #[ignore]
+    fn measure_autumn_cards_against_the_path_tracer() {
+        measure_against_the_path_tracer(autumn_scene(r#"{ "pixels": 16 }"#));
+    }
+
+    /// How far the kernels' picture of `s` is from the path tracer's, against how far two
+    /// renders of either differ by their random numbers alone (`measure_cards_against_the_path_tracer`).
+    fn measure_against_the_path_tracer(mut s: Scene) {
         let replicates: usize = std::env::var("RAYS_REPLICATES").map_or(8, |v| v.parse().unwrap());
         let n: usize = std::env::var("RAYS_SAMPLES").map_or(512, |v| v.parse().unwrap());
-        let mut s = cards_scene();
         let (w, h) = (s.image.width, s.image.height);
         // Each replicate's tiles, raw and clamped, for each renderer.
         let mut runs: [[Vec<Vec<Vector3<f64>>>; 2]; 2] = Default::default();
@@ -1831,9 +2038,10 @@ pub mod tests {
     /// a gap the sun shines through, the sky and the haze before the ground lose what the
     /// path tracer takes from them (`SkyMaterial::shadowed_loss`), tile by tile; and they lose
     /// something, or this tests nothing.
-    #[test]
-    fn test_crepuscular_rays_agree_with_the_path_tracer() {
-        let scene = |rays: bool| SceneFile::from_string(format!(r#"{{
+    /// A slab with a gap over the ground, which shadows the air the camera looks through, with
+    /// crepuscular rays or without.
+    pub fn crepuscular_scene(rays: bool) -> Scene {
+        SceneFile::from_string(format!(r#"{{
             "width": 24, "height": 16, "max_depth": 3, "sun": {{ "intensity": 3 }},
             "camera": {{ "location": [0, 300, -6000], "lookat": [0, 1500, 0], "up": [0, 1, 0], "angle": 0.9, "aperture": 0 }},
             "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.3, 0.3, 0.3] }} }},
@@ -1843,8 +2051,12 @@ pub mod tests {
                 {{ "type": "box", "min": [-30000, 4000, -30000], "max": [-600, 4200, 30000], "material": "F" }},
                 {{ "type": "box", "min": [600, 4000, -30000], "max": [30000, 4200, 30000], "material": "F" }}
             ]
-        }}"#, rays = rays));
-        let (s, plain) = (scene(true), scene(false));
+        }}"#, rays = rays))
+    }
+
+    #[test]
+    fn test_crepuscular_rays_agree_with_the_path_tracer() {
+        let (s, plain) = (crepuscular_scene(true), crepuscular_scene(false));
         assert!(s.sun.is_some() && s.atmosphere.as_ref().unwrap().crepuscular_rays);
         let (w, h) = (s.image.width, s.image.height);
         let n = 256;
@@ -1860,7 +2072,7 @@ pub mod tests {
         assert!(lost > 0.03, "the shadowed air takes {} of the picture's blue", lost);
     }
 
-    /// Shapes that aren't primitives (a torus, a cone) are kept whole and intersected by their
+    /// Shapes that aren't primitives (superellipsoids) are kept whole and intersected by their
     /// own code, among primitives, whether their materials are the stages' or their own; they
     /// shadow and are shadowed as the rest.
     #[test]
@@ -1959,7 +2171,7 @@ pub mod tests {
         }
     }
 
-    /// A torus and a cone, which the host intersects, on a floor the kernels shade, under a sun
+    /// Two superellipsoids, which the host intersects, on a floor the kernels shade, under a sun
     /// and a point light.
     fn shapes_scene() -> Scene {
         SceneFile::from_string(r#"{
@@ -1974,8 +2186,8 @@ pub mod tests {
             },
             "objects": [
                 { "type": "plane", "y": 0, "material": "F" },
-                { "type": "torus", "center": [-0.9, 0.3, 0], "major": 0.7, "minor": 0.3, "material": "C" },
-                { "type": "cone", "base": [1, 0, 0], "cap": [1, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "P" },
+                { "type": "transform", "item": { "type": "superellipsoid", "e": 0.5, "n": 0.5 }, "scale": [0.9, 0.35, 0.9], "translate": [-0.9, 0.35, 0], "material": "C" },
+                { "type": "transform", "item": { "type": "superellipsoid", "e": 1, "n": 0.3 }, "scale": [0.5, 0.6, 0.5], "translate": [1, 0.6, 0], "material": "P" },
                 { "type": "sphere", "location": [0, 0.3, -1.2], "radius": 0.3, "material": "F" }
             ]
         }"#.to_string())

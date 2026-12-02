@@ -49,7 +49,27 @@ pub enum Prim {
     /// A copy of a prototype (`FlatScene::instances`), in the tree by its box: the kernels go
     /// into the prototype's own tree there (`pathtrace::PRIM_INSTANCE`).
     Instance { index: u32, bounds: BBox },
+    /// A torus of major radius 1 and minor radius `minor` (less than 1) about its y axis
+    /// (`algebraic::Torus`), moved by `to_world`: exactly, by its quartic here, and in the
+    /// kernels by marching its distance (`pathtrace::PRIM_TORUS`). Never a light.
+    Torus { to_world: crate::na::Affine3<f64>, minor: f64 },
+    /// A truncated cone (`cone::Cone`, a cylinder if its radii are equal) of height 1 up its
+    /// y axis from the origin, of radius `base` there and `cap` at the top, closed by discs
+    /// unless `open`, moved by `to_world`: exactly, by its quadratic, here and in the kernels
+    /// (`pathtrace::PRIM_CONE`). Never a light (as a light it is tessellated).
+    Cone { to_world: crate::na::Affine3<f64>, base: f64, cap: f64, open: bool },
+    /// A segment of a Bézier curve (`curve::Curves`): its control points `cp`, from u `u[0]` to
+    /// `u[1]` along the curve, which is `width[0]` wide at its start and `width[1]` at its end,
+    /// split as finely as `eps` says, of `kind` (`CURVE_FLAT`, `CURVE_CYLINDER`, `CURVE_RIBBON`
+    /// with its `normals` at its start and end): exactly as the curve's own code finds it
+    /// (`curve::segment_hit`), here and in the kernels (`pathtrace::PRIM_CURVE`). Never a light.
+    Curve { cp: [Vector3<f64>; 4], width: [f64; 2], u: [f32; 2], eps: f32, kind: u8, normals: [[f32; 3]; 2] },
 }
+
+/// A flat curve's `kind` (`Prim::Curve`): facing the ray; a cylinder's; a ribbon's.
+pub const CURVE_FLAT: u8 = 0;
+pub const CURVE_CYLINDER: u8 = 1;
+pub const CURVE_RIBBON: u8 = 2;
 
 /// The shape a set's copies share (a scatter's boulder), flattened once in its own space:
 /// its triangles in the order of its own tree, each one's face, and its material.
@@ -58,6 +78,9 @@ pub struct Prototype {
     pub faces: Vec<u32>,
     /// Each triangle's cluster in `FlatScene::clusters`, if it is a card, else `NOT_CARD`.
     pub cluster: Vec<u32>,
+    /// Each triangle's material, where they differ (a forest's bark and leaves, by part:
+    /// `MaterialModel::face_parts`); empty where all are `material`.
+    pub materials: Vec<u32>,
     pub material: u32,
     pub bvh: BinaryBvh,
 }
@@ -255,7 +278,42 @@ impl Prim {
             Prim::Sphere { center, radius } => BBox::new(center - Vector3::repeat(*radius), center + Vector3::repeat(*radius)),
             Prim::Plane { .. } => BBox::new(Vector3::repeat(f64::MIN), Vector3::repeat(f64::MAX)),
             Prim::Instance { bounds, .. } => *bounds,
+            Prim::Torus { to_world, minor } => transformed_box(&Prim::torus_box(*minor), to_world),
+            Prim::Cone { to_world, base, cap, .. } => {
+                let r = base.max(*cap);
+                transformed_box(&BBox::new(Vector3::new(-r, 0., -r), Vector3::new(r, 1., r)), to_world)
+            },
+            // Its control points' hull, widened by half its width.
+            Prim::Curve { cp, width, u, .. } => {
+                let w = |t: f32| width[0] * (1. - t as f64) + width[1] * t as f64;
+                let half = Vector3::repeat(w(u[0]).max(w(u[1])) / 2.);
+                let lo = cp.iter().fold(Vector3::repeat(f64::MAX), |a, p| a.inf(p));
+                let hi = cp.iter().fold(Vector3::repeat(f64::MIN), |a, p| a.sup(p));
+                BBox::new(lo - half, hi + half)
+            },
         }
+    }
+
+    /// A curve's kind (`Prim::Curve`) as the curve's own code has it.
+    pub fn curve_kind(kind: u8, normals: &[[f32; 3]; 2]) -> crate::shapes::curve::CurveKind {
+        use crate::shapes::curve::CurveKind;
+        let v = |n: &[f32; 3]| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+        match kind {
+            CURVE_CYLINDER => CurveKind::Cylinder,
+            CURVE_RIBBON => CurveKind::Ribbon(v(&normals[0]), v(&normals[1])),
+            _ => CurveKind::Flat,
+        }
+    }
+
+    /// Whether this is a shape the kernels intersect by its own formula (a torus, a cone), which
+    /// they don't sample as a light.
+    pub fn is_analytic(&self) -> bool {
+        matches!(self, Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. })
+    }
+
+    /// A unit torus's box, of minor radius `minor`.
+    pub fn torus_box(minor: f64) -> BBox {
+        BBox::new(Vector3::new(-1. - minor, -minor, -1. - minor), Vector3::new(1. + minor, minor, 1. + minor))
     }
 
     pub fn area(&self) -> f64 {
@@ -263,8 +321,8 @@ impl Prim {
             Prim::Triangle { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
             Prim::Sphere { radius, .. } => 4. * PI * radius * radius,
             Prim::Plane { .. } => f64::INFINITY,
-            // (Never a light.)
-            Prim::Instance { .. } => 0.,
+            // (Never lights.)
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => 0.,
         }
     }
 
@@ -330,7 +388,37 @@ impl Prim {
             },
             // (Its prototype's triangles are found through it: `FlatScene::refine`.)
             Prim::Instance { .. } => None,
+            Prim::Torus { to_world, minor } => Prim::in_own_space(to_world, &crate::shapes::algebraic::Torus::new(1., *minor), r, min, max),
+            Prim::Cone { to_world, base, cap, open } => {
+                let cone = crate::shapes::cone::Cone::new(Vector3::zeros(), *base, Vector3::y(), *cap, *open);
+                Prim::in_own_space(to_world, &cone, r, min, max)
+            },
+            // By the curve's own code, along the unit ray; its tangent from the segment's points.
+            Prim::Curve { cp, width, u, eps, kind, normals } => {
+                let scale = r.rd.norm();
+                let unit = Ray { ro: r.ro, rd: r.rd / scale };
+                let kind = Prim::curve_kind(*kind, normals);
+                let range = [u[0] as f64, u[1] as f64];
+                let (t, along, across) = crate::shapes::curve::segment_hit(cp, *width, range, *eps as f64, kind, &unit, min * scale, max * scale)?;
+                let local = if range[1] > range[0] { (along - range[0]) / (range[1] - range[0]) } else { 0. };
+                let (_, tangent) = crate::shapes::curve::evaluate(cp, local.clamp(0., 1.));
+                let n = crate::shapes::curve::normal_from(tangent, kind, &unit, along, across);
+                Some((t / scale, n, n))
+            },
         }
+    }
+
+    /// The nearest hit within (min, max) on `shape`, moved by `to_world`: found in its own
+    /// space by its own code, the ray's direction kept as it is mapped, so that a distance
+    /// along it is the same in both; its normal brought out.
+    fn in_own_space(to_world: &crate::na::Affine3<f64>, shape: &dyn crate::shapes::geometry::Geometry, r: &Ray, min: f64, max: f64) -> Option<(f64, Vector3<f64>, Vector3<f64>)> {
+        let inverse = to_world.try_inverse()?;
+        let local = Ray { ro: inverse.transform_point(&crate::na::Point3::from(r.ro)).coords, rd: inverse.transform_vector(&r.rd) };
+        let scale = local.rd.norm();
+        let hit = shape.crossings(&local).into_iter().map(|h| (h.dist / scale, h.normal)).find(|(t, _)| *t > min && *t < max)?;
+        let linear = to_world.matrix().fixed_view::<3, 3>(0, 0).into_owned();
+        let n = (linear.try_inverse()?.transpose() * hit.1).normalize();
+        Some((hit.0, n, n))
     }
 
     /// A point uniformly distributed over the surface by area, and its geometric normal.
@@ -347,7 +435,7 @@ impl Prim {
                 (center + n * *radius, n)
             },
             Prim::Plane { y } => (Vector3::new(0., *y, 0.), Vector3::new(0., 1., 0.)),
-            Prim::Instance { .. } => unreachable!("an instance is never a light"),
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => unreachable!("never a light"),
         }
     }
 
@@ -375,6 +463,21 @@ impl Prim {
                 ((gram - crate::na::Matrix3::identity() * s2).norm() <= 1e-9 * s2)
                     .then(|| Prim::Sphere { center: point(center), radius: radius * s2.sqrt() })
             },
+            Prim::Torus { to_world, minor } => Some(Prim::Torus { to_world: t * to_world, minor: *minor }),
+            Prim::Cone { to_world, base, cap, open } => Some(Prim::Cone { to_world: t * to_world, base: *base, cap: *cap, open: *open }),
+            // (A curve's width scales with it, so only evenly; a ribbon's normals turn with it.)
+            Prim::Curve { cp, width, u, eps, kind, normals } => {
+                let gram = linear.transpose() * linear;
+                let s2 = gram.trace() / 3.;
+                ((gram - crate::na::Matrix3::identity() * s2).norm() <= 1e-9 * s2).then(|| {
+                    let k = s2.sqrt();
+                    let turn = |n: &[f32; 3]| {
+                        let m = (normal_matrix * Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)).normalize();
+                        [m.x as f32, m.y as f32, m.z as f32]
+                    };
+                    Prim::Curve { cp: cp.map(|p| point(&p)), width: width.map(|w| w * k), u: *u, eps: (*eps as f64 * k) as f32, kind: *kind, normals: [turn(&normals[0]), turn(&normals[1])] }
+                })
+            },
             Prim::Plane { .. } | Prim::Instance { .. } => None,
         }
     }
@@ -397,6 +500,9 @@ pub enum FlatMaterial {
     Host { object: u32 },
     /// The procedural rock (`material::rock::Rock::export`; `pathtrace::MAT_ROCK`).
     Rock { record: Vec<f32> },
+    /// A leaf (`material::leaf::Leaf`; `pathtrace::MAT_LEAF`): diffuse both ways under a glossy
+    /// coat; healthy, or each leaf (by its face) as far into autumn or dead as its state says.
+    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64, seasons: Option<LeafSeasons> },
 }
 
 impl FlatMaterial {
@@ -418,6 +524,15 @@ impl FlatMaterial {
             _ => Color::black(),
         }
     }
+}
+
+/// A leaf's colours through the seasons and each of its leaves' state (`Leaf::color`).
+#[derive(Clone, Debug)]
+pub struct LeafSeasons {
+    pub autumn: crate::material::leaf::LeafColor,
+    pub autumn_sun: crate::material::leaf::LeafColor,
+    pub dead: crate::material::leaf::LeafColor,
+    pub states: std::sync::Arc<Vec<crate::material::leaf::LeafState>>,
 }
 
 /// `FlatScene::prim_cover` of a primitive not shaded at its vertices.
@@ -505,6 +620,10 @@ pub struct FlatScene {
     /// Objects that aren't primitives, intersected by their own code, and their materials. A
     /// hit's `prim` counts them after the primitives and the planes.
     pub shapes: Vec<(std::sync::Arc<crate::sceneobject::SceneObject>, u32)>,
+    /// The sea's displaced part as triangles (`Ocean::flatten_parts`): its place in `shapes`,
+    /// and its material, which those triangles have, and which they take their normal from
+    /// the waves by (`pathtrace::normals`, `info.w` 2; `refine`).
+    pub sea: Option<(usize, u32)>,
     /// The objects whose materials are `FlatMaterial::Host`.
     pub hosts: Vec<std::sync::Arc<crate::sceneobject::SceneObject>>,
     /// Where there are hosts: each primitive's place among its object's (its face, for
@@ -544,6 +663,9 @@ pub struct FlatScene {
 /// (otherwise the set flattens whole, as before).
 struct Shared {
     prototypes: Vec<FlatCards>,
+    /// How the faces of each prototype's copies become theirs, (keep, add) as `Instance`'s, in
+    /// the bits that say a face's part (`forest::PART_SHIFT`): the same for all its copies.
+    parts: Vec<(u32, u32)>,
     of: Vec<u32>,
 }
 
@@ -556,11 +678,15 @@ fn transformed_box(b: &BBox, t: &crate::na::Affine3<f64>) -> BBox {
 }
 
 fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared> {
-    let mut seen: std::collections::HashMap<*const (), u32> = std::collections::HashMap::new();
+    // (A shape whose copies are of different parts, a scatter's species, a prototype for each:
+    // its triangles' materials are its part's.)
+    let part_bits = !((1u32 << crate::procedural::forest::PART_SHIFT) - 1);
+    let mut seen: std::collections::HashMap<(*const (), u32, u32), u32> = std::collections::HashMap::new();
     let mut prototypes = Vec::new();
+    let mut parts = Vec::new();
     let mut of = Vec::with_capacity(copies.len());
     for c in copies {
-        let key = std::sync::Arc::as_ptr(&c.shape) as *const ();
+        let key = (std::sync::Arc::as_ptr(&c.shape) as *const (), c.keep & part_bits, c.add & part_bits);
         let k = match seen.get(&key) {
             Some(&k) => k,
             None => {
@@ -569,6 +695,7 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
                     return None;
                 }
                 prototypes.push(prims);
+                parts.push((key.1, key.2));
                 seen.insert(key, prototypes.len() as u32 - 1);
                 prototypes.len() as u32 - 1
             },
@@ -576,7 +703,7 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
         of.push(k);
     }
     // (Cards flatten only as prototypes: a set of them is kept so though nothing is shared.)
-    (prototypes.len() < copies.len() || prototypes.iter().any(FlatCards::has_cards)).then_some(Shared { prototypes, of })
+    (prototypes.len() < copies.len() || prototypes.iter().any(FlatCards::has_cards)).then_some(Shared { prototypes, parts, of })
 }
 
 impl FlatScene {
@@ -605,6 +732,7 @@ impl FlatScene {
         // ground is shaded at vertices: indices into `covers`, `NO_COVER` otherwise.)
         // (And its part, of a medium of several: `prim_part`.)
         let mut bounded: Vec<(Prim, u32, u32, [u32; 3], u32)> = Vec::new();
+        let mut sea: Option<(usize, u32)> = None;
         let mut covers: Vec<crate::material::model::Covered> = Vec::new();
         let mut hosts = Vec::new();
         let mut shapes = Vec::new();
@@ -696,7 +824,10 @@ impl FlatScene {
                 }
                 continue;
             }
-            let prims = match o.geometry.flatten_faces() {
+            // (A shape the kernels intersect by its own formula is never a light they sample: as
+            // a light it is tessellated, or samples itself.)
+            let emits = o.medium.material_at(Vector3::zeros()).is_emitter();
+            let prims = match o.geometry.flatten_faces().filter(|p| !(emits && p.iter().any(|(q, _)| q.is_analytic()))) {
                 Some(prims) => Some(prims),
                 // A light must be primitives, for the stages to sample by area: within a small
                 // fraction of its surface if not exactly.
@@ -728,16 +859,28 @@ impl FlatScene {
                 && !o.medium.material_at(Vector3::zeros()).is_emitter()
                 && let Some(shared) = prototypes_of(&copies) {
                 // (A card is shaded as one of its cluster's constituents, which the host
-                // chooses: `FlatScene::card_hit`.)
+                // chooses: `FlatScene::constituent`.)
                 let cards = shared.prototypes.iter().any(FlatCards::has_cards);
-                let m = o.medium.flat_material().filter(|_| !cards).unwrap_or_else(|| {
+                // A material of parts (a forest's bark and leaves): each triangle its part's,
+                // the kernels' where that is data; the rest the host's.
+                let face_parts = o.medium.face_parts();
+                let mut host: Option<u32> = None;
+                let mut host_material = |materials: &mut Vec<FlatMaterial>, hosts: &mut Vec<std::sync::Arc<crate::sceneobject::SceneObject>>| *host.get_or_insert_with(|| {
                     hosts.push(o.clone());
-                    FlatMaterial::Host { object: hosts.len() as u32 - 1 }
+                    materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                    materials.len() as u32 - 1
                 });
-                let index = materials.len() as u32;
-                materials.push(m);
+                // (Else one material for all: the kernels' if it is data and there are no cards.)
+                let whole = face_parts.is_none().then(|| match o.medium.flat_material().filter(|_| !cards) {
+                    Some(m) => {
+                        materials.push(m);
+                        materials.len() as u32 - 1
+                    },
+                    None => host_material(&mut materials, &mut hosts),
+                });
+                let mut by_part: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
                 let first = prototypes.len() as u32;
-                for flat in shared.prototypes {
+                for (flat, (keep, add)) in shared.prototypes.into_iter().zip(shared.parts) {
                     let base = clusters.len() as u32;
                     clusters.extend(flat.clusters);
                     let tagged: Vec<(Prim, u32, u32)> = flat.prims.into_iter().zip(flat.cluster)
@@ -749,12 +892,28 @@ impl FlatScene {
                         faces.push(face);
                         cluster.push(c);
                     }
-                    prototypes.push(Prototype { prims, faces, cluster, material: index, bvh });
+                    let mut own = Vec::new();
+                    if let Some(parts) = &face_parts {
+                        // (A card's too: the kernels choose its leaf, `pathtrace::card_leaf`.)
+                        for face in &faces {
+                            let part = ((face & keep) | add) >> crate::procedural::forest::PART_SHIFT;
+                            let flat = parts.get(part as usize).cloned().flatten();
+                            own.push(match flat {
+                                Some(m) => *by_part.entry(part).or_insert_with(|| {
+                                    materials.push(m);
+                                    materials.len() as u32 - 1
+                                }),
+                                None => host_material(&mut materials, &mut hosts),
+                            });
+                        }
+                    }
+                    let material = whole.or(own.first().copied()).expect("a prototype has triangles");
+                    prototypes.push(Prototype { prims, faces, cluster, materials: own, material, bvh });
                 }
                 for (k, copy) in copies.iter().enumerate() {
                     let prototype = first + shared.of[k];
                     let bounds = transformed_box(&prototypes[prototype as usize].bvh.bounds(), &copy.transform);
-                    bounded.push((Prim::Instance { index: instances.len() as u32, bounds }, index, 0, [NO_COVER; 3], 0));
+                    bounded.push((Prim::Instance { index: instances.len() as u32, bounds }, prototypes[prototype as usize].material, 0, [NO_COVER; 3], 0));
                     instances.push(Instance { prototype, to_world: copy.transform, keep: copy.keep, add: copy.add });
                 }
                 continue;
@@ -821,6 +980,9 @@ impl FlatScene {
                 // the rest its own code's (`Geometry::flatten_parts`, `intersects_rest`): unless
                 // its medium has parts, which a primitive doesn't record.
                 if o.medium.part(1).is_none() && let Some(parts) = o.geometry.flatten_parts() {
+                    if o.geometry.ocean().is_some() {
+                        sea = Some((shapes.len(), index));
+                    }
                     for (p, face) in parts {
                         match p {
                             Prim::Plane { .. } => planes.push((p, index)),
@@ -939,7 +1101,7 @@ impl FlatScene {
             prototype_start.push(at);
             at += p.prims.len() as u32;
         }
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -997,7 +1159,12 @@ impl FlatScene {
         }
         let listed = self.prims.len() + self.planes.len();
         if (prim as usize) < listed {
-            let (dist, geometric, shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            let (dist, geometric, mut shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            // The sea's triangles: the waves' normal there, as its own code gives.
+            if let Some((k, m)) = self.sea && self.prim_material.get(prim as usize) == Some(&m)
+                && let Some(ocean) = self.shapes[k].0.geometry.ocean() {
+                shading = ocean.normal_at(&(r.ro + r.rd * dist));
+            }
             let part = self.prim_part.get(prim as usize).copied().unwrap_or(0);
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric, shading, prim, face: self.face(prim), part });
         }
@@ -1085,8 +1252,9 @@ impl FlatScene {
     }
 
     pub fn hit_material(&self, prim: u32) -> &FlatMaterial {
-        if let Some((p, _)) = self.prototype_of(prim) {
-            return &self.materials[self.prototypes[p].material as usize];
+        if let Some((p, local)) = self.prototype_of(prim) {
+            let prototype = &self.prototypes[p];
+            return &self.materials[prototype.materials.get(local).copied().unwrap_or(prototype.material) as usize];
         }
         let n = self.prims.len() as u32;
         let planes = self.planes.len() as u32;

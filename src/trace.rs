@@ -104,7 +104,7 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
 fn light_weight(prior: LightSampling, light_pdf: impl FnOnce() -> f64) -> f64 {
     match prior {
         LightSampling::None => 1.,
-        LightSampling::Exclusive | LightSampling::Directional => 0.,
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
         LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, light_pdf()),
     }
 }
@@ -166,8 +166,9 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     crate::volume::at_vertex();
     // Whether the vertex the ray left counted the point lights, which stand in for glowing
     // lava lakes (`terrain::eruption::ActiveLava::lights`).
-    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive));
-    let interaction = material.scatter(r, &shaded, s);
+    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. }));
+    // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`).
+    let interaction = crate::path::arriving(prior, || material.scatter(r, &shaded, s));
     if matches!(interaction.light_sampling, LightSampling::None) {
         crate::volume::specular_vertex();
     }
@@ -1246,6 +1247,44 @@ mod tests {
         let se = (with_sd.powi(2) / n as f64 + without_sd.powi(2) / n as f64).sqrt();
         assert!((with - without).abs() < 4. * se, "{} vs {} (se {})", with, without, se);
         assert!(with_sd < without_sd, "sd {} vs {}", with_sd, without_sd);
+    }
+
+    /// A vertex in a sunlit cloud that sends a sun probe returns the continuation's share of
+    /// the next vertex's sunlight with its ray (`LightSampling::Probed`), a share in (0, 1];
+    /// one that sends none returns `Exclusive`. The integrator carries it with the ray, and
+    /// lends it to the next vertex only while shading it (`path::arriving`).
+    #[test]
+    fn test_a_probing_vertex_sends_its_share_with_its_ray() {
+        crate::geometry::seed_rand(3, 1);
+        for probes in [true, false] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "background": [0, 0, 0], "shadow_bias": 0.0001,
+                "sun": {{ "direction": [1, 0.3, -0.2], "intensity": 1 }},
+                "camera": {{ "location": [0, 0, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
+                "objects": [ {{ "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": 3, "g": 0.85,
+                               "albedo": [0.98, 0.98, 0.98], "sun_probes": {} }} ]
+            }}"#, probes));
+            let r = Ray { ro: Vector3::new(0.1, 0.2, -3.), rd: Vector3::new(0., 0., 1.) };
+            let mut shares = 0;
+            for _ in 0..200 {
+                crate::path::begin();
+                let Some(hit) = s.objects.nearest_intersection(&r, f64::INFINITY, 0.) else { continue };
+                let out = hit.object.medium.material_at(hit.point).scatter(&r, &hit, &s);
+                match out.light_sampling {
+                    LightSampling::Probed { sun_share, glint_share } => {
+                        assert!(probes && sun_share > 0. && sun_share <= 1. && glint_share == 1., "{} {}", sun_share, glint_share);
+                        shares += 1;
+                        // Lent to the next vertex while it is shaded, and only then.
+                        let inside = crate::path::arriving(out.light_sampling, crate::path::sun_share);
+                        assert_eq!(inside, sun_share);
+                        assert_eq!(crate::path::sun_share(), 1.);
+                    },
+                    LightSampling::Exclusive => assert!(!probes),
+                    other => panic!("{:?}", other),
+                }
+            }
+            assert_eq!(shares > 0, probes);
+        }
     }
 
     #[test]

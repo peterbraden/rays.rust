@@ -95,6 +95,25 @@ pub fn disc_bounds(c: Vector3<f64>, w: Vector3<f64>, r: f64) -> BBox {
 }
 
 impl Geometry for Cone {
+    // The kernels' own primitive (`wavefront::flat::Prim::Cone`): its frame of height 1 up the
+    // axis from the base, the radii in that frame's units. (Not a cone of no width.)
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        if self.base_radius.max(self.cap_radius) <= 0. {
+            return None;
+        }
+        let u = if self.axis.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() }.cross(&self.axis).normalize();
+        let v = u.cross(&self.axis);
+        let h = self.height;
+        let m = crate::na::Matrix4::new(
+            u.x * h, self.axis.x * h, v.x * h, self.base.x,
+            u.y * h, self.axis.y * h, v.y * h, self.base.y,
+            u.z * h, self.axis.z * h, v.z * h, self.base.z,
+            0., 0., 0., 1.);
+        Some(vec![crate::wavefront::flat::Prim::Cone {
+            to_world: crate::na::Affine3::from_matrix_unchecked(m), base: self.base_radius / h, cap: self.cap_radius / h, open: self.open,
+        }])
+    }
+
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         // The rings scaled out so the triangles' area is the shape's: the chords' sides and
         // caps fall short of the curved ones.

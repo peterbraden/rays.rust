@@ -150,93 +150,110 @@ impl Curves {
     /// Test segment `s` against the ray, between `min` and `max` along it.
     fn hit_segment(&self, r: &Ray, s: &Segment, min: f64, max: f64) -> Option<Hit> {
         let c = &self.curves[s.curve as usize];
-        let cp = sub_curve(&c.points, s.u0, s.u1);
-        let (o, [x, y, z]) = Curves::frame(r, &cp);
-        let to_ray = |p: &Vector3<f64>| { let d = p - o; Vector3::new(d.dot(&x), d.dot(&y), d.dot(&z)) };
-        let cpr = cp.map(|p| to_ray(&p));
-        // How far the control polygon bends sets how often to split (PBR 6.7.2).
-        let l0 = (0..2).map(|i| (cpr[i] - cpr[i + 1] * 2. + cpr[i + 2]).abs().max()).fold(0., f64::max);
-        let eps = c.width[0].max(c.width[1]) * 0.05;
-        let r0 = if l0 > 0. && eps > 0. { ((std::f64::consts::SQRT_2 * 6. * l0 / (8. * eps)).log2().floor() as i64) / 2 } else { 0 };
-        let depth = r0.clamp(0, 10) as u32;
-        let mut best: Option<Hit> = None;
-        self.recurse(c, &cpr, &z, s.u0, s.u1, depth, min, max, &mut best);
-        best
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn recurse(&self, c: &Curve, cp: &[Vector3<f64>; 4], ray: &Vector3<f64>, u0: f64, u1: f64, depth: u32, min: f64, max: f64, best: &mut Option<Hit>) {
-        let max_width = Curves::width_at(c, u0).max(Curves::width_at(c, u1));
-        let half = 0.5 * max_width;
-        let limit = best.as_ref().map_or(max, |b| b.t.min(max));
-        let lo = cp.iter().fold(Vector3::repeat(f64::MAX), |a, p| a.inf(p));
-        let hi = cp.iter().fold(Vector3::repeat(f64::MIN), |a, p| a.sup(p));
-        if hi.x + half < 0. || lo.x - half > 0. || hi.y + half < 0. || lo.y - half > 0. || hi.z + half < min || lo.z - half > limit {
-            return;
-        }
-        if depth > 0 {
-            let split = subdivide(cp);
-            let um = 0.5 * (u0 + u1);
-            self.recurse(c, &[split[0], split[1], split[2], split[3]], ray, u0, um, depth - 1, min, max, best);
-            self.recurse(c, &[split[3], split[4], split[5], split[6]], ray, um, u1, depth - 1, min, max, best);
-            return;
-        }
-        // The ray must pass between the planes perpendicular to the segment at its ends.
-        let edge = (cp[1].y - cp[0].y) * -cp[0].y + cp[0].x * (cp[0].x - cp[1].x);
-        if edge < 0. {
-            return;
-        }
-        let edge = (cp[2].y - cp[3].y) * -cp[3].y + cp[3].x * (cp[3].x - cp[2].x);
-        if edge < 0. {
-            return;
-        }
-        // The closest approach to the axis along the chord, as a fraction w of it.
-        let dir = Vector2::new(cp[3].x - cp[0].x, cp[3].y - cp[0].y);
-        let denom = dir.norm_squared();
-        if denom == 0. {
-            return;
-        }
-        let w = (-Vector2::new(cp[0].x, cp[0].y)).dot(&dir) / denom;
-        let u = (u0 + (u1 - u0) * w).clamp(u0, u1);
-        let mut width = Curves::width_at(c, u);
-        if let CurveKind::Ribbon(n0, n1) = c.kind {
-            // Narrower as the ribbon turns edge-on to the ray.
-            width *= slerp(n0, n1, u).dot(ray).abs();
-        }
-        let (pc, deriv) = evaluate(cp, w.clamp(0., 1.));
-        let d2 = pc.x * pc.x + pc.y * pc.y;
-        if d2 > width * width * 0.25 || pc.z < min || pc.z > limit {
-            return;
-        }
-        let dist = d2.sqrt();
-        let side = deriv.x * -pc.y + pc.x * deriv.y;
-        let v = if side > 0. { 0.5 + dist / width.max(1e-300) } else { 0.5 - dist / width.max(1e-300) };
-        *best = Some(Hit { t: pc.z, u, v });
+        segment_hit(&sub_curve(&c.points, s.u0, s.u1), c.width, [s.u0, s.u1], c.width[0].max(c.width[1]) * 0.05, c.kind, r, min, max)
+            .map(|(t, u, v)| Hit { t, u, v })
     }
 
     /// The normal at a hit, in world space, facing back along the ray.
     fn normal(&self, r: &Ray, curve: u32, hit: &Hit) -> Vector3<f64> {
         let c = &self.curves[curve as usize];
         let (_, tangent) = evaluate(&c.points, hit.u);
-        let tangent = tangent.try_normalize(1e-300).unwrap_or_else(Vector3::x);
-        let toward = -r.rd.normalize();
-        // Facing the ray, across the tangent.
-        let facing = (toward - tangent * toward.dot(&tangent)).try_normalize(1e-300).unwrap_or(toward);
-        match c.kind {
-            CurveKind::Flat => facing,
-            CurveKind::Cylinder => {
-                // Across the width, round as a cylinder: from the side at the edges to facing the
-                // ray in the middle (PBR rotates dpdv by an angle from -90° to 90° across v).
-                let side = tangent.cross(&facing);
-                let o = (2. * hit.v - 1.).clamp(-1., 1.);
-                (facing * (1. - o * o).max(0.).sqrt() + side * o).normalize()
-            },
-            CurveKind::Ribbon(n0, n1) => {
-                let n = slerp(n0, n1, hit.u);
-                if n.dot(&toward) < 0. { -n } else { n }
-            },
-        }
+        normal_from(tangent, c.kind, r, hit.u, hit.v)
     }
+}
+
+/// Where the unit ray `r` meets the segment of a curve whose control points are `cp`, from u
+/// `u[0]` to `u[1]` along the curve, between `min` and `max` along it: the distance, u along
+/// the curve and v across it. The curve is `width[0]` wide at its start and `width[1]` at its
+/// end, of `kind`; `eps` sets how finely it is split (a twentieth of its widest, `Curves`).
+/// After pbrt's curve (Pharr, Jakob and Humphreys, PBR 4th ed., section 6.7.2): in the ray's
+/// frame, recursively split until flat enough, then tested as a line of its width.
+#[allow(clippy::too_many_arguments)]
+pub fn segment_hit(cp: &[Vector3<f64>; 4], width: [f64; 2], u: [f64; 2], eps: f64, kind: CurveKind, r: &Ray, min: f64, max: f64) -> Option<(f64, f64, f64)> {
+    let c = Curve { points: *cp, width, kind };
+    let (o, [x, y, z]) = Curves::frame(r, cp);
+    let to_ray = |p: &Vector3<f64>| { let d = p - o; Vector3::new(d.dot(&x), d.dot(&y), d.dot(&z)) };
+    let cpr = cp.map(|p| to_ray(&p));
+    // How far the control polygon bends sets how often to split (PBR 6.7.2).
+    let l0 = (0..2).map(|i| (cpr[i] - cpr[i + 1] * 2. + cpr[i + 2]).abs().max()).fold(0., f64::max);
+    let r0 = if l0 > 0. && eps > 0. { ((std::f64::consts::SQRT_2 * 6. * l0 / (8. * eps)).log2().floor() as i64) / 2 } else { 0 };
+    let depth = r0.clamp(0, 10) as u32;
+    let mut best: Option<Hit> = None;
+    recurse(&c, &cpr, &z, u[0], u[1], depth, min, max, &mut best);
+    best.map(|h| (h.t, h.u, h.v))
+}
+
+/// A curve's normal at u, v along and across it, given its `tangent` there, facing back along
+/// the unit ray `r` (`Curves`' hits').
+pub fn normal_from(tangent: Vector3<f64>, kind: CurveKind, r: &Ray, u: f64, v: f64) -> Vector3<f64> {
+    let tangent = tangent.try_normalize(1e-300).unwrap_or_else(Vector3::x);
+    let toward = -r.rd.normalize();
+    // Facing the ray, across the tangent.
+    let facing = (toward - tangent * toward.dot(&tangent)).try_normalize(1e-300).unwrap_or(toward);
+    match kind {
+        CurveKind::Flat => facing,
+        CurveKind::Cylinder => {
+            // Across the width, round as a cylinder: from the side at the edges to facing the
+            // ray in the middle (PBR rotates dpdv by an angle from -90° to 90° across v).
+            let side = tangent.cross(&facing);
+            let o = (2. * v - 1.).clamp(-1., 1.);
+            (facing * (1. - o * o).max(0.).sqrt() + side * o).normalize()
+        },
+        CurveKind::Ribbon(n0, n1) => {
+            let n = slerp(n0, n1, u);
+            if n.dot(&toward) < 0. { -n } else { n }
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recurse(c: &Curve, cp: &[Vector3<f64>; 4], ray: &Vector3<f64>, u0: f64, u1: f64, depth: u32, min: f64, max: f64, best: &mut Option<Hit>) {
+    let max_width = Curves::width_at(c, u0).max(Curves::width_at(c, u1));
+    let half = 0.5 * max_width;
+    let limit = best.as_ref().map_or(max, |b| b.t.min(max));
+    let lo = cp.iter().fold(Vector3::repeat(f64::MAX), |a, p| a.inf(p));
+    let hi = cp.iter().fold(Vector3::repeat(f64::MIN), |a, p| a.sup(p));
+    if hi.x + half < 0. || lo.x - half > 0. || hi.y + half < 0. || lo.y - half > 0. || hi.z + half < min || lo.z - half > limit {
+        return;
+    }
+    if depth > 0 {
+        let split = subdivide(cp);
+        let um = 0.5 * (u0 + u1);
+        recurse(c, &[split[0], split[1], split[2], split[3]], ray, u0, um, depth - 1, min, max, best);
+        recurse(c, &[split[3], split[4], split[5], split[6]], ray, um, u1, depth - 1, min, max, best);
+        return;
+    }
+    // The ray must pass between the planes perpendicular to the segment at its ends.
+    let edge = (cp[1].y - cp[0].y) * -cp[0].y + cp[0].x * (cp[0].x - cp[1].x);
+    if edge < 0. {
+        return;
+    }
+    let edge = (cp[2].y - cp[3].y) * -cp[3].y + cp[3].x * (cp[3].x - cp[2].x);
+    if edge < 0. {
+        return;
+    }
+    // The closest approach to the axis along the chord, as a fraction w of it.
+    let dir = Vector2::new(cp[3].x - cp[0].x, cp[3].y - cp[0].y);
+    let denom = dir.norm_squared();
+    if denom == 0. {
+        return;
+    }
+    let w = (-Vector2::new(cp[0].x, cp[0].y)).dot(&dir) / denom;
+    let u = (u0 + (u1 - u0) * w).clamp(u0, u1);
+    let mut width = Curves::width_at(c, u);
+    if let CurveKind::Ribbon(n0, n1) = c.kind {
+        // Narrower as the ribbon turns edge-on to the ray.
+        width *= slerp(n0, n1, u).dot(ray).abs();
+    }
+    let (pc, deriv) = evaluate(cp, w.clamp(0., 1.));
+    let d2 = pc.x * pc.x + pc.y * pc.y;
+    if d2 > width * width * 0.25 || pc.z < min || pc.z > limit {
+        return;
+    }
+    let dist = d2.sqrt();
+    let side = deriv.x * -pc.y + pc.x * deriv.y;
+    let v = if side > 0. { 0.5 + dist / width.max(1e-300) } else { 0.5 - dist / width.max(1e-300) };
+    *best = Some(Hit { t: pc.z, u, v });
 }
 
 /// Spherical interpolation between unit vectors.
@@ -286,6 +303,29 @@ impl Geometry for Curves {
 
     fn primitives(&self) -> u64 {
         self.segments.len() as u64
+    }
+
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        Some(self.flatten_faces()?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    // Each segment, the kernels' own primitive (`wavefront::flat::Prim::Curve`), its face its
+    // curve's, as its hits report it.
+    fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        use crate::wavefront::flat::{Prim, CURVE_CYLINDER, CURVE_FLAT, CURVE_RIBBON};
+        let f = |n: &Vector3<f64>| [n.x as f32, n.y as f32, n.z as f32];
+        Some(self.segments.iter().map(|s| {
+            let c = &self.curves[s.curve as usize];
+            let (kind, normals) = match c.kind {
+                CurveKind::Flat => (CURVE_FLAT, [[0.; 3]; 2]),
+                CurveKind::Cylinder => (CURVE_CYLINDER, [[0.; 3]; 2]),
+                CurveKind::Ribbon(n0, n1) => (CURVE_RIBBON, [f(&n0), f(&n1)]),
+            };
+            (Prim::Curve {
+                cp: sub_curve(&c.points, s.u0, s.u1), width: c.width, u: [s.u0 as f32, s.u1 as f32],
+                eps: (c.width[0].max(c.width[1]) * 0.05) as f32, kind, normals,
+            }, s.curve)
+        }).collect())
     }
 
     /// The curve's direction at the point (by the same projection as `uv`).

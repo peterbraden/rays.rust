@@ -748,6 +748,9 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
         let (d, h) = undisplaced(q);
         let near = (q.x - camera.x).hypot(q.z - camera.z) < 0.9 * reach;
         let top = match (&displacement, &ground) {
+            // (Over the sea, `h` is its surface, and the ground's detail under it is the sea
+            // floor's: what stands there stands on the water.)
+            (Some(_), Some(_)) if near && h > relief.height(&d, &relief.slope(&d), 1.) + 1e-6 => h,
             (Some(g), Some(ground)) if near => {
                 let top = ground_under(&o, g, &relief, &frame, &p, ground.clone(), &d, h);
                 if top > h + 0.05 {

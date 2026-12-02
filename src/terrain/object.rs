@@ -1161,9 +1161,9 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.nearest(q, keep))
     }).min_by(|a, b| a.0.total_cmp(&b.0));
     let largest = relief.layers.first().and_then(|l| river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.largest(keep)));
-    // The nearest lake, and a place on its shore to look across it from: walking out from
-    // one of its stretches of water until the ground rises above it, eyes 1.7 m above the
-    // ground there, looking back across.
+    // The nearest lake, and a place by its shore to look across it from: walking out from
+    // one of its stretches of water until the ground rises above it, then back to where the
+    // water is half a metre deep, eyes 1.7 m above it there, looking back across.
     let lake = relief.layers.iter().filter_map(|l| {
         let r = l.rivers.as_ref()?;
         let (foot, _) = frame.on_planet(&view.location);
@@ -1185,8 +1185,13 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 let (dx, dz) = (a.cos(), a.sin());
                 (1..200).map(|i| i as f64 * 0.05 * half).find(|&r| ground([c[0] + dx * r, c[1] + dz * r]) > level + 0.5)
                     .map(|r| {
-                        let shore = [c[0] + dx * (r + 2.), c[1] + dz * (r + 2.)];
-                        let eye = frame.to_scene(&patch_dir(&l.domain, shore), ground(shore) + 1.7);
+                        // Over the water just off the shore, where it is half a metre deep,
+                        // eyes 1.7 m above it (as from a jetty): on the shore itself the woods
+                        // planted about the lake (which keep out of its water) stood in the way.
+                        let off = (0..200).map(|i| r - i as f64 * 0.05 * half).take_while(|&o| o > 0.)
+                            .find(|&o| ground([c[0] + dx * o, c[1] + dz * o]) < level - 0.5).unwrap_or(0.);
+                        let stand = [c[0] + dx * off, c[1] + dz * off];
+                        let eye = frame.to_scene(&patch_dir(&l.domain, stand), level + 1.7);
                         let across = [c[0] - dx * 4. * half, c[1] - dz * 4. * half];
                         (dist, eye, frame.to_scene(&patch_dir(&l.domain, across), level))
                     })

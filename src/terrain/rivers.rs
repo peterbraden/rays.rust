@@ -350,24 +350,37 @@ impl Fall {
 
     /// The alcove the fall drops into, cut into the ground below its lip: past the lip, as far
     /// as the river it lands in, widening from the stream's width, its floor the pool at the
-    /// foot, its sides rising at 45° beyond. The surface there and its half width at `q`; None
-    /// behind the lip and where its sides have risen to the lip.
+    /// foot. In plan a horseshoe: its head wall straight across the jet's width at the lip,
+    /// curving forward beyond it about the pool (a plunge pool's amphitheatre), steep (a model
+    /// choice: 4 in 1 at the head, 2 in 1 at the sides), the walls ragged by as much as a tenth
+    /// of the drop. The surface there and its half width at `q`; None behind the lip and where
+    /// its walls have risen to the lip.
     pub fn alcove(&self, q: Point) -> Option<(f64, f64)> {
         let d = [q[0] - self.node.p[0], q[1] - self.node.p[1]];
         let x = d[0] * self.along[0] + d[1] * self.along[1];
         let y = (d[1] * self.along[0] - d[0] * self.along[1]).abs();
         let reach = dist(self.node.p, self.landing) + 2.;
-        let half = 1.5 * self.node.half + 2. + 0.3 * x.max(0.);
-        if x <= 0. { return None; }
+        let lip = 1.5 * self.node.half + 2.;
+        let half = lip + 0.3 * x.max(0.);
+        if x <= -lip { return None; }
         // Under the jet, clear of it: below its path (it falls ½ g (x / v)² by x past the lip)
         // by a metre and a half and some of its spreading; down to a pool a little below the
         // river it joins where it lands. Cut to the pool all the way back to the lip, it was a
         // notch with straight walls the cliff's height.
-        let fallen = 0.5 * 9.81 * (x / self.jet.speed.max(0.1)).powi(2);
+        let fallen = 0.5 * 9.81 * (x.max(0.) / self.jet.speed.max(0.1)).powi(2);
         let floor = (self.top - fallen - 1.5 - 0.15 * fallen).max(self.foot - 0.5);
-        // Its sides rising at 45° beyond its width and its far end until they meet the ground
-        // (cut flat to its edge, it was a trench with sheer walls, black in their shadow).
-        let h = floor + (y - half).max(0.) + (x - reach).max(0.);
+        // The walls rise from it until they meet the ground (cut flat to its edge, it was a
+        // trench with sheer walls, black in their shadow; cut straight across at the lip, two
+        // flat grey blocks stood either side of the fall). Not ragged behind the jet itself,
+        // where the lip holds the river's level.
+        let drop = (self.top - self.foot).max(0.);
+        let beside = smoothstep(self.node.half, lip, y);
+        let rough = ((0.5 + 0.1 * drop).min(8.) * alcove_noise(q, 2. + 0.05 * drop)).clamp(-0.5 * lip, 0.5 * lip);
+        let head = 0.5 * (y - self.node.half).max(0.).powi(2) / lip;
+        let h = floor
+            + 4. * (head - x + beside * rough).max(0.)
+            + 2. * (y - half + rough).max(0.)
+            + (x - reach + rough).max(0.);
         (h < self.top).then_some((h, half))
     }
 
@@ -398,6 +411,14 @@ impl Fall {
         }
         (vertices, triangles)
     }
+}
+
+/// Noise in [-1, 1] at `q` (patch coordinates) on features about `scale` metres across, for
+/// the ragged walls of falls' alcoves.
+fn alcove_noise(q: Point, scale: f64) -> f64 {
+    static NOISE: std::sync::OnceLock<crate::noise::PerlinNoise> = std::sync::OnceLock::new();
+    let n = NOISE.get_or_init(|| crate::noise::PerlinNoise::shuffled(0xa1c0));
+    2. * n.fbm(q[0] / scale, q[1] / scale, 0.5, 3, 0.5, 2.) - 1.
 }
 
 /// Slopes steeper than this are bedrock steps: Montgomery and Buffington's steepest alluvial

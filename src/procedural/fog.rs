@@ -351,8 +351,8 @@ impl DensityField for Fog {
 }
 
 /// Let the sky draw the boundary layer's haze (`BoundaryLayer::sky_haze`): a skysphere
-/// without its own `mie_coefficient` and `mie_thickness` takes them (and `mie_anisotropy`, the
-/// haze's) from the scene's first `boundary_layer` (unless it says `"sky": false`), which then
+/// without its own `mie_coefficient` and `mie_thickness` takes them (and the haze's colour,
+/// `mie_angstrom` and `mie_albedo`, `BoundaryLayer::sky_colour`, and its `mie_anisotropy`) from the scene's first `boundary_layer` (unless it says `"sky": false`), which then
 /// leaves out what the sky draws, as it does what a sky with its own aerosol draws
 /// (`"sky_haze"`). So the haze isn't counted twice, and most of it is drawn by the sky without
 /// noise, the medium only adding what gathers near the ground.
@@ -361,14 +361,24 @@ pub fn share_haze_with_sky(objects: &mut [serde_json::Value]) {
     let Some(b) = objects.iter().position(|o| o["type"] == "boundary_layer" && o["sky"] != Value::Bool(false)) else { return };
     let Some(s) = objects.iter().position(|o| o["type"] == "skysphere") else { return };
     let sky = &mut objects[s];
+    // The haze's extinction at sea level, and its scale height.
     let (c, h) = if sky.get("mie_coefficient").is_some() || sky.get("mie_thickness").is_some() {
         let m = crate::skysphere::parse_sky_material(sky);
-        (m.mie_coefficient, m.mie_thickness)
+        (m.mie_coefficient * m.mie_extinction.y, m.mie_thickness)
     } else {
-        let (c, h) = crate::scenefile::SceneFile::parse_sounding(&objects[b]).sky_haze();
+        let air = crate::scenefile::SceneFile::parse_sounding(&objects[b]);
+        let (c, h) = air.sky_haze();
+        let (angstrom, albedo) = air.sky_colour();
         let sky = &mut objects[s];
-        sky["mie_coefficient"] = json!(c);
+        // The sky's coefficient is the haze's scattering at 550 nm, its albedo the rest.
+        sky["mie_coefficient"] = json!(c * albedo[1]);
         sky["mie_thickness"] = json!(h);
+        if sky.get("mie_angstrom").is_none() {
+            sky["mie_angstrom"] = json!(angstrom);
+        }
+        if sky.get("mie_albedo").is_none() {
+            sky["mie_albedo"] = json!(albedo);
+        }
         if sky.get("mie_anisotropy").is_none() {
             sky["mie_anisotropy"] = json!(HAZE_G);
         }
@@ -465,12 +475,15 @@ mod tests {
     fn test_the_sky_takes_the_haze() {
         let mut objects = vec![
             serde_json::json!({"type": "skysphere"}),
-            serde_json::json!({"type": "boundary_layer", "temperature": 5, "dew_point": 2, "aerosol": "urban"}),
+            serde_json::json!({"type": "boundary_layer", "temperature": 5, "dew_point": -10, "aerosol": "urban"}),
         ];
         share_haze_with_sky(&mut objects);
         let c = objects[0]["mie_coefficient"].as_f64().unwrap();
         assert!(c > 1e-4, "urban haze: {}", c);
-        assert_eq!(objects[1]["sky_haze"][0].as_f64(), Some(c));
+        // The sky scatters what of the extinction isn't absorbed, more in the blue.
+        let albedo = objects[0]["mie_albedo"][1].as_f64().unwrap();
+        assert!((objects[1]["sky_haze"][0].as_f64().unwrap() * albedo - c).abs() < 1e-12 && albedo < 0.95, "{} {} {}", objects[1]["sky_haze"], albedo, c);
+        assert!(objects[0]["mie_angstrom"].as_f64().unwrap() > 0.8);
         // Without it, the medium draws the haze itself; with it, only what is beyond the sky's.
         let mut f = fog(BoundaryLayer { dew_point: -5., ..night() });
         let p = Vector3::new(-5500., 300., 0.);

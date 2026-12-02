@@ -1137,6 +1137,12 @@ impl SceneFile {
                 extinction: SceneFile::parse_number(&a["extinction"], d.aerosol.extinction).max(0.),
                 nuclei: SceneFile::parse_number(&a["nuclei"], d.aerosol.nuclei).max(1.),
                 growth: SceneFile::parse_number(&a["growth"], d.aerosol.growth).max(0.),
+                angstrom: SceneFile::parse_number(&a["angstrom"], d.aerosol.angstrom),
+                albedo: match &a["albedo"] {
+                    Value::Null => d.aerosol.albedo,
+                    Value::Number(n) => [n.as_f64().unwrap_or(1.).clamp(0.05, 1.); 3],
+                    _ => SceneFile::parse_color_def(a, "albedo", Color::white()).rgb.map(|w| w.clamp(0.05, 1.)).into(),
+                },
             },
             _ => d.aerosol,
         };

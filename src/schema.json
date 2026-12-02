@@ -3155,6 +3155,18 @@
           "doc": "Mie phase anisotropy g (preset: earth 0.76, sunset 0.85, hazy 0.9)."
         },
         {
+          "name": "mie_angstrom",
+          "kind": "number",
+          "default": 0,
+          "doc": "The haze's Angstrom exponent: its scattering goes as (wavelength / 550 nm) to the minus this (0 grey; 1.3 continental haze, 1.5 smoke and smog, near 0 sea salt and dust)."
+        },
+        {
+          "name": "mie_albedo",
+          "kind": "json",
+          "default": null,
+          "doc": "The haze's single-scattering albedo, a number or [r, g, b]: the share of its extinction that scatters, the rest absorbed (by default 1/1.1)."
+        },
+        {
           "name": "rayleigh_thickness",
           "kind": "number",
           "default": 7994,
@@ -8663,7 +8675,7 @@
         {"name": "inversion_depth", "kind": "number", "default": 200, "doc": "The cap's depth, m.", "min": 1},
         {"name": "free_lapse", "kind": "number", "default": 6.5, "doc": "How the air cools above the cap, K/km."},
         {"name": "dryness", "kind": "number", "default": 0.5, "doc": "The share of the mixed layer's vapour above the cap.", "min": 0, "max": 1},
-        {"name": "aerosol", "kind": "json", "default": "continental", "doc": "The particles: clean, maritime, continental, urban or desert, or {extinction (per m, dry), nuclei (per cm³), growth (Hänel's γ)}."},
+        {"name": "aerosol", "kind": "json", "default": "continental", "doc": "The particles: clean, maritime, continental, urban or desert, or {extinction (per m, dry), nuclei (per cm³), growth (Hänel's γ), angstrom (exponent), albedo (single-scattering, a number or [r, g, b])}."},
         {"name": "visibility", "kind": "number", "default": null, "doc": "The dry aerosol's visibility, km, instead of its extinction.", "min": 0.01},
         {"name": "trapping", "kind": "number", "default": 1, "doc": "How much more haze gathers under a strong surface inversion.", "min": 0},
         {"name": "pool_size", "kind": "number", "default": 1500, "doc": "How far the cold air pools: about a valley's width, m.", "min": 1},

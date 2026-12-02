@@ -60,6 +60,12 @@ pub struct Aerosol {
     /// Hänel's exponent γ: how much the particles swell in humid air (0.2 for dust, 0.5 for
     /// continental, 0.7 for sea salt).
     pub growth: f64,
+    /// Its colour, dry: its Ångström exponent (how much more it scatters blue than red, its
+    /// extinction going as λ^-α) and its single-scattering albedo at 680, 550 and 440 nm (the
+    /// share of its extinction that scatters, the rest absorbed: soot absorbs at every
+    /// wavelength, dust most in the blue).
+    pub angstrom: f64,
+    pub albedo: [f64; 3],
 }
 
 impl Aerosol {
@@ -68,16 +74,21 @@ impl Aerosol {
     /// American Meteorological Society 79, 1998; J. H. Seinfeld and S. N. Pandis, "Atmospheric
     /// Chemistry and Physics", 2nd ed., Wiley 2006, chapters 2 and 17).
     pub fn preset(name: &str) -> Option<Aerosol> {
-        let (extinction, nuclei, growth) = match name {
-            // Visibilities about 300, 150, 80, 25 and 30 km dry; dust grows little in humid air.
-            "clean" | "arctic" => (1.3e-5, 60., 0.6),
-            "maritime" => (2.6e-5, 120., 0.7),
-            "continental" => (5e-5, 400., 0.5),
-            "urban" | "polluted" => (1.6e-4, 2000., 0.45),
-            "desert" | "dust" => (1.3e-4, 250., 0.2),
+        // Visibilities about 300, 150, 80, 25 and 30 km dry; dust grows little in humid air.
+        // Sea salt is large and nearly neutral, smoke and sulphate small (α near 1.5), and dust
+        // large but absorbing in the blue (its iron oxides), so yellow-brown; urban air holds
+        // soot (OPAC's types; Dubovik et al., "Variability of absorption and optical properties
+        // of key aerosol types observed in worldwide locations", Journal of the Atmospheric
+        // Sciences 59, 2002: ω 0.8 to 0.9 in cities, 0.97 for clean continental air).
+        let (extinction, nuclei, growth, angstrom, albedo) = match name {
+            "clean" | "arctic" => (1.3e-5, 60., 0.6, 1.3, [0.97, 0.97, 0.97]),
+            "maritime" => (2.6e-5, 120., 0.7, 0.4, [0.99, 0.99, 0.99]),
+            "continental" => (5e-5, 400., 0.5, 1.3, [0.92, 0.93, 0.93]),
+            "urban" | "polluted" => (1.6e-4, 2000., 0.45, 1.5, [0.84, 0.83, 0.80]),
+            "desert" | "dust" => (1.3e-4, 250., 0.2, 0.2, [0.97, 0.93, 0.84]),
             _ => return None,
         };
-        Some(Aerosol { extinction, nuclei, growth })
+        Some(Aerosol { extinction, nuclei, growth, angstrom, albedo })
     }
 
     /// How much the extinction grows at relative humidity `rh` over its dry value (Hänel),
@@ -86,6 +97,15 @@ impl Aerosol {
     pub fn swelling(&self, rh: f64) -> f64 {
         let rh = rh.clamp(0.4, 0.995);
         ((1. - rh) / 0.6).powf(-self.growth)
+    }
+
+    /// Its colour at relative humidity `rh`: as its particles take up water they grow, so
+    /// scatter more evenly across the spectrum (the Ångström exponent falling as the square
+    /// root of the swelling), and their absorption, unchanged, is a smaller share of the more
+    /// they scatter.
+    pub fn colour(&self, rh: f64) -> (f64, [f64; 3]) {
+        let f = self.swelling(rh);
+        (self.angstrom / f.sqrt(), self.albedo.map(|w| 1. - (1. - w) / f))
     }
 
     /// The most `swelling` can be.
@@ -422,6 +442,28 @@ impl BoundaryLayer {
         (column / height * (self.ground / height).exp(), height)
     }
 
+    /// The colour of the haze the sky draws (`sky_haze`): its Ångström exponent and
+    /// single-scattering albedos (red, green, blue), averaged over its column by extinction.
+    pub fn sky_colour(&self) -> (f64, [f64; 3]) {
+        let top = self.aerosol_top();
+        let steps = 100;
+        let dz = top / steps as f64;
+        let (mut weight, mut alpha, mut albedo) = (0., 0., [0.; 3]);
+        for k in 0..steps {
+            let z = self.ground + (k as f64 + 0.5) * dz;
+            let rh = self.humidity_at(z, 1e5, 1., 0.);
+            let e = self.haze_extinction(z, 1e5, 1., rh);
+            let (a, w) = self.aerosol.colour(rh);
+            weight += e;
+            alpha += e * a;
+            for c in 0..3 { albedo[c] += e * w[c]; }
+        }
+        if weight <= 0. {
+            return (self.aerosol.angstrom, self.aerosol.albedo);
+        }
+        (alpha / weight, albedo.map(|w| w / weight))
+    }
+
     /// The most aerosol there can be, relative to the mixed layer's.
     pub fn most_aerosol(&self, pool: f64) -> f64 {
         1. + if self.surface_inversion > 0. { self.trapping.max(0.) * (self.surface_inversion * pool).min(10.) / 5. } else { 0. }
@@ -553,6 +595,20 @@ mod tests {
         }).sum();
         assert!((sky / own - 1.).abs() < 0.05, "{} {}", sky, own);
         assert!(h > b.inversion_base && h < 3. * b.inversion_base);
+    }
+
+    #[test]
+    fn test_aerosols_have_colours() {
+        let dust = Aerosol::preset("desert").unwrap();
+        let smog = Aerosol::preset("urban").unwrap();
+        let sea = Aerosol::preset("maritime").unwrap();
+        // Dust absorbs the blue; smog scatters it; sea salt is grey and bright.
+        assert!(dust.albedo[2] < dust.albedo[0] - 0.1 && dust.angstrom < 0.5);
+        assert!(smog.angstrom > 1.2 && smog.albedo[1] < 0.9 && sea.albedo[1] > 0.98);
+        // Humid air dilutes the absorption and greys the scattering.
+        let (a, w) = smog.colour(0.95);
+        assert!(a < smog.angstrom && w[1] > smog.albedo[1]);
+        assert_eq!(smog.colour(0.3), (smog.angstrom, smog.albedo));
     }
 
     #[test]

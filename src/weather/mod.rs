@@ -675,7 +675,10 @@ impl Weather {
         let dust = land * (1. - smoothstep(150., 400., rainfall));
         let w = [sea, land - dust, dust];
         let mix = |f: fn(&Aerosol) -> f64| w[0] * f(&m) + w[1] * f(&c) + w[2] * f(&d);
-        air.aerosol = Aerosol { extinction: mix(|a| a.extinction), nuclei: mix(|a| a.nuclei), growth: mix(|a| a.growth) };
+        air.aerosol = Aerosol {
+            extinction: mix(|a| a.extinction), nuclei: mix(|a| a.nuclei), growth: mix(|a| a.growth), angstrom: mix(|a| a.angstrom),
+            albedo: [mix(|a| a.albedo[0]), mix(|a| a.albedo[1]), mix(|a| a.albedo[2])],
+        };
         air
     }
 

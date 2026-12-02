@@ -99,7 +99,11 @@ rather than being separate cases:
   the same column, as tall as the mixed layer, swollen as the humidity rises through it). The
   sky draws that smoothly, without noise, and hazes distant ground with it. The medium draws
   only what is beyond it near the ground. `"sky": false` on the boundary layer keeps the two
-  apart.
+  apart. The haze has a colour. Each aerosol type has an Ångström exponent (sea salt
+  and dust near 0, continental haze 1.3, smog 1.5: how much more it scatters blue than red)
+  and an albedo per colour (soot absorbs everywhere, dust in the blue). Humid air greys and
+  brightens it as the particles swell. The sky takes both (its `mie_angstrom` and
+  `mie_albedo`), so urban smog browns the horizon and dust turns the sky milky yellow.
 
 The overhead report gives the sounding, for example "a surface inversion of 11.4 K over 416 m
 holding fog 12 m deep; a cap of 4.4 K at 516 m; thermals stop at 50 m, short of condensing".

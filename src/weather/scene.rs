@@ -165,7 +165,8 @@ pub fn boundary_layer(w: &Value, planet: bool) -> Option<Value> {
         "surface_inversion": a.surface_inversion, "surface_depth": a.surface_depth, "mixed_below": a.mixed_below, "lapse_rate": a.lapse_rate * 1000.,
         "inversion_base": a.inversion_base, "inversion_strength": a.inversion_strength, "inversion_depth": a.inversion_depth,
         "free_lapse": a.free_lapse * 1000., "dryness": a.dryness, "trapping": a.trapping,
-        "aerosol": { "extinction": a.aerosol.extinction, "nuclei": a.aerosol.nuclei, "growth": a.aerosol.growth },
+        "aerosol": { "extinction": a.aerosol.extinction, "nuclei": a.aerosol.nuclei, "growth": a.aerosol.growth,
+            "angstrom": a.aerosol.angstrom, "albedo": a.aerosol.albedo },
         "seed": SceneFile::parse_seed(w).unwrap_or(0),
     });
     if planet {

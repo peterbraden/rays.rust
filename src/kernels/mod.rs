@@ -551,8 +551,10 @@ impl Buffers {
         // A shape its own code intersects needs a kernel of its kind: there is one for the
         // sea (`pathtrace::ocean_hit`), of which the kernels take one. The rest are the
         // host's (`pathtrace::PRIM_HOST`), where the device can ask it.
-        // (Not a transparent one, which lets shadow rays through: the host's.)
-        let sea = flat.shapes.iter().position(|(o, _)| o.geometry.ocean().is_some() && !o.geometry.transmits());
+        // (Not a transparent one, which lets shadow rays through: the host's. Nor one not
+        // meshed, `"mesh": false`: the kernels meet the displaced sea as its triangles, and
+        // have no march, `pathtrace::ocean_hit`.)
+        let sea = flat.shapes.iter().position(|(o, _)| o.geometry.ocean().is_some_and(|o| o.flattened.get().is_some()) && !o.geometry.transmits());
         let host_shapes: Vec<usize> = (0..flat.shapes.len()).filter(|k| Some(*k) != sea).collect();
         let unported: Vec<String> = host_shapes.iter().map(|&k| {
             let o = &flat.shapes[k].0;

@@ -1832,9 +1832,10 @@ pub mod tests {
     /// a gap the sun shines through, the sky and the haze before the ground lose what the
     /// path tracer takes from them (`SkyMaterial::shadowed_loss`), tile by tile; and they lose
     /// something, or this tests nothing.
-    #[test]
-    fn test_crepuscular_rays_agree_with_the_path_tracer() {
-        let scene = |rays: bool| SceneFile::from_string(format!(r#"{{
+    /// A slab with a gap over the ground, which shadows the air the camera looks through, with
+    /// crepuscular rays or without.
+    pub fn crepuscular_scene(rays: bool) -> Scene {
+        SceneFile::from_string(format!(r#"{{
             "width": 24, "height": 16, "max_depth": 3, "sun": {{ "intensity": 3 }},
             "camera": {{ "location": [0, 300, -6000], "lookat": [0, 1500, 0], "up": [0, 1, 0], "angle": 0.9, "aperture": 0 }},
             "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.3, 0.3, 0.3] }} }},
@@ -1844,8 +1845,12 @@ pub mod tests {
                 {{ "type": "box", "min": [-30000, 4000, -30000], "max": [-600, 4200, 30000], "material": "F" }},
                 {{ "type": "box", "min": [600, 4000, -30000], "max": [30000, 4200, 30000], "material": "F" }}
             ]
-        }}"#, rays = rays));
-        let (s, plain) = (scene(true), scene(false));
+        }}"#, rays = rays))
+    }
+
+    #[test]
+    fn test_crepuscular_rays_agree_with_the_path_tracer() {
+        let (s, plain) = (crepuscular_scene(true), crepuscular_scene(false));
         assert!(s.sun.is_some() && s.atmosphere.as_ref().unwrap().crepuscular_rays);
         let (w, h) = (s.image.width, s.image.height);
         let n = 256;

@@ -248,10 +248,7 @@ pub const OCEAN_FOAM: u32 = 9;
 /// (`excess`): filled in by whoever lays the record out (the renderer's `kernels`).
 pub const OCEAN_PLANET: u32 = 10;
 pub const OCEAN_EXCESS: u32 = 13;
-/// Nonzero where the displaced sea is triangles among the primitives (`ocean::Ocean::build_mesh`,
-/// marked `info.w` 2 for their normal): the kernel then meets only the smooth sea beyond.
-pub const OCEAN_MESHED: u32 = 14;
-pub const OCEAN_HEADER: u32 = 15;
+pub const OCEAN_HEADER: u32 = 14;
 pub const OCEAN_TILE: u32 = 4;
 /// The least Jacobian of the choppy map the slopes are sharpened by (the renderer's
 /// `ocean::MIN_JACOBIAN`).
@@ -266,9 +263,6 @@ pub const FOAM_HEADER: u32 = 8;
 /// Residual foam's albedo, as a fraction of fresh foam's (the renderer's
 /// `ocean::RESIDUAL_FOAM`).
 pub const RESIDUAL_FOAM: f32 = 0.7;
-/// The most steps a ray is marched over the waves (`ocean_march`); the renderer's march has no
-/// limit, and takes far fewer.
-pub const OCEAN_STEPS: u32 = 1024;
 /// `Material::kind`.
 pub const MAT_DIFFUSE: u32 = 0;
 pub const MAT_PLASTIC: u32 = 1;
@@ -767,8 +761,6 @@ struct Ocean {
     radius: f32,
     centre: Vec2,
     detail: f32,
-    max_height: f32,
-    max_slope: f32,
     tiles: u32,
     displaced: u32,
     lambda: f32,
@@ -777,8 +769,6 @@ struct Ocean {
     k: f32,
     /// The render's origin in the world, along x and z: where the waves' tiles are laid.
     shift: Vec2,
-    /// The displaced sea is triangles (`OCEAN_MESHED`): no march.
-    meshed: bool,
 }
 
 fn load_ocean(s: &Scene) -> Ocean {
@@ -788,15 +778,12 @@ fn load_ocean(s: &Scene) -> Ocean {
         radius: at(s.tables, base + OCEAN_RADIUS),
         centre: Vec2::new(at(s.tables, base + OCEAN_CENTRE), at(s.tables, base + OCEAN_CENTRE + 1)),
         detail: at(s.tables, base + OCEAN_DETAIL),
-        max_height: at(s.tables, base + OCEAN_MAX),
-        max_slope: at(s.tables, base + OCEAN_MAX + 1),
         tiles: at(s.tables, base + OCEAN_TILES) as u32,
         displaced: at(s.tables, base + OCEAN_TILES + 1) as u32,
         lambda: at(s.tables, base + OCEAN_LAMBDA),
         planet: tv3(s, base + OCEAN_PLANET),
         k: at(s.tables, base + OCEAN_EXCESS),
         shift: Vec2::new(s.params.origin.x, s.params.origin.z),
-        meshed: at(s.tables, base + OCEAN_MESHED) != 0.0,
     }
 }
 
@@ -905,16 +892,6 @@ fn waves(s: &Scene, o: &Ocean, x: f32, z: f32, slopes: bool) -> Vec3 {
     w + ripples
 }
 
-/// Height above the mean surface.
-fn ocean_altitude(o: &Ocean, p: Vec3) -> f32 {
-    if o.radius > 0.0 {
-        excess(p, o.planet, o.k) / ((p - o.planet).length() + o.radius)
-    } else {
-        // (A flat sea's level is in its centre's y.)
-        p.y - o.planet.y
-    }
-}
-
 /// Whether the kernels have the sea (`Params::dims.z`, its tables' place plus one), which
 /// `load_ocean` reads: water elsewhere (a landscape's lakes) has none.
 fn has_sea(s: &Scene) -> bool {
@@ -923,17 +900,6 @@ fn has_sea(s: &Scene) -> bool {
 
 fn ocean_up(o: &Ocean, p: Vec3) -> Vec3 {
     if o.radius > 0.0 { (p - o.planet).normalize() } else { Vec3::Y }
-}
-
-/// `Ocean::above`: height above the displaced surface.
-fn ocean_above(s: &Scene, o: &Ocean, p: Vec3) -> f32 {
-    let altitude = ocean_altitude(o, p);
-    let d = (Vec2::new(p.x, p.z) - o.centre).length() / o.detail;
-    let a = 1.0 - smoothstep(0.5, 1.0, d);
-    if a <= 0.0 {
-        return altitude;
-    }
-    altitude - a * waves(s, o, p.x + o.shift.x, p.z + o.shift.y, false).x
 }
 
 /// `Ocean::below`: the stretch of the ray below altitude `level` (z is 0 if there is none).
@@ -975,85 +941,12 @@ fn ocean_detail_span(o: &Ocean, ro: Vec3, rd: Vec3) -> Vec3 {
     Vec3::new((-b - disc.sqrt()) / a, (-b + disc.sqrt()) / a, 1.0)
 }
 
-/// `Ocean::march`: the first crossing of the displaced surface from t0 to t1, from above or
-/// below, stepping no further than the surface could come to meet the ray, then placing the
-/// crossing between the step's ends; negative if there is none.
-fn ocean_march(s: &Scene, o: &Ocean, ro: Vec3, rd: Vec3, t0: f32, t1: f32) -> f32 {
-    let fade_rate = 1.5 / (0.5 * o.detail) * o.max_height;
-    // One loop, and one place the surface is asked for (each is the choppy map inverted and
-    // the tiles read, and rust-gpu makes a copy of all that wherever it is called): `x` is
-    // where to ask next, first for the side the ray starts on, then a step at a time, and
-    // once a step has crossed, between the two sides of the crossing.
-    let mut x = t0 + 1e-4;
-    let (mut t, mut f, mut side) = (x, 0.0, 1.0);
-    // The crossing's bracket, and how many times it has been narrowed (0 while marching).
-    let (mut lo, mut flo, mut hi, mut fhi) = (0.0, 0.0, 0.0, 0.0);
-    let mut narrowed = 0;
-    let mut started = false;
-    let mut steps = 0;
-    while steps < OCEAN_STEPS {
-        let above = ocean_above(s, o, ro + rd * x);
-        if !started {
-            started = true;
-            side = if above < 0.0 { -1.0 } else { 1.0 };
-            f = above.abs();
-        } else if narrowed == 0 {
-            let g = side * above;
-            if g <= 0.0 {
-                // Crossed between t and x.
-                lo = t;
-                flo = f;
-                hi = x;
-                fhi = g;
-                narrowed = 1;
-            } else {
-                t = x;
-                f = g;
-                steps += 1;
-            }
-        } else {
-            // By false position, the end that stays put weighing half as much each time
-            // (the Illinois rule, so neither end can stall): the surface is nearly straight
-            // across one step, and four askings place the crossing as twenty halvings did.
-            let g = side * above;
-            if g > 0.0 {
-                lo = x;
-                flo = g;
-                fhi *= 0.5;
-            } else {
-                hi = x;
-                fhi = g;
-                flo *= 0.5;
-            }
-            narrowed += 1;
-        }
-        if narrowed == 0 {
-            if t >= t1 {
-                break;
-            }
-            let up = ocean_up(o, ro + rd * t);
-            let along = rd.dot(up);
-            let descent = (-side * along).max(0.0);
-            let horizontal = (1.0 - along * along).max(0.0).sqrt();
-            let rate = descent + horizontal * (o.max_slope + fade_rate) + 1e-6;
-            let step = (f / rate).max(0.01).min(t1 - t + 0.01);
-            x = t + step;
-        } else {
-            let span = flo - fhi;
-            x = if span > 0.0 { (lo + (hi - lo) * flo / span).clamp(lo, hi) } else { hi };
-            if narrowed > 4 {
-                return x;
-            }
-        }
-    }
-    -1.0
-}
-
-/// `Ocean::intersects`: the distance to the sea along unit rd, the nearer of the displaced
-/// surface near the centre and the smooth one beyond; negative if the ray misses it.
+/// The smooth sea beyond the displaced region (`Ocean::intersects_rest`): the distance to it
+/// along unit rd, negative if the ray misses it. The displaced sea near the camera is the
+/// primitives' (`ocean::Ocean::build_mesh`): the kernels take only a meshed sea, so there is no
+/// march here, whose code, never run, made every path's `intersect` a fifth slower.
 fn ocean_hit(s: &Scene, ro: Vec3, rd: Vec3) -> f32 {
     let o = load_ocean(s);
-    let h = o.max_height;
     let detail = ocean_detail_span(&o, ro, rd);
     // The smooth surface, where it is beyond the displaced region.
     let level = ocean_below(&o, ro, rd, 0.0);
@@ -1067,25 +960,7 @@ fn ocean_hit(s: &Scene, ro: Vec3, rd: Vec3) -> f32 {
             smooth = level.y;
         }
     }
-    // The displaced region: below the crests and above the troughs, near the centre.
-    let mut displaced = -1.0;
-    let crests = ocean_below(&o, ro, rd, h);
-    if !o.meshed && detail.z > 0.0 && crests.z > 0.0 {
-        let troughs = ocean_below(&o, ro, rd, -h);
-        let inner = if troughs.z > 0.0 && troughs.x > 0.0 && troughs.x < INF { troughs.x } else { INF };
-        let start = detail.x.max(crests.x).max(0.0);
-        let end = detail.y.min(crests.y).min(inner).min(start + 1e7);
-        if start < end {
-            displaced = ocean_march(s, &o, ro, rd, start, end);
-        }
-    }
-    if displaced >= 0.0 && smooth >= 0.0 {
-        displaced.min(smooth)
-    } else if displaced >= 0.0 {
-        displaced
-    } else {
-        smooth
-    }
+    smooth
 }
 
 /// The sea's foam at a point of it (the foam of `PhysicalOcean::scatter`): where foam covers
@@ -3302,6 +3177,10 @@ pub fn class_of(s: &Scene, p: &PathState) -> u32 {
 pub trait Finder {
     /// Whether the scene has media: only then does a path carry probes to trace.
     const MEDIA: bool;
+    /// Whether the scene may have crepuscular rays (`FLAG_CREPUSCULAR` says whether it does):
+    /// without, their sampling's code is left out of the kernel, which it made a third slower
+    /// for every path, run or not.
+    const CREPUSCULAR: bool = true;
 
     /// The ray (a path's `o`, `d`, flags and random numbers) with what it meets: `hit`, and
     /// the primitive or the medium in `state.z`; and the media's walk's weight
@@ -3309,11 +3188,29 @@ pub trait Finder {
     fn find(&self, s: &Scene, ray: &PathState) -> (PathState, f32);
 }
 
-/// The kernels' own finder: their surfaces, then the media as far as those.
-pub struct Kernel<M: Media>(pub core::marker::PhantomData<M>);
+/// The kernels' own finder: their surfaces, then the media as far as those; with crepuscular
+/// rays' sampling if `C`.
+pub struct Kernel<M: Media, C: Crepuscular = WithCrepuscular>(pub core::marker::PhantomData<(M, C)>);
 
-impl<M: Media> Finder for Kernel<M> {
+/// Whether a kernel has crepuscular rays' code (`Finder::CREPUSCULAR`).
+pub trait Crepuscular {
+    const ON: bool;
+}
+
+pub struct WithCrepuscular;
+pub struct NoCrepuscular;
+
+impl Crepuscular for WithCrepuscular {
+    const ON: bool = true;
+}
+
+impl Crepuscular for NoCrepuscular {
+    const ON: bool = false;
+}
+
+impl<M: Media, C: Crepuscular> Finder for Kernel<M, C> {
     const MEDIA: bool = M::ON;
+    const CREPUSCULAR: bool = C::ON;
 
     #[inline]
     fn find(&self, s: &Scene, ray: &PathState) -> (PathState, f32) {
@@ -3325,6 +3222,11 @@ impl<M: Media> Finder for Kernel<M> {
 /// the first of a bounce's two stages, and all of its closest-hit traversal.
 pub fn intersect<M: Media>(s: &Scene, p: &PathState) -> PathState {
     find_all(s, p, &Kernel::<M>(core::marker::PhantomData))
+}
+
+/// `intersect`, its kernel with crepuscular rays' code or without (`Crepuscular`).
+pub fn intersect_by<M: Media, C: Crepuscular>(s: &Scene, p: &PathState) -> PathState {
+    find_all(s, p, &Kernel::<M, C>(core::marker::PhantomData))
 }
 
 /// `intersect`, by `finder`: the path's own ray, and the rays traced for it, each a turn of
@@ -3403,7 +3305,7 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
                 let (l0, l1) = (float_as_bits(p.hit.y), float_as_bits(p.hit.w));
                 (a0, a1) = (from(l0), from(l1));
                 (c0, c1) = (unpack_light(l0), unpack_light(l1));
-            } else {
+            } else if F::CREPUSCULAR {
                 let samples = crepuscular_samples(s, &found, &mut rng);
                 a0 = samples.0;
                 c0 = samples.1;
@@ -5091,7 +4993,32 @@ pub fn intersect_paths(
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
     let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    let found = intersect::<NoMedia>(&s, &paths[index]);
+    let found = intersect_by::<NoMedia, NoCrepuscular>(&s, &paths[index]);
+    paths[index] = found;
+    queue::push_class(queue, class_of(&s, &found), pixel, params);
+}
+
+/// `intersect_paths` for a scene with crepuscular rays (`FLAG_CREPUSCULAR`): their sampling's
+/// code too, which other scenes' kernels leave out (`Crepuscular`).
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn intersect_paths_crepuscular(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+) {
+    let Some(pixel) = queue::take(queue, gid, params) else { return };
+    let index = pixel as usize;
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let found = intersect_by::<NoMedia, WithCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
 }
@@ -5220,7 +5147,31 @@ pub fn intersect_paths_media(
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
     let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
-    let found = intersect::<WithMedia>(&s, &paths[index]);
+    let found = intersect_by::<WithMedia, NoCrepuscular>(&s, &paths[index]);
+    paths[index] = found;
+    queue::push_class(queue, class_of(&s, &found), pixel, params);
+}
+
+/// `intersect_paths_media` with crepuscular rays.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn intersect_paths_media_crepuscular(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+) {
+    let Some(pixel) = queue::take(queue, gid, params) else { return };
+    let index = pixel as usize;
+    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let found = intersect_by::<WithMedia, WithCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
 }

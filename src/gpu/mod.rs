@@ -482,7 +482,15 @@ impl GpuRenderer {
             (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), "shade_rocks"),
             (pathtrace::CLASS_MEDIUM, media, "shade_collisions"),
         ].into_iter().filter(|c| c.1).map(|(class, _, name)| (class, name)).collect();
-        let intersect = if media { "intersect_paths_media" } else { "intersect_paths" };
+        // (Crepuscular rays' sampling only in the kernel of a scene that has them: its code
+        // slowed every path's intersection, `pathtrace::Crepuscular`.)
+        let crepuscular = params.offs2.w & pathtrace::FLAG_CREPUSCULAR != 0;
+        let intersect = match (media, crepuscular) {
+            (false, false) => "intersect_paths",
+            (false, true) => "intersect_paths_crepuscular",
+            (true, false) => "intersect_paths_media",
+            (true, true) => "intersect_paths_media_crepuscular",
+        };
         let trace = if media { "trace_shadow_rays_media" } else { "trace_shadow_rays" };
         let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout), (trace, &layout)];
         wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
@@ -2141,6 +2149,45 @@ mod tests {
         for (k, (a, b)) in whole.iter().zip(&halves).enumerate() {
             assert_eq!(a.rgb, b.rgb, "pixel {}", k);
         }
+    }
+
+    /// Crepuscular rays on the GPU, whose intersection kernel has their sampling only for a
+    /// scene that has them (`pathtrace::Crepuscular`): as the kernels on the CPU draw them, tile
+    /// by tile, and the shadowed air takes its share of the blue, as without the kernel's
+    /// sampling it wouldn't.
+    #[test]
+    fn test_crepuscular_rays_on_the_gpu() {
+        use crate::wavefront::integrator::tests::{crepuscular_scene, mean_image, tiles};
+        let on_gpu = |rays: bool| -> Option<Vec<Color>> {
+            let mut s = crepuscular_scene(rays);
+            s.render.supersamples = 256;
+            let flat = FlatScene::build(&s).unwrap();
+            let mut gpu = match GpuRenderer::new(&s, &flat) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: {}", e);
+                    return None;
+                },
+            };
+            let (w, h) = (s.image.width, s.image.height);
+            let rc = Mutex::new(RenderContext::new(w, h, false, "test.png"));
+            gpu.render(&s, &flat, &rc, |_| ());
+            let rc = rc.into_inner().unwrap();
+            Some((0..w * h).map(|i| rc.get_pixel(i % w, i / w)).collect())
+        };
+        let Some(with) = on_gpu(true) else { return };
+        let without = on_gpu(false).unwrap();
+        let s = crepuscular_scene(true);
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b, c) = (tiles(&with, w, h, 3, 2), tiles(&mean_image(&s, 256), w, h, 3, 2), tiles(&without, w, h, 3, 2));
+        let mut lost = 0.;
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-4, "tile {} channel {}: GPU {} vs CPU {}", t, ch, a[t][ch], b[t][ch]);
+            }
+            lost += (c[t][2] - a[t][2]) / c[t][2] / 6.;
+        }
+        assert!(lost > 0.03, "the shadowed air takes {} of the GPU's blue", lost);
     }
 
     #[test]

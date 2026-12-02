@@ -3739,6 +3739,19 @@ facet: 19 near-black pixels against the march's 1). 367k triangles, built in 0.0
   render 24.1 to 20.4 s, intersect 13.2 to 9.1 s. What intersect is left is the boat and the
   smooth sea's own kernel: next to look at.
 
+The boat wasn't the rest of intersect: with nothing in the scene but the sky the kernel took
+0.366 s at 600x600, the boat alone 0.351 s; the trivial `start_paths`, which also reads and
+writes each path and appends it to a queue, takes a sixth of that. Halving the traversal's stack
+saved 3%. Leaving code out of the kernel did it: without the march, boat alone 0.300 s; without
+crepuscular rays' sampling as well, 0.101 s, though neither ran. Now the kernels take only a
+meshed sea and have no march, and crepuscular sampling is in its own intersection kernels
+(`pathtrace::Crepuscular`) for scenes that have it. ocean-boat at full size: 20.4 to 15.0 s,
+intersect 9.1 to 3.4 s.
+
+Known: on Metal, a kernel's code costs every path through it whether it runs or not (registers
+or occupancy, by the pattern; no profiler here to say which). Assumed: the same holds of the
+shading kernels and of each primitive's intersection code in `intersect_prim`.
+
 Steps:
 1. `ocean::SeaMesh`: rings of triangles about the centre, on the sphere or plane, faded as the
    march is, crack-free; `Ocean::intersects` by it within the detail region. Tests: no cracks

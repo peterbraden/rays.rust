@@ -213,6 +213,19 @@ impl MaterialModel for BumpedMaterial {
         Some(self.bump.perturb_at(i, s, &n))
     }
 
+    /// As `shading_normal`, but none of a graph's relief all finer than the vertex (twice its
+    /// filter there): it averages out over the vertex's ground, and isn't worth its four
+    /// evaluations of the graph a vertex.
+    fn baked_normal(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<Vector3<f64>> {
+        if let Pattern::Graph(g) = &self.bump.pattern {
+            let filter = crate::graph::Context::at_hit_filtered(i, s).filter;
+            if filter > 0. && g.coarsest() < 2. * filter {
+                return self.inner.baked_normal(i, s);
+            }
+        }
+        self.shading_normal(i, s)
+    }
+
     fn is_emitter(&self) -> bool { self.inner.is_emitter() }
 
     fn emitted(&self, normal: &Vector3<f64>, towards: &Vector3<f64>) -> crate::color::Color { self.inner.emitted(normal, towards) }

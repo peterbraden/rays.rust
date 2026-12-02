@@ -19,14 +19,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// A tree's crown, seen from above: its trunk at (`x`, `z`) in the scene, the `radius` it
-/// shades, and whether it drops needles (a conifer) rather than leaves.
+/// A tree's crown, seen from above: its trunk at (`x`, `z`) in the scene, the `radius` its
+/// litter falls within, whether it drops needles (a conifer) rather than leaves, and whether
+/// it is a shrub (whose few leaves don't bury rock).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crown {
     pub x: f64,
     pub z: f64,
     pub radius: f64,
     pub needles: bool,
+    pub shrub: bool,
 }
 
 /// Crowns in a grid of cells, for finding those over a point.
@@ -48,10 +50,10 @@ impl Canopy {
 
     /// How much of the ground at (`x`, `z`) is under a crown, 0 to 1 (1 within most of its
     /// radius, fading to 0 at its edge, as the litter thins under its outer twigs), and of
-    /// that, how much under conifers.
-    pub fn under(&self, x: f64, z: f64) -> (f64, f64) {
+    /// that, how much under conifers, and how much under shrubs.
+    pub fn under(&self, x: f64, z: f64) -> (f64, f64, f64) {
         let (i, j) = ((x / self.cell).floor() as i64, (z / self.cell).floor() as i64);
-        let (mut cover, mut needles) = (0f64, 0f64);
+        let (mut cover, mut needles, mut shrub) = (0f64, 0f64, 0f64);
         for di in -1..=1 {
             for dj in -1..=1 {
                 for c in self.cells.get(&(i + di, j + dj)).into_iter().flatten() {
@@ -59,12 +61,15 @@ impl Canopy {
                     if d >= c.radius { continue; }
                     let t = ((c.radius - d) / (0.4 * c.radius)).min(1.);
                     let w = t * t * (3. - 2. * t);
-                    if w > cover { needles = if c.needles { 1. } else { 0. }; }
+                    if w > cover {
+                        needles = if c.needles { 1. } else { 0. };
+                        shrub = if c.shrub { 1. } else { 0. };
+                    }
                     cover = cover.max(w);
                 }
             }
         }
-        (cover, needles)
+        (cover, needles, shrub)
     }
 }
 
@@ -112,11 +117,11 @@ impl Slot {
         }).fold(0., f64::max)
     }
 
-    /// As `Canopy::under`; (0, 0) with no crowns.
-    pub fn under(&self, x: f64, z: f64) -> (f64, f64) {
+    /// As `Canopy::under`; (0, 0, 0) with no crowns.
+    pub fn under(&self, x: f64, z: f64) -> (f64, f64, f64) {
         match &*self.0.read().unwrap() {
             Some(c) => c.under(x, z),
-            None => (0., 0.),
+            None => (0., 0., 0.),
         }
     }
 }
@@ -128,13 +133,13 @@ mod tests {
     #[test]
     fn test_the_ground_is_under_the_crowns_it_was_given() {
         let slot = Slot::default();
-        assert_eq!(slot.under(0., 0.), (0., 0.));
-        slot.add(&[Crown { x: 0., z: 0., radius: 5., needles: true }]);
-        slot.add(&[Crown { x: 20., z: 0., radius: 3., needles: false }]);
-        assert_eq!(slot.under(1., 1.), (1., 1.));
-        assert_eq!(slot.under(20., 1.), (1., 0.));
+        assert_eq!(slot.under(0., 0.), (0., 0., 0.));
+        slot.add(&[Crown { x: 0., z: 0., radius: 5., needles: true, shrub: false }]);
+        slot.add(&[Crown { x: 20., z: 0., radius: 3., needles: false, shrub: true }]);
+        assert_eq!(slot.under(1., 1.), (1., 1., 0.));
+        assert_eq!(slot.under(20., 1.), (1., 0., 1.));
         // Fading at the edge, and nothing beyond.
-        let (edge, _) = slot.under(4.5, 0.);
+        let (edge, _, _) = slot.under(4.5, 0.);
         assert!(edge > 0. && edge < 1., "{}", edge);
         assert_eq!(slot.under(10., 0.).0, 0.);
         assert_eq!(slot.under(-100., 50.).0, 0.);

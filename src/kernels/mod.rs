@@ -771,7 +771,8 @@ impl Buffers {
             for c in &flat.covers {
                 let b = &c.bare;
                 tables.extend([b.albedo.rgb.x as f32, b.albedo.rgb.y as f32, b.albedo.rgb.z as f32, b.refractive_index as f32,
-                               b.roughness as f32, b.coat as f32, c.snow as f32, c.snow_age as f32, c.ice as f32, c.blue as f32, c.water as f32, 0.]);
+                               b.roughness as f32, b.coat as f32, c.snow as f32, c.snow_age as f32, c.ice as f32, c.blue as f32, c.water as f32,
+                               c.tilt.x as f32, c.tilt.y as f32, c.tilt.z as f32]);
             }
             for (material, g) in grounds.iter().flatten() {
                 let block = tables.len() as u32;
@@ -1642,10 +1643,16 @@ mod host_kernel_tests {
 mod ground_tests {
     use super::*;
     use bytemuck::Zeroable;
+    use pathtrace::glam::Vec3;
 
     /// A triangle whose corners' covers are `covers`, its ground's block before them: snow
     /// albedos 0.8 and 0.7, ice 0.3 and 0.2 (grey), ice's index 1.31, roughness 0.1 and 0.2.
-    fn resolve(covers: [[f32; 12]; 3], h: Vec4, seed: u32) -> GpuMaterial {
+    fn resolve(covers: [[f32; 14]; 3], h: Vec4, seed: u32) -> GpuMaterial {
+        resolve_tilted(covers, h, seed).0
+    }
+
+    /// As `resolve`, with the tilt of the shading normal there.
+    fn resolve_tilted(covers: [[f32; 14]; 3], h: Vec4, seed: u32) -> (GpuMaterial, Vec3) {
         let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(16)];
         for c in covers { tables.extend(c); }
         let mut prim = GpuPrim::zeroed();
@@ -1663,8 +1670,8 @@ mod ground_tests {
 
     /// A cover: bare ground of albedo `grey`, coated `coat` with index 1.5 and roughness `rough`,
     /// and shares of snow, ice and water.
-    fn cover(grey: f32, coat: f32, rough: f32, snow: f32, ice: f32, water: f32) -> [f32; 12] {
-        [grey, grey, grey, 1.5, rough, coat, snow, 0., ice, 0., water, 0.]
+    fn cover(grey: f32, coat: f32, rough: f32, snow: f32, ice: f32, water: f32) -> [f32; 14] {
+        [grey, grey, grey, 1.5, rough, coat, snow, 0., ice, 0., water, 0., 0., 0.]
     }
 
     #[test]
@@ -1693,6 +1700,14 @@ mod ground_tests {
         // Half snow: about half the hits snow, over many.
         let snowy = (0..2000).filter(|&k| (resolve([cover(0.2, 0., 1., 0.5, 0., 0.); 3], middle, k * 7919 + 1).c0.x - 0.8).abs() < 1e-6).count();
         assert!((snowy as f64 / 2000. - 0.5).abs() < 0.05, "{} of 2000 snow", snowy);
+        // Bare ground's relief tilts the normal by its corners' tilts interpolated; snow's
+        // doesn't.
+        let tilted = |t: f32| { let mut c = cover(0.2, 0., 1., 0., 0., 0.); c[pathtrace::COVER_TILT as usize] = t; c };
+        let (_, tilt) = resolve_tilted([tilted(0.3), tilted(0.6), tilted(0.)], middle, 1);
+        assert!((tilt.x - 0.3).abs() < 1e-6 && tilt.y == 0. && tilt.z == 0., "{:?}", tilt);
+        let mut snowy = tilted(0.3);
+        snowy[6] = 1.;
+        assert_eq!(resolve_tilted([snowy; 3], middle, 1).1, Vec3::ZERO);
     }
 }
 

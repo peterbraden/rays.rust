@@ -964,13 +964,19 @@ impl HeightGrid {
     /// height and slope, so a surface displaced from it shows no facets of the grid. Its height
     /// at (x, z), and its gradient (dh/dx, dh/dz).
     pub fn smooth(&self, x: f64, z: f64) -> (f64, f64, f64) {
+        self.smooth_by(x, z, |i, j| self.corner_clamped(i, j))
+    }
+
+    /// As `smooth`, through the heights `at` gives at grid vertices (i, j), which may be beyond
+    /// the grid: a nested grid's taken from the one around it there, rather than clamped.
+    pub fn smooth_by(&self, x: f64, z: f64, at: impl Fn(isize, isize) -> f64) -> (f64, f64, f64) {
         let (ix, iz, fx, fz) = self.locate(x, z);
         let (wx, dx) = catmull_rom(fx);
         let (wz, dz) = catmull_rom(fz);
         let (mut h, mut hx, mut hz) = (0., 0., 0.);
         for (b, (wzb, dzb)) in wz.iter().zip(dz.iter()).enumerate() {
             for (a, (wxa, dxa)) in wx.iter().zip(dx.iter()).enumerate() {
-                let v = self.corner_clamped(ix as isize + a as isize - 1, iz as isize + b as isize - 1);
+                let v = at(ix as isize + a as isize - 1, iz as isize + b as isize - 1);
                 h += v * wxa * wzb;
                 hx += v * dxa * wzb;
                 hz += v * wxa * dzb;

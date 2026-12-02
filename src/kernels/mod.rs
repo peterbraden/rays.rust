@@ -618,8 +618,11 @@ impl Buffers {
             let FlatMaterial::Host { object } = flat.materials[m as usize] else { return None };
             grounds[object as usize].as_ref().map(|(material, _)| (*material, corners))
         };
-        // The tori and cones, in the order of their records (`pathtrace::SHAPE_SIZE`).
-        let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| p.is_analytic()).collect();
+        // The tori and cones, in the order of their records (`pathtrace::SHAPE_SIZE`); and the
+        // curves' segments, in theirs (`pathtrace::CURVE_SIZE`).
+        let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. } | Prim::Cone { .. })).collect();
+        let curves: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Curve { .. })).collect();
+        let curve_of: std::collections::HashMap<*const Prim, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
         let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
         let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>, face: u32| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
@@ -644,10 +647,14 @@ impl Buffers {
                 // Its record among the shapes' (`pathtrace::shape_record`), by its place among
                 // them; its box in the shading record's spare vertices, for the ray queries'
                 // boxes (`gpu::rt`).
-                Prim::Torus { .. } | Prim::Cone { .. } => {
-                    let k = record_of[&(p as *const Prim)];
+                Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => {
+                    let (k, kind) = match p {
+                        Prim::Torus { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_TORUS),
+                        Prim::Cone { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_CONE),
+                        _ => (curve_of[&(p as *const Prim)], pathtrace::PRIM_CURVE),
+                    };
                     g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
-                    g.info.x = if matches!(p, Prim::Torus { .. }) { pathtrace::PRIM_TORUS } else { pathtrace::PRIM_CONE };
+                    g.info.x = kind;
                     let b = p.bounds();
                     let (lo, hi) = (b.min.coords - origin, b.max.coords - origin);
                     g.v1 = Vec4::new((lo.x as f32).next_down(), (lo.y as f32).next_down(), (lo.z as f32).next_down(), g.v1.w);
@@ -842,6 +849,18 @@ impl Buffers {
                 tables.extend([f32::from_bits(((normal[0] as u16 as u32) << 16) | normal[1] as u16 as u32), area as f32, f32::from_bits(k.face)]);
             }
         }
+        // Each curve segment's control points (in the kernels' frame), its curve's widths at
+        // its start and end and its own range of u, how finely to split it and its kind, and a
+        // ribbon's normals at the curve's start and end (`pathtrace::CURVE_SIZE`).
+        let curves_off = tables.len() as u32;
+        for c in &curves {
+            let Prim::Curve { cp, width, u, eps, kind, normals } = c else { unreachable!() };
+            for p in cp {
+                tables.extend([(p.x - origin.x) as f32, (p.y - origin.y) as f32, (p.z - origin.z) as f32]);
+            }
+            tables.extend([width[0] as f32, width[1] as f32, u[0], u[1], *eps, *kind as f32, 0., 0.]);
+            tables.extend([normals[0][0], normals[0][1], normals[0][2], 0., normals[1][0], normals[1][1], normals[1][2], 0.]);
+        }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
         tables.extend(cdf(&powers));
@@ -962,7 +981,7 @@ impl Buffers {
             // (And the prototypes' triangles, which follow every other primitive, and where the
             // instances are in `tables`.)
             shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
-            cards: UVec4::new(clusters_off, flat.clusters.len() as u32, 0, 0),
+            cards: UVec4::new(clusters_off, flat.clusters.len() as u32, curves_off, 0),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }
@@ -1680,7 +1699,7 @@ mod analytic_tests {
     /// the shape's size for all but a thousandth of the hits, and a thousandth for all (along
     /// such a graze); and a ray leaving one from as far off it as the kernels start rays finds
     /// no hit at its start.
-    fn agrees_ray_by_ray(objects: &str, count: usize) {
+    fn agrees_ray_by_ray(objects: &str, count: usize, least_hits: usize) {
         let s = crate::scenefile::SceneFile::from_string(format!(r#"{{
             "width": 4, "height": 4, "background": [0, 0, 0],
             "camera": {{ "location": [0, 1, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
@@ -1728,7 +1747,7 @@ mod analytic_tests {
             }
         }
         assert!(agree as f64 > 0.999 * n as f64, "{} of {} rays agree on whether they hit", agree, n);
-        assert!(hits > n / 4 && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
+        assert!(hits > least_hits && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
                 "{} of {} hits within a ten-thousandth of the shape's size, the worst {} out", close, hits, worst);
         eprintln!("{} of {} rays agree; {} of {} hits within 1e-4 of the size, the worst {:e}", agree, n, close, hits, worst);
     }
@@ -1742,7 +1761,7 @@ mod analytic_tests {
             { "type": "transform", "item": { "type": "torus", "major": 0.035, "minor": 0.009, "material": "M" },
               "rotate": { "roll": 90, "yaw": 35 }, "translate": [1.8, 0.4, 0.2] },
             { "type": "transform", "item": { "type": "torus", "major": 0.6, "minor": 0.25, "material": "M" },
-              "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }"#, 3);
+              "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }"#, 3, 5000);
     }
 
     /// Cones and cylinders, closed and open, upright, tilted and stretched, a small one and a
@@ -1758,6 +1777,23 @@ mod analytic_tests {
             { "type": "cylinder", "base": [0.4, 1.5, -0.5], "cap": [0.4, 1.53, -0.5], "radius": 0.012, "material": "M" },
             { "type": "cylinder", "base": [-3, -1.5, 2], "cap": [3, -1.4, 2], "radius": 0.05, "material": "M" },
             { "type": "transform", "item": { "type": "cylinder", "base": [0, 0, 0], "cap": [0, 1, 0], "radius": 0.3, "material": "M" },
-              "scale": [1.6, 0.8, 0.7], "rotate": { "roll": 30 }, "translate": [-1, -1.2, -0.6] }"#, 7);
+              "scale": [1.6, 0.8, 0.7], "rotate": { "roll": 30 }, "translate": [-1, -1.2, -0.6] }"#, 7, 5000);
+    }
+
+    /// Curves, flat, round and ribbons, bent, tapering, and a ball of fur, their segments the
+    /// kernels' own primitives (`PRIM_CURVE`): the kernels' split and test, in single precision,
+    /// find what the curve's own code does (`curve::segment_hit`).
+    #[test]
+    fn test_the_kernels_curve_is_the_renderers() {
+        let flat = r#"{ "type": "curves", "kind": "flat", "split": 2, "material": "M", "curves": [
+            { "points": [[-1, 0, 0], [-0.5, 1, 0.2], [0.5, -1, -0.2], [1, 0.3, 0]], "width": [0.08, 0.02] },
+            { "points": [[0, -1, 0.5], [0.3, -0.5, 0.4], [0.2, 0.5, 0.6], [0.6, 1, 0.5]], "width": 0.05 } ] }"#;
+        let round = r#"{ "type": "curves", "kind": "cylinder", "split": 3, "material": "M", "curves": [
+            { "points": [[-1, 0.5, 1], [0, 1.5, 1], [1, -0.5, 1], [1.5, 0.5, 1.2]], "width": 0.1 },
+            { "points": [[1.4236, 0.429, 0.2862], [1.3874, 0.3998, 0.2545], [1.3511, 0.4071, 0.2229], [1.315, 0.4508, 0.1913]], "width": 0.004 } ] }"#;
+        let ribbon = r#"{ "type": "curves", "kind": "ribbon", "split": 2, "material": "M", "curves": [
+            { "points": [[-1, -1, -0.5], [-0.3, -0.6, -0.4], [0.3, -1.2, -0.6], [1, -0.8, -0.5]], "width": 0.12, "normals": [[0, 1, 0], [0, 0.5, 1]] } ] }"#;
+        let fur = r#"{ "type": "fur", "center": [0, 1.2, -1], "radius": 0.1, "count": 30, "length": 0.15, "width": [0.01, 0.004], "droop": 0.15, "curl": 0.35, "kind": "flat", "seed": 0, "material": "M" }"#;
+        agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
     }
 }

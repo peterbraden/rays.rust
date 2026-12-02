@@ -58,7 +58,18 @@ pub enum Prim {
     /// unless `open`, moved by `to_world`: exactly, by its quadratic, here and in the kernels
     /// (`pathtrace::PRIM_CONE`). Never a light (as a light it is tessellated).
     Cone { to_world: crate::na::Affine3<f64>, base: f64, cap: f64, open: bool },
+    /// A segment of a Bézier curve (`curve::Curves`): its control points `cp`, from u `u[0]` to
+    /// `u[1]` along the curve, which is `width[0]` wide at its start and `width[1]` at its end,
+    /// split as finely as `eps` says, of `kind` (`CURVE_FLAT`, `CURVE_CYLINDER`, `CURVE_RIBBON`
+    /// with its `normals` at its start and end): exactly as the curve's own code finds it
+    /// (`curve::segment_hit`), here and in the kernels (`pathtrace::PRIM_CURVE`). Never a light.
+    Curve { cp: [Vector3<f64>; 4], width: [f64; 2], u: [f32; 2], eps: f32, kind: u8, normals: [[f32; 3]; 2] },
 }
+
+/// A flat curve's `kind` (`Prim::Curve`): facing the ray; a cylinder's; a ribbon's.
+pub const CURVE_FLAT: u8 = 0;
+pub const CURVE_CYLINDER: u8 = 1;
+pub const CURVE_RIBBON: u8 = 2;
 
 /// The shape a set's copies share (a scatter's boulder), flattened once in its own space:
 /// its triangles in the order of its own tree, each one's face, and its material.
@@ -272,13 +283,32 @@ impl Prim {
                 let r = base.max(*cap);
                 transformed_box(&BBox::new(Vector3::new(-r, 0., -r), Vector3::new(r, 1., r)), to_world)
             },
+            // Its control points' hull, widened by half its width.
+            Prim::Curve { cp, width, u, .. } => {
+                let w = |t: f32| width[0] * (1. - t as f64) + width[1] * t as f64;
+                let half = Vector3::repeat(w(u[0]).max(w(u[1])) / 2.);
+                let lo = cp.iter().fold(Vector3::repeat(f64::MAX), |a, p| a.inf(p));
+                let hi = cp.iter().fold(Vector3::repeat(f64::MIN), |a, p| a.sup(p));
+                BBox::new(lo - half, hi + half)
+            },
+        }
+    }
+
+    /// A curve's kind (`Prim::Curve`) as the curve's own code has it.
+    pub fn curve_kind(kind: u8, normals: &[[f32; 3]; 2]) -> crate::shapes::curve::CurveKind {
+        use crate::shapes::curve::CurveKind;
+        let v = |n: &[f32; 3]| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+        match kind {
+            CURVE_CYLINDER => CurveKind::Cylinder,
+            CURVE_RIBBON => CurveKind::Ribbon(v(&normals[0]), v(&normals[1])),
+            _ => CurveKind::Flat,
         }
     }
 
     /// Whether this is a shape the kernels intersect by its own formula (a torus, a cone), which
     /// they don't sample as a light.
     pub fn is_analytic(&self) -> bool {
-        matches!(self, Prim::Torus { .. } | Prim::Cone { .. })
+        matches!(self, Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. })
     }
 
     /// A unit torus's box, of minor radius `minor`.
@@ -292,7 +322,7 @@ impl Prim {
             Prim::Sphere { radius, .. } => 4. * PI * radius * radius,
             Prim::Plane { .. } => f64::INFINITY,
             // (Never lights.)
-            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } => 0.,
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => 0.,
         }
     }
 
@@ -363,6 +393,18 @@ impl Prim {
                 let cone = crate::shapes::cone::Cone::new(Vector3::zeros(), *base, Vector3::y(), *cap, *open);
                 Prim::in_own_space(to_world, &cone, r, min, max)
             },
+            // By the curve's own code, along the unit ray; its tangent from the segment's points.
+            Prim::Curve { cp, width, u, eps, kind, normals } => {
+                let scale = r.rd.norm();
+                let unit = Ray { ro: r.ro, rd: r.rd / scale };
+                let kind = Prim::curve_kind(*kind, normals);
+                let range = [u[0] as f64, u[1] as f64];
+                let (t, along, across) = crate::shapes::curve::segment_hit(cp, *width, range, *eps as f64, kind, &unit, min * scale, max * scale)?;
+                let local = if range[1] > range[0] { (along - range[0]) / (range[1] - range[0]) } else { 0. };
+                let (_, tangent) = crate::shapes::curve::evaluate(cp, local.clamp(0., 1.));
+                let n = crate::shapes::curve::normal_from(tangent, kind, &unit, along, across);
+                Some((t / scale, n, n))
+            },
         }
     }
 
@@ -393,7 +435,7 @@ impl Prim {
                 (center + n * *radius, n)
             },
             Prim::Plane { y } => (Vector3::new(0., *y, 0.), Vector3::new(0., 1., 0.)),
-            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } => unreachable!("never a light"),
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => unreachable!("never a light"),
         }
     }
 
@@ -423,6 +465,19 @@ impl Prim {
             },
             Prim::Torus { to_world, minor } => Some(Prim::Torus { to_world: t * to_world, minor: *minor }),
             Prim::Cone { to_world, base, cap, open } => Some(Prim::Cone { to_world: t * to_world, base: *base, cap: *cap, open: *open }),
+            // (A curve's width scales with it, so only evenly; a ribbon's normals turn with it.)
+            Prim::Curve { cp, width, u, eps, kind, normals } => {
+                let gram = linear.transpose() * linear;
+                let s2 = gram.trace() / 3.;
+                ((gram - crate::na::Matrix3::identity() * s2).norm() <= 1e-9 * s2).then(|| {
+                    let k = s2.sqrt();
+                    let turn = |n: &[f32; 3]| {
+                        let m = (normal_matrix * Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)).normalize();
+                        [m.x as f32, m.y as f32, m.z as f32]
+                    };
+                    Prim::Curve { cp: cp.map(|p| point(&p)), width: width.map(|w| w * k), u: *u, eps: (*eps as f64 * k) as f32, kind: *kind, normals: [turn(&normals[0]), turn(&normals[1])] }
+                })
+            },
             Prim::Plane { .. } | Prim::Instance { .. } => None,
         }
     }

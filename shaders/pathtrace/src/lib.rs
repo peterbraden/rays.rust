@@ -209,6 +209,20 @@ pub const PRIM_TORUS: u32 = 6;
 pub const PRIM_CONE: u32 = 7;
 /// The floats of a torus's or cone's record.
 pub const SHAPE_SIZE: u32 = 16;
+/// A segment of a Bézier curve (`flat::Prim::Curve`): its test record's `v0.x` its number, as
+/// bits, among the curves' records in `tables` from `Params::cards.z` (`CURVE_SIZE` each: its
+/// four control points, three floats each; its curve's width at its start and end and its own
+/// range of u along the curve; how finely to split it and its kind, `CURVE_*`, and two unused;
+/// and a ribbon's normals at the curve's start and end, four floats each); its box in its
+/// shading record's `v1` and `v2`. A hit's `y` and `z` are u along the curve and v across it.
+pub const PRIM_CURVE: u32 = 8;
+pub const CURVE_SIZE: u32 = 28;
+/// A curve's kinds (`flat::CURVE_*`): facing the ray, round, a ribbon turned by its normals.
+pub const CURVE_FLAT: f32 = 0.0;
+pub const CURVE_CYLINDER: f32 = 1.0;
+pub const CURVE_RIBBON: f32 = 2.0;
+/// The deepest a curve's segment is split (`curve::segment_hit`'s cap), and so its stack.
+const CURVE_DEPTH: u32 = 10;
 /// What of a cone a hit is on (its `y`).
 pub const CONE_SIDE: f32 = 0.0;
 pub const CONE_BASE: f32 = 1.0;
@@ -917,6 +931,8 @@ fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -
         torus_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else if kind == PRIM_CONE {
         cone_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
+    } else if kind == PRIM_CURVE {
+        curve_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else {
         // A shape the host intersects (`PRIM_HOST`): never by this.
         Vec4::ZERO
@@ -1033,6 +1049,161 @@ fn cone_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4
         Vec4::new((start + best.x) / scale, best.y, 0.0, 1.0)
     } else {
         Vec4::ZERO
+    }
+}
+
+/// The point of the cubic Bézier curve `c` at `u`, and its derivative there (the renderer's
+/// `curve::evaluate`).
+fn bezier(c0: Vec3, c1: Vec3, c2: Vec3, c3: Vec3, u: f32) -> (Vec3, Vec3) {
+    let (a0, a1, a2) = (c0.lerp(c1, u), c1.lerp(c2, u), c2.lerp(c3, u));
+    let (b0, b1) = (a0.lerp(a1, u), a1.lerp(a2, u));
+    let d = b1 - b0;
+    let deriv = if d.dot(d) > 0.0 { d * 3.0 } else { c3 - c0 };
+    (b0.lerp(b1, u), deriv)
+}
+
+/// The blossom of the curve `c` at (`u0`, `u1`, `u2`) (`curve::blossom`): a control point of
+/// one of its parts.
+fn blossom(c0: Vec3, c1: Vec3, c2: Vec3, c3: Vec3, u0: f32, u1: f32, u2: f32) -> Vec3 {
+    let (a0, a1, a2) = (c0.lerp(c1, u0), c1.lerp(c2, u0), c2.lerp(c3, u0));
+    let (b0, b1) = (a0.lerp(a1, u1), a1.lerp(a2, u1));
+    b0.lerp(b1, u2)
+}
+
+/// Spherical interpolation between unit vectors (`curve::slerp`).
+fn slerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+    if angle < 1e-6 {
+        return a;
+    }
+    ((a * ((1.0 - t) * angle).sin() + b * (t * angle).sin()) / angle.sin()).normalize()
+}
+
+/// The largest of a vector's coordinates' sizes.
+fn max_abs(v: Vec3) -> f32 {
+    v.x.abs().max(v.y.abs()).max(v.z.abs())
+}
+
+/// Where a ray meets curve segment `k` (`PRIM_CURVE`), within (tmin, tmax), with u along the
+/// curve and v across it in the hit's `y` and `z`: as the renderer's `curve::segment_hit` finds
+/// it, in the ray's frame, split as often as its control polygon bends, then tested as a line
+/// of its width. Its recursion is a stack of parts, each a range of the segment's own u whose
+/// control points are found again by blossoming, so the stack holds two numbers a part.
+fn curve_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let record = s.params.cards.z + k * CURVE_SIZE;
+    let (p0, p1, p2, p3) = (table_vec3(s, record), table_vec3(s, record + 3), table_vec3(s, record + 6), table_vec3(s, record + 9));
+    let ends = table_vec4(s.tables, record + 12);
+    let (eps, kind) = (at(s.tables, record + 16), at(s.tables, record + 17));
+    let (n0, n1) = (table_vec3(s, record + 20), table_vec3(s, record + 24));
+    let scale = rd.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let z = rd / scale;
+    // An x axis across the curve keeps its bounds in the frame tight.
+    let across = z.cross(p3 - p0);
+    let (x, y) = if across.dot(across) > 1e-30 {
+        let x = across.normalize();
+        (x, z.cross(x))
+    } else {
+        basis(z)
+    };
+    let to_ray = |p: Vec3| Vec3::new((p - ro).dot(x), (p - ro).dot(y), (p - ro).dot(z));
+    let (c0, c1, c2, c3) = (to_ray(p0), to_ray(p1), to_ray(p2), to_ray(p3));
+    let l0 = max_abs(c0 - c1 * 2.0 + c2).max(max_abs(c1 - c2 * 2.0 + c3));
+    let mut depth = 0;
+    if l0 > 0.0 && eps > 0.0 {
+        let r0 = ((core::f32::consts::SQRT_2 * 6.0 * l0 / (8.0 * eps)).log2().floor() as i32) / 2;
+        depth = r0.clamp(0, CURVE_DEPTH as i32) as u32;
+    }
+    let (min, max) = (tmin * scale, tmax * scale);
+    let (u_start, u_end) = (ends.z, ends.w);
+    let mut best = Vec3::new(INF, 0.0, 0.0);
+    let mut from = [0f32; CURVE_DEPTH as usize + 1];
+    let mut to = [0f32; CURVE_DEPTH as usize + 1];
+    let mut deep = [0u32; CURVE_DEPTH as usize + 1];
+    from[0] = 0.0;
+    to[0] = 1.0;
+    deep[0] = depth;
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, d) = (from[sp], to[sp], deep[sp]);
+        let (q0, q1, q2, q3) = (blossom(c0, c1, c2, c3, a, a, a), blossom(c0, c1, c2, c3, a, a, b), blossom(c0, c1, c2, c3, a, b, b), blossom(c0, c1, c2, c3, b, b, b));
+        let (ga, gb) = (u_start + (u_end - u_start) * a, u_start + (u_end - u_start) * b);
+        let half = 0.5 * (ends.x * (1.0 - ga) + ends.y * ga).max(ends.x * (1.0 - gb) + ends.y * gb);
+        let limit = best.x.min(max);
+        let lo = q0.min(q1).min(q2.min(q3));
+        let hi = q0.max(q1).max(q2.max(q3));
+        if hi.x + half < 0.0 || lo.x - half > 0.0 || hi.y + half < 0.0 || lo.y - half > 0.0 || hi.z + half < min || lo.z - half > limit {
+            continue;
+        }
+        if d > 0 {
+            // The second half beneath the first, which is tried first.
+            let m = 0.5 * (a + b);
+            from[sp] = m;
+            to[sp] = b;
+            deep[sp] = d - 1;
+            from[sp + 1] = a;
+            to[sp + 1] = m;
+            deep[sp + 1] = d - 1;
+            sp += 2;
+            continue;
+        }
+        // The ray must pass between the planes perpendicular to the part at its ends.
+        if (q1.y - q0.y) * -q0.y + q0.x * (q0.x - q1.x) < 0.0 || (q2.y - q3.y) * -q3.y + q3.x * (q3.x - q2.x) < 0.0 {
+            continue;
+        }
+        let dir = Vec2::new(q3.x - q0.x, q3.y - q0.y);
+        let denom = dir.dot(dir);
+        if denom == 0.0 {
+            continue;
+        }
+        let w = (-Vec2::new(q0.x, q0.y)).dot(dir) / denom;
+        let u = (ga + (gb - ga) * w).clamp(ga, gb);
+        let mut width = ends.x * (1.0 - u) + ends.y * u;
+        if kind == CURVE_RIBBON {
+            // Narrower as the ribbon turns edge-on to the ray.
+            width *= slerp(n0, n1, u).dot(z).abs();
+        }
+        let (pc, deriv) = bezier(q0, q1, q2, q3, w.clamp(0.0, 1.0));
+        let d2 = pc.x * pc.x + pc.y * pc.y;
+        if d2 > width * width * 0.25 || pc.z < min || pc.z > limit {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let side = deriv.x * -pc.y + pc.x * deriv.y;
+        let v = if side > 0.0 { 0.5 + dist / width.max(1e-30) } else { 0.5 - dist / width.max(1e-30) };
+        best = Vec3::new(pc.z, u, v);
+    }
+    if best.x < INF && best.x > min {
+        Vec4::new(best.x / scale, best.y, best.z, 1.0)
+    } else {
+        Vec4::ZERO
+    }
+}
+
+/// The normal of curve segment `k` where a ray along `rd` hits it at u and v (the hit's `y` and
+/// `z`), facing back along the ray (`curve::normal_from`).
+fn curve_normal(s: &Scene, k: u32, rd: Vec3, u: f32, v: f32) -> Vec3 {
+    let record = s.params.cards.z + k * CURVE_SIZE;
+    let ends = table_vec4(s.tables, record + 12);
+    let kind = at(s.tables, record + 17);
+    let local = if ends.w > ends.z { ((u - ends.z) / (ends.w - ends.z)).clamp(0.0, 1.0) } else { 0.0 };
+    let (_, d) = bezier(table_vec3(s, record), table_vec3(s, record + 3), table_vec3(s, record + 6), table_vec3(s, record + 9), local);
+    let tangent = if d.dot(d) > 0.0 { d.normalize() } else { Vec3::X };
+    let toward = -rd.normalize();
+    let off = toward - tangent * toward.dot(tangent);
+    let facing = if off.dot(off) > 0.0 { off.normalize() } else { toward };
+    if kind == CURVE_CYLINDER {
+        let side = tangent.cross(facing);
+        let o = (2.0 * v - 1.0).clamp(-1.0, 1.0);
+        (facing * (1.0 - o * o).max(0.0).sqrt() + side * o).normalize()
+    } else if kind == CURVE_RIBBON {
+        let n = slerp(table_vec3(s, record + 20), table_vec3(s, record + 24), u);
+        if n.dot(toward) < 0.0 { -n } else { n }
+    } else {
+        facing
     }
 }
 
@@ -1581,6 +1752,9 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         (n, n)
     } else if kind == PRIM_CONE {
         let n = cone_normal(s, p.v0.x.to_bits(), ro + rd * h.x, h.y);
+        (n, n)
+    } else if kind == PRIM_CURVE {
+        let n = curve_normal(s, p.v0.x.to_bits(), rd, h.y, h.z);
         (n, n)
     } else if kind == PRIM_HOST {
         // The host's to find, with the rest of its vertex.

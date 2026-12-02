@@ -1852,6 +1852,50 @@ pub mod tests {
         }
     }
 
+    /// Curves of every kind, in the kernels' materials and the host's
+    /// (`test_curves_agree_with_the_path_tracer`).
+    pub fn curves_scene() -> Scene {
+        SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1, -2.2], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] },
+                           "H": { "type": "hair", "eumelanin": 0.8 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "curves", "kind": "cylinder", "material": "R", "curves": [
+                    { "points": [[-1, 0.1, 0], [-0.5, 1.2, 0.2], [0, -0.2, 0.1], [0.4, 0.9, 0]], "width": 0.08 },
+                    { "points": [[-0.6, 0.2, 0.5], [-0.2, 0.9, 0.4], [0.3, 0.1, 0.6], [0.8, 0.8, 0.5]], "width": [0.1, 0.03] } ] },
+                { "type": "curves", "kind": "flat", "material": "G", "curves": [
+                    { "points": [[0.2, 0.05, -0.3], [0.5, 0.6, -0.2], [0.7, 0.1, -0.3], [1, 0.7, -0.2]], "width": 0.07 } ] },
+                { "type": "curves", "kind": "ribbon", "material": "G", "curves": [
+                    { "points": [[-1, 0.6, -0.4], [-0.6, 0.9, -0.3], [-0.3, 0.5, -0.4], [0, 0.8, -0.3]], "width": 0.12, "normals": [[0, 1, 0.3], [0.3, 0.5, -1]] } ] },
+                { "type": "curves", "kind": "cylinder", "material": "H", "curves": [
+                    { "points": [[0.6, 0.2, 0.3], [0.8, 0.6, 0.2], [0.6, 0.9, 0.4], [0.9, 1.1, 0.3]], "width": 0.05 } ] },
+                { "type": "fur", "center": [-0.3, 0.35, -0.6], "radius": 0.08, "count": 200, "length": 0.15, "width": [0.012, 0.004], "droop": 0.2, "curl": 0.3, "kind": "flat", "seed": 1, "material": "R" } ]
+        }"#.to_string())
+    }
+
+    /// Curves as the kernels' own primitives (`flat::Prim::Curve`, `pathtrace::PRIM_CURVE`):
+    /// round strands, flat ones facing the ray, a ribbon and a ball of fur, in materials the
+    /// kernels shade, casting shadows, and a strand of hair the host shades (by the curve's
+    /// tangent, found through its face): the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_curves_agree_with_the_path_tracer() {
+        let s = curves_scene();
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.hosts.len() == 1, "{} host shapes, {} host materials", flat.shapes.len(), flat.hosts.len());
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
     /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
     fn cards_scene() -> Scene {

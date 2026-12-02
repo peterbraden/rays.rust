@@ -41,11 +41,11 @@ fn wanted_on(features: wgpu::Features, kind: wgpu::DeviceType, bvh: bool) -> boo
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && kind != wgpu::DeviceType::Cpu && !bvh
 }
 
-/// The bounded primitives' indices in `prims`: the triangles, then the spheres, tori and cones, as boxes. (Not the
+/// The bounded primitives' indices in `prims`: the triangles, then the spheres, tori, cones and curves, as boxes. (Not the
 /// instances, which are the top-level structure's own: `Copies`.)
 fn split(prims: &[GpuPrim]) -> (Vec<u32>, Vec<u32>) {
     let (triangles, rest): (Vec<u32>, Vec<u32>) = (0..prims.len() as u32).partition(|&i| prims[i as usize].info.x == pathtrace::PRIM_TRIANGLE);
-    (triangles, rest.into_iter().filter(|&i| matches!(prims[i as usize].info.x, pathtrace::PRIM_SPHERE | pathtrace::PRIM_TORUS | pathtrace::PRIM_CONE)).collect())
+    (triangles, rest.into_iter().filter(|&i| matches!(prims[i as usize].info.x, pathtrace::PRIM_SPHERE | pathtrace::PRIM_TORUS | pathtrace::PRIM_CONE | pathtrace::PRIM_CURVE)).collect())
 }
 
 /// The copies of prototypes (`wavefront::flat::Instance`), as the top-level structure holds
@@ -68,10 +68,10 @@ pub(super) fn map_table(prims: &[GpuPrim], tables: &mut Vec<f32>) -> f32 {
     f32::from_bits(at + 1)
 }
 
-/// A box primitive's box: a sphere's (`sphere_box`), or a torus's or cone's, which it keeps rounded
+/// A box primitive's box: a sphere's (`sphere_box`), or a torus's, cone's or curve's, which it keeps rounded
 /// outwards already (`pathtrace::PRIM_TORUS`).
 fn prim_box(p: &GpuPrim) -> [f32; 6] {
-    if p.info.x == pathtrace::PRIM_TORUS || p.info.x == pathtrace::PRIM_CONE {
+    if p.info.x == pathtrace::PRIM_TORUS || p.info.x == pathtrace::PRIM_CONE || p.info.x == pathtrace::PRIM_CURVE {
         return [p.v1.x, p.v1.y, p.v1.z, p.v2.x, p.v2.y, p.v2.z];
     }
     sphere_box(p)

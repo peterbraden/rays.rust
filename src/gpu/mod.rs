@@ -563,17 +563,19 @@ impl GpuRenderer {
             label: Some("readback"), size: pixels * 32 + rounds_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        #[cfg(not(target_arch = "wasm32"))]
         // (The copies of prototypes: each prototype's triangles, and each copy's map into the
         // kernels' frame, about the origin as every position is.)
-        let copies = rt::Copies {
-            prototypes: flat.prototypes.iter().zip(&flat.prototype_start).map(|(p, &start)| &prim_records[start as usize..start as usize + p.prims.len()]).collect(),
-            instances: flat.instances.iter().map(|i| {
-                let m = (crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(&-origin)) * i.to_world).to_homogeneous();
-                (i.prototype, std::array::from_fn(|e| m[(e / 4, e % 4)] as f32))
-            }).collect(),
-        };
-        let acceleration = ray_query.then(|| rt::build(&device, &queue, &prim_records[..params.counts.x as usize], &copies));
+        #[cfg(not(target_arch = "wasm32"))]
+        let acceleration = ray_query.then(|| {
+            let copies = rt::Copies {
+                prototypes: flat.prototypes.iter().zip(&flat.prototype_start).map(|(p, &start)| &prim_records[start as usize..start as usize + p.prims.len()]).collect(),
+                instances: flat.instances.iter().map(|i| {
+                    let m = (crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(&-origin)) * i.to_world).to_homogeneous();
+                    (i.prototype, std::array::from_fn(|e| m[(e / 4, e % 4)] as f32))
+                }).collect(),
+            };
+            rt::build(&device, &queue, &prim_records[..params.counts.x as usize], &copies)
+        });
         if ray_query {
             lap(&mut setup, "the acceleration structures");
         }

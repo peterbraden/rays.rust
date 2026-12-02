@@ -680,7 +680,34 @@ impl Carve {
                 }
             }
         }
-        Carve { courses, segments, grid, cell, falls, lips }
+        let mut carve = Carve { courses, segments, grid, cell, falls, lips };
+        carve.land_falls();
+        carve
+    }
+
+    /// Each fall's foot at the river's drawn level where its jet lands, and its jet and landing
+    /// for that height. (A knickpoint's foot, the level the cascade below starts from, stood
+    /// metres above the water the cascade had run down to by the landing: the pool at the foot
+    /// hung in the air over it, black beneath, and the alcove's floor cut nothing.) The landing
+    /// moves out as the height grows, so a few rounds.
+    fn land_falls(&mut self) {
+        let mut falls = std::mem::take(&mut self.falls);
+        for f in falls.iter_mut() {
+            // (A confluence's fall lands on the river it joins, where it is; a knickpoint's on
+            // its own course below, as far out as its jet carries.)
+            let knickpoint = self.courses[f.course].get(f.lip + 1).is_some_and(|v| v.kind != Kind::Falling);
+            for _ in 0..3 {
+                let Some((level, ..)) = self.level(f.landing, 0.) else { break };
+                if level >= f.foot - 0.01 { break; }
+                f.foot = level;
+                let height = f.top - f.foot;
+                f.jet = crate::terrain::hydraulics::Jet::new(f.node.discharge, 2. * f.node.half, height);
+                if !knickpoint { break; }
+                let out_to = f.jet.speed * f.jet.time_to(height) + 3. + f.node.half;
+                f.landing = f.point(out_to, 0.);
+            }
+        }
+        self.falls = falls;
     }
 
     /// The river segments that may reach `q` (not lakes').

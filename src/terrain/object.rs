@@ -1380,10 +1380,13 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         for f in &carve.falls {
             let d = patch_dir(&l.domain, f.node.p);
             if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
-            let reach = crate::terrain::rivers::dist(f.node.p, f.landing) + 5.;
-            let half = 1.5 * f.node.half + 5. + 0.3 * reach;
+            // Over the alcove's floor as far as it reaches, widening as it does (its sides rise
+            // from that at 45°, so the water meets them; a rectangle wider than the alcove hung
+            // over the slopes either side).
+            let reach = crate::terrain::rivers::dist(f.node.p, f.landing) + 2.;
+            let half = |x: f64| 1.5 * f.node.half + 2. + 0.3 * x;
             let k = vertices.len();
-            for (x, y) in [(0., -half), (reach, -half), (reach, half), (0., half)] { vertices.push((f.point(x, y), f.foot)); }
+            for (x, y) in [(0., -half(0.)), (reach, -half(reach)), (reach, half(reach)), (0., half(0.))] { vertices.push((f.point(x, y), f.foot)); }
             tris.push([k, k + 1, k + 2]);
             tris.push([k, k + 2, k + 3]);
         }

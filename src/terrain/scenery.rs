@@ -2363,15 +2363,16 @@ impl Ground {
         // red-brown needles under conifers, browner leaves under broadleaves, and moss where it
         // isn't dry; soil holds under trees on all but cliffs, which stay bare. (And between
         // them, as far as the woods would shade it, `shaded`.)
-        let (under, needles) = match self.canopy.under(p.x, p.z) {
-            (under, _) if shaded > under => (shaded, needles),
+        let (under, needles, shrub) = match self.canopy.under(p.x, p.z) {
+            (under, _, _) if shaded > under => (shaded, needles, 0.),
             crowns => crowns,
         };
         if under > 0. {
             let litter = mix(colour(LEAF_LITTER), colour(NEEDLE_LITTER), needles) * (0.8 + 0.4 * n(2., 0.6));
             let moss = if dry { 0. } else { 0.6 * smoothstep(0.5, 0.7, n(5., 0.8)) };
-            // (Where it is dry, little: a desert's shrubs drop few leaves, and they blow away.)
-            let hold = under * smoothstep(0.3, 0.5, flat) * if dry { 0.25 } else { 1. };
+            // (Where it is dry, little: a desert's shrubs drop few leaves, and they blow away.
+            // Nor do a shrub's few leaves bury rock: on a bare summit it stands on the rock.)
+            let hold = under * smoothstep(0.3, 0.5, flat) * if dry { 0.25 } else { 1. } * (1. - shrub * rock);
             ground = mix(ground, mix(litter, colour(MOSS), moss) * grain, hold);
             shares.mix(Shares::of(Bare::Floor), hold);
         }

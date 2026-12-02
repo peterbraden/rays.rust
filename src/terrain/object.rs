@@ -1249,14 +1249,15 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
 }
 
 /// The spray a fall throws up where it lands: a cloud of fine drops about the landing, thinning
-/// out from it and up from the pool (a model choice in its extent: some tenths of the fall's
-/// height across and half of it up, billowed by noise), as dense as the water landing and the
-/// height it falls makes it (scattering 0.3 per metre at its heart for 10 m³/s falling 50 m,
-/// with the square roots of both), white and forward scattering as drops are.
+/// out from it and up from the pool (a model choice in its extent: about a seventh of the fall's
+/// height across and a third of it up, billowed by noise), as dense as the water landing and
+/// the height it falls makes it (scattering 0.03 per metre at its heart for 10 m³/s falling
+/// 50 m, with the square roots of both: a veil about the pool; ten times that, a fall of
+/// 4 m³/s seen from 100 m was lost in fog), white and forward scattering as drops are.
 fn spray(f: &crate::terrain::rivers::Fall, at: &Vector3<f64>, seed: u64) -> SceneObject {
     let h = (f.top - f.foot).max(1.);
-    let (across, up) = (0.3 * h + 5., 0.5 * h + 5.);
-    let strength = (0.3 * (f.node.discharge / 10.).sqrt() * (h / 50.).sqrt()).clamp(0.02, 1.);
+    let (across, up) = (0.15 * h + 3., 0.3 * h + 3.);
+    let strength = (0.03 * (f.node.discharge / 10.).sqrt() * (h / 50.).sqrt()).clamp(0.002, 0.2);
     let o = serde_json::json!({
         "type": "volume",
         "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],

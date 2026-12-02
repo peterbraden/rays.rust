@@ -753,6 +753,20 @@ pub const fn sobol_directions() -> [[u32; 4]; SOBOL_BITS] {
 /// `sobol::sobol` (whose tables are these by the byte).
 pub fn sobol4(tables: &[f32], directions: u32, index: u32) -> UVec4 {
     let mut x = UVec4::ZERO;
+    // On a CPU, only the set bits, lowest first: the same XOR, without a branch on each of 32
+    // bits that, the index being scrambled, a CPU mispredicts half the time.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let mut bits = index;
+        while bits != 0 {
+            let v = directions + 4 * bits.trailing_zeros();
+            x ^= UVec4::new(at(tables, v).to_bits(), at(tables, v + 1).to_bits(), at(tables, v + 2).to_bits(), at(tables, v + 3).to_bits());
+            bits &= bits - 1;
+        }
+        #[allow(clippy::needless_return)]
+        return x;
+    }
+    #[allow(unreachable_code)]
     let mut k = 0;
     while k < SOBOL_BITS as u32 {
         if (index >> k) & 1 != 0 {
@@ -766,14 +780,65 @@ pub fn sobol4(tables: &[f32], directions: u32, index: u32) -> UVec4 {
 
 /// Nested uniform scrambling of `x` by `seed` (the renderer's `sobol::owen_scramble`).
 pub fn owen_scramble(x: u32, seed: u32) -> u32 {
-    let mut v = x.reverse_bits();
+    owen_hash(x.reverse_bits(), seed).reverse_bits()
+}
+
+/// `owen_scramble` in reversed bits: the Laine-Karras hash, in which each bit depends only on
+/// those below it.
+#[inline(always)]
+fn owen_hash(mut v: u32, seed: u32) -> u32 {
     v ^= v.wrapping_mul(0x3d20adea);
     v = v.wrapping_add(seed);
     v = v.wrapping_mul((seed >> 16) | 1);
     v ^= v.wrapping_mul(0x05526c56);
     v ^= v.wrapping_mul(0x53a22864);
-    v.reverse_bits()
+    v
 }
+
+/// Point `sample` of the four-dimensional Sobol' sequence (directions at `directions` in
+/// `tables`), its index and each coordinate Owen-scrambled by seeds from `h`, as bits.
+pub fn scrambled_point(tables: &[f32], directions: u32, sample: u32, h: u32) -> UVec4 {
+    // On a CPU, which has no instruction to reverse bits (a dozen each, ten a point), the same
+    // in reversed bits throughout: the index's scramble left reversed and its bits taken from
+    // the top, the directions XORed reversed (`SOBOL_REVERSED`, not the tables'), so each
+    // coordinate is reversed only at the end. The same bits as below.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let _ = (tables, directions);
+        let mut bits = owen_hash(sample.reverse_bits(), h);
+        let mut x = [0u32; 4];
+        while bits != 0 {
+            let k = bits.leading_zeros();
+            let v = SOBOL_REVERSED[k as usize];
+            x = [x[0] ^ v[0], x[1] ^ v[1], x[2] ^ v[2], x[3] ^ v[3]];
+            bits &= !(0x8000_0000 >> k);
+        }
+        let x = [
+            owen_hash(x[0], pcg(h ^ 1)),
+            owen_hash(x[1], pcg(h ^ 2)),
+            owen_hash(x[2], pcg(h ^ 3)),
+            owen_hash(x[3], pcg(h ^ 4)),
+        ];
+        #[allow(clippy::needless_return)]
+        return UVec4::new(x[0].reverse_bits(), x[1].reverse_bits(), x[2].reverse_bits(), x[3].reverse_bits());
+    }
+    #[allow(unreachable_code)]
+    let x = sobol4(tables, directions, owen_scramble(sample, h));
+    UVec4::new(owen_scramble(x.x, pcg(h ^ 1)), owen_scramble(x.y, pcg(h ^ 2)), owen_scramble(x.z, pcg(h ^ 3)), owen_scramble(x.w, pcg(h ^ 4)))
+}
+
+/// The direction numbers bit-reversed, for `scrambled_point` on a CPU.
+#[cfg(not(target_arch = "spirv"))]
+const SOBOL_REVERSED: [[u32; 4]; SOBOL_BITS] = {
+    let v = sobol_directions();
+    let mut r = [[0u32; 4]; SOBOL_BITS];
+    let mut k = 0;
+    while k < SOBOL_BITS {
+        r[k] = [v[k][0].reverse_bits(), v[k][1].reverse_bits(), v[k][2].reverse_bits(), v[k][3].reverse_bits()];
+        k += 1;
+    }
+    r
+};
 
 /// Vertices of a path whose decisions draw Sobol' points; deeper ones the hash's numbers, as
 /// the renderer's samples do beyond `sobol::DIMENSIONS`: there stratification gains little.
@@ -794,8 +859,7 @@ pub fn decide(s: &Scene, pixel: u32, sample: u32, depth: u32, which: u32, rng: &
         return Vec4::new(rand(rng), rand(rng), rand(rng), rand(rng));
     }
     let h = pcg(pcg(pixel ^ s.params.seed.x.wrapping_mul(0x9e3779b9)) ^ (depth * 3 + which + 1).wrapping_mul(0x85eb_ca6b));
-    let x = sobol4(s.tables, s.params.media.w, owen_scramble(sample, h));
-    let scrambled = UVec4::new(owen_scramble(x.x, pcg(h ^ 1)), owen_scramble(x.y, pcg(h ^ 2)), owen_scramble(x.z, pcg(h ^ 3)), owen_scramble(x.w, pcg(h ^ 4)));
+    let scrambled = scrambled_point(s.tables, s.params.media.w, sample, h);
     Vec4::new((scrambled.x >> 8) as f32, (scrambled.y >> 8) as f32, (scrambled.z >> 8) as f32, (scrambled.w >> 8) as f32) * (1.0 / 16777216.0)
 }
 
@@ -1676,7 +1740,29 @@ fn slab(p: f32, q: f32, near: f32, far: f32) -> (f32, f32) {
     }
 }
 
+/// Where the ray enters the box, if it does before `tmax`; otherwise `INF`. On a CPU, the
+/// three slabs at once in SIMD lanes, each by a minimum and maximum whose ties and order are
+/// `slab`'s comparisons', NaN lanes masked to limit nothing: no branch on the box's numbers,
+/// which a CPU mispredicts as the tree is descended (the slabs' comparisons were the most
+/// mispredicted branches of the traversal).
+#[cfg(not(target_arch = "spirv"))]
+#[inline(always)]
+fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
+    use spirv_std::glam::Vec3A;
+    count_box();
+    let (o, inv) = (Vec3A::from(ro), Vec3A::from(inv));
+    let t1 = (Vec3A::from(bmin) - o) * inv;
+    let t2 = (Vec3A::from(bmax) - o) * inv;
+    // (`slab`'s lo is t1 if t1 < t2, else t2; its hi t2 if t1 < t2, else t1.)
+    let nan = t1.cmpne(t1) | t2.cmpne(t2);
+    let lo = Vec3A::select(nan, Vec3A::splat(-INF), t1.min(t2));
+    let hi = Vec3A::select(nan, Vec3A::splat(INF), t2.max(t1));
+    let (near, far) = (lo.max_element(), hi.min_element());
+    if (far < 0.0) | (near > far) | (near > tmax) { INF } else { near }
+}
+
 /// Where the ray enters the box, if it does before `tmax`; otherwise `INF`.
+#[cfg(target_arch = "spirv")]
 fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
     count_box();
     let t1 = (bmin - ro) * inv;
@@ -1862,6 +1948,21 @@ fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32, skip: UVec2) -> Vec3
 
 /// The piece i with cdf[i] <= u < cdf[i + 1], of n starting at `off`.
 fn search(s: &Scene, off: u32, n: u32, u: f32) -> u32 {
+    // On a CPU, without a branch on the table: the same last index whose value is at most u
+    // (of a non-decreasing table), by halving a range whose start moves by a conditional move.
+    // The comparisons of a sky's sampling were a quarter of a CPU's mispredicted branches.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let (mut base, mut len) = (0, n);
+        while len > 1 {
+            let half = len / 2;
+            base = if at(s.tables, off + base + half) <= u { base + half } else { base };
+            len -= half;
+        }
+        #[allow(clippy::needless_return)]
+        return base;
+    }
+    #[allow(unreachable_code)]
     let mut lo = 0;
     let mut hi = n;
     while lo + 1 < hi {

@@ -338,8 +338,10 @@ pub(crate) fn air_record(tables: &mut Vec<f32>, air: &crate::skysphere::AirExpor
     put(tables, AIR_HEIGHTS + 1, air.mie_thickness);
     put(tables, AIR_BRIGHTNESS, air.brightness);
     put3(tables, AIR_RAYLEIGH, &air.rayleigh);
-    put(tables, AIR_MIE, air.mie);
+    put(tables, AIR_MIE, air.mie.y);
     put(tables, AIR_MIE + 1, air.mie_anisotropy);
+    put3(tables, AIR_MIE_RGB, &air.mie);
+    put3(tables, AIR_MIE_EXTINCTION, &air.mie_extinction);
     put3(tables, AIR_OZONE, &air.ozone);
     for (i, h) in crate::skysphere::LUT_ALTITUDES.iter().enumerate() {
         put(tables, AIR_LUT_ALTITUDES + i as u32, *h);

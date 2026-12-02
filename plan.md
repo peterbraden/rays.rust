@@ -383,6 +383,15 @@ Goal: render sequences of frames at times t, eg. ocean waves evolving.
 
 ### Known
 
+- Fog and haze now come from the boundary layer's sounding (`weather::boundary_layer`,
+  `procedural::fog`, `"boundary_layer"`; docs/weather.md): surface and capping inversions,
+  moisture and aerosol, with fog where the air is chilled below its dew point, pooling in
+  valleys and maturing into a saturated layer, and the weather's cumulus decided by a thermal's
+  ascent through the same sounding. `"fog"` (`HomogenousFog`) and `"valley_fog"` remain as
+  shapes given by hand. Open: fog's own radiative cooling and its burning off through a
+  morning in time (done: `Weather::surface_budget`); advection fog carried by the wind; the
+  skysphere's aerosol (done: it takes the boundary layer's, `share_haze_with_sky`).
+
 - The earlier `volumetrics` branch is fully merged. The only unmerged volumetric work is
   `feature-sky-clouds` (see 7).
 - `HomogenousFog` is an infinite medium, now sampled with Beer-Lambert (#43). It is implemented

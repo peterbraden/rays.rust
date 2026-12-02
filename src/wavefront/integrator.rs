@@ -671,7 +671,7 @@ impl Kernels<'_> {
             if let Some(sun) = &s.sun {
                 let w = match prior {
                     LightSampling::None => 1.,
-                    LightSampling::Exclusive | LightSampling::Directional => 0.,
+                    LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
                     LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, sun.disc_pdf(&ray.rd)),
                 };
                 if w > 0. {
@@ -801,7 +801,8 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // What the next vertex counts of a light it finds (`trace::light_weight`).
     (p.specular, p.lights_counted, p.prev_pdf) = match interaction.light_sampling {
         LightSampling::None => (true, false, 0.),
-        LightSampling::Exclusive | LightSampling::Directional => (false, true, 0.),
+        // (A host vertex sends no probes, `volume::without_probes`, so no shares to carry.)
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => (false, true, 0.),
         LightSampling::MIS { bsdf_pdf } => (false, false, bsdf_pdf),
     };
     p.directional = interaction.light_sampling == LightSampling::Directional;

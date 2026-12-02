@@ -889,40 +889,6 @@ pub struct VolumeMaterial {
 /// Whether volumes send sun probes by default.
 pub const SUN_PROBES: bool = true;
 
-/// A continuation ray (origin and direction) and the weight of the sunlight at its next vertex.
-type SunWeight = (Vector3<f64>, Vector3<f64>, f64);
-
-thread_local! {
-    /// The weight of the sunlight gathered at the next vertex along a path's continuation, from
-    /// the vertex that sent it and a sun probe (`sun_probe`): the continuation ray (origin and
-    /// direction, exactly) and the weight. A vertex reached by any other ray, after a surface
-    /// say, which no probe could have reached, takes all of it.
-    static NEXT_SUN_WEIGHT: Cell<Option<SunWeight>> = const { Cell::new(None) };
-}
-
-thread_local! {
-    /// As `NEXT_SUN_WEIGHT`, for the sea's glitter at the continuation's next vertex, against a
-    /// glitter probe's (`VolumeMaterial::glitter_probe`).
-    static NEXT_GLINT_WEIGHT: Cell<Option<SunWeight>> = const { Cell::new(None) };
-}
-
-/// The weight of the sun's glitter seen on a sea reached by `r` (`ocean::PhysicalOcean`): all of
-/// it, unless `r` left a medium that sent a glitter probe.
-pub fn glint_weight_for(r: &Ray) -> f64 {
-    NEXT_GLINT_WEIGHT.with(|w| match w.get() {
-        Some((ro, rd, weight)) if ro == r.ro && rd == r.rd => weight,
-        _ => 1.,
-    })
-}
-
-/// The weight of the sunlight gathered at a volume vertex reached by `r`.
-fn sun_weight_for(r: &Ray) -> f64 {
-    NEXT_SUN_WEIGHT.with(|w| match w.get() {
-        Some((ro, rd, weight)) if ro == r.ro && rd == r.rd => weight,
-        _ => 1.,
-    })
-}
-
 /// Halos from ice crystals (see `material::ice_halos`): sun dogs, the 22° and 46° halos,
 /// tangent arcs. Their scattering depends on the direction the light comes from, so it is
 /// traced for the scene's sun, `rays` rays a colour channel, when first needed, and used for
@@ -1330,8 +1296,8 @@ impl VolumeMaterial {
     /// drawn from this vertex's phase function, and a probe from here whose direction is drawn
     /// from the same phase function about the sun, which meets the next vertex's peak. Both
     /// find the next vertex by the same free flight, whose density cancels from the weights,
-    /// which are each technique's direction density over their sum (`NEXT_SUN_WEIGHT`, applied
-    /// where the continuation scatters next). The path itself is sampled as before and keeps
+    /// which are each technique's direction density over their sum (the continuation's carried
+    /// with it, `LightSampling::Probed`, and applied where it scatters next, `path::sun_share`). The path itself is sampled as before and keeps
     /// its weight; sampling its direction from a mixture instead (a defensive mixture) gave
     /// every unguided bounce a weight above one, which compounded over the dozens of bounces in
     /// a thick cloud into far worse fireflies. The probe costs a free flight and a shadow ray.
@@ -1379,7 +1345,7 @@ impl VolumeMaterial {
     /// from the sea's slopes, the direction it would reflect into the sun). It counts the
     /// glitter where the probe meets the sea first (`MaterialModel::sun_glint`), weighted by its
     /// density over the two's sum; the continuation's sea takes the rest
-    /// (`NEXT_GLINT_WEIGHT`). Only the glitter, not the sky the sea reflects, which is dim.
+    /// (`LightSampling::Probed`, `path::glint_share`). Only the glitter, not the sky the sea reflects, which is dim.
     #[allow(clippy::too_many_arguments)]
     fn glitter_probe(&self, incoming: &Vector3<f64>, point: &Vector3<f64>, sea: &crate::ocean::Sea, sun: &Vector3<f64>,
                      phase: &VertexPhase, s: &Scene) -> Color {
@@ -1473,7 +1439,7 @@ impl MaterialModel for VolumeMaterial {
         };
         // Its share of the sunlight here, against a sun probe's that might have found this vertex
         // (none can, in a chromatic medium: `volume_sunlight`).
-        let sun_weight = if self.extinction.is_none() { sun_weight_for(r) } else { 1. };
+        let sun_weight = if self.extinction.is_none() { crate::path::sun_share() } else { 1. };
         // On a ray whose stretch through this medium was also sampled equi-angularly, where along
         // it the collision is (`equiangular_inscattering`).
         let stretch = i.object.geometry.medium().filter(|v| v.equiangular).and_then(|v| Stretch::of(v, r, i.dist));
@@ -1482,10 +1448,10 @@ impl MaterialModel for VolumeMaterial {
         // by a probe towards the sun.
         let probe = s.sun.as_ref().map(|sun| sun.direction)
             .filter(|_| self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && self.approximation.diffusion.is_none() && phase.base.mean_cosine() > 0.2);
-        NEXT_SUN_WEIGHT.with(|w| w.set(probe.map(|sun| {
+        let sun_share = probe.map(|sun| {
             let p = phase.pdf(incoming.dot(&rd));
-            (i.point, rd, p / (p + phase.base.eval(sun.dot(&rd))))
-        })));
+            p / (p + phase.base.eval(sun.dot(&rd)))
+        });
         if let Some(sun) = probe {
             emit = emit + albedo * self.sun_probe(&incoming, &i.point, &sun, &phase, s);
         }
@@ -1494,10 +1460,10 @@ impl MaterialModel for VolumeMaterial {
             (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
             _ => None,
         };
-        NEXT_GLINT_WEIGHT.with(|w| w.set(glitter.map(|(sea, sun)| {
+        let glint_share = glitter.map(|(sea, sun)| {
             let p = phase.pdf(incoming.dot(&rd));
-            (i.point, rd, p / (p + sea.glitter_pdf(&i.point, &sun, &rd)))
-        })));
+            p / (p + sea.glitter_pdf(&i.point, &sun, &rd))
+        });
         if let Some((sea, sun)) = glitter {
             emit = emit + albedo * self.glitter_probe(&incoming, &i.point, &sea, &sun, &phase, s);
         }
@@ -1511,8 +1477,13 @@ impl MaterialModel for VolumeMaterial {
             attenuate: albedo * weight.as_unbounded(),
             emit,
             // Area lights were sampled above (when enabled); the trace skips them if the
-            // scattered ray hits one, so they aren't counted twice.
-            light_sampling: LightSampling::Exclusive,
+            // scattered ray hits one, so they aren't counted twice. With probes, the next
+            // vertex's share of the sunlight and the glitter goes with the ray.
+            light_sampling: if sun_share.is_some() || glint_share.is_some() {
+                LightSampling::Probed { sun_share: sun_share.unwrap_or(1.), glint_share: glint_share.unwrap_or(1.) }
+            } else {
+                LightSampling::Exclusive
+            },
         }
     }
 }

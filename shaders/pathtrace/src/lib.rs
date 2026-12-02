@@ -3694,14 +3694,13 @@ pub fn intersect<M: Media>(s: &Scene, p: &PathState) -> PathState {
 pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
     let (probe, glitter) = if F::MEDIA && p.state.y & PATH_SUN_SHARED != 0 { unpack_probes(p.hit, p.state.z) } else { (Vec4::ZERO, Vec4::ZERO) };
     let deferred = p.state.y & PATH_DEFERRED != 0;
-    let kept = p.hit;
-    let reach = (unpack_distance(p.state.z & 0xffff), unpack_distance(p.state.z >> 16));
+    // (The deferred rays' directions, lights and reach are read from `p` where each is used,
+    // not held across the loop's traversals: held, they made every path's a sixth slower on
+    // Metal, a scene without host vertices too.)
     let mut own = *p;
     own.hit = Vec4::ZERO;
     own.state.z = 0;
     own.state.y &= !PATH_DEFERRED;
-    // The second and third jobs' directions: the sun's, but for deferred rays.
-    let (mut d0, mut d1) = (s.params.sun_dir.xyz(), s.params.sun_dir.xyz());
     let mut found = own;
     let mut ray = own;
     let (mut a0, mut c0, mut a1, mut c1) = (Vec4::ZERO, Vec3::ZERO, Vec4::ZERO, Vec3::ZERO);
@@ -3717,7 +3716,10 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
                 continue;
             }
             ray = shadow_ray(s, &found, from);
-            ray.d = (if job == 1 { d0 } else { d1 }).extend(0.0);
+            // The sun's direction, but for a deferred ray its own.
+            let (bits, light) = if job == 1 { (p.hit.x, p.hit.y) } else { (p.hit.z, p.hit.w) };
+            let own_direction = deferred && float_as_bits(light) & DEFERRED_SUN == 0;
+            ray.d = (if own_direction { unpack_direction(float_as_bits(bits)) } else { s.params.sun_dir.xyz() }).extend(0.0);
         }
         if F::MEDIA && (job == 3 || job == 5) {
             let sent = if job == 3 { probe } else { glitter };
@@ -3740,13 +3742,14 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
             ray.state.x = found.state.x;
         }
         // (A path with shadow rays alone to trace has no ray of its own: it meets nothing.)
-        let (hit, weight) = if job == 0 && own.state.y & PATH_SHADOWS_ONLY != 0 {
-            let mut none = own;
-            none.state.z = NONE;
-            (none, 1.0)
-        } else {
-            finder.find(s, &ray)
-        };
+        // (The traversal is outside any branch: wrapped in one, the kernel was a fifth slower on
+        // Metal for every path. Such a path's own ray is the one it ended with, traced again.)
+        let (mut hit, mut weight) = finder.find(s, &ray);
+        if job == 0 && own.state.y & PATH_SHADOWS_ONLY != 0 {
+            hit = own;
+            hit.state.z = NONE;
+            weight = 1.0;
+        }
         if job == 0 {
             found = hit;
             // (The weight of the walk to what it meets, on all the path gathers from here.)
@@ -3754,11 +3757,8 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
             let mut rng = found.state.x;
             if deferred {
                 // (A host's vertex's path's ray is never a camera's, which alone has crepuscular samples.)
-                let sun = s.params.sun_dir.xyz();
                 let from = |bits: u32| own.o.xyz().extend(if bits & !DEFERRED_SUN == 0 { 0.0 } else { 1.0 });
-                let (l0, l1) = (float_as_bits(kept.y), float_as_bits(kept.w));
-                let direction = |bits: u32, light: u32| if light & DEFERRED_SUN != 0 { sun } else { unpack_direction(bits) };
-                (d0, d1) = (direction(float_as_bits(kept.x), l0), direction(float_as_bits(kept.z), l1));
+                let (l0, l1) = (float_as_bits(p.hit.y), float_as_bits(p.hit.w));
                 (a0, a1) = (from(l0), from(l1));
                 (c0, c1) = (unpack_light(l0), unpack_light(l1));
             } else {
@@ -3796,7 +3796,7 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
         } else {
             // (A deferred ray is blocked only by what is nearer than its light.)
             let mut met = hit;
-            if deferred && met.state.z != NONE && met.hit.x >= if job == 1 { reach.0 } else { reach.1 } {
+            if deferred && met.state.z != NONE && met.hit.x >= unpack_distance(if job == 1 { p.state.z & 0xffff } else { p.state.z >> 16 }) {
                 met.state.z = NONE;
             }
             found = shadowed(&found, &met, if job == 1 { c0 } else { c1 }, weight);

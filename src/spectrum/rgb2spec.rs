@@ -182,7 +182,13 @@ pub struct Table {
 /// The table, built on first use.
 pub fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(Table::build)
+    built(&TABLE)
+}
+
+/// The table in `lock`, built apart from the render's threads (`geometry::build_apart`): its
+/// build is parallel, and built on the render's pool, the threads waiting for it would deadlock.
+fn built(lock: &OnceLock<Table>) -> &Table {
+    lock.get_or_init(|| crate::geometry::build_apart(Table::build))
 }
 
 impl Table {
@@ -267,6 +273,28 @@ mod tests {
     use super::*;
     use crate::spectrum::{d65, spectrum_to_xyz, xyz_to_srgb};
     use crate::geometry::Pcg32;
+
+    /// Pixels on a pool of threads asking for the table, as a render's first do: one builds it,
+    /// the rest wait. Built on their pool, a waiting thread took up the build's own
+    /// work, or the pool's threads all waited and none was left for it: the wavefront's tests hung.
+    #[test]
+    fn test_the_table_built_by_a_pool_that_waits_for_it() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+            for _ in 0..4 {
+                let lock: &'static OnceLock<Table> = Box::leak(Box::new(OnceLock::new()));
+                // (Busy a while before asking, so that idle threads take up the build's work and
+                // the builder, waiting for it, takes up theirs.)
+                pool.install(|| (0..256).into_par_iter().for_each(|i| {
+                    std::thread::sleep(std::time::Duration::from_micros(300 * (i % 7) as u64));
+                    built(lock);
+                }));
+            }
+            done.send(()).unwrap();
+        });
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "deadlocked");
+    }
 
     #[test]
     fn test_constant_spectra() {

@@ -735,7 +735,7 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
     let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
     let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
-        (d, relief.height(&d, &relief.slope(&d), 1.))
+        (d, relief.surface(&d))
     };
     // The displacement is the one the landscape will be drawn with for a camera at the first
     // point's height above the ground (`procedural_displacement`).
@@ -1263,7 +1263,7 @@ pub fn level_crossing(frame: &Frame, d: &Vector3<f64>) -> Vector3<f64> {
 fn viewpoint(relief: &Relief, frame: &Frame, eye: &Vector3<f64>, at: &Vector3<f64>) -> String {
     let above = |p: &Vector3<f64>| {
         let (d, h) = frame.on_planet(p);
-        let ground = relief.height(&d, &relief.slope(&d), 1.);
+        let ground = relief.surface(&d);
         let q = level_crossing(frame, &d);
         format!("[{:.0}, {:.1}, {:.0}]", q.x, h - ground, q.z)
     };

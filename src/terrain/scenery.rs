@@ -757,6 +757,19 @@ impl Relief {
         crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
     }
 
+    /// What a thing stands on at `d`: the ground (`height`), or over the sea (`Layer::by_the_sea`,
+    /// where an `ocean` after the landscape is drawn) its surface at sea level where that is
+    /// higher. (A camera put a height above the ground over the sea was under the water.)
+    pub fn surface(&self, d: &Vector3<f64>) -> f64 {
+        let h = self.height(d, &self.slope(d), 1.);
+        if h >= 0. { return h; }
+        let sea = self.layers.iter().find(|l| l.contains(d)).is_some_and(|l| match l.domain.layout {
+            Layout::Patch { .. } => l.by_the_sea(d),
+            Layout::Sphere { .. } => l.class_at(d) == SEA_FLOOR,
+        });
+        if sea { 0. } else { h }
+    }
+
     /// The large-scale height at `d`, before synthetic detail: each layer blending into the
     /// next, coarser layers with the planet's own relief finer than their cells put back.
     pub fn base(&self, d: &Vector3<f64>) -> f64 {

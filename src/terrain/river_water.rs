@@ -407,7 +407,8 @@ pub fn curtain(z: f64, breakup: f64) -> f64 {
 }
 
 /// A waterfall's falling water: aerated, so white, streaked down its fall, and once broken up
-/// into drops, partly see-through (`curtain`). A ray that misses the drops passes on.
+/// into drops, partly see-through (`curtain`), in streaks. A ray that misses the drops passes
+/// on.
 pub struct FallingWater {
     pub frame: Frame,
     /// The lip's level and the jet's break-up length, metres.
@@ -423,13 +424,17 @@ impl FallingWater {
 impl MaterialModel for FallingWater {
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let z = self.fallen(&intersection.point);
-        if rand() > curtain(z, self.breakup) {
+        // Between the drops, which fall in streaks: noise stretched down the fall, open where it
+        // is below the share of the curtain that isn't water. (Chosen at random for each
+        // sample, the drops were a speckle like gravel.)
+        let p = intersection.point;
+        let gaps = self.noise.fbm(p.x / 0.25 + 3.7, p.z / 0.25 + 1.3, z / 4., 3, 0.5, 2.);
+        if gaps < 1. - curtain(z, self.breakup) {
             // Between the drops: on, unchanged.
             let ro = intersection.point + r.rd.normalize() * 2. * crate::material::functions::surface_offset(intersection, s);
             return ScatteredRay { emit: Color::black(), attenuate: Color::white(), light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) };
         }
         // Streaks down the fall: the aerated water's albedo varies across it.
-        let p = intersection.point;
         let streak = self.noise.fbm(p.x / 0.4, p.z / 0.4, z / 6., 3, 0.5, 2.);
         let albedo = FOAM * (0.75 + 0.4 * streak).min(1.3);
         let normal = if r.rd.dot(&intersection.normal) < 0. { intersection.normal } else { -intersection.normal };

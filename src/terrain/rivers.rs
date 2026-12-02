@@ -584,7 +584,7 @@ const BANK_SAMPLE: (f64, f64) = (0.15, 1.);
 
 /// A segment of a levelled river.
 #[derive(Clone, Copy, Debug)]
-struct Segment { a: Vertex, b: Vertex, course: u32 }
+struct Segment { a: Vertex, b: Vertex, course: u32, drop: bool }
 
 impl Segment {
     fn river(&self) -> bool { self.a.kind == Kind::River && self.b.kind == Kind::River }
@@ -625,6 +625,8 @@ pub struct Carve {
     /// segments don't each fill thousands of cells.
     cell: f64,
     pub falls: Vec<Fall>,
+    /// Each fall's course and the index of its lip.
+    lips: std::collections::HashSet<(usize, usize)>,
 }
 
 impl Carve {
@@ -641,8 +643,17 @@ impl Carve {
             }).collect();
         // Lakes are drawn as before (the mask; step 8 of the plan), so neither carved nor
         // given a surface; nor is water in the air.
+        // The drop from a fall's lip, where the jet and the alcove are drawn, is carved as the
+        // valley's slope only (`drop`): as a channel, it cut a slot down the cliff, a chute of
+        // the river's water in it; not carved, the ground about the lip stood up as a tower
+        // between the carving above and below.
+        let lips: std::collections::HashSet<(usize, usize)> = falls.iter().map(|f| (f.course, f.lip)).collect();
         let segments: Vec<Segment> = courses.iter()
-            .enumerate().flat_map(|(k, c)| c.windows(2).filter(|w| w[0].kind != Kind::Falling && w[1].kind != Kind::Falling).map(move |w| Segment { a: w[0], b: w[1], course: k as u32 })).collect();
+            .enumerate().flat_map(|(k, c)| {
+                let lips = &lips;
+                c.windows(2).enumerate().filter(|(_, w)| w[0].kind != Kind::Falling && w[1].kind != Kind::Falling)
+                    .map(move |(j, w)| Segment { a: w[0], b: w[1], course: k as u32, drop: lips.contains(&(k, j)) })
+            }).collect();
         let mut reaches: Vec<f64> = segments.iter().filter(|s| s.river()).map(|s| s.reach()).collect();
         reaches.sort_by(|a, b| a.total_cmp(b));
         let cell = reaches.get(reaches.len() / 2).map_or(32., |r| (2. * r).clamp(32., 1024.));
@@ -660,12 +671,13 @@ impl Carve {
                 }
             }
         }
-        Carve { courses, segments, grid, cell, falls }
+        Carve { courses, segments, grid, cell, falls, lips }
     }
 
     /// The river segments that may reach `q` (not lakes').
+    /// The river's segments about `q`, but for falls' drops (which carry no river).
     fn near(&self, q: Point) -> impl Iterator<Item = &Segment> {
-        self.near_any(q).filter(|s| s.river())
+        self.near_any(q).filter(|s| s.river() && !s.drop)
     }
 
     fn near_any(&self, q: Point) -> impl Iterator<Item = &Segment> {
@@ -710,10 +722,15 @@ impl Carve {
         // would scallop the inside of each bend, one scallop a segment, which showed as a row
         // of bank above the water); the lowest of the courses' (where they meet).
         let mut nearest: BTreeMap<u32, (f64, f64, f64)> = BTreeMap::new();
-        for s in self.near(q) {
+        for s in self.near_any(q).filter(|s| s.river()) {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             if r > s.reach() || nearest.get(&s.course).is_some_and(|n| n.0 <= r) { continue; }
             let (half, level, deepest) = s.at(t);
+            if s.drop {
+                // A fall's drop: the valley's slope from the stream's width, no channel.
+                nearest.insert(s.course, (r, level + s.freeboard(t) + (r - half).max(0.) * VALLEY_SIDE, half));
+                continue;
+            }
             let deepest = deepest.max(least);
             let wide = half + widen.min(TUCK.0 * half + 0.5 * TUCK.1);
             // The channel the hydraulics have (`hydraulics::parabola`): a parabola as deep as
@@ -832,9 +849,11 @@ impl Carve {
     pub fn ribbon(&self, keep: impl Fn(Point, f64) -> bool) -> (Vec<(Point, f64)>, Vec<[usize; 3]>) {
         let mut vertices = vec![];
         let mut triangles = vec![];
-        for c in &self.courses {
+        for (ci, c) in self.courses.iter().enumerate() {
             let mut previous: Option<(usize, usize)> = None;
             for (j, v) in c.iter().enumerate() {
+                // (No water down a fall's drop: its jet is drawn instead.)
+                if j > 0 && self.lips.contains(&(ci, j - 1)) { previous = None; }
                 // (Lakes are drawn by their cells, `Rivers::lake_cells`.)
                 let half = v.node.half;
                 if v.kind != Kind::River || !keep(v.node.p, half) { previous = None; continue; }

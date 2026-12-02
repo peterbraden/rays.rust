@@ -31,6 +31,7 @@
 use crate::na::{Vector2, Vector3};
 use crate::noise::PerlinNoise;
 use crate::procedural::valley_fog::{smoothstep, Grid};
+use crate::material::phase::PhaseFunction;
 use crate::volume::DensityField;
 use crate::weather::boundary_layer::BoundaryLayer;
 use crate::weather::thermo;
@@ -45,6 +46,10 @@ const POOL_RELIEF: f64 = 500.;
 
 /// The share of the region's half-width over which the fog and haze fade out at its edge.
 const EDGE: f64 = 0.15;
+
+/// The mean cosine of the haze's scattering: swollen continental and marine aerosol, 0.6 to 0.75
+/// in the visible (Hess, Koepke and Schult 1998, OPAC).
+const HAZE_G: f64 = 0.7;
 
 pub struct Fog {
     pub air: BoundaryLayer,
@@ -316,6 +321,26 @@ impl DensityField for Fog {
         let (fog, _, r) = self.extinctions(p);
         (fog > 0.).then_some(r)
     }
+
+    /// Fog's droplets or the haze, by their shares of the scattering at `p`, chosen by a hash
+    /// of the point. Droplets a few micrometres across scatter by Mie's phase function for
+    /// their size (`PhaseFunction::water_droplets`, from their radius here): most of their light
+    /// within a few degrees of straight on, so into the sun fog shows a bright aureole close
+    /// about it over a fainter glow. Swollen haze particles, a micrometre or so, scatter far
+    /// less sharply forwards (`HAZE_G`).
+    fn phase_at(&self, p: &Vector3<f64>) -> Option<PhaseFunction> {
+        let (fog, haze, r) = self.extinctions(p);
+        if fog + haze <= 0. {
+            return None;
+        }
+        let bits = [p.x, p.y, p.z].iter().fold(0x666f_67u64, |h, c| crate::sobol::hash(h, c.to_bits()));
+        let u = (bits >> 11) as f64 / (1u64 << 53) as f64;
+        Some(if u * (fog + haze) < fog {
+            PhaseFunction::water_droplets((2. * r).clamp(5., 50.))
+        } else {
+            PhaseFunction::HenyeyGreenstein { g: HAZE_G }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +408,23 @@ mod tests {
                 assert!(f.density(&q) <= m + 1e-12, "{} > {} at {}", f.density(&q), m, q);
             }
         }
+    }
+
+    #[test]
+    fn test_droplets_scatter_in_fog_and_haze_above() {
+        let f = fog(night());
+        let valley = f.floor_at(0., 0.);
+        let mut droplets = 0;
+        for k in 0..200 {
+            let p = Vector3::new(k as f64 * 0.37, valley + 2., 0.);
+            let a = f.phase_at(&p).unwrap();
+            assert_eq!(a, f.phase_at(&p).unwrap(), "the same at the same point");
+            if matches!(a, PhaseFunction::HgDraine { .. }) { droplets += 1; }
+        }
+        // Fog's extinction dwarfs the haze's in it.
+        assert!(droplets > 180, "{}", droplets);
+        let above = f.phase_at(&Vector3::new(0., valley + 1000., 0.)).unwrap();
+        assert_eq!(above, PhaseFunction::HenyeyGreenstein { g: HAZE_G });
     }
 
     #[test]

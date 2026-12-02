@@ -84,7 +84,10 @@ rather than being separate cases:
 - **Fog** is the surface layer's own condensation. Air chilled below its dew point
   condenses, and the fog then matures: it deepens into a saturated layer as deep as the
   surface layer's cold allows, with the inversion over its top. Its water is shared among
-  droplets grown on the aerosol, so polluted air makes a denser fog from the same water.
+  droplets grown on the aerosol, so polluted air makes a denser fog from the same water. The
+  droplets scatter by Mie's phase function for their size and the haze more broadly, each by
+  its share of the scattering at the point (`DensityField::phase_at`), so looking into the
+  sun the fog shows a bright aureole close about it over a fainter glow.
 - **Haze** is the aerosol (the sea's, the land's, or desert dust), swollen in humid air
   into mist and trapped under a strong surface inversion.
 

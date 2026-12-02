@@ -1242,9 +1242,34 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             };
             let geometry = crate::terrain::river_water::Curtain { mesh, frame: frame.clone(), top: f.top, breakup: f.jet.breakup };
             out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
+            out.push(spray(f, &frame.to_scene(&patch_dir(&l.domain, f.landing), f.foot), seed));
         }
     }
     out
+}
+
+/// The spray a fall throws up where it lands: a cloud of fine drops about the landing, thinning
+/// out from it and up from the pool (a model choice in its extent: some tenths of the fall's
+/// height across and half of it up, billowed by noise), as dense as the water landing and the
+/// height it falls makes it (scattering 0.3 per metre at its heart for 10 m³/s falling 50 m,
+/// with the square roots of both), white and forward scattering as drops are.
+fn spray(f: &crate::terrain::rivers::Fall, at: &Vector3<f64>, seed: u64) -> SceneObject {
+    let h = (f.top - f.foot).max(1.);
+    let (across, up) = (0.3 * h + 5., 0.5 * h + 5.);
+    let strength = (0.3 * (f.node.discharge / 10.).sqrt() * (h / 50.).sqrt()).clamp(0.02, 1.);
+    let o = serde_json::json!({
+        "type": "volume",
+        "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],
+        "max": [at.x + 2. * across, at.y + 2. * up, at.z + 2. * across],
+        "density": {"node": "expr",
+            "expr": format!("max(0, exp(-((x - {x})^2 + (z - {z})^2) / {r2}) * exp(-max(y - {y}, 0) / {up}) * (0.4 + 1.2 * n))", x = at.x, z = at.z, y = at.y, r2 = across * across, up = up),
+            "inputs": {"n": {"node": "fractal", "scale": across / 3., "seed": seed % 997}},
+            "range": [0, 1.6]},
+        "sigma_a": [0, 0, 0],
+        "sigma_s": [strength, strength, strength],
+        "g": 0.8,
+    });
+    SceneFile::parse_volume_over(&o, &crate::scenefile::GeometryLibrary::new(serde_json::Map::new()), None)
 }
 
 /// Where the planet's radius through direction `d` crosses the scene's plane y = 0: the

@@ -2107,11 +2107,16 @@ impl Ground {
                 // The open ground: grass in clearings of the forests, the biome's own else.
                 let mut g = colour(match biome {
                     Biome::Ice => SCREE,
-                    Biome::Rainforest => Biome::Savanna.albedo(),
                     b if b.forest() => GRASS,
                     b => b.albedo(),
                 });
-                if matches!(biome, Biome::HotDesert | Biome::ColdDesert) {
+                if biome == Biome::Rainforest {
+                    // A rainforest's ground between its trees: no grass, but dark leaf litter
+                    // and the green of seedlings, ferns and moss in the gloom, in patches.
+                    // (Drawn as a savanna's open grass, it stood as a tan lawn.)
+                    let green = smoothstep(0.35, 0.65, n(40., 0.37) + 0.3 * (n(6., 0.71) - 0.5));
+                    g = mix(colour(LEAF_LITTER) * 0.7, colour(MOSS), green) * (0.85 + 0.3 * n(150., 0.52));
+                } else if matches!(biome, Biome::HotDesert | Biome::ColdDesert) {
                     // Dunes, pans and darker stony desert.
                     g = g * (0.75 + 0.5 * n(3000., 0.8) + 0.15 * n(150., 0.3));
                 } else {
@@ -2133,7 +2138,7 @@ impl Ground {
                     * (1. - self.canopy.shrubs_planted(p.x, p.z)) * (1. - smoothstep(snowline - 300., snowline, h)) * (1. - trees);
                 g = mix(g, colour(SCRUB), scrub);
                 (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted,
-                    match biome { Biome::HotDesert => Some(Bare::Pavement), Biome::ColdDesert => Some(Bare::Caliche), _ => None })
+                    match biome { Biome::HotDesert => Some(Bare::Pavement), Biome::ColdDesert => Some(Bare::Caliche), Biome::Rainforest => Some(Bare::Floor), _ => None })
             }
             None => {
                 let closed = smoothstep(0.38, 0.55, n(2500., 0.5) + 0.12 * n(60., 0.55) + 0.25 * (1. - flat)) * below;
@@ -2146,8 +2151,9 @@ impl Ground {
         let meadow = mix(open_ground(colour(MEADOW), flat, &n), colour(SCREE) * (0.8 + 0.4 * n(45., 0.13)), 0.6 * smoothstep(0.5, 0.75, n(180., 0.91) + 0.3 * (1. - flat)));
         ground = mix(ground, meadow, smoothstep(tree - 100., tree + 200., h));
         // The kinds of bare ground, blended as their colours are: the woods' canopy first. (A
-        // desert's open ground is stony soil, drawn by its material; elsewhere it is grass,
-        // its colour. Drawn as its colour in a desert too, it was a smooth putty.)
+        // desert's open ground is stony soil, and a rainforest's its floor, drawn by their
+        // materials; elsewhere it is grass, its colour. Drawn as its colour in a desert too,
+        // it was a smooth putty.)
         let open = desert.unwrap_or(Bare::Plain);
         let mut shares = Shares::of(open);
         let mut canopy = Shares::of(Bare::Woods);

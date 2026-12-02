@@ -8673,6 +8673,8 @@
         {"name": "turbulence", "kind": "number", "default": 0.3, "doc": "How much the temperature is stirred, K: patches and frayed edges.", "min": 0},
         {"name": "detail_size", "kind": "number", "default": 40, "doc": "The size of that stirring, m.", "min": 1},
         {"name": "planet_radius", "kind": "number", "default": 0, "doc": "The planet's radius when the ground is a planet's, m, for altitudes over its curve.", "min": 0},
+        {"name": "sky", "kind": "boolean", "default": true, "doc": "Let the skysphere draw the haze (its mie_coefficient and mie_thickness, unless it gives them), the medium only what gathers near the ground."},
+        {"name": "sky_haze", "kind": "json", "default": null, "doc": "The haze the sky draws, [extinction at sea level, scale height]: set from the skysphere, left out of the medium."},
         {"name": "albedo", "kind": "color", "default": [1, 1, 1], "doc": "The fraction of light scattered rather than absorbed."},
         {"name": "g", "kind": "number", "default": 0.85, "doc": "How strongly it scatters forwards.", "min": -1, "max": 1},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "The noise's seed."}

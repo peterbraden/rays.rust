@@ -63,6 +63,9 @@ pub struct Fog {
     /// How much the temperature is stirred (K), over `detail_size` m.
     pub turbulence: f64,
     pub detail_size: f64,
+    /// The haze the sky already draws (`BoundaryLayer::sky_haze`: extinction at sea level and
+    /// scale height), which this medium leaves out, drawing only what is beyond it.
+    pub sky: Option<(f64, f64)>,
     ground: Grid,
     floor: Grid,
     rim: Grid,
@@ -107,7 +110,7 @@ impl Fog {
         let floor = ground.pooled(pool_size, false);
         let rim = ground.pooled(pool_size, true);
         Fog {
-            air, pooling: 0.5, heave: 15., billow_size: 300., turbulence: 0.3, detail_size: 40.,
+            air, sky: None, pooling: 0.5, heave: 15., billow_size: 300., turbulence: 0.3, detail_size: 40.,
             ground, floor, rim, center, extent, planet,
             noise: PerlinNoise::shuffled(seed.wrapping_mul(31).wrapping_add(17)),
             bounds: OnceLock::new(),
@@ -266,6 +269,10 @@ impl Fog {
         let (fog, radius) = if foggy { a.fog_extinction(a.liquid_at(z, above, pool, warmth), z) } else { (0., 0.) };
         let rh = thermo::relative_humidity(q, t, pressure);
         let haze = a.haze_extinction(z, above, pool, rh);
+        let haze = match self.sky {
+            Some((c, h)) => (haze - c * (-alt / h).exp()).max(0.),
+            None => haze,
+        };
         (fog * edge, haze * edge, radius)
     }
 }
@@ -341,6 +348,33 @@ impl DensityField for Fog {
             PhaseFunction::HenyeyGreenstein { g: HAZE_G }
         })
     }
+}
+
+/// Let the sky draw the boundary layer's haze (`BoundaryLayer::sky_haze`): a skysphere
+/// without its own `mie_coefficient` and `mie_thickness` takes them (and `mie_anisotropy`, the
+/// haze's) from the scene's first `boundary_layer` (unless it says `"sky": false`), which then
+/// leaves out what the sky draws, as it does what a sky with its own aerosol draws
+/// (`"sky_haze"`). So the haze isn't counted twice, and most of it is drawn by the sky without
+/// noise, the medium only adding what gathers near the ground.
+pub fn share_haze_with_sky(objects: &mut [serde_json::Value]) {
+    use serde_json::{json, Value};
+    let Some(b) = objects.iter().position(|o| o["type"] == "boundary_layer" && o["sky"] != Value::Bool(false)) else { return };
+    let Some(s) = objects.iter().position(|o| o["type"] == "skysphere") else { return };
+    let sky = &mut objects[s];
+    let (c, h) = if sky.get("mie_coefficient").is_some() || sky.get("mie_thickness").is_some() {
+        let m = crate::skysphere::parse_sky_material(sky);
+        (m.mie_coefficient, m.mie_thickness)
+    } else {
+        let (c, h) = crate::scenefile::SceneFile::parse_sounding(&objects[b]).sky_haze();
+        let sky = &mut objects[s];
+        sky["mie_coefficient"] = json!(c);
+        sky["mie_thickness"] = json!(h);
+        if sky.get("mie_anisotropy").is_none() {
+            sky["mie_anisotropy"] = json!(HAZE_G);
+        }
+        (c, h)
+    };
+    objects[b]["sky_haze"] = json!([c, h]);
 }
 
 #[cfg(test)]
@@ -425,6 +459,28 @@ mod tests {
         assert!(droplets > 180, "{}", droplets);
         let above = f.phase_at(&Vector3::new(0., valley + 1000., 0.)).unwrap();
         assert_eq!(above, PhaseFunction::HenyeyGreenstein { g: HAZE_G });
+    }
+
+    #[test]
+    fn test_the_sky_takes_the_haze() {
+        let mut objects = vec![
+            serde_json::json!({"type": "skysphere"}),
+            serde_json::json!({"type": "boundary_layer", "temperature": 5, "dew_point": 2, "aerosol": "urban"}),
+        ];
+        share_haze_with_sky(&mut objects);
+        let c = objects[0]["mie_coefficient"].as_f64().unwrap();
+        assert!(c > 1e-4, "urban haze: {}", c);
+        assert_eq!(objects[1]["sky_haze"][0].as_f64(), Some(c));
+        // Without it, the medium draws the haze itself; with it, only what is beyond the sky's.
+        let mut f = fog(BoundaryLayer { dew_point: -5., ..night() });
+        let p = Vector3::new(-5500., 300., 0.);
+        let alone = f.extinctions(&p).1;
+        f.sky = Some(f.air.sky_haze());
+        assert!(f.extinctions(&p).1 < 0.3 * alone, "{} {}", f.extinctions(&p).1, alone);
+        // A sky with its own aerosol keeps it.
+        let mut own = vec![serde_json::json!({"type": "skysphere", "mie_coefficient": 3e-5}), objects[1].clone()];
+        share_haze_with_sky(&mut own);
+        assert_eq!(own[0]["mie_coefficient"].as_f64(), Some(3e-5));
     }
 
     #[test]

@@ -163,7 +163,7 @@ pub struct SkyMaterial {
     rayleigh_thickness: f64,
     
     /// Scale height for Mie scattering in meters
-    mie_thickness: f64,
+    pub(crate) mie_thickness: f64,
     
     /// Overall brightness/intensity of the sky
     brightness: f64,
@@ -172,7 +172,7 @@ pub struct SkyMaterial {
     rayleigh_coefficients: Vector3<f64>,
     
     /// Mie scattering coefficient (wavelength-independent)
-    mie_coefficient: f64,
+    pub(crate) mie_coefficient: f64,
     
     /// Mie anisotropy factor (controls the size of the glow around the sun)
     mie_anisotropy: f64,

@@ -1185,6 +1185,9 @@ impl SceneFile {
         f.billow_size = num("billow_size", f.billow_size).max(1.);
         f.turbulence = num("turbulence", f.turbulence).max(0.);
         f.detail_size = num("detail_size", f.detail_size).max(1.);
+        if let Some(h) = o["sky_haze"].as_array() {
+            f.sky = Some((SceneFile::parse_number(&h[0], 0.), SceneFile::parse_number(&h[1], 1.).max(1.)));
+        }
         let (depth, densest) = f.deepest();
         SceneFile::say(format!("- Boundary layer over ground from {:.0} to {:.0} m: {:.1} °C at {:.0} m, dew point {:.1} °C, the cap at {:.0} m; {}",
             f.bottom(), f.top_of_ground(), f.air.temperature, f.air.ground, f.air.dew_point, f.air.ground + f.air.inversion_base,
@@ -5145,6 +5148,8 @@ impl SceneFile {
         }
         // Weather becomes its families of cloud, which know the sky's sun and the landscape.
         let mut scene_objects = crate::weather::scene::expand(scene_objects);
+        // The sky draws the boundary layer's haze.
+        crate::procedural::fog::share_haze_with_sky(&mut scene_objects);
         let sea = scene_objects.iter().find(|o| o["type"].as_str() == Some("ocean")).map(crate::ocean::Sea::parse);
         // A moon lights the scene with the sunlight it reflects (unless `"light": false`), and
         // a skysphere's air scatters it too.

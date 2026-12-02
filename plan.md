@@ -389,8 +389,8 @@ Goal: render sequences of frames at times t, eg. ocean waves evolving.
   valleys and maturing into a saturated layer, and the weather's cumulus decided by a thermal's
   ascent through the same sounding. `"fog"` (`HomogenousFog`) and `"valley_fog"` remain as
   shapes given by hand. Open: fog's own radiative cooling and its burning off through a
-  morning in time; advection fog carried by the wind; the skysphere's aerosol (`mie_*`)
-  still separate from the boundary layer's haze, so a scene with both counts some twice.
+  morning in time (done: `Weather::surface_budget`); advection fog carried by the wind; the
+  skysphere's aerosol (done: it takes the boundary layer's, `share_haze_with_sky`).
 
 - The earlier `volumetrics` branch is fully merged. The only unmerged volumetric work is
   `feature-sky-clouds` (see 7).

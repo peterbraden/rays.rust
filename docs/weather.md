@@ -93,7 +93,13 @@ rather than being separate cases:
   its share of the scattering at the point (`DensityField::phase_at`), so looking into the
   sun the fog shows a bright aureole close about it over a fainter glow.
 - **Haze** is the aerosol (the sea's, the land's, or desert dust), swollen in humid air
-  into mist and trapped under a strong surface inversion.
+  into mist and trapped under a strong surface inversion. The skysphere draws most of it
+  (`procedural::fog::share_haze_with_sky`): a sky without its own `mie_coefficient` and
+  `mie_thickness` takes them from the scene's `boundary_layer` (`BoundaryLayer::sky_haze`:
+  the same column, as tall as the mixed layer, swollen as the humidity rises through it). The
+  sky draws that smoothly, without noise, and hazes distant ground with it. The medium draws
+  only what is beyond it near the ground. `"sky": false` on the boundary layer keeps the two
+  apart.
 
 The overhead report gives the sounding, for example "a surface inversion of 11.4 K over 416 m
 holding fog 12 m deep; a cap of 4.4 K at 516 m; thermals stop at 50 m, short of condensing".

@@ -399,6 +399,29 @@ impl BoundaryLayer {
         self.cap_top() + AEROSOL_SCALES * AEROSOL_SCALE
     }
 
+    /// The haze as the sky draws it (`skysphere`'s Mie aerosol, which also hazes distant
+    /// ground): its extinction at sea level (per metre) and its scale height (m). An
+    /// exponential as tall as the mixed layer's aerosol (mixed to the cap, thinning through it,
+    /// a quarter of it above for some 1500 m), with the same column above the ground, swollen
+    /// as the humidity rises with height. What the boundary layer holds beyond that near the
+    /// ground (trapped under a surface inversion, swollen into mist by the fog) is its own
+    /// (`procedural::fog`).
+    pub fn sky_haze(&self) -> (f64, f64) {
+        let cut = (-AEROSOL_SCALES).exp();
+        let height = self.inversion_base + 0.5 * (1. + AEROSOL_ABOVE) * self.inversion_depth + AEROSOL_ABOVE * AEROSOL_SCALE * (1. - cut * (1. + AEROSOL_SCALES)) / (1. - cut);
+        // The column, swollen as the humidity rises through the mixed layer, above the surface
+        // layer's own.
+        let top = self.aerosol_top();
+        let steps = 200;
+        let dz = top / steps as f64;
+        let column: f64 = (0..steps).map(|k| {
+            let h = (k as f64 + 0.5) * dz;
+            let z = self.ground + h;
+            self.haze_extinction(z, 1e5, 1., self.humidity_at(z, 1e5, 1., 0.)) * dz
+        }).sum();
+        (column / height * (self.ground / height).exp(), height)
+    }
+
     /// The most aerosol there can be, relative to the mixed layer's.
     pub fn most_aerosol(&self, pool: f64) -> f64 {
         1. + if self.surface_inversion > 0. { self.trapping.max(0.) * (self.surface_inversion * pool).min(10.) / 5. } else { 0. }
@@ -516,6 +539,20 @@ mod tests {
         assert!(b > 0.2 * top && (t - top).abs() < 0.25 * top, "{} {} against {}", b, t, top);
         // Mixed through, it is gone.
         assert!(BoundaryLayer { mixed_below: 150., ..night }.fog_layer(0., 1., 0.).is_none());
+    }
+
+    #[test]
+    fn test_sky_haze_keeps_the_column() {
+        let b = BoundaryLayer { ground: 300., ..Default::default() };
+        let (c, h) = b.sky_haze();
+        // The sky's column above the ground is the mixed layer's, near enough.
+        let sky: f64 = (0..20000).map(|k| c * (-(b.ground + k as f64 + 0.5) / h).exp()).sum();
+        let own: f64 = (0..20000).map(|k| {
+            let z = b.ground + k as f64 + 0.5;
+            b.haze_extinction(z, 1e4, 1., b.humidity_at(z, 1e4, 1., 0.))
+        }).sum();
+        assert!((sky / own - 1.).abs() < 0.05, "{} {}", sky, own);
+        assert!(h > b.inversion_base && h < 3. * b.inversion_base);
     }
 
     #[test]

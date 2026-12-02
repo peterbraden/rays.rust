@@ -514,7 +514,7 @@ impl Buffers {
     /// The buffers as the kernels' functions take them, on the CPU; `host` answers shadow
     /// rays for the shapes the kernels can't test.
     pub fn scene<'a>(&'a self, host: Option<&'a dyn pathtrace::HostShapes>) -> pathtrace::Scene<'a> {
-        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host }
+        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host, analytic: true }
     }
 }
 
@@ -1656,7 +1656,7 @@ mod ground_tests {
         let materials = [GpuMaterial { kind: pathtrace::MAT_GROUND, a: 0, b: 1, ..GpuMaterial::zeroed() }, water];
         let mut params = pathtrace::Params::zeroed();
         params.counts.x = 1;
-        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None };
+        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None, analytic: true };
         let mut rng = seed;
         pathtrace::ground_material(&s, &materials[0], 0, h, &mut rng)
     }

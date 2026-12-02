@@ -201,6 +201,10 @@ pub const PRIM_INSTANCE: u32 = 5;
 /// bits, among the shapes' records in `tables` from `Params::shadows.w` (`SHAPE_SIZE` each: its
 /// map from the kernels' frame into its space, three rows of four, where it is the unit torus
 /// about y, then its minor radius); its box in its shading record's `v1` and `v2`.
+/// The id of the pipeline-overridable constant saying whether a scene has tori, cones or
+/// curves (`Scene::analytic`).
+pub const ANALYTIC_SHAPES: u32 = 0;
+
 pub const PRIM_TORUS: u32 = 6;
 /// A truncated cone or a cylinder (`flat::Prim::Cone`), kept as a torus is: its record's map
 /// into the space where it rises from the origin up y to height 1, then its radii at the base
@@ -619,6 +623,11 @@ pub struct Scene<'a> {
     /// On the CPU, the shapes the kernels have no test for (`PRIM_HOST`), for shadow rays.
     #[cfg(not(target_arch = "spirv"))]
     pub host: Option<&'a dyn HostShapes>,
+    /// Whether the scene has tori, cones or curves (`PRIM_TORUS`, `PRIM_CONE`, `PRIM_CURVE`): on
+    /// the GPU a pipeline-overridable constant (`ANALYTIC_SHAPES`, set as the pipeline is made),
+    /// so a scene without them has kernels without their code, which slowed every path through
+    /// a kernel whether it ran or not (plan.md section 27). On the CPU, true.
+    pub analytic: bool,
 }
 
 /// The host's shapes (`PRIM_HOST`), as a shadow ray asks after them: whether any lies along
@@ -924,11 +933,11 @@ fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -
             return Vec4::ZERO;
         }
         Vec4::new(t, 0.0, 0.0, 1.0)
-    } else if kind == PRIM_TORUS {
+    } else if s.analytic && kind == PRIM_TORUS {
         torus_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
-    } else if kind == PRIM_CONE {
+    } else if s.analytic && kind == PRIM_CONE {
         cone_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
-    } else if kind == PRIM_CURVE {
+    } else if s.analytic && kind == PRIM_CURVE {
         curve_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else {
         // A shape the host intersects (`PRIM_HOST`): never by this.
@@ -1634,13 +1643,13 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
     } else if kind == PRIM_OCEAN {
         let n = ocean_normal(s, ro + rd * h.x);
         (n, n)
-    } else if kind == PRIM_TORUS {
+    } else if s.analytic && kind == PRIM_TORUS {
         let n = torus_normal(s, p.v0.x.to_bits(), ro + rd * h.x);
         (n, n)
-    } else if kind == PRIM_CONE {
+    } else if s.analytic && kind == PRIM_CONE {
         let n = cone_normal(s, p.v0.x.to_bits(), ro + rd * h.x, h.y);
         (n, n)
-    } else if kind == PRIM_CURVE {
+    } else if s.analytic && kind == PRIM_CURVE {
         let n = curve_normal(s, p.v0.x.to_bits(), rd, h.y, h.z);
         (n, n)
     } else if kind == PRIM_HOST {
@@ -5666,6 +5675,7 @@ pub fn scatter_host(
 #[spirv(compute(threads(64)))]
 pub fn intersect_paths(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5679,7 +5689,7 @@ pub fn intersect_paths(
 ) {
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     let found = intersect_by::<NoMedia, NoCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
@@ -5691,6 +5701,7 @@ pub fn intersect_paths(
 #[spirv(compute(threads(64)))]
 pub fn intersect_paths_crepuscular(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5704,7 +5715,7 @@ pub fn intersect_paths_crepuscular(
 ) {
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     let found = intersect_by::<NoMedia, WithCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
@@ -5739,6 +5750,7 @@ fn shade_queued<M: Media, C: Class>(s: &Scene, class: u32, gid: UVec3, paths: &m
 #[spirv(compute(threads(64)))]
 pub fn shade_surfaces(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5751,7 +5763,7 @@ pub fn shade_surfaces(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     shade_queued::<NoMedia, Surfaces>(&s, CLASS_SURFACE, gid, paths, queue, queries);
 }
 
@@ -5759,6 +5771,7 @@ pub fn shade_surfaces(
 #[spirv(compute(threads(64)))]
 pub fn shade_water(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5771,7 +5784,7 @@ pub fn shade_water(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     shade_queued::<NoMedia, Water>(&s, CLASS_WATER, gid, paths, queue, queries);
 }
 
@@ -5779,6 +5792,7 @@ pub fn shade_water(
 #[spirv(compute(threads(64)))]
 pub fn shade_rocks(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5791,7 +5805,7 @@ pub fn shade_rocks(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     shade_queued::<NoMedia, Rocks>(&s, CLASS_ROCK, gid, paths, queue, queries);
 }
 
@@ -5799,6 +5813,7 @@ pub fn shade_rocks(
 #[spirv(compute(threads(64)))]
 pub fn shade_collisions(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5811,7 +5826,7 @@ pub fn shade_collisions(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     shade_queued::<WithMedia, Collisions>(&s, CLASS_MEDIUM, gid, paths, queue, queries);
 }
 
@@ -5820,6 +5835,7 @@ pub fn shade_collisions(
 #[spirv(compute(threads(64)))]
 pub fn intersect_paths_media(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5833,7 +5849,7 @@ pub fn intersect_paths_media(
 ) {
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     let found = intersect_by::<WithMedia, NoCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
@@ -5844,6 +5860,7 @@ pub fn intersect_paths_media(
 #[spirv(compute(threads(64)))]
 pub fn intersect_paths_media_crepuscular(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5857,7 +5874,7 @@ pub fn intersect_paths_media_crepuscular(
 ) {
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     let found = intersect_by::<WithMedia, WithCrepuscular>(&s, &paths[index]);
     paths[index] = found;
     queue::push_class(queue, class_of(&s, &found), pixel, params);
@@ -5881,6 +5898,7 @@ fn trace_queued<M: Media>(s: &Scene, gid: UVec3, paths: &mut [PathState], queue:
 #[spirv(compute(threads(64)))]
 pub fn trace_shadow_rays(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5893,7 +5911,7 @@ pub fn trace_shadow_rays(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     trace_queued::<NoMedia>(&s, gid, paths, queue, queries);
 }
 
@@ -5901,6 +5919,7 @@ pub fn trace_shadow_rays(
 #[spirv(compute(threads(64)))]
 pub fn trace_shadow_rays_media(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5913,7 +5932,7 @@ pub fn trace_shadow_rays_media(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] queries: &mut [SkyQuery],
 ) {
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     trace_queued::<WithMedia>(&s, gid, paths, queue, queries);
 }
 
@@ -5925,6 +5944,7 @@ pub fn trace_shadow_rays_media(
 #[spirv(compute(threads(64)))]
 pub fn answer_sky(
     #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
@@ -5939,7 +5959,7 @@ pub fn answer_sky(
 ) {
     let Some(pixel) = queue::take(queue, gid, params) else { return };
     let index = pixel as usize;
-    let s = Scene { params, prims, nodes, materials, lights, tables, #[cfg(feature = "ray_query")] acs };
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
     let mut light = Vec3::ZERO;
     // Both slots, at one call site of `sky_light`.
     let mut k = 0;

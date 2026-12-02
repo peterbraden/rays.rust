@@ -462,6 +462,10 @@ impl GpuRenderer {
             label: Some("image"),
             entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, read), binding(2, write)],
         });
+        // Whether the scene has tori, cones or curves: their code is in the kernels only if so
+        // (`pathtrace::Scene::analytic`), a constant the pipelines are made with.
+        let analytic = prim_records.iter().any(|p| [pathtrace::PRIM_TORUS, pathtrace::PRIM_CONE, pathtrace::PRIM_CURVE].contains(&p.info.x));
+        let constants = [(&*pathtrace::ANALYTIC_SHAPES.to_string(), if analytic { 1. } else { 0. })];
         let kernel = |entry_point: &str, layout: &wgpu::BindGroupLayout| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry_point), bind_group_layouts: &[Some(layout)], immediate_size: 0,
@@ -471,7 +475,12 @@ impl GpuRenderer {
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry_point),
-                compilation_options: Default::default(),
+                // (Only the kernels that make a `Scene` declare it: wgpu refuses a constant
+                // a kernel doesn't.)
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: if ["start_paths", "add_paths"].contains(&entry_point) { &[] } else { &constants },
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
@@ -1558,7 +1567,7 @@ mod tests {
                 let (tmin, tmax) = match (next() * 3.) as u32 { 0 => (0., f32::MAX), 1 => (0., next() as f32 * 20.), _ => (next() as f32 * 20., f32::MAX) };
                 let mut expected = (tmax, u32::MAX);
                 for (i, (params, prim, nodes)) in alone.iter().enumerate() {
-                    let single = pathtrace::Scene { params, prims: prim, nodes, materials: &b.materials, lights: &b.lights, tables: &b.tables, host: None };
+                    let single = pathtrace::Scene { params, prims: prim, nodes, materials: &b.materials, lights: &b.lights, tables: &b.tables, host: None, analytic: true };
                     let (t, hit) = pathtrace::nearest(&single, ro, rd, tmin, expected.0, false);
                     if hit != u32::MAX { expected = (t, i as u32); }
                 }

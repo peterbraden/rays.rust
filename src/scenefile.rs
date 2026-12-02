@@ -4971,6 +4971,10 @@ impl SceneFile {
         // The camera's view plane spans tan(angle) over the image's height.
         let pixel_angle = s.camera["angle"].as_f64().map_or(0., |a| a.tan() / SceneFile::parse_int(&s.height, 480) as f64);
         // Lightning is drawn at least about half a pixel wide (`procedural::lightning`).
+        // The sea's mesh is finest under the camera (`ocean::Ocean::build_mesh`).
+        for o in s.objects.iter_mut().filter(|o| o["type"].as_str() == Some("ocean") && o.get("camera").is_none()) {
+            o["camera"] = s.camera["location"].clone();
+        }
         for o in s.objects.iter_mut().filter(|o| o["type"].as_str() == Some("lightning") && o.get("camera").is_none()) {
             o["camera"] = s.camera["location"].clone();
             o["pixel_angle"] = serde_json::json!(pixel_angle);

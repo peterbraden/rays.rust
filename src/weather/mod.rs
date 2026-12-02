@@ -49,6 +49,8 @@
 pub mod systems;
 pub mod fields;
 pub mod scene;
+pub mod thermo;
+pub mod boundary_layer;
 
 use crate::na::{Vector2, Vector3};
 use crate::geometry::Pcg32;

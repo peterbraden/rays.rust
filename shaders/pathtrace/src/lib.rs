@@ -777,14 +777,65 @@ pub fn sobol4(tables: &[f32], directions: u32, index: u32) -> UVec4 {
 
 /// Nested uniform scrambling of `x` by `seed` (the renderer's `sobol::owen_scramble`).
 pub fn owen_scramble(x: u32, seed: u32) -> u32 {
-    let mut v = x.reverse_bits();
+    owen_hash(x.reverse_bits(), seed).reverse_bits()
+}
+
+/// `owen_scramble` in reversed bits: the Laine-Karras hash, in which each bit depends only on
+/// those below it.
+#[inline(always)]
+fn owen_hash(mut v: u32, seed: u32) -> u32 {
     v ^= v.wrapping_mul(0x3d20adea);
     v = v.wrapping_add(seed);
     v = v.wrapping_mul((seed >> 16) | 1);
     v ^= v.wrapping_mul(0x05526c56);
     v ^= v.wrapping_mul(0x53a22864);
-    v.reverse_bits()
+    v
 }
+
+/// Point `sample` of the four-dimensional Sobol' sequence (directions at `directions` in
+/// `tables`), its index and each coordinate Owen-scrambled by seeds from `h`, as bits.
+pub fn scrambled_point(tables: &[f32], directions: u32, sample: u32, h: u32) -> UVec4 {
+    // On a CPU, which has no instruction to reverse bits (a dozen each, ten a point), the same
+    // in reversed bits throughout: the index's scramble left reversed and its bits taken from
+    // the top, the directions XORed reversed (`SOBOL_REVERSED`, not the tables'), so each
+    // coordinate is reversed only at the end. The same bits as below.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let _ = (tables, directions);
+        let mut bits = owen_hash(sample.reverse_bits(), h);
+        let mut x = [0u32; 4];
+        while bits != 0 {
+            let k = bits.leading_zeros();
+            let v = SOBOL_REVERSED[k as usize];
+            x = [x[0] ^ v[0], x[1] ^ v[1], x[2] ^ v[2], x[3] ^ v[3]];
+            bits &= !(0x8000_0000 >> k);
+        }
+        let x = [
+            owen_hash(x[0], pcg(h ^ 1)),
+            owen_hash(x[1], pcg(h ^ 2)),
+            owen_hash(x[2], pcg(h ^ 3)),
+            owen_hash(x[3], pcg(h ^ 4)),
+        ];
+        #[allow(clippy::needless_return)]
+        return UVec4::new(x[0].reverse_bits(), x[1].reverse_bits(), x[2].reverse_bits(), x[3].reverse_bits());
+    }
+    #[allow(unreachable_code)]
+    let x = sobol4(tables, directions, owen_scramble(sample, h));
+    UVec4::new(owen_scramble(x.x, pcg(h ^ 1)), owen_scramble(x.y, pcg(h ^ 2)), owen_scramble(x.z, pcg(h ^ 3)), owen_scramble(x.w, pcg(h ^ 4)))
+}
+
+/// The direction numbers bit-reversed, for `scrambled_point` on a CPU.
+#[cfg(not(target_arch = "spirv"))]
+const SOBOL_REVERSED: [[u32; 4]; SOBOL_BITS] = {
+    let v = sobol_directions();
+    let mut r = [[0u32; 4]; SOBOL_BITS];
+    let mut k = 0;
+    while k < SOBOL_BITS {
+        r[k] = [v[k][0].reverse_bits(), v[k][1].reverse_bits(), v[k][2].reverse_bits(), v[k][3].reverse_bits()];
+        k += 1;
+    }
+    r
+};
 
 /// Vertices of a path whose decisions draw Sobol' points; deeper ones the hash's numbers, as
 /// the renderer's samples do beyond `sobol::DIMENSIONS`: there stratification gains little.
@@ -805,8 +856,7 @@ pub fn decide(s: &Scene, pixel: u32, sample: u32, depth: u32, which: u32, rng: &
         return Vec4::new(rand(rng), rand(rng), rand(rng), rand(rng));
     }
     let h = pcg(pcg(pixel ^ s.params.seed.x.wrapping_mul(0x9e3779b9)) ^ (depth * 3 + which + 1).wrapping_mul(0x85eb_ca6b));
-    let x = sobol4(s.tables, s.params.media.w, owen_scramble(sample, h));
-    let scrambled = UVec4::new(owen_scramble(x.x, pcg(h ^ 1)), owen_scramble(x.y, pcg(h ^ 2)), owen_scramble(x.z, pcg(h ^ 3)), owen_scramble(x.w, pcg(h ^ 4)));
+    let scrambled = scrambled_point(s.tables, s.params.media.w, sample, h);
     Vec4::new((scrambled.x >> 8) as f32, (scrambled.y >> 8) as f32, (scrambled.z >> 8) as f32, (scrambled.w >> 8) as f32) * (1.0 / 16777216.0)
 }
 

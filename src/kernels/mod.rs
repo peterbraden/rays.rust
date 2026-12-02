@@ -1811,6 +1811,25 @@ mod sobol_tests {
     /// The kernels' Sobol' points on a CPU (`pathtrace::sobol4`, over the index's set bits)
     /// are the shader's (over all 32 of its bits), bit for bit, for indices of every kind.
     #[test]
+    fn test_scrambled_points_in_reversed_bits_are_the_shaders() {
+        let directions = pathtrace::sobol_directions();
+        let tables: Vec<f32> = directions.iter().flat_map(|v| v.map(f32::from_bits)).collect();
+        let mut rng = crate::geometry::Pcg32::new(5, 9);
+        for k in 0..200_000u32 {
+            let sample = if k % 2 == 0 { k / 2 } else { rng.next_u32() };
+            let h = rng.next_u32();
+            let x = pathtrace::sobol4(&tables, 0, pathtrace::owen_scramble(sample, h));
+            let want = [x.x, x.y, x.z, x.w]
+                .iter()
+                .enumerate()
+                .map(|(d, &x)| pathtrace::owen_scramble(x, pathtrace::pcg(h ^ (d as u32 + 1))))
+                .collect::<Vec<_>>();
+            let got = pathtrace::scrambled_point(&tables, 0, sample, h);
+            assert_eq!([got.x, got.y, got.z, got.w].to_vec(), want, "sample {sample}, seed {h}");
+        }
+    }
+
+    #[test]
     fn test_sobol_points_over_set_bits_are_over_all_bits() {
         let directions = pathtrace::sobol_directions();
         let tables: Vec<f32> = directions.iter().flat_map(|v| v.map(f32::from_bits)).collect();

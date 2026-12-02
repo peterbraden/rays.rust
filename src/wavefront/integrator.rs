@@ -435,8 +435,9 @@ impl<'a> Kernels<'a> {
         // Where the host walks media, each path's hero channel and ratios for chromatic ones
         // (`volume::chromatic`), by its place, once it has met one.
         let mut chroma: std::collections::HashMap<u32, (Option<usize>, [f64; 3])> = std::collections::HashMap::new();
-        let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::new();
-        let mut shadows: Vec<SkyQuery> = Vec::new();
+        // (Sized for the first round, the largest, so they don't grow by copying.)
+        let mut queries: Vec<(usize, SkyQuery, SkyQuery)> = Vec::with_capacity(paths.len());
+        let mut shadows: Vec<SkyQuery> = Vec::with_capacity(paths.len() * self.buffers.params.shadows.x as usize);
         let mut round = 0;
         while !paths.is_empty() {
             stats.round(round, paths.len() as u64);

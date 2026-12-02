@@ -2064,6 +2064,21 @@ fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32, skip: UVec2) -> Vec3
 
 /// The piece i with cdf[i] <= u < cdf[i + 1], of n starting at `off`.
 fn search(s: &Scene, off: u32, n: u32, u: f32) -> u32 {
+    // On a CPU, without a branch on the table: the same last index whose value is at most u
+    // (of a non-decreasing table), by halving a range whose start moves by a conditional move.
+    // The comparisons of a sky's sampling were a quarter of a CPU's mispredicted branches.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let (mut base, mut len) = (0, n);
+        while len > 1 {
+            let half = len / 2;
+            base = if at(s.tables, off + base + half) <= u { base + half } else { base };
+            len -= half;
+        }
+        #[allow(clippy::needless_return)]
+        return base;
+    }
+    #[allow(unreachable_code)]
     let mut lo = 0;
     let mut hi = n;
     while lo + 1 < hi {

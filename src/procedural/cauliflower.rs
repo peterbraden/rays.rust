@@ -188,6 +188,9 @@ impl Cauliflower {
 /// whose reach covers its point, while a whole cumulus has some 20000; growing every tree in
 /// full was a third of a cumulus scene's render, as the shadow rays of a low sun touch
 /// thousands of clouds, most only a few times.
+/// How deep `Grown::clearance` looks.
+const CLEARANCE_LEVELS: usize = 2;
+
 pub struct Grown {
     roots: Vec<Node>,
     /// The root spheres, for the burial test (`Cauliflower::buried`).
@@ -240,8 +243,29 @@ impl Grown {
 
     /// How far `p` is outside the reach of every root's tree (negative within one): no sphere
     /// grown from them comes nearer, so `depth` is at most minus this.
+    /// Through the turrets grown so far, down to `CLEARANCE_LEVELS`: each subtree's spheres
+    /// are no nearer than its reach, nor than the nearer of its own sphere and its turrets'.
     pub fn clearance(&self, tree: &Cauliflower, p: &Vector3<f64>) -> f64 {
-        self.roots.iter().map(|n| (p - n.sphere.centre).norm() - n.sphere.radius * tree.reach[n.level as usize]).fold(f64::INFINITY, f64::min)
+        let mut best = f64::INFINITY;
+        for n in &self.roots {
+            best = best.min(Self::clear_of(tree, n, p, best));
+        }
+        best
+    }
+
+    fn clear_of(tree: &Cauliflower, n: &Node, p: &Vector3<f64>, best: f64) -> f64 {
+        let dist = (p - n.sphere.centre).norm();
+        let reach = dist - n.sphere.radius * tree.reach[n.level as usize];
+        // Nothing nearer than found already, or as deep as it looks.
+        if reach >= best || n.level as usize >= CLEARANCE_LEVELS {
+            return reach;
+        }
+        let Some(children) = n.children.get() else { return reach };
+        let mut nearest = (dist - n.sphere.radius).min(best);
+        for c in children.iter() {
+            nearest = nearest.min(Self::clear_of(tree, c, p, nearest));
+        }
+        reach.max(nearest)
     }
 
     fn visit(&self, tree: &Cauliflower, n: &Node, p: &Vector3<f64>, enough: f64, best: &mut f64) {
@@ -786,6 +810,12 @@ mod tests {
             let b = c.bounds();
             let mut rng = crate::geometry::Pcg32::new(7, k as u64);
             let (mut skipped, mut checked) = (0., 0);
+            // Grow turrets as renders do, by looking the density up, so the bound descends.
+            for _ in 0..20000 {
+                let p = Vector3::new(b.min.x + rng.next_f64() * (b.max.x - b.min.x), b.min.y + rng.next_f64() * (b.max.y - b.min.y),
+                                     b.min.z + rng.next_f64() * (b.max.z - b.min.z));
+                c.density(&p);
+            }
             for _ in 0..4000 {
                 let p = Vector3::new(b.min.x + rng.next_f64() * (b.max.x - b.min.x), b.min.y - 200. + rng.next_f64() * (b.max.y - b.min.y + 400.),
                                      b.min.z + rng.next_f64() * (b.max.z - b.min.z));

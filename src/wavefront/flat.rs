@@ -445,9 +445,9 @@ pub enum FlatMaterial {
     Host { object: u32 },
     /// The procedural rock (`material::rock::Rock::export`; `pathtrace::MAT_ROCK`).
     Rock { record: Vec<f32> },
-    /// A leaf of one colour (`material::leaf::Leaf`; `pathtrace::MAT_LEAF`): diffuse both ways
-    /// under a glossy coat.
-    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64 },
+    /// A leaf (`material::leaf::Leaf`; `pathtrace::MAT_LEAF`): diffuse both ways under a glossy
+    /// coat; healthy, or each leaf (by its face) as far into autumn or dead as its state says.
+    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64, seasons: Option<LeafSeasons> },
 }
 
 impl FlatMaterial {
@@ -469,6 +469,15 @@ impl FlatMaterial {
             _ => Color::black(),
         }
     }
+}
+
+/// A leaf's colours through the seasons and each of its leaves' state (`Leaf::color`).
+#[derive(Clone, Debug)]
+pub struct LeafSeasons {
+    pub autumn: crate::material::leaf::LeafColor,
+    pub autumn_sun: crate::material::leaf::LeafColor,
+    pub dead: crate::material::leaf::LeafColor,
+    pub states: std::sync::Arc<Vec<crate::material::leaf::LeafState>>,
 }
 
 /// `FlatScene::prim_cover` of a primitive not shaded at its vertices.

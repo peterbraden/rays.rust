@@ -255,8 +255,12 @@ fn instance_normal(s: &Scene, k: u32, n: Vec3) -> Vec3 {
 /// `Clusters::lit`), and whether a ray leaving one of its cards passes the rest (1) or not.
 pub const CLUSTER_SIZE: u32 = 4;
 /// The floats of a constituent's: its normal, each coordinate folded onto the octahedron in 16
-/// bits (the renderer's `lod::encode_normal`), and its area relative to its cluster's largest.
-pub const CONSTITUENT_SIZE: u32 = 2;
+/// bits (the renderer's `lod::encode_normal`), its area relative to its cluster's largest, and
+/// its face (as bits).
+pub const CONSTITUENT_SIZE: u32 = 3;
+/// The bits of a face below a forest's part (the renderer's `forest::PART_SHIFT`): a leaf's
+/// number among its tree's.
+pub const LEAF_FACE_BITS: u32 = (1 << 22) - 1;
 
 /// The cluster a hit is on a card of, plus one (0 if it isn't on a card): a prototype's card
 /// keeps it in its first vertex's `w` (`skipped`).
@@ -288,9 +292,9 @@ fn sign_of(x: f32) -> f32 {
 }
 
 /// The leaf of cluster `c` a ray along `d` (in the prototype's space, unit) sees on one of its
-/// cards, given `u` uniform in [0, 1): its normal there, chosen in proportion to the area each
-/// shows the ray, as the renderer's `lod::choose_among`.
-fn card_leaf(s: &Scene, c: u32, d: Vec3, u: f32) -> Vec3 {
+/// cards, given `u` uniform in [0, 1): where its record is in `tables`, chosen in proportion to
+/// the area each shows the ray, as the renderer's `lod::choose_among`.
+fn card_leaf(s: &Scene, c: u32, d: Vec3, u: f32) -> u32 {
     let record = cluster_record(s, c);
     let (first, count) = (record.x.to_bits(), record.y.to_bits());
     let mut total = 0.0;
@@ -318,7 +322,56 @@ fn card_leaf(s: &Scene, c: u32, d: Vec3, u: f32) -> Vec3 {
         }
         k += 1;
     }
-    decode_octahedral(at(s.tables, first + chosen * CONSTITUENT_SIZE).to_bits())
+    first + chosen * CONSTITUENT_SIZE
+}
+
+/// The constituent a ray (`ro`, `rd`) sees where it hits card `prim` of cluster `card` - 1 in
+/// copy `k` (`card_leaf`, by `ray_hash`): where its record is.
+fn card_leaf_at(s: &Scene, k: u32, card: u32, ro: Vec3, rd: Vec3, h: Vec4) -> u32 {
+    let (r0, r1, r2, _) = instance_record(s, k);
+    let local = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd)).normalize();
+    card_leaf(s, card - 1, local, ray_hash(ro, rd, h))
+}
+
+/// The face of the leaf a hit on `prim` is of, for its state (`leaf_colours`): a card's leaf
+/// the ray sees (`card_leaf_at`), or the triangle's own (its shading record's `n1.w`).
+fn leaf_face(s: &Scene, prim: u32, ro: Vec3, rd: Vec3, h: Vec4) -> u32 {
+    let p = whole_prim(s, prim);
+    let k = hit_instance(h);
+    let card = p.v0.w as u32;
+    let face = if k != NONE && card > 0 {
+        at(s.tables, card_leaf_at(s, k, card, ro, rd, h) + 2).to_bits()
+    } else {
+        p.n1.w.to_bits()
+    };
+    face & LEAF_FACE_BITS
+}
+
+/// Three floats of `tables` from `i`.
+fn table_vec3(s: &Scene, i: u32) -> Vec3 {
+    Vec3::new(at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2))
+}
+
+/// A leaf's reflectance and transmittance (the renderer's `Leaf::color`): its healthy ones,
+/// or, through the seasons (its block `a` in `tables`, `b` leaves), its leaf's as far into
+/// autumn (its colour between a shaded and a sunlit leaf's by its exposure) or death as its
+/// age says.
+fn leaf_colours(s: &Scene, mat: &Material, face: u32) -> (Vec3, Vec3) {
+    let (green_r, green_t) = (mat.c0.xyz(), mat.c1.xyz());
+    if face >= mat.b {
+        return (green_r, green_t);
+    }
+    let age = at(s.tables, mat.a + 18 + 2 * face);
+    let exposure = at(s.tables, mat.a + 18 + 2 * face + 1).clamp(0.0, 1.0);
+    let autumn_r = table_vec3(s, mat.a) + (table_vec3(s, mat.a + 6) - table_vec3(s, mat.a)) * exposure;
+    let autumn_t = table_vec3(s, mat.a + 3) + (table_vec3(s, mat.a + 9) - table_vec3(s, mat.a + 3)) * exposure;
+    if age <= 1.0 {
+        let t = age.clamp(0.0, 1.0);
+        (green_r + (autumn_r - green_r) * t, green_t + (autumn_t - green_t) * t)
+    } else {
+        let t = (age - 1.0).clamp(0.0, 1.0);
+        (autumn_r + (table_vec3(s, mat.a + 12) - autumn_r) * t, autumn_t + (table_vec3(s, mat.a + 15) - autumn_t) * t)
+    }
 }
 
 /// A number uniform in [0, 1) from the bits of a ray and where it hit (as the renderer's
@@ -1511,9 +1564,7 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
             // `CardSet::shade`, its normal both.
             let card = p.v0.w as u32;
             if card > 0 {
-                let (r0, r1, r2, _) = instance_record(s, k);
-                let local = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd)).normalize();
-                let leaf = instance_normal(s, k, card_leaf(s, card - 1, local, ray_hash(ro, rd, h)));
+                let leaf = instance_normal(s, k, decode_octahedral(at(s.tables, card_leaf_at(s, k, card, ro, rd, h)).to_bits()));
                 return (leaf, leaf);
             }
             return (instance_normal(s, k, g), instance_normal(s, k, n));
@@ -4313,6 +4364,12 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         // As `Leaf::scatter`: its waxy coat reflects with Fresnel's chance, fuzzed (a
         // reflection fuzzed into the leaf is lost); the rest is diffuse, both ways.
         leaf = true;
+        // Its colours at this leaf, through the seasons (`b` leaves with states).
+        if mat.b > 0 {
+            let (r, t) = leaf_colours(s, &mat, leaf_face(s, hit.prim, ro, rd, p.hit));
+            mat.c0 = r.extend(0.0);
+            mat.c1 = t.extend(0.0);
+        }
         let ior = mat.p.x;
         if ior > 1.0 && rand(&mut rng) < fresnel_reflectance(wo.dot(ns).abs(), 1.0 / ior, ior) {
             let ball = uniform_sphere(rand(&mut rng), rand(&mut rng)) * rand(&mut rng).powf(1.0 / 3.0);

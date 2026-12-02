@@ -67,7 +67,8 @@ fn push_material(m: &FlatMaterial, out: &mut Vec<GpuMaterial>, kernels: &[Option
         FlatMaterial::Host { object } => kernels[*object as usize].unwrap_or(GpuMaterial { kind: pathtrace::MAT_HOST, a: *object, ..blank }),
         // Its record's place set once there are tables (`Buffers::build`).
         FlatMaterial::Rock { .. } => GpuMaterial { kind: pathtrace::MAT_ROCK, ..blank },
-        FlatMaterial::Leaf { reflectance, transmittance, refractive_index, roughness } => GpuMaterial {
+        // (Its seasons' block's place set once there are tables, `Buffers::build`.)
+        FlatMaterial::Leaf { reflectance, transmittance, refractive_index, roughness, .. } => GpuMaterial {
             kind: pathtrace::MAT_LEAF, c0: c4(reflectance), c1: c4(transmittance), p: Vec4::new(*refractive_index as f32, *roughness as f32, 0., 0.), ..blank },
     };
     out[index as usize] = g;
@@ -620,7 +621,7 @@ impl Buffers {
         // The tori and cones, in the order of their records (`pathtrace::SHAPE_SIZE`).
         let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| p.is_analytic()).collect();
         let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
-        let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>| -> GpuPrim {
+        let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>, face: u32| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
             match p {
@@ -632,6 +633,9 @@ impl Buffers {
                     }
                     if let Some((_, c)) = ground {
                         (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
+                    } else {
+                        // Its face, for a leaf's state (`pathtrace::leaf_face`).
+                        g.n1.w = f32::from_bits(face);
                     }
                 },
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
@@ -653,9 +657,9 @@ impl Buffers {
             g
         };
         let mut prims: Vec<GpuPrim> = flat.prims.iter().enumerate().map(|(i, p)| {
-            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]))
+            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
         }).collect();
-        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None)));
+        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None, 0)));
         // The shapes, after the planes and tested as they are, outside the tree: the sea by
         // its kernel, the others never (the host's, as their vertices are: `MAT_HOST`).
         let ocean = sea.map(|k| (flat.shapes[k].0.geometry.ocean().expect("the sea"), flat.shapes[k].1));
@@ -690,6 +694,8 @@ impl Buffers {
                     (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
                     g.info.w = 1;
                 }
+                // Its face, for a leaf's state (`pathtrace::leaf_face`).
+                g.n1.w = f32::from_bits(p.faces[local]);
                 prims.push(g);
             }
             prototype_prims += p.prims.len();
@@ -772,6 +778,21 @@ impl Buffers {
                 materials[material_index[m] as usize].a = block;
             }
         }
+        // Leaves through the seasons (`pathtrace::leaf_colours`): the autumn colour of a shaded
+        // leaf and a sunlit one and the dead one, each reflectance then transmittance, then
+        // each leaf's age and exposure; the material's `a` the block, `b` how many leaves.
+        for (m, material) in flat.materials.iter().enumerate() {
+            if let FlatMaterial::Leaf { seasons: Some(seasons), .. } = material {
+                let block = tables.len() as u32;
+                for c in [&seasons.autumn, &seasons.autumn_sun, &seasons.dead] {
+                    tables.extend([c.reflectance, c.transmittance].iter().flat_map(|x| [x.rgb.x as f32, x.rgb.y as f32, x.rgb.z as f32]));
+                }
+                tables.extend(seasons.states.iter().flat_map(|state| [state.age, state.exposure]));
+                let g = &mut materials[material_index[m] as usize];
+                g.a = block;
+                g.b = seasons.states.len() as u32;
+            }
+        }
         // The instances (`pathtrace::instance_record`): each one's map from the kernels' frame
         // into its prototype's space, and its prototype's root.
         let instances_off = tables.len() as u32;
@@ -807,7 +828,7 @@ impl Buffers {
         // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
         // constituent and how many, how much light its own leaves let through and whether a ray
         // leaving it passes its cards; then the constituents, each its normal (folded onto the
-        // octahedron, 16 bits a coordinate) and its area.
+        // octahedron, 16 bits a coordinate), its area and its face.
         let clusters_off = tables.len() as u32;
         let items_off = clusters_off + flat.clusters.len() as u32 * pathtrace::CLUSTER_SIZE;
         let mut first = 0u32;
@@ -818,7 +839,7 @@ impl Buffers {
         for c in &flat.clusters {
             for k in &c.items {
                 let (normal, area) = k.encoded();
-                tables.extend([f32::from_bits(((normal[0] as u16 as u32) << 16) | normal[1] as u16 as u32), area as f32]);
+                tables.extend([f32::from_bits(((normal[0] as u16 as u32) << 16) | normal[1] as u16 as u32), area as f32, f32::from_bits(k.face)]);
             }
         }
         let cdf_off = tables.len() as u32;

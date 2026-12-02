@@ -2620,6 +2620,36 @@ mod tests {
     }
 
     #[test]
+    fn test_an_autumn_forest_on_the_device_is_the_cpus() {
+        // A forest in autumn as cards: each leaf's colours by its state (`pathtrace::leaf_colours`),
+        // found by the face of the leaf a card shows (`leaf_face`): the device's picture is the
+        // CPU's kernels' (by luminance and in red and green, the blue being mostly the sky's).
+        let mut s = crate::wavefront::integrator::tests::autumn_scene(r#"{ "pixels": 16 }"#);
+        s.render.supersamples = 128;
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("autumn traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..2 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
     fn test_a_forest_of_cards_on_the_device_is_the_cpus() {
         // A forest at coarse levels of detail, its leaves cards (`lod::CardSet`) of prototypes:
         // the device shades each hit on one as a leaf of its cluster (`pathtrace::card_leaf`),

@@ -1803,6 +1803,55 @@ pub mod tests {
         }
     }
 
+    /// A forest in autumn (`test_an_autumn_forest_agrees_with_the_path_tracer`), seen at
+    /// levels of detail `lod` (a forest's `"lod"`).
+    pub fn autumn_scene(lod: &str) -> Scene {
+        SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+                "sun": {{ "direction": [0.3, 1, 1.5], "intensity": 2 }},
+                "camera": {{ "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 }},
+                "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.5, 0.5, 0.4] }},
+                               "B": {{ "type": "lambertian", "albedo": [0.3, 0.2, 0.1] }},
+                               "L": {{ "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.3, 0.45, 0.15],
+                                      "autumn": {{ "reflectance": [0.5, 0.4, 0.05], "transmittance": [0.4, 0.3, 0.02] }},
+                                      "autumn_sun": {{ "reflectance": [0.5, 0.15, 0.05], "transmittance": [0.4, 0.1, 0.02] }} }} }},
+                "geometries": {{ "ground": {{ "type": "plane", "y": 0 }} }},
+                "objects": [ {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": {lod}, "autumn": 0.6,
+                    "area": {{ "min": [-8, -4], "max": [8, 8] }},
+                    "species": [ {{ "species": "hazel", "bark": "B", "leaves": "L", "params": {{ "leaf_fall": 0 }} }} ] }} ]
+            }}"#, lod = lod))
+    }
+
+    /// A forest in autumn, at full detail and as cards: each leaf as far into autumn or death as
+    /// its state says (`FlatMaterial::Leaf`'s seasons, `pathtrace::leaf_colours`), by the face
+    /// of the triangle hit or of the leaf a card shows (`leaf_face`), the kernels' throughout:
+    /// the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_an_autumn_forest_agrees_with_the_path_tracer() {
+        for lod in ["false", r#"{ "pixels": 16 }"#] {
+            let s = autumn_scene(lod);
+            let flat = FlatScene::build(&s).unwrap();
+            assert!(flat.hosts.is_empty() && flat.materials.iter().any(|m| matches!(m, FlatMaterial::Leaf { seasons: Some(_), .. })),
+                    "lod {}: {} host materials", lod, flat.hosts.len());
+            let n = 512;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+            // (By luminance to 1.5%, and red and green to 3%. Not blue: little of it is these
+            // leaves', most comes through gaps from the sky, and it varies by up to 6% a tile
+            // from one render to another, where red and green vary by under 1%; over eight
+            // renders of each the two agree in blue too, to within the noise,
+            // `measure_autumn_cards_against_the_path_tracer`.)
+            let luminance = |c: &Vector3<f64>| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+            for t in 0..6 {
+                assert!((luminance(&a[t]) - luminance(&b[t])).abs() < 0.015 * luminance(&b[t]), "lod {}: tile {}: wavefront {} vs path {}", lod, t, luminance(&a[t]), luminance(&b[t]));
+                for ch in 0..2 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch], "lod {}: tile {} channel {}: wavefront {} vs path {}", lod, t, ch, a[t][ch], b[t][ch]);
+                }
+            }
+        }
+    }
+
     /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
     /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
     fn cards_scene() -> Scene {
@@ -1860,9 +1909,22 @@ pub mod tests {
     #[test]
     #[ignore]
     fn measure_cards_against_the_path_tracer() {
+        measure_against_the_path_tracer(cards_scene());
+    }
+
+    /// `measure_cards_against_the_path_tracer` for the autumn forest as cards
+    /// (`test_an_autumn_forest_agrees_with_the_path_tracer`).
+    #[test]
+    #[ignore]
+    fn measure_autumn_cards_against_the_path_tracer() {
+        measure_against_the_path_tracer(autumn_scene(r#"{ "pixels": 16 }"#));
+    }
+
+    /// How far the kernels' picture of `s` is from the path tracer's, against how far two
+    /// renders of either differ by their random numbers alone (`measure_cards_against_the_path_tracer`).
+    fn measure_against_the_path_tracer(mut s: Scene) {
         let replicates: usize = std::env::var("RAYS_REPLICATES").map_or(8, |v| v.parse().unwrap());
         let n: usize = std::env::var("RAYS_SAMPLES").map_or(512, |v| v.parse().unwrap());
-        let mut s = cards_scene();
         let (w, h) = (s.image.width, s.image.height);
         // Each replicate's tiles, raw and clamped, for each renderer.
         let mut runs: [[Vec<Vec<Vector3<f64>>>; 2]; 2] = Default::default();

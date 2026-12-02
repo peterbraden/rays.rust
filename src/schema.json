@@ -3089,6 +3089,12 @@
           "min": 1
         },
         {
+          "name": "mesh",
+          "kind": "boolean",
+          "default": true,
+          "doc": "Draw the displaced sea as triangles, finest under the camera; false marches rays through the waves instead (slower). A sea with swell or surf is always marched."
+        },
+        {
           "name": "surf_grid",
           "kind": "number",
           "default": 1,

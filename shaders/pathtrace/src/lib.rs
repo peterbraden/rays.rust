@@ -248,7 +248,10 @@ pub const OCEAN_FOAM: u32 = 9;
 /// (`excess`): filled in by whoever lays the record out (the renderer's `kernels`).
 pub const OCEAN_PLANET: u32 = 10;
 pub const OCEAN_EXCESS: u32 = 13;
-pub const OCEAN_HEADER: u32 = 14;
+/// Nonzero where the displaced sea is triangles among the primitives (`ocean::Ocean::build_mesh`,
+/// marked `info.w` 2 for their normal): the kernel then meets only the smooth sea beyond.
+pub const OCEAN_MESHED: u32 = 14;
+pub const OCEAN_HEADER: u32 = 15;
 pub const OCEAN_TILE: u32 = 4;
 /// The least Jacobian of the choppy map the slopes are sharpened by (the renderer's
 /// `ocean::MIN_JACOBIAN`).
@@ -776,6 +779,8 @@ struct Ocean {
     k: f32,
     /// The render's origin in the world, along x and z: where the waves' tiles are laid.
     shift: Vec2,
+    /// The displaced sea is triangles (`OCEAN_MESHED`): no march.
+    meshed: bool,
 }
 
 fn load_ocean(s: &Scene) -> Ocean {
@@ -793,6 +798,7 @@ fn load_ocean(s: &Scene) -> Ocean {
         planet: tv3(s, base + OCEAN_PLANET),
         k: at(s.tables, base + OCEAN_EXCESS),
         shift: Vec2::new(s.params.origin.x, s.params.origin.z),
+        meshed: at(s.tables, base + OCEAN_MESHED) != 0.0,
     }
 }
 
@@ -879,7 +885,10 @@ fn waves(s: &Scene, o: &Ocean, x: f32, z: f32, slopes: bool) -> Vec3 {
     let (p, j) = wave_source(s, o, x, z, slopes);
     let (mut w, mut ripples) = (Vec3::ZERO, Vec3::ZERO);
     let mut k = 0;
-    while k < o.tiles {
+    // (The tiles that don't displace only tilt the normals: a march, which asks for heights
+    // alone, needn't read them.)
+    let tiles = if slopes { o.tiles } else { o.displaced };
+    while k < tiles {
         let q = if k < o.displaced { p } else { Vec2::new(x, z) };
         let v = wave_tile(s, o, k, q.x, q.y);
         if k < o.displaced {
@@ -1063,7 +1072,7 @@ fn ocean_hit(s: &Scene, ro: Vec3, rd: Vec3) -> f32 {
     // The displaced region: below the crests and above the troughs, near the centre.
     let mut displaced = -1.0;
     let crests = ocean_below(&o, ro, rd, h);
-    if detail.z > 0.0 && crests.z > 0.0 {
+    if !o.meshed && detail.z > 0.0 && crests.z > 0.0 {
         let troughs = ocean_below(&o, ro, rd, -h);
         let inner = if troughs.z > 0.0 && troughs.x > 0.0 && troughs.x < INF { troughs.x } else { INF };
         let start = detail.x.max(crests.x).max(0.0);
@@ -1152,6 +1161,9 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
             if i.dot(i) > 0.0 {
                 n = i.normalize();
             }
+        } else if p.info.w == 2 {
+            // The sea's triangles: the waves' normal where it is hit, as the march's.
+            n = ocean_normal(s, ro + rd * h.x);
         }
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);
@@ -3329,14 +3341,13 @@ pub fn intersect<M: Media>(s: &Scene, p: &PathState) -> PathState {
 pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
     let (probe, glitter) = if F::MEDIA && p.state.y & PATH_SUN_SHARED != 0 { unpack_probes(p.hit, p.state.z) } else { (Vec4::ZERO, Vec4::ZERO) };
     let deferred = p.state.y & PATH_DEFERRED != 0;
-    let kept = p.hit;
-    let reach = (unpack_distance(p.state.z & 0xffff), unpack_distance(p.state.z >> 16));
+    // (The deferred rays' directions, lights and reach are read from `p` where each is used,
+    // not held across the loop's traversals: held, they made every path's a sixth slower on
+    // Metal, a scene without host vertices too.)
     let mut own = *p;
     own.hit = Vec4::ZERO;
     own.state.z = 0;
     own.state.y &= !PATH_DEFERRED;
-    // The second and third jobs' directions: the sun's, but for deferred rays.
-    let (mut d0, mut d1) = (s.params.sun_dir.xyz(), s.params.sun_dir.xyz());
     let mut found = own;
     let mut ray = own;
     let (mut a0, mut c0, mut a1, mut c1) = (Vec4::ZERO, Vec3::ZERO, Vec4::ZERO, Vec3::ZERO);
@@ -3352,7 +3363,10 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
                 continue;
             }
             ray = shadow_ray(s, &found, from);
-            ray.d = (if job == 1 { d0 } else { d1 }).extend(0.0);
+            // The sun's direction, but for a deferred ray its own.
+            let (bits, light) = if job == 1 { (p.hit.x, p.hit.y) } else { (p.hit.z, p.hit.w) };
+            let own_direction = deferred && float_as_bits(light) & DEFERRED_SUN == 0;
+            ray.d = (if own_direction { unpack_direction(float_as_bits(bits)) } else { s.params.sun_dir.xyz() }).extend(0.0);
         }
         if F::MEDIA && (job == 3 || job == 5) {
             let sent = if job == 3 { probe } else { glitter };
@@ -3375,13 +3389,14 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
             ray.state.x = found.state.x;
         }
         // (A path with shadow rays alone to trace has no ray of its own: it meets nothing.)
-        let (hit, weight) = if job == 0 && own.state.y & PATH_SHADOWS_ONLY != 0 {
-            let mut none = own;
-            none.state.z = NONE;
-            (none, 1.0)
-        } else {
-            finder.find(s, &ray)
-        };
+        // (The traversal is outside any branch: wrapped in one, the kernel was a fifth slower on
+        // Metal for every path. Such a path's own ray is the one it ended with, traced again.)
+        let (mut hit, mut weight) = finder.find(s, &ray);
+        if job == 0 && own.state.y & PATH_SHADOWS_ONLY != 0 {
+            hit = own;
+            hit.state.z = NONE;
+            weight = 1.0;
+        }
         if job == 0 {
             found = hit;
             // (The weight of the walk to what it meets, on all the path gathers from here.)
@@ -3389,11 +3404,8 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
             let mut rng = found.state.x;
             if deferred {
                 // (A host's vertex's path's ray is never a camera's, which alone has crepuscular samples.)
-                let sun = s.params.sun_dir.xyz();
                 let from = |bits: u32| own.o.xyz().extend(if bits & !DEFERRED_SUN == 0 { 0.0 } else { 1.0 });
-                let (l0, l1) = (float_as_bits(kept.y), float_as_bits(kept.w));
-                let direction = |bits: u32, light: u32| if light & DEFERRED_SUN != 0 { sun } else { unpack_direction(bits) };
-                (d0, d1) = (direction(float_as_bits(kept.x), l0), direction(float_as_bits(kept.z), l1));
+                let (l0, l1) = (float_as_bits(p.hit.y), float_as_bits(p.hit.w));
                 (a0, a1) = (from(l0), from(l1));
                 (c0, c1) = (unpack_light(l0), unpack_light(l1));
             } else {
@@ -3431,7 +3443,7 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
         } else {
             // (A deferred ray is blocked only by what is nearer than its light.)
             let mut met = hit;
-            if deferred && met.state.z != NONE && met.hit.x >= if job == 1 { reach.0 } else { reach.1 } {
+            if deferred && met.state.z != NONE && met.hit.x >= unpack_distance(if job == 1 { p.state.z & 0xffff } else { p.state.z >> 16 }) {
                 met.state.z = NONE;
             }
             found = shadowed(&found, &met, if job == 1 { c0 } else { c1 }, weight);

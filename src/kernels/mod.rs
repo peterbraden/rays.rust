@@ -638,6 +638,14 @@ impl Buffers {
         let mut prims: Vec<GpuPrim> = flat.prims.iter().enumerate().map(|(i, p)| {
             to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]))
         }).collect();
+        // The sea's triangles take their normal from the waves (`pathtrace::normals`).
+        if let Some((_, m)) = flat.sea {
+            for (i, g) in prims.iter_mut().enumerate() {
+                if flat.prim_material[i] == m && g.info.x == pathtrace::PRIM_TRIANGLE {
+                    g.info.w = 2;
+                }
+            }
+        }
         prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None)));
         // The shapes, after the planes and tested as they are, outside the tree: the sea by
         // its kernel, the others never (the host's, as their vertices are: `MAT_HOST`).

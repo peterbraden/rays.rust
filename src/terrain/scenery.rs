@@ -456,6 +456,19 @@ impl Layer {
         layers
     }
 
+    /// Whether `d` is in or beside a cell of this layer's own sea (`sea`), as its rivers' basins
+    /// drain into it (`Rivers::new`): the sea the ocean is drawn over, so that the two agree. (By
+    /// the ground's classes, which a close level borrows from the layer around it, the ocean and
+    /// the basins disagreed along a close level's coast, and the basins' lakes at sea level lay
+    /// over the sea in squares, brown with their wooded catchments.)
+    fn near_sea(&self, d: &Vector3<f64>) -> bool {
+        let i = match self.domain.layout {
+            Layout::Patch { .. } => { let Some((x, z)) = self.tangent(d) else { return false }; point_cell(&self.domain, [x, z]) },
+            Layout::Sphere { .. } => self.domain.cell_at(d),
+        };
+        self.sea.get(i).copied().unwrap_or(false) || self.domain.links(i).iter().any(|l| self.sea.get(l.to).copied().unwrap_or(false))
+    }
+
     /// Whether `d` is by the sea: in a cell of sea floor or beside one.
     fn by_the_sea(&self, d: &Vector3<f64>) -> bool {
         let Some((x, z)) = self.tangent(d) else { return false };
@@ -757,16 +770,13 @@ impl Relief {
         crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
     }
 
-    /// What a thing stands on at `d`: the ground (`height`), or over the sea (`Layer::by_the_sea`,
+    /// What a thing stands on at `d`: the ground (`height`), or over the sea (`Layer::near_sea`,
     /// where an `ocean` after the landscape is drawn) its surface at sea level where that is
     /// higher. (A camera put a height above the ground over the sea was under the water.)
     pub fn surface(&self, d: &Vector3<f64>) -> f64 {
         let h = self.height(d, &self.slope(d), 1.);
         if h >= 0. { return h; }
-        let sea = self.layers.iter().find(|l| l.contains(d)).is_some_and(|l| match l.domain.layout {
-            Layout::Patch { .. } => l.by_the_sea(d),
-            Layout::Sphere { .. } => l.class_at(d) == SEA_FLOOR,
-        });
+        let sea = self.layers.iter().find(|l| l.contains(d)).is_some_and(|l| l.near_sea(d));
         if sea { 0. } else { h }
     }
 
@@ -2509,12 +2519,8 @@ impl crate::graph::Fields for Ground {
                 .map(|l| l.fields.bedrock(&l.domain, &d, h).index() as f64),
             Field::Hardness => return self.rock(&d, h).map(|r| -r.scores().0),
             Field::Canopy => return Some(self.canopy.under(p.x, p.z).0),
-            // In the sea or beside it (`by_the_sea`), on the finest layer here; on the globe,
-            // its cell's class.
-            Field::Sea => return Some(self.layer_at(&d).map_or(0., |l| {
-                let sea = match l.domain.layout { Layout::Patch { .. } => l.by_the_sea(&d), Layout::Sphere { .. } => l.class_at(&d) == SEA_FLOOR };
-                if sea { 1. } else { 0. }
-            })),
+            // In the sea or beside it (`near_sea`), on the finest layer here.
+            Field::Sea => return Some(self.layer_at(&d).map_or(0., |l| if l.near_sea(&d) { 1. } else { 0. })),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);

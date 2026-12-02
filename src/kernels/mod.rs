@@ -1824,6 +1824,30 @@ mod analytic_tests {
 }
 
 #[cfg(test)]
+mod noise_tests {
+    /// The eight corners' gradients at once (`Real::corner_grads`, AVX2's lanes for f32) are
+    /// `noise::grad`'s, to the bit, for every hash a permutation table gives and points
+    /// anywhere in a cell, its faces and corners too.
+    #[test]
+    fn test_corner_grads_are_each_corners_grad() {
+        use shared::Real;
+        let mut rng = crate::geometry::Pcg32::new(11, 3);
+        let edges = [0.0f32, 1.0, -0.0, 0.5, 1e-7, 0.999_999_9];
+        for k in 0..200_000u32 {
+            let hashes: [u32; 8] = core::array::from_fn(|i| (rng.next_u32() >> 23) ^ (k.wrapping_add(i as u32) % 512));
+            let pick = |r: u32, f: f64| if r % 8 < 6 { edges[(r % 8) as usize] } else { f as f32 };
+            let (x, y, z) = (pick(rng.next_u32(), rng.next_f64()), pick(rng.next_u32(), rng.next_f64()), pick(rng.next_u32(), rng.next_f64()));
+            let got = <f32 as Real>::corner_grads(hashes, x, y, z);
+            let corners = [(x, y, z), (x - 1., y, z), (x, y - 1., z), (x - 1., y - 1., z), (x, y, z - 1.), (x - 1., y, z - 1.), (x, y - 1., z - 1.), (x - 1., y - 1., z - 1.)];
+            for (i, (cx, cy, cz)) in corners.into_iter().enumerate() {
+                let want = shared::noise::grad(hashes[i], cx, cy, cz);
+                assert_eq!(got[i].to_bits(), want.to_bits(), "corner {i}, hash {}, at ({x}, {y}, {z})", hashes[i]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod sobol_tests {
     /// The kernels' Sobol' points on a CPU (`pathtrace::sobol4`, over the index's set bits)
     /// are the shader's (over all 32 of its bits), bit for bit, for indices of every kind.

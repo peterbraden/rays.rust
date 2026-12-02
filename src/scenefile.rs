@@ -1519,9 +1519,11 @@ impl SceneFile {
         type Place = (usize, Vector3<f64>, f64, f64, bool);
         type Levels = Vec<(usize, SharedGeometry)>;
         type Grown = (Vec<(Levels, Box<dyn Medium + Sync + Send>)>, Vec<Place>);
+        // And each distinct tree's species and variant, and its crown's radius.
+        type Crowned = (Grown, ((usize, usize), f64));
         let cache = o["cache"].as_str().map(crate::procedural::tree_cache::TreeCache::new);
         let (mut read, mut made) = (0usize, 0usize);
-        let grown: Vec<(Grown, ((usize, usize), f64))> = distinct.iter().map(|(k, here, p, tree_seed)| {
+        let grown: Vec<Crowned> = distinct.iter().map(|(k, here, p, tree_seed)| {
             let entry = &entries[*k];
             // On a slope, sink the trunk so its downhill side meets the ground.
             let base_radius = p.scale * p.stems[0].length * p.ratio * p.trunk_scale * (1. + 0.99 * p.flare);

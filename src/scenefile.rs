@@ -901,7 +901,7 @@ impl SceneFile {
     pub fn parse_objects_indexed(objs: Vec<Value>, materials: &Map<String, Value>, media: &Map<String, Value>, geometries: &GeometryLibrary) -> Vec<(usize, Arc<SceneObject>)> {
          let mut objects: Vec<(usize, Arc<SceneObject>)> = Vec::new();
          // Valley fog finds the ground among the other objects, so is built after them.
-         let fogs: Vec<(usize, Value)> = objs.iter().enumerate().filter(|(_, o)| o["type"] == "valley_fog").map(|(i, o)| (i, o.clone())).collect();
+         let fogs: Vec<(usize, Value)> = objs.iter().enumerate().filter(|(_, o)| SceneFile::on_the_ground(o)).map(|(i, o)| (i, o.clone())).collect();
          // Hill cloud joins the first overcast deck, mapped as it is, to be lit with it.
          let deck = objs.iter().position(|o| o["type"] == "overcast");
          let flat = |o: &Value| o["mapping"].as_str() == Some("flat") || o["curved"].as_bool() == Some(false);
@@ -920,7 +920,7 @@ impl SceneFile {
          let previous = if reuse { KEPT_OBJECTS.take().unwrap_or_default() } else { HashMap::new() };
          let mut kept: HashMap<String, Vec<Arc<SceneObject>>> = HashMap::new();
          for (i, mut obj) in objs.into_iter().enumerate() {
-            if obj["type"] == "valley_fog" {
+            if SceneFile::on_the_ground(&obj) {
                 continue;
             }
             if let (Some(ocean), true) = (&ocean, obj["type"] == "iceberg" || obj["type"] == "ice_floes") {
@@ -1024,10 +1024,12 @@ impl SceneFile {
          for (i, fog) in fogs {
             let start = web_time::Instant::now();
             let ground: Vec<Arc<SceneObject>> = objects.iter().map(|(_, o)| o.clone()).collect();
-            objects.push((i, Arc::new(SceneFile::parse_valley_fog(&fog, &ground))));
+            let kind = fog["type"].as_str().unwrap_or_default().to_string();
+            let built = if kind == "valley_fog" { SceneFile::parse_valley_fog(&fog, &ground) } else { SceneFile::parse_boundary_layer(&fog, &ground) };
+            objects.push((i, Arc::new(built)));
             let t = start.elapsed().as_secs_f64();
-            SceneFile::say(format!("- Built valley_fog in {:.2} s", t));
-            crate::report::phase(format!("build: objects[{}] (valley_fog)", i), t);
+            SceneFile::say(format!("- Built {} in {:.2} s", kind, t));
+            crate::report::phase(format!("build: objects[{}] ({})", i, kind), t);
          }
          if reuse { KEPT_OBJECTS.set(Some(kept)); }
          objects
@@ -1073,6 +1075,125 @@ impl SceneFile {
         if !keep { KEPT_OBJECTS.set(None); }
     }
 
+    /// Objects built over the ground the others make, so after them.
+    fn on_the_ground(o: &Value) -> bool {
+        matches!(o["type"].as_str(), Some("valley_fog" | "boundary_layer"))
+    }
+
+    /// The square an object over the ground covers (its `center` and `extent`, or else the
+    /// solid objects of bounded size), and the ground's height there, found by casting rays
+    /// straight down onto the solid objects (not media, not the sky), those bigger, such as
+    /// the planet, beneath them too.
+    fn ground_under<'a>(o: &Value, objects: &'a [Arc<SceneObject>], what: &str) -> (Vector2<f64>, f64, impl Fn(f64, f64) -> Option<f64> + Sync + 'a) {
+        let solid: Vec<&Arc<SceneObject>> = objects.iter().filter(|x| !x.geometry.is_stochastic()).collect();
+        let bounded: Vec<BBox> = solid.iter().map(|x| x.bounds())
+            .filter(|b| (b.max - b.min).iter().all(|e| e.is_finite() && *e < 1e6)).collect();
+        let (center, extent) = match (o.get("center"), o.get("extent")) {
+            (Some(_), Some(_)) => (SceneFile::parse_vec2_def(o, "center", Vector2::zeros()), SceneFile::parse_number(&o["extent"], 1.).max(1.)),
+            _ => {
+                let lo = bounded.iter().fold(Vector3::repeat(f64::INFINITY), |a, b| a.inf(&b.min.coords));
+                let hi = bounded.iter().fold(Vector3::repeat(f64::NEG_INFINITY), |a, b| a.sup(&b.max.coords));
+                assert!(lo.x.is_finite(), "{} needs a \"center\" and \"extent\", or ground of bounded size to cover", what);
+                (Vector2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.z + hi.z)), (0.5 * (hi.x - lo.x)).max(0.5 * (hi.z - lo.z)).max(1.))
+            },
+        };
+        let high = bounded.iter().map(|b| b.max.y).fold(0., f64::max) + 10.;
+        let low = bounded.iter().map(|b| b.min.y).fold(0., f64::min) - 10_000.;
+        let ground = move |x: f64, z: f64| -> Option<f64> {
+            let r = crate::ray::Ray { ro: Vector3::new(x, high, z), rd: Vector3::new(0., -1., 0.) };
+            solid.iter().filter_map(|s| s.intersects(&r)).map(|i| i.dist)
+                .filter(|d| *d <= high - low).fold(None, |a: Option<f64>, d| Some(a.map_or(d, |a| a.min(d))))
+                .map(|d| high - d)
+        };
+        (center, extent, ground)
+    }
+
+    /// The boundary layer's sounding (`weather::boundary_layer`) from an object: `temperature`
+    /// (°C at the ground: by default the lowest the region holds, or `ground`, an altitude),
+    /// `dew_point` (°C) or `humidity` (relative, at that temperature), `surface_inversion` (K)
+    /// and `surface_depth` (m), `lapse_rate` (K/km), the cap's `inversion_base`,
+    /// `inversion_strength` (K) and `inversion_depth` (m), `free_lapse` (K/km), `dryness`, and
+    /// `aerosol`: a name (`clean`, `maritime`, `continental`, `urban`, `desert`) or
+    /// `{"extinction", "nuclei", "growth"}`, or `visibility` (km, of the dry aerosol), and
+    /// `trapping`.
+    pub fn parse_sounding(o: &Value) -> crate::weather::boundary_layer::BoundaryLayer {
+        use crate::weather::boundary_layer::{Aerosol, BoundaryLayer};
+        let d = BoundaryLayer::default();
+        let num = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let temperature = num("temperature", d.temperature);
+        let ground = num("ground", d.ground);
+        let dew_point = match (o.get("dew_point"), o.get("humidity")) {
+            (Some(v), _) => SceneFile::parse_number(v, d.dew_point),
+            (None, Some(h)) => {
+                let p = BoundaryLayer::pressure(ground);
+                let q = SceneFile::parse_number(h, 0.7).clamp(0.01, 1.2) * crate::weather::thermo::saturation_mixing_ratio(temperature + 273.15, p);
+                crate::weather::thermo::dew_point(q, p) - 273.15
+            },
+            (None, None) => d.dew_point,
+        };
+        let mut aerosol = match &o["aerosol"] {
+            Value::String(name) => Aerosol::preset(name).unwrap_or_else(|| panic!("unknown aerosol {:?}: clean, maritime, continental, urban or desert", name)),
+            a @ Value::Object(_) => Aerosol {
+                extinction: SceneFile::parse_number(&a["extinction"], d.aerosol.extinction).max(0.),
+                nuclei: SceneFile::parse_number(&a["nuclei"], d.aerosol.nuclei).max(1.),
+                growth: SceneFile::parse_number(&a["growth"], d.aerosol.growth).max(0.),
+            },
+            _ => d.aerosol,
+        };
+        if let Some(v) = o.get("visibility") {
+            aerosol.extinction = 3.912 / (SceneFile::parse_number(v, 80.).max(0.01) * 1000.);
+        }
+        BoundaryLayer {
+            ground, temperature, dew_point,
+            surface_inversion: num("surface_inversion", d.surface_inversion).max(0.),
+            surface_depth: num("surface_depth", d.surface_depth).max(1.),
+            lapse_rate: num("lapse_rate", d.lapse_rate * 1000.) / 1000.,
+            inversion_base: num("inversion_base", d.inversion_base).max(0.),
+            inversion_strength: num("inversion_strength", d.inversion_strength),
+            inversion_depth: num("inversion_depth", d.inversion_depth).max(1.),
+            free_lapse: num("free_lapse", d.free_lapse * 1000.) / 1000.,
+            dryness: num("dryness", d.dryness).clamp(0., 1.),
+            aerosol,
+            trapping: num("trapping", d.trapping).max(0.),
+        }
+    }
+
+    /// Fog and haze from the boundary layer's sounding (`procedural::fog`), over the ground the
+    /// scene's other objects make (as `valley_fog` finds it):
+    ///
+    /// `{"type": "boundary_layer", "temperature": 2, "dew_point": 2.5, "surface_inversion": 6,
+    /// "center": [x, z], "extent": 10000}`
+    ///
+    /// The sounding as `parse_sounding` reads it; then the ground's grid (`resolution`), how
+    /// far cold air pools (`pool_size`, m) and how much more in deep valleys (`pooling`), the
+    /// billows (`heave` m over `billow_size` m) and stirring (`turbulence` K over `detail_size`
+    /// m), the `seed`, and `planet_radius` (m) when the ground is a planet's. Scattering as any
+    /// volume's (`g` 0.85).
+    pub fn parse_boundary_layer(o: &Value, objects: &[Arc<SceneObject>]) -> SceneObject {
+        use crate::procedural::fog::Fog;
+        let num = |k: &str, d: f64| SceneFile::parse_number(&o[k], d);
+        let (center, extent, ground) = SceneFile::ground_under(o, objects, "boundary_layer");
+        let air = SceneFile::parse_sounding(o);
+        let mut f = Fog::new(air, center, extent, SceneFile::parse_int(&o["resolution"], 512).max(2), num("pool_size", 1500.).max(1.),
+            SceneFile::parse_seed(o).unwrap_or(0), num("planet_radius", 0.).max(0.), ground);
+        if o.get("ground").is_none() {
+            f.air.ground = f.bottom();
+        }
+        f.pooling = num("pooling", f.pooling).max(0.);
+        f.heave = num("heave", f.heave).max(0.);
+        f.billow_size = num("billow_size", f.billow_size).max(1.);
+        f.turbulence = num("turbulence", f.turbulence).max(0.);
+        f.detail_size = num("detail_size", f.detail_size).max(1.);
+        let (depth, densest) = f.deepest();
+        SceneFile::say(format!("- Boundary layer: {:.1} °C, dew point {:.1} °C; {}", f.air.temperature, f.air.dew_point,
+            if depth > 0. { format!("fog up to {:.0} m deep, {:.0} m visibility at its densest", depth, 3.912 / densest.max(1e-9)) } else { "no fog".into() }));
+        let bounds = BBox::new(
+            Vector3::new(center.x - extent, f.bottom() - f.heave - 1., center.y - extent),
+            Vector3::new(center.x + extent, f.ceiling(), center.y + extent),
+        );
+        create_volume(bounds, Arc::new(f), SceneFile::parse_scattering(o, 0.85))
+    }
+
     /// Fog pooled in the valleys (see `procedural::valley_fog`), over the ground the scene's
     /// other objects make, found by casting rays straight down on a grid:
     ///
@@ -1090,28 +1211,7 @@ impl SceneFile {
     pub fn parse_valley_fog(o: &Value, objects: &[Arc<SceneObject>]) -> SceneObject {
         use crate::procedural::valley_fog::ValleyFog;
         let num = |k: &str, d: f64| SceneFile::parse_number(&o[k], d);
-        // The ground: solid objects (not media, not the sky) of bounded size, and those
-        // bigger, such as the planet, beneath them.
-        let solid: Vec<&Arc<SceneObject>> = objects.iter().filter(|x| !x.geometry.is_stochastic()).collect();
-        let bounded: Vec<BBox> = solid.iter().map(|x| x.bounds())
-            .filter(|b| (b.max - b.min).iter().all(|e| e.is_finite() && *e < 1e6)).collect();
-        let (center, extent) = match (o.get("center"), o.get("extent")) {
-            (Some(_), Some(_)) => (SceneFile::parse_vec2_def(o, "center", Vector2::zeros()), num("extent", 1.).max(1.)),
-            _ => {
-                let lo = bounded.iter().fold(Vector3::repeat(f64::INFINITY), |a, b| a.inf(&b.min.coords));
-                let hi = bounded.iter().fold(Vector3::repeat(f64::NEG_INFINITY), |a, b| a.sup(&b.max.coords));
-                assert!(lo.x.is_finite(), "valley_fog needs a \"center\" and \"extent\", or ground of bounded size to cover");
-                (Vector2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.z + hi.z)), (0.5 * (hi.x - lo.x)).max(0.5 * (hi.z - lo.z)).max(1.))
-            },
-        };
-        let high = bounded.iter().map(|b| b.max.y).fold(0., f64::max) + 10.;
-        let low = bounded.iter().map(|b| b.min.y).fold(0., f64::min) - 10_000.;
-        let ground = |x: f64, z: f64| -> Option<f64> {
-            let r = crate::ray::Ray { ro: Vector3::new(x, high, z), rd: Vector3::new(0., -1., 0.) };
-            solid.iter().filter_map(|s| s.intersects(&r)).map(|i| i.dist)
-                .filter(|d| *d <= high - low).fold(None, |a: Option<f64>, d| Some(a.map_or(d, |a| a.min(d))))
-                .map(|d| high - d)
-        };
+        let (center, extent, ground) = SceneFile::ground_under(o, objects, "valley_fog");
         let resolution = SceneFile::parse_int(&o["resolution"], 512).max(2);
         let mut f = ValleyFog::new(center, extent, resolution, num("pool_size", 1500.).max(1.), SceneFile::parse_seed(o).unwrap_or(0), ground);
         let graph = |k: &str, what: &str| o.get(k).map(|v| crate::graph::Graph::parse(v).unwrap_or_else(|e| panic!("valley_fog's {}: {}", what, e)));

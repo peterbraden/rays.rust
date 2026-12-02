@@ -8639,6 +8639,42 @@
         {"name": "seed", "kind": "integer", "default": 0, "doc": "The noise's seed."}
       ]
     },
+    "boundary_layer": {
+      "label": "Boundary layer",
+      "group": "Clouds",
+      "doc": "Fog and haze from a sounding of the air near the ground over the scene's other objects: the surface inversion's chill pools in the valleys, fog wherever the air falls below its dew point, haze from the aerosol swollen by humidity and trapped under inversions.",
+      "example": {"type": "boundary_layer", "center": [0, 0], "extent": 2000, "resolution": 64, "temperature": 2, "dew_point": 2, "surface_inversion": 6},
+      "fields": [
+        {"name": "center", "kind": "json", "default": null, "doc": "The middle of the square it covers, [x, z]; with extent. Without them, the solid objects of bounded size."},
+        {"name": "extent", "kind": "number", "default": null, "doc": "Half the square's side, m.", "min": 1},
+        {"name": "resolution", "kind": "integer", "default": 512, "doc": "Cells a side of the grid the ground is found on.", "min": 2},
+        {"name": "temperature", "kind": "number", "default": 15, "doc": "The air's temperature at the ground, °C."},
+        {"name": "ground", "kind": "number", "default": null, "doc": "The altitude the temperature is for, m; by default the lowest ground."},
+        {"name": "dew_point", "kind": "number", "default": 8, "doc": "The dew point of the air, °C: its moisture."},
+        {"name": "humidity", "kind": "number", "default": null, "doc": "Relative humidity at the ground's temperature, instead of a dew point.", "min": 0, "max": 1.2},
+        {"name": "surface_inversion", "kind": "number", "default": 0, "doc": "How much colder the ground's air is than the top of the surface layer, K: a clear, calm night's chill.", "min": 0},
+        {"name": "surface_depth", "kind": "number", "default": 150, "doc": "How deep the surface inversion is, m.", "min": 1},
+        {"name": "lapse_rate", "kind": "number", "default": 9.76, "doc": "How the mixed layer cools with height, K/km."},
+        {"name": "inversion_base", "kind": "number", "default": 1200, "doc": "The capping inversion's base above the ground, m.", "min": 0},
+        {"name": "inversion_strength", "kind": "number", "default": 2, "doc": "How much warmer the cap's top is than its base, K."},
+        {"name": "inversion_depth", "kind": "number", "default": 200, "doc": "The cap's depth, m.", "min": 1},
+        {"name": "free_lapse", "kind": "number", "default": 6.5, "doc": "How the air cools above the cap, K/km."},
+        {"name": "dryness", "kind": "number", "default": 0.5, "doc": "The share of the mixed layer's vapour above the cap.", "min": 0, "max": 1},
+        {"name": "aerosol", "kind": "json", "default": "continental", "doc": "The particles: clean, maritime, continental, urban or desert, or {extinction (per m, dry), nuclei (per cm³), growth (Hänel's γ)}."},
+        {"name": "visibility", "kind": "number", "default": null, "doc": "The dry aerosol's visibility, km, instead of its extinction.", "min": 0.01},
+        {"name": "trapping", "kind": "number", "default": 1, "doc": "How much more haze gathers under a strong surface inversion.", "min": 0},
+        {"name": "pool_size", "kind": "number", "default": 1500, "doc": "How far the cold air pools: about a valley's width, m.", "min": 1},
+        {"name": "pooling", "kind": "number", "default": 0.5, "doc": "How much colder deep valleys get than open ground.", "min": 0},
+        {"name": "heave", "kind": "number", "default": 15, "doc": "How far the air heaves up and down, billowing the fog's top, m.", "min": 0},
+        {"name": "billow_size", "kind": "number", "default": 300, "doc": "How far apart the billows are, m.", "min": 1},
+        {"name": "turbulence", "kind": "number", "default": 0.3, "doc": "How much the temperature is stirred, K: patches and frayed edges.", "min": 0},
+        {"name": "detail_size", "kind": "number", "default": 40, "doc": "The size of that stirring, m.", "min": 1},
+        {"name": "planet_radius", "kind": "number", "default": 0, "doc": "The planet's radius when the ground is a planet's, m, for altitudes over its curve.", "min": 0},
+        {"name": "albedo", "kind": "color", "default": [1, 1, 1], "doc": "The fraction of light scattered rather than absorbed."},
+        {"name": "g", "kind": "number", "default": 0.85, "doc": "How strongly it scatters forwards.", "min": -1, "max": 1},
+        {"name": "seed", "kind": "integer", "default": 0, "doc": "The noise's seed."}
+      ]
+    },
     "fractus": {
       "label": "Fractus",
       "group": "Clouds",

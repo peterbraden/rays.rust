@@ -36,15 +36,43 @@ use std::sync::OnceLock;
 
 /// Values on a square grid over the fog's region, interpolated bilinearly.
 #[derive(Clone)]
-struct Grid {
-    origin: Vector2<f64>,
-    texel: f64,
-    n: usize,
-    values: Vec<f64>,
+pub(crate) struct Grid {
+    pub(crate) origin: Vector2<f64>,
+    pub(crate) texel: f64,
+    pub(crate) n: usize,
+    pub(crate) values: Vec<f64>,
 }
 
 impl Grid {
-    fn at(&self, x: f64, z: f64) -> f64 {
+    /// The ground's height over the square `extent` either side of `center` ([x, z]), sampled
+    /// `resolution` a side by `ground` (None where there is none: the lowest ground found
+    /// stands in).
+    pub(crate) fn of_ground(center: Vector2<f64>, extent: f64, resolution: usize, ground: impl Fn(f64, f64) -> Option<f64> + Sync) -> Grid {
+        let n = resolution.max(2);
+        let origin = center - Vector2::new(extent, extent);
+        let texel = 2. * extent / (n - 1) as f64;
+        let heights: Vec<Option<f64>> = (0..n * n).into_par_iter()
+            .map(|k| ground(origin.x + (k % n) as f64 * texel, origin.y + (k / n) as f64 * texel))
+            .collect();
+        let lowest = heights.iter().flatten().cloned().fold(f64::INFINITY, f64::min);
+        let lowest = if lowest.is_finite() { lowest } else { 0. };
+        Grid { origin, texel, n, values: heights.into_iter().map(|h| h.unwrap_or(lowest)).collect() }
+    }
+
+    /// The floor cold air pools over, from the ground: the lowest ground within half a pool
+    /// either way, then smoothed twice over the same width (nearly Gaussian), so level across
+    /// a valley and descending gently along it. With `highest`, the highest ground instead:
+    /// the rim of the pool.
+    pub(crate) fn pooled(&self, pool_size: f64, highest: bool) -> Grid {
+        let r = ((0.5 * pool_size / self.texel).round() as usize).max(1);
+        let min = |w: &[f64]| w.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = |w: &[f64]| w.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mean = |w: &[f64]| w.iter().sum::<f64>() / w.len() as f64;
+        let extreme = if highest { self.separable(r, max) } else { self.separable(r, min) };
+        extreme.separable(r, mean).separable(r, mean)
+    }
+
+    pub(crate) fn at(&self, x: f64, z: f64) -> f64 {
         let u = ((x - self.origin.x) / self.texel).clamp(0., (self.n - 1) as f64);
         let v = ((z - self.origin.y) / self.texel).clamp(0., (self.n - 1) as f64);
         let (i, j) = ((u.floor() as usize).min(self.n - 2), (v.floor() as usize).min(self.n - 2));
@@ -57,7 +85,7 @@ impl Grid {
 
     /// The grid filtered along its rows, then its columns, by `f` over the `2 r + 1` values
     /// around each (clamped at the edges).
-    fn separable(&self, r: usize, f: impl Fn(&[f64]) -> f64 + Sync) -> Grid {
+    pub(crate) fn separable(&self, r: usize, f: impl Fn(&[f64]) -> f64 + Sync) -> Grid {
         let n = self.n;
         let pass = |src: &Vec<f64>, rows: bool| -> Vec<f64> {
             (0..n * n).into_par_iter().map(|k| {
@@ -74,7 +102,7 @@ impl Grid {
     }
 }
 
-fn smoothstep(x: f64) -> f64 {
+pub(crate) fn smoothstep(x: f64) -> f64 {
     let x = x.clamp(0., 1.);
     x * x * (3. - 2. * x)
 }
@@ -120,21 +148,8 @@ impl ValleyFog {
     /// found stands in), the cold air pooling over hollows `pool_size` metres across.
     pub fn new(center: Vector2<f64>, extent: f64, resolution: usize, pool_size: f64, seed: u64,
                ground: impl Fn(f64, f64) -> Option<f64> + Sync) -> ValleyFog {
-        let n = resolution.max(2);
-        let origin = center - Vector2::new(extent, extent);
-        let texel = 2. * extent / (n - 1) as f64;
-        let heights: Vec<Option<f64>> = (0..n * n).into_par_iter()
-            .map(|k| ground(origin.x + (k % n) as f64 * texel, origin.y + (k / n) as f64 * texel))
-            .collect();
-        let lowest = heights.iter().flatten().cloned().fold(f64::INFINITY, f64::min);
-        let lowest = if lowest.is_finite() { lowest } else { 0. };
-        let ground = Grid { origin, texel, n, values: heights.into_iter().map(|h| h.unwrap_or(lowest)).collect() };
-        // The pooled floor: the lowest ground within half a pool either way, then smoothed
-        // twice over the same width (nearly Gaussian).
-        let r = ((0.5 * pool_size / texel).round() as usize).max(1);
-        let min = |w: &[f64]| w.iter().cloned().fold(f64::INFINITY, f64::min);
-        let mean = |w: &[f64]| w.iter().sum::<f64>() / w.len() as f64;
-        let floor = ground.separable(r, min).separable(r, mean).separable(r, mean);
+        let ground = Grid::of_ground(center, extent, resolution, ground);
+        let floor = ground.pooled(pool_size, false);
         ValleyFog {
             density: Graph::parse(&serde_json::json!(0.02)).unwrap(),
             depth: Graph::parse(&serde_json::json!(150.)).unwrap(),

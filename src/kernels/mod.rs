@@ -67,6 +67,8 @@ fn push_material(m: &FlatMaterial, out: &mut Vec<GpuMaterial>, kernels: &[Option
         FlatMaterial::Host { object } => kernels[*object as usize].unwrap_or(GpuMaterial { kind: pathtrace::MAT_HOST, a: *object, ..blank }),
         // Its record's place set once there are tables (`Buffers::build`).
         FlatMaterial::Rock { .. } => GpuMaterial { kind: pathtrace::MAT_ROCK, ..blank },
+        FlatMaterial::Leaf { reflectance, transmittance, refractive_index, roughness } => GpuMaterial {
+            kind: pathtrace::MAT_LEAF, c0: c4(reflectance), c1: c4(transmittance), p: Vec4::new(*refractive_index as f32, *roughness as f32, 0., 0.), ..blank },
     };
     out[index as usize] = g;
     index
@@ -673,10 +675,10 @@ impl Buffers {
         // The prototypes' triangles, in their own space (`pathtrace::PRIM_INSTANCE`).
         let mut prototype_prims = 0usize;
         for p in &flat.prototypes {
-            let m = material_index[p.material as usize];
-            for (prim, &cluster) in p.prims.iter().zip(&p.cluster) {
+            for (local, (prim, &cluster)) in p.prims.iter().zip(&p.cluster).enumerate() {
                 let Prim::Triangle { v, n } = prim else { unreachable!("a prototype is triangles") };
                 let mut g = GpuPrim::zeroed();
+                let m = material_index[p.materials.get(local).copied().unwrap_or(p.material) as usize];
                 g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, m, 0, 0);
                 let at = |v: &Vector3<f64>| Vec4::new(v.x as f32, v.y as f32, v.z as f32, 0.);
                 (g.v0, g.v1, g.v2) = (at(&v[0]), at(&v[1]), at(&v[2]));

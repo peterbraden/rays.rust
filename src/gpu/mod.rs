@@ -2578,6 +2578,48 @@ mod tests {
     }
 
     #[test]
+    fn test_leaves_on_the_device_are_the_cpus() {
+        // Leaves the kernels shade (`pathtrace::MAT_LEAF`): a forest at full detail, its bark
+        // and leaves each triangle its part's material (`MaterialModel::face_parts`), and
+        // sheets of leaf lit through from behind: the device's picture is the CPU's kernels'.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 128, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.4, 1, 1.2], "intensity": 2 },
+            "camera": { "location": [0, 1.5, -6], "lookat": [0, 1, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.35, 0.45, 0.15], "refractive_index": 1.5, "roughness": 0.3 } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "quad", "points": [[-1.2, 0.2, 0.2], [0.1, 0.3, 0], [-1.1, 1.5, 0.4], [0.2, 1.6, 0.2]], "material": "L" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 2.5, "variants": 2, "lod": false,
+                  "area": { "min": [-5, 1], "max": [5, 6] },
+                  "species": [ { "species": "shrub", "bark": "B", "leaves": "L", "params": { "leaves": 6 } } ] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty() && flat.shapes.is_empty(), "{} host materials, {} host shapes", flat.hosts.len(), flat.shapes.len());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("leaves traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
     fn test_a_forest_of_cards_on_the_device_is_the_cpus() {
         // A forest at coarse levels of detail, its leaves cards (`lod::CardSet`) of prototypes:
         // the host shades each hit on one, and its next ray passes the card's cluster on the

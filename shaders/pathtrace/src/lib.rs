@@ -309,6 +309,14 @@ pub const MAT_GROUND: u32 = 10;
 /// albedo and its bumped normal, then shaded as diffuse. `a` is where its block is in `tables`
 /// (`ROCK_FOOTPRINT`, then its record: `load_rock`).
 pub const MAT_ROCK: u32 = 11;
+/// A leaf (the renderer's `material::leaf::Leaf`): diffuse on the side light arrives at, its
+/// reflectance in `c0`, and out of the other side, its transmittance in `c1`, under a glossy
+/// coat of refractive index `p.x` fuzzed by `p.y`; its lights counted by sampling them alone,
+/// those behind it from its far side (`LEAF_THROUGH`).
+pub const MAT_LEAF: u32 = 12;
+/// How far through a leaf its far side is (`leaf::THROUGH`): where its transmitted rays and
+/// the shadow rays to lights behind it start.
+pub const LEAF_THROUGH: f32 = 0.001;
 /// A rock's block begins with the camera's place (in the frame about the origin) and how wide
 /// a pixel is a unit away times the square root of the samples a pixel, for its relief's
 /// fractal detail to stop at the pixel's size (0 for no filtering).
@@ -4103,6 +4111,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // about the mean surface, as any diffuse surface does; between the patches, bubbles under
     // the surface pale the water.
     let mut foamed = false;
+    let mut leaf = false;
     let mut water_body = mat.c0.xyz();
     if water && has_sea(s) {
         let foam = sea_foam(s, point.x, point.z, &mut rng);
@@ -4164,6 +4173,20 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
             next_dir = reflect_about(rd, ns);
             attenuate = lobe.fresnel(wo.dot(ns).abs());
         }
+    } else if C::SURFACE && mat.kind == MAT_LEAF {
+        // As `Leaf::scatter`: its waxy coat reflects with Fresnel's chance, fuzzed (a
+        // reflection fuzzed into the leaf is lost); the rest is diffuse, both ways.
+        leaf = true;
+        let ior = mat.p.x;
+        if ior > 1.0 && rand(&mut rng) < fresnel_reflectance(wo.dot(ns).abs(), 1.0 / ior, ior) {
+            let ball = uniform_sphere(rand(&mut rng), rand(&mut rng)) * rand(&mut rng).powf(1.0 / 3.0);
+            let d = reflect_about(rd.normalize(), ns) + ball * mat.p.y;
+            if d.dot(ns) <= 0.0 {
+                return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+            }
+            delta = true;
+            next_dir = d;
+        }
     } else if C::SURFACE && mat.kind == MAT_DIELECTRIC {
         // As `functions::scatter_dielectric`.
         let n = hit_ns;
@@ -4200,7 +4223,9 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     }
     // A medium's lights, like the sea's, are counted by sampling them alone, and the sun as a
     // point; the sky is found by the path's next ray.
-    let exclusive = water || in_medium || rock;
+    let exclusive = water || in_medium || rock || leaf;
+    // A leaf's far side, where its lights behind it are sampled from (`Leaf::scatter`'s `far`).
+    let through = point + ng * eps - ns * LEAF_THROUGH.max(eps);
     // Direct light, one shadow ray at a time, with one evaluation of the lobe and one call
     // of `shadow_through` (so one copy of each once rust-gpu inlines everything): every point
     // light, then the sun, one area light and the sky. Each gives a direction, a distance,
@@ -4276,8 +4301,13 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                 li = Vec3::ONE;
             }
         }
+        // (A leaf's light from behind it reaches its far side.)
+        let behind = leaf && wi.dot(ns) < 0.0;
         if li.dot(li) > 0.0 {
             let (mut f, lobe_pdf) = lobe.eval_pdf(wo, wi);
+            if leaf {
+                f = if behind { mat.c1.xyz() } else { mat.c0.xyz() } * (wi.dot(ns).abs() / PI);
+            }
             let mut w = if pdf > 0.0 { power_heuristic(pdf, lobe_pdf) / pdf } else { 1.0 };
             if exclusive && pdf > 0.0 {
                 // Light sampling alone.
@@ -4310,7 +4340,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                     let fi = if octave == 0 { f } else { medium_albedo * shared::phase::henyey_greenstein(rd.dot(wi), g) };
                     let light = if sky != 0 { beta * fi * (share * w) } else { beta * fi * li * (share * w) };
                     let same = if octave > 0 { SHADOW_SAME } else { 0 };
-                    shadows[base + written] = shadow_record(above, wi, dist, thinned, light, (flags_p & SHADOW_FLAGS) | sky | same);
+                    shadows[base + written] = shadow_record(if behind { through } else { above }, wi, dist, thinned, light, (flags_p & SHADOW_FLAGS) | sky | same);
                     written += 1;
                     thinned *= oz_by.x;
                     share *= oz_by.y;
@@ -4385,6 +4415,28 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
         return carry_on(p, from, reflected.normalize(), beta, l, rays, rng, flags_p | PATH_LIGHTS_COUNTED, 0.0, depth + 1, q0, q1);
     }
     let u = decide(s, pixel, p.state.w, depth, SOBOL_SCATTER, &mut rng);
+    if leaf {
+        // Reflected or transmitted in proportion to the luminance of each (`Leaf::scatter`),
+        // cosine-weighted about the normal on that side, from that side.
+        let (reflects, transmits) = (mat.c0.xyz(), mat.c1.xyz());
+        let luminance = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let (lr, lt) = (luminance(reflects), luminance(transmits));
+        if lr + lt <= 0.0 {
+            return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+        }
+        let p_reflect = lr / (lr + lt);
+        let (n_out, weight, from) = if u.w < p_reflect {
+            (ns, reflects / p_reflect, point + ng * eps)
+        } else {
+            (-ns, transmits / (1.0 - p_reflect), through)
+        };
+        let wi = cosine_sample(n_out, u.x, u.y);
+        if !survives(s, depth, weight, &mut beta, &mut rng) {
+            return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+        }
+        beta *= weight;
+        return carry_on(p, from, wi, beta, l, rays, rng, flags_p | PATH_LIGHTS_COUNTED, 0.0, depth + 1, q0, q1);
+    }
     if rock {
         // Cosine-weighted about the bumped normal, weighted by the albedo; mirrored in the
         // surface where the bump tilted it into it (`Rock::scatter`).

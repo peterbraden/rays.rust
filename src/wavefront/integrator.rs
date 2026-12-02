@@ -1659,8 +1659,9 @@ pub mod tests {
         }
     }
 
-    /// A forest's trees (`forest::Stand`) at full detail are instances of their models: the
-    /// picture is the path tracer's, tile by tile.
+    /// A forest's trees (`forest::Stand`) at full detail are instances of their models, their
+    /// bark and leaves shaded by the kernels, each triangle its part's material: the picture is
+    /// the path tracer's, tile by tile.
     #[test]
     fn test_a_forests_trees_as_instances_agree_with_the_path_tracer() {
         let s = SceneFile::from_string(r#"{
@@ -1678,6 +1679,8 @@ pub mod tests {
         }"#.to_string());
         let flat = FlatScene::build(&s).unwrap();
         assert!(!flat.prototypes.is_empty() && flat.instances.len() > flat.prototypes.len(), "{} prototypes, {} instances, {} shapes", flat.prototypes.len(), flat.instances.len(), flat.shapes.len());
+        // Its bark and leaves the kernels' own (`MaterialModel::face_parts`): no host's.
+        assert!(flat.hosts.is_empty() && flat.materials.iter().any(|m| matches!(m, FlatMaterial::Leaf { .. })), "{} host materials", flat.hosts.len());
         let n = 256;
         let (w, h) = (s.image.width, s.image.height);
         let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
@@ -1758,6 +1761,38 @@ pub mod tests {
         let flat = FlatScene::build(&s).unwrap();
         assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| matches!(p, crate::wavefront::flat::Prim::Cone { .. })).count() == 3);
         let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Leaves the kernels shade (`FlatMaterial::Leaf`, `pathtrace::MAT_LEAF`): sheets of leaf,
+    /// glossy and not, lit through from behind by the sun and a lamp and from in front by the
+    /// sky, one in front of another so light passes through both: the picture is the path
+    /// tracer's (`Leaf::scatter`), tile by tile.
+    #[test]
+    fn test_leaves_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.4, 1, 1.2], "intensity": 2 },
+            "lights": [ { "location": [-0.5, 1.2, 1.5], "intensity": 3 } ],
+            "camera": { "location": [0, 1.2, -3], "lookat": [0, 0.7, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "L": { "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.35, 0.45, 0.15], "refractive_index": 1.5, "roughness": 0.3 },
+                           "M": { "type": "leaf", "reflectance": [0.5, 0.3, 0.1], "transmittance": [0.4, 0.2, 0.05], "refractive_index": 1 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "quad", "points": [[-1.2, 0.2, 0.2], [0.1, 0.3, 0], [-1.1, 1.5, 0.4], [0.2, 1.6, 0.2]], "material": "L" },
+                { "type": "quad", "points": [[-0.3, 0.1, 0.9], [1.3, 0.2, 0.6], [-0.2, 1.6, 1.1], [1.4, 1.7, 0.8]], "material": "M" },
+                { "type": "quad", "points": [[0.3, 0.4, -0.3], [1.0, 0.5, -0.4], [0.2, 1.1, -0.1], [0.9, 1.2, -0.2]], "material": "L" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.hosts.is_empty() && flat.materials.iter().filter(|m| matches!(m, FlatMaterial::Leaf { .. })).count() == 3,
+                "{} shapes, {} hosts", flat.shapes.len(), flat.hosts.len());
+        let n = 1024;
         let (w, h) = (s.image.width, s.image.height);
         let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
         for t in 0..6 {

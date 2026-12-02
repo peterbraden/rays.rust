@@ -67,6 +67,9 @@ pub struct Prototype {
     pub faces: Vec<u32>,
     /// Each triangle's cluster in `FlatScene::clusters`, if it is a card, else `NOT_CARD`.
     pub cluster: Vec<u32>,
+    /// Each triangle's material, where they differ (a forest's bark and leaves, by part:
+    /// `MaterialModel::face_parts`); empty where all are `material`.
+    pub materials: Vec<u32>,
     pub material: u32,
     pub bvh: BinaryBvh,
 }
@@ -442,6 +445,9 @@ pub enum FlatMaterial {
     Host { object: u32 },
     /// The procedural rock (`material::rock::Rock::export`; `pathtrace::MAT_ROCK`).
     Rock { record: Vec<f32> },
+    /// A leaf of one colour (`material::leaf::Leaf`; `pathtrace::MAT_LEAF`): diffuse both ways
+    /// under a glossy coat.
+    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64 },
 }
 
 impl FlatMaterial {
@@ -589,6 +595,9 @@ pub struct FlatScene {
 /// (otherwise the set flattens whole, as before).
 struct Shared {
     prototypes: Vec<FlatCards>,
+    /// How the faces of each prototype's copies become theirs, (keep, add) as `Instance`'s, in
+    /// the bits that say a face's part (`forest::PART_SHIFT`): the same for all its copies.
+    parts: Vec<(u32, u32)>,
     of: Vec<u32>,
 }
 
@@ -601,11 +610,15 @@ fn transformed_box(b: &BBox, t: &crate::na::Affine3<f64>) -> BBox {
 }
 
 fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared> {
-    let mut seen: std::collections::HashMap<*const (), u32> = std::collections::HashMap::new();
+    // (A shape whose copies are of different parts, a scatter's species, a prototype for each:
+    // its triangles' materials are its part's.)
+    let part_bits = !((1u32 << crate::procedural::forest::PART_SHIFT) - 1);
+    let mut seen: std::collections::HashMap<(*const (), u32, u32), u32> = std::collections::HashMap::new();
     let mut prototypes = Vec::new();
+    let mut parts = Vec::new();
     let mut of = Vec::with_capacity(copies.len());
     for c in copies {
-        let key = std::sync::Arc::as_ptr(&c.shape) as *const ();
+        let key = (std::sync::Arc::as_ptr(&c.shape) as *const (), c.keep & part_bits, c.add & part_bits);
         let k = match seen.get(&key) {
             Some(&k) => k,
             None => {
@@ -614,6 +627,7 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
                     return None;
                 }
                 prototypes.push(prims);
+                parts.push((key.1, key.2));
                 seen.insert(key, prototypes.len() as u32 - 1);
                 prototypes.len() as u32 - 1
             },
@@ -621,7 +635,7 @@ fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared
         of.push(k);
     }
     // (Cards flatten only as prototypes: a set of them is kept so though nothing is shared.)
-    (prototypes.len() < copies.len() || prototypes.iter().any(FlatCards::has_cards)).then_some(Shared { prototypes, of })
+    (prototypes.len() < copies.len() || prototypes.iter().any(FlatCards::has_cards)).then_some(Shared { prototypes, parts, of })
 }
 
 impl FlatScene {
@@ -776,16 +790,28 @@ impl FlatScene {
                 && !o.medium.material_at(Vector3::zeros()).is_emitter()
                 && let Some(shared) = prototypes_of(&copies) {
                 // (A card is shaded as one of its cluster's constituents, which the host
-                // chooses: `FlatScene::card_hit`.)
+                // chooses: `FlatScene::constituent`.)
                 let cards = shared.prototypes.iter().any(FlatCards::has_cards);
-                let m = o.medium.flat_material().filter(|_| !cards).unwrap_or_else(|| {
+                // A material of parts (a forest's bark and leaves): each triangle its part's,
+                // the kernels' where that is data; the rest, and cards, the host's.
+                let face_parts = o.medium.face_parts();
+                let mut host: Option<u32> = None;
+                let mut host_material = |materials: &mut Vec<FlatMaterial>, hosts: &mut Vec<std::sync::Arc<crate::sceneobject::SceneObject>>| *host.get_or_insert_with(|| {
                     hosts.push(o.clone());
-                    FlatMaterial::Host { object: hosts.len() as u32 - 1 }
+                    materials.push(FlatMaterial::Host { object: hosts.len() as u32 - 1 });
+                    materials.len() as u32 - 1
                 });
-                let index = materials.len() as u32;
-                materials.push(m);
+                // (Else one material for all: the kernels' if it is data and there are no cards.)
+                let whole = face_parts.is_none().then(|| match o.medium.flat_material().filter(|_| !cards) {
+                    Some(m) => {
+                        materials.push(m);
+                        materials.len() as u32 - 1
+                    },
+                    None => host_material(&mut materials, &mut hosts),
+                });
+                let mut by_part: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
                 let first = prototypes.len() as u32;
-                for flat in shared.prototypes {
+                for (flat, (keep, add)) in shared.prototypes.into_iter().zip(shared.parts) {
                     let base = clusters.len() as u32;
                     clusters.extend(flat.clusters);
                     let tagged: Vec<(Prim, u32, u32)> = flat.prims.into_iter().zip(flat.cluster)
@@ -797,12 +823,27 @@ impl FlatScene {
                         faces.push(face);
                         cluster.push(c);
                     }
-                    prototypes.push(Prototype { prims, faces, cluster, material: index, bvh });
+                    let mut own = Vec::new();
+                    if let Some(parts) = &face_parts {
+                        for (face, c) in faces.iter().zip(&cluster) {
+                            let part = ((face & keep) | add) >> crate::procedural::forest::PART_SHIFT;
+                            let flat = parts.get(part as usize).cloned().flatten().filter(|_| *c == NOT_CARD);
+                            own.push(match flat {
+                                Some(m) => *by_part.entry(part).or_insert_with(|| {
+                                    materials.push(m);
+                                    materials.len() as u32 - 1
+                                }),
+                                None => host_material(&mut materials, &mut hosts),
+                            });
+                        }
+                    }
+                    let material = whole.or(own.first().copied()).expect("a prototype has triangles");
+                    prototypes.push(Prototype { prims, faces, cluster, materials: own, material, bvh });
                 }
                 for (k, copy) in copies.iter().enumerate() {
                     let prototype = first + shared.of[k];
                     let bounds = transformed_box(&prototypes[prototype as usize].bvh.bounds(), &copy.transform);
-                    bounded.push((Prim::Instance { index: instances.len() as u32, bounds }, index, 0, [NO_COVER; 3], 0));
+                    bounded.push((Prim::Instance { index: instances.len() as u32, bounds }, prototypes[prototype as usize].material, 0, [NO_COVER; 3], 0));
                     instances.push(Instance { prototype, to_world: copy.transform, keep: copy.keep, add: copy.add });
                 }
                 continue;
@@ -1133,8 +1174,9 @@ impl FlatScene {
     }
 
     pub fn hit_material(&self, prim: u32) -> &FlatMaterial {
-        if let Some((p, _)) = self.prototype_of(prim) {
-            return &self.materials[self.prototypes[p].material as usize];
+        if let Some((p, local)) = self.prototype_of(prim) {
+            let prototype = &self.prototypes[p];
+            return &self.materials[prototype.materials.get(local).copied().unwrap_or(prototype.material) as usize];
         }
         let n = self.prims.len() as u32;
         let planes = self.planes.len() as u32;

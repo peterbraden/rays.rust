@@ -350,16 +350,20 @@ impl Fall {
 
     /// The alcove the fall drops into, cut into the ground below its lip: past the lip, as far
     /// as the river it lands in, widening from the stream's width, its floor the pool at the
-    /// foot. The surface there and its half width at `q`; None outside it.
+    /// foot, its sides rising at 45° beyond. The surface there and its half width at `q`; None
+    /// behind the lip and where its sides have risen to the lip.
     pub fn alcove(&self, q: Point) -> Option<(f64, f64)> {
         let d = [q[0] - self.node.p[0], q[1] - self.node.p[1]];
         let x = d[0] * self.along[0] + d[1] * self.along[1];
         let y = (d[1] * self.along[0] - d[0] * self.along[1]).abs();
         let reach = dist(self.node.p, self.landing) + 2.;
         let half = 1.5 * self.node.half + 2. + 0.3 * x.max(0.);
-        if x <= 0. || x > reach || y > half { return None; }
-        // A pool a little below the river it joins, under where the jet lands.
-        Some((self.foot - 0.5, half))
+        if x <= 0. { return None; }
+        // A pool a little below the river it joins, under where the jet lands, its sides
+        // rising at 45° beyond its width and its far end until they meet the ground (cut
+        // flat to its edge, it was a trench with sheer walls, black in their shadow).
+        let h = self.foot - 0.5 + (y - half).max(0.) + (x - reach).max(0.);
+        (h < self.top).then_some((h, half))
     }
 
     /// The jet as a curtain of triangles: rows down its trajectory from the lip to the foot,

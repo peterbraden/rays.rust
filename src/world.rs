@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 25;
+pub const FORMAT: u32 = 26;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -1215,6 +1215,7 @@ mod tests {
             assert_eq!(x.ice, y.ice);
             assert_eq!(x.sediment, y.sediment);
             assert_eq!(x.drainage, y.drainage);
+            assert_eq!(x.precipitation, y.precipitation);
         }
     }
 

@@ -1234,6 +1234,10 @@ pub struct Snapshot {
     sand: Vec<f64>,
     #[serde(default)]
     settled: Vec<f64>,
+    /// The rain over the surface as it last was worked out (`Terrain::rain`), which the
+    /// rivers' discharge follows: absent from older snapshots.
+    #[serde(default)]
+    precipitation: Vec<f64>,
     channels: Vec<crate::terrain::channel::Channel>,
     oxbows: Vec<crate::terrain::channel::Oxbow>,
     rivers_found: Option<f64>,
@@ -1257,7 +1261,7 @@ impl Terrain {
             time: self.time, bed: self.bed.clone(), sediment: self.sediment.clone(), lava: self.lava.clone(),
             sediment_flux: self.sediment_flux.clone(), ice: self.ice.clone(), sea: self.sea.clone(),
             drainage: self.drainage.clone(), receiver: self.receiver.clone(), sliding: self.sliding.clone(), exhumed: self.exhumed.clone(), rebound: self.rebound.clone(),
-            displacement: self.displacement, shifted: self.shifted, ground0: self.ground0.clone(), banks: self.banks.clone(), channel: self.channel.clone(), till: self.till.clone(), lava_time: self.lava_time.clone(), lava_aa: self.lava_aa.clone(), sand: self.sand.clone(), settled: self.settled.clone(),
+            displacement: self.displacement, shifted: self.shifted, ground0: self.ground0.clone(), banks: self.banks.clone(), channel: self.channel.clone(), till: self.till.clone(), lava_time: self.lava_time.clone(), lava_aa: self.lava_aa.clone(), sand: self.sand.clone(), settled: self.settled.clone(), precipitation: self.precipitation.clone(),
             channels: self.rivers.channels.clone(), oxbows: self.rivers.oxbows.clone(), rivers_found: self.rivers.found,
         }
     }
@@ -1287,6 +1291,7 @@ impl Terrain {
         self.lava_time = if s.lava_time.len() == self.domain.len() { s.lava_time } else { vec![NO_LAVA; self.domain.len()] };
         self.lava_aa = if s.lava_aa.len() == self.domain.len() { s.lava_aa } else { vec![0.; self.domain.len()] };
         self.settled = s.settled;
+        if s.precipitation.len() == self.domain.len() { self.precipitation = s.precipitation; } else { self.rain(); }
         self.displacement = s.displacement;
         if s.shifted != self.shifted {
             self.shifted = s.shifted;

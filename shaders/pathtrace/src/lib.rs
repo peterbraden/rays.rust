@@ -64,6 +64,9 @@ pub struct Params {
     /// the sky. Then the prototypes' triangles (`PRIM_INSTANCE`), and where in `tables` the
     /// instances' records begin and the tori's and cones' (`SHAPE_SIZE`).
     pub shadows: UVec4,
+    /// Where in `tables` the clusters of leaves cards stand for begin (`CLUSTER_SIZE` each, then
+    /// their constituents, `CONSTITUENT_SIZE` each: `card_leaf`), and how many there are.
+    pub cards: UVec4,
 }
 
 #[derive(Copy, Clone)]
@@ -245,6 +248,91 @@ fn table_vec4(tables: &[f32], i: u32) -> Vec4 {
 fn instance_normal(s: &Scene, k: u32, n: Vec3) -> Vec3 {
     let (r0, r1, r2, _) = instance_record(s, k);
     (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
+}
+
+/// The floats of a cluster's record (`Params::cards`): where its constituents begin in
+/// `tables` and how many (as bits), how much light its own leaves let through (the renderer's
+/// `Clusters::lit`), and whether a ray leaving one of its cards passes the rest (1) or not.
+pub const CLUSTER_SIZE: u32 = 4;
+/// The floats of a constituent's: its normal, each coordinate folded onto the octahedron in 16
+/// bits (the renderer's `lod::encode_normal`), and its area relative to its cluster's largest.
+pub const CONSTITUENT_SIZE: u32 = 2;
+
+/// The cluster a hit is on a card of, plus one (0 if it isn't on a card): a prototype's card
+/// keeps it in its first vertex's `w` (`skipped`).
+fn card_of(s: &Scene, prim: u32, h: Vec4) -> u32 {
+    if hit_instance(h) == NONE || prim >= MEDIUM_HIT {
+        return 0;
+    }
+    at(s.prims, PRIM_TEST * prim).w as u32
+}
+
+/// Cluster `c`'s record (`CLUSTER_SIZE`).
+fn cluster_record(s: &Scene, c: u32) -> Vec4 {
+    table_vec4(s.tables, s.params.cards.x + c * CLUSTER_SIZE)
+}
+
+/// A unit vector from its 16-bit octahedral coordinates (`lod::decode_normal`).
+fn decode_octahedral(bits: u32) -> Vec3 {
+    // (Each half sign-extended by an arithmetic shift: a shader has no 16-bit integers.)
+    let x = ((bits as i32) >> 16) as f32 / 32767.0;
+    let y = (((bits << 16) as i32) >> 16) as f32 / 32767.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let (x, y) = if z < 0.0 { ((1.0 - y.abs()) * sign_of(x), (1.0 - x.abs()) * sign_of(y)) } else { (x, y) };
+    Vec3::new(x, y, z).normalize()
+}
+
+/// 1 or -1 by the sign of `x` (+1 for 0), as f64's `signum` folds.
+fn sign_of(x: f32) -> f32 {
+    if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The leaf of cluster `c` a ray along `d` (in the prototype's space, unit) sees on one of its
+/// cards, given `u` uniform in [0, 1): its normal there, chosen in proportion to the area each
+/// shows the ray, as the renderer's `lod::choose_among`.
+fn card_leaf(s: &Scene, c: u32, d: Vec3, u: f32) -> Vec3 {
+    let record = cluster_record(s, c);
+    let (first, count) = (record.x.to_bits(), record.y.to_bits());
+    let mut total = 0.0;
+    let mut k = 0;
+    while k < count {
+        let at_item = first + k * CONSTITUENT_SIZE;
+        total += at(s.tables, at_item + 1) * decode_octahedral(at(s.tables, at_item).to_bits()).dot(d).abs();
+        k += 1;
+    }
+    let mut left = u * total;
+    let mut chosen = 0;
+    k = 0;
+    while k < count {
+        let at_item = first + k * CONSTITUENT_SIZE;
+        let shown = at(s.tables, at_item + 1) * decode_octahedral(at(s.tables, at_item).to_bits()).dot(d).abs();
+        chosen = k;
+        if total <= 0.0 {
+            // (None shows the ray any area: one by `u` alone.)
+            chosen = ((u * count as f32) as u32).min(count - 1);
+            break;
+        }
+        left -= shown;
+        if left < 0.0 {
+            break;
+        }
+        k += 1;
+    }
+    decode_octahedral(at(s.tables, first + chosen * CONSTITUENT_SIZE).to_bits())
+}
+
+/// A number uniform in [0, 1) from the bits of a ray and where it hit (as the renderer's
+/// `lod::hash01`): a function of the ray, so a card's leaf is the same for the same ray.
+fn ray_hash(ro: Vec3, rd: Vec3, h: Vec4) -> f32 {
+    let mut x = pcg(ro.x.to_bits() ^ 0x9e37_79b9);
+    x = pcg(x ^ ro.y.to_bits());
+    x = pcg(x ^ ro.z.to_bits());
+    x = pcg(x ^ rd.x.to_bits());
+    x = pcg(x ^ rd.y.to_bits());
+    x = pcg(x ^ rd.z.to_bits());
+    x = pcg(x ^ h.y.to_bits());
+    x = pcg(x ^ h.z.to_bits());
+    (x >> 8) as f32 * (1.0 / 16777216.0)
 }
 /// The sea's record: the planet's radius (0 for the plane y = 0), where its waves displace the
 /// surface (the centre's x and z, and how far from it), the waves' greatest height and slope,
@@ -1419,6 +1507,15 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);
         if k != NONE {
+            // A card: the leaf of its cluster the ray sees (`card_leaf`), as the renderer's
+            // `CardSet::shade`, its normal both.
+            let card = p.v0.w as u32;
+            if card > 0 {
+                let (r0, r1, r2, _) = instance_record(s, k);
+                let local = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd)).normalize();
+                let leaf = instance_normal(s, k, card_leaf(s, card - 1, local, ray_hash(ro, rd, h)));
+                return (leaf, leaf);
+            }
             return (instance_normal(s, k, g), instance_normal(s, k, n));
         }
         (g, n)
@@ -1629,8 +1726,8 @@ pub fn nearest(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: boo
 
 /// The light in each channel that gets past what is in the way of a shadow ray: none if a
 /// primitive is, otherwise what the host's shapes let through.
-fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
-    if trace(s, ro, rd, 0.0, tmax, true, NO_SKIP).0 != NONE {
+fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32, skip: UVec2) -> Vec3 {
+    if trace(s, ro, rd, 0.0, tmax, true, skip).0 != NONE {
         return Vec3::ZERO;
     }
     #[cfg(not(target_arch = "spirv"))]
@@ -3395,6 +3492,8 @@ pub fn crepuscular_samples(s: &Scene, found: &PathState, rng: &mut u32) -> (Vec4
 /// `found`, whose random numbers it draws on), to be traced as one (`intersect`).
 pub fn shadow_ray(s: &Scene, found: &PathState, from: Vec4) -> PathState {
     let mut ray = *found;
+    // (Not stopped where the path's own ray was: `intersect_surface`.)
+    ray.leave.z = 0;
     ray.o = from.xyz().extend(found.o.w);
     ray.d = s.params.sun_dir.xyz().extend(0.0);
     ray.state.z = 0;
@@ -3709,6 +3808,14 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
 
 /// The surface the path's ray hits, of those the kernels test.
 pub fn intersect_surface(s: &Scene, p: &PathState) -> PathState {
+    // A ray its own cluster's leaves stopped as it left (`shade`): it meets them there, on
+    // the card it left (`leave.z`, plus one), whose leaf its own direction chooses.
+    if p.leave.z != 0 {
+        let mut found = *p;
+        found.state.z = p.leave.z - 1;
+        found.hit = Vec4::new(0.0, 0.0, 0.0, 2.0 + p.leave.x as f32);
+        return found;
+    }
     let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false, p.leave.xy());
     let mut found = *p;
     found.state.z = prim;
@@ -3968,6 +4075,35 @@ fn probe_sunlight(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, 
 /// none), for `trace_shadows`, which adds their light; so a shading kernel has no traversal or
 /// walk through media of its own.
 pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: &mut [SkyQuery], base: usize) -> (PathState, SkyQuery, SkyQuery) {
+    let (mut next, q0, q1) = shade_vertex::<M, C>(s, p, pixel, shadows, base);
+    // A vertex the kernels shaded on a card of a cluster that a ray leaving it passes (the
+    // renderer's `CardSet::leaving_own`): its rays pass the cluster's cards (`leave`), and its
+    // next ray meets the cluster's own leaves first with the chance they stop light (the
+    // renderer's `CardSet::stopped`; its shadow rays likewise, in `shade_vertex`). (Where the
+    // host shades it, the host does all this: `kernels::host::shade`.)
+    let prim = p.state.z;
+    if next.state.y & PATH_HOST == 0 && p.state.y & PATH_SHADOWS_ONLY == 0 && prim != NONE && prim < MEDIUM_HIT {
+        let card = card_of(s, prim, p.hit);
+        if card > 0 {
+            let record = cluster_record(s, card - 1);
+            if record.w > 0.5 {
+                next.leave = UVec4::new(hit_instance(p.hit), card, 0, 0);
+                if next.state.y & PATH_ACTIVE != 0 {
+                    let mut rng = next.state.x;
+                    if rand(&mut rng) >= record.z {
+                        next.leave.z = prim + 1;
+                    }
+                    next.state.x = rng;
+                }
+            }
+        }
+    }
+    (next, q0, q1)
+}
+
+/// `shade`, but for the cards' leaving: the vertex itself.
+#[inline(always)]
+fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: &mut [SkyQuery], base: usize) -> (PathState, SkyQuery, SkyQuery) {
     shadows[base] = SkyQuery::NONE;
     let (ro, rd, prev_pdf) = (p.o.xyz(), p.d.xyz(), p.d.w);
     let mut beta = p.beta.xyz();
@@ -4231,6 +4367,10 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // light, then the sun, one area light and the sky. Each gives a direction, a distance,
     // the light arriving if nothing is in the way, and its density (0 for a delta light, so
     // no MIS weight).
+    // On a card of a cluster whose own leaves shadow it: what they let through, each shadow
+    // ray stopped by them with the rest's chance (`shade`).
+    let card = if in_medium { 0 } else { card_of(s, hit.prim, p.hit) };
+    let card_lit = if card > 0 { let record = cluster_record(s, card - 1); if record.w > 0.5 { record.z } else { 1.0 } } else { 1.0 };
     let n_lights = s.params.counts.w;
     let mut written = 0usize;
     let mut k = 0;
@@ -4328,7 +4468,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                     }
                 }
             }
-            if f.dot(f) > 0.0 {
+            if f.dot(f) > 0.0 && (card_lit >= 1.0 || rand(&mut rng) < card_lit) {
                 // Left for `trace_shadows`, which finds whether it arrives: past the media in
                 // the way too, and the sun, with Oz, an octave at a time, each its own ray.
                 let octaves = if M::ON && k == n_lights && oz > 0 { oz } else { 1 };
@@ -4490,7 +4630,8 @@ pub fn trace_shadows<M: Media>(s: &Scene, p: &PathState, shadows: &[SkyQuery], b
         let (from, distance, wi) = (r.o.xyz(), r.o.w, r.d.xyz());
         if bits & SHADOW_SAME == 0 {
             rays += 1;
-            through = shadow_through(s, from, wi, distance);
+            // (Past the cards of the cluster its vertex is on, as the path's own next ray.)
+            through = shadow_through(s, from, wi, distance, p.leave.xy());
         }
         if through.max_element() > 0.0 {
             let mut light = r.weight.xyz() * through;

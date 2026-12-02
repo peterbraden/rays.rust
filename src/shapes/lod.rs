@@ -123,6 +123,12 @@ impl Constituent {
     pub fn normal(&self) -> Vector3<f64> {
         decode_normal(self.normal)
     }
+
+    /// Its normal as kept (`encode_normal`) and its area (relative to its cluster's largest,
+    /// in 65535ths), for the kernels' table (`pathtrace::card_leaf`).
+    pub fn encoded(&self) -> ([i16; 2], u16) {
+        (self.normal, self.area)
+    }
 }
 
 /// The constituents of every card of a level, one run per card.

@@ -2622,10 +2622,10 @@ mod tests {
     #[test]
     fn test_a_forest_of_cards_on_the_device_is_the_cpus() {
         // A forest at coarse levels of detail, its leaves cards (`lod::CardSet`) of prototypes:
-        // the host shades each hit on one, and its next ray passes the card's cluster on the
-        // device (`PathState::leave`, `pathtrace::skipped`; by ray queries' candidates where it
-        // traces so). The picture is the CPU's kernels'. (A forest's parts keep no shadow rays
-        // for the device: `PartsMaterial` has no `direct_emit`.)
+        // the device shades each hit on one as a leaf of its cluster (`pathtrace::card_leaf`),
+        // and its rays pass the card's cluster (`PathState::leave`, `pathtrace::skipped`; by
+        // ray queries' candidates where it traces so) unless its leaves stop them. The picture
+        // is the CPU's kernels'.
         let s = SceneFile::from_string(r#"{
             "width": 24, "height": 16, "supersamples": 256, "max_depth": 8, "background": [0.4, 0.5, 0.7],
             "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },

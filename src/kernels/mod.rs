@@ -682,9 +682,8 @@ impl Buffers {
                 g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, m, 0, 0);
                 let at = |v: &Vector3<f64>| Vec4::new(v.x as f32, v.y as f32, v.z as f32, 0.);
                 (g.v0, g.v1, g.v2) = (at(&v[0]), at(&v[1]), at(&v[2]));
-                // A card of a cluster a ray leaving it passes: the cluster, plus one
-                // (`pathtrace::skipped`).
-                if cluster != crate::wavefront::flat::NOT_CARD && flat.clusters[cluster as usize].own {
+                // A card: its cluster, plus one (`pathtrace::card_leaf`, `skipped`).
+                if cluster != crate::wavefront::flat::NOT_CARD {
                     g.v0.w = (cluster + 1) as f32;
                 }
                 if let Some(n) = n {
@@ -804,6 +803,23 @@ impl Buffers {
                 tables.extend((0..4).map(|c| m[(row, c)] as f32));
             }
             tables.extend(own);
+        }
+        // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
+        // constituent and how many, how much light its own leaves let through and whether a ray
+        // leaving it passes its cards; then the constituents, each its normal (folded onto the
+        // octahedron, 16 bits a coordinate) and its area.
+        let clusters_off = tables.len() as u32;
+        let items_off = clusters_off + flat.clusters.len() as u32 * pathtrace::CLUSTER_SIZE;
+        let mut first = 0u32;
+        for c in &flat.clusters {
+            tables.extend([f32::from_bits(items_off + first * pathtrace::CONSTITUENT_SIZE), f32::from_bits(c.items.len() as u32), c.lit as f32, if c.own { 1. } else { 0. }]);
+            first += c.items.len() as u32;
+        }
+        for c in &flat.clusters {
+            for k in &c.items {
+                let (normal, area) = k.encoded();
+                tables.extend([f32::from_bits(((normal[0] as u16 as u32) << 16) | normal[1] as u16 as u32), area as f32]);
+            }
         }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
@@ -925,6 +941,7 @@ impl Buffers {
             // (And the prototypes' triangles, which follow every other primitive, and where the
             // instances are in `tables`.)
             shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
+            cards: UVec4::new(clusters_off, flat.clusters.len() as u32, 0, 0),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }

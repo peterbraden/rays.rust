@@ -793,7 +793,7 @@ impl FlatScene {
                 // chooses: `FlatScene::constituent`.)
                 let cards = shared.prototypes.iter().any(FlatCards::has_cards);
                 // A material of parts (a forest's bark and leaves): each triangle its part's,
-                // the kernels' where that is data; the rest, and cards, the host's.
+                // the kernels' where that is data; the rest the host's.
                 let face_parts = o.medium.face_parts();
                 let mut host: Option<u32> = None;
                 let mut host_material = |materials: &mut Vec<FlatMaterial>, hosts: &mut Vec<std::sync::Arc<crate::sceneobject::SceneObject>>| *host.get_or_insert_with(|| {
@@ -825,9 +825,10 @@ impl FlatScene {
                     }
                     let mut own = Vec::new();
                     if let Some(parts) = &face_parts {
-                        for (face, c) in faces.iter().zip(&cluster) {
+                        // (A card's too: the kernels choose its leaf, `pathtrace::card_leaf`.)
+                        for face in &faces {
                             let part = ((face & keep) | add) >> crate::procedural::forest::PART_SHIFT;
-                            let flat = parts.get(part as usize).cloned().flatten().filter(|_| *c == NOT_CARD);
+                            let flat = parts.get(part as usize).cloned().flatten();
                             own.push(match flat {
                                 Some(m) => *by_part.entry(part).or_insert_with(|| {
                                     materials.push(m);

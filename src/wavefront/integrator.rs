@@ -1822,11 +1822,12 @@ pub mod tests {
 
     /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
     /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
-    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
-    /// and a ray leaving a card passes its cluster's other cards in the kernels
-    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
-    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
-    /// stop another 9% bright. The picture is the path tracer's, tile by tile, to 1.5%: a
+    /// (`FlatScene::clusters`); the kernels shade a hit as a leaf of the card's cluster
+    /// (`pathtrace::card_leaf`), and a ray leaving a card passes its cluster's other cards
+    /// (`PathState::leave`) unless its leaves stop it (`shade`). Bright leaves lit from behind,
+    /// so light through the clusters counts: without passing the cards a tile is 20% dark;
+    /// without the leaves' stop of the next ray 5% bright, of the shadow rays 11%; with the card's
+    /// own normal for its leaves' 2% out. The picture is the path tracer's, tile by tile, to 1.5%: a
     /// render's tiles vary by 0.2-0.6% with its random numbers, and the two differ by at most
     /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`).
     #[test]
@@ -1835,6 +1836,8 @@ pub mod tests {
         let flat = FlatScene::build(&s).unwrap();
         let own = flat.clusters.iter().filter(|c| c.own).count();
         assert!(!flat.prototypes.is_empty() && own > 0, "{} prototypes, {} clusters, {} of them own, {} shapes", flat.prototypes.len(), flat.clusters.len(), own, flat.shapes.len());
+        // Its leaves the kernels' (`pathtrace::card_leaf`, `shade`), and its bark: no host's.
+        assert!(flat.hosts.is_empty(), "{} host materials", flat.hosts.len());
         let n = 512;
         let (w, h) = (s.image.width, s.image.height);
         // (Without fireflies, `despeckled`: the path tracer's render has a pixel 130 times its

@@ -986,12 +986,11 @@ impl WaveField {
     fn measure_slope(&self) -> f64 {
         let (m, size) = (1024, self.tiles[0].size);
         let step = size / m as f64;
-        let sum: f64 = (0..m).into_par_iter().map(|j| {
-            (0..m).map(|i| {
-                let s = self.at((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
-                s.y * s.y + s.z * s.z
-            }).sum::<f64>()
-        }).sum();
+        let row = |j: usize| (0..m).map(|i| {
+            let s = self.at((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
+            s.y * s.y + s.z * s.z
+        }).sum::<f64>();
+        let sum: f64 = if on_worker() { (0..m).map(row).sum() } else { (0..m).into_par_iter().map(row).sum() };
         sum / (m * m) as f64
     }
 
@@ -1004,17 +1003,25 @@ impl WaveField {
         if self.lambda == 0. {
             return plain;
         }
-        let sharpened = (0..m).into_par_iter().map(|j| {
-            (0..m).map(|i| {
-                let (x, z) = ((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
-                let p = self.source(x, z);
-                let det = self.squeeze(p).0.max(MIN_JACOBIAN);
-                let s: Vector3<f64> = self.tiles[..DISPLACED].iter().map(|t| t.at(p.0, p.1)).sum();
-                (s.y * s.y + s.z * s.z).sqrt() / det.min(1.)
-            }).fold(0., f64::max)
-        }).reduce(|| 0., f64::max);
+        let row = |j: usize| (0..m).map(|i| {
+            let (x, z) = ((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
+            let p = self.source(x, z);
+            let det = self.squeeze(p).0.max(MIN_JACOBIAN);
+            let s: Vector3<f64> = self.tiles[..DISPLACED].iter().map(|t| t.at(p.0, p.1)).sum();
+            (s.y * s.y + s.z * s.z).sqrt() / det.min(1.)
+        }).fold(0., f64::max);
+        let sharpened = if on_worker() { (0..m).map(row).fold(0., f64::max) } else { (0..m).into_par_iter().map(row).reduce(|| 0., f64::max) };
         plain.max(sharpened)
     }
+}
+
+/// Whether this is one of rayon's worker threads: a render's. Wave fields built there, lazily
+/// when the first ray reaches the water they are for (`river_water::LakeWaves`), inside a
+/// `OnceLock`, measure themselves serially: in parallel, the thread waiting for its share
+/// took other pixels from the render's queue, one of which reached the same water and waited on
+/// the lock the thread itself was filling, and the render stopped for good.
+fn on_worker() -> bool {
+    rayon::current_thread_index().is_some()
 }
 
 /// The sea: the planet's surface (a sphere of `planet_radius`) or, with none, the plane y = 0,

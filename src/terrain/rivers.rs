@@ -359,10 +359,15 @@ impl Fall {
         let reach = dist(self.node.p, self.landing) + 2.;
         let half = 1.5 * self.node.half + 2. + 0.3 * x.max(0.);
         if x <= 0. { return None; }
-        // A pool a little below the river it joins, under where the jet lands, its sides
-        // rising at 45° beyond its width and its far end until they meet the ground (cut
-        // flat to its edge, it was a trench with sheer walls, black in their shadow).
-        let h = self.foot - 0.5 + (y - half).max(0.) + (x - reach).max(0.);
+        // Under the jet, clear of it: below its path (it falls ½ g (x / v)² by x past the lip)
+        // by a metre and a half and some of its spreading; down to a pool a little below the
+        // river it joins where it lands. Cut to the pool all the way back to the lip, it was a
+        // notch with straight walls the cliff's height.
+        let fallen = 0.5 * 9.81 * (x / self.jet.speed.max(0.1)).powi(2);
+        let floor = (self.top - fallen - 1.5 - 0.15 * fallen).max(self.foot - 0.5);
+        // Its sides rising at 45° beyond its width and its far end until they meet the ground
+        // (cut flat to its edge, it was a trench with sheer walls, black in their shadow).
+        let h = floor + (y - half).max(0.) + (x - reach).max(0.);
         (h < self.top).then_some((h, half))
     }
 
@@ -1254,7 +1259,12 @@ mod tests {
         assert!((v[0].1 - fall.top).abs() < 1e-9 && (v[v.len() - 1].1 - fall.foot).abs() < 1e-9);
         let width = |r: usize| dist(v[r * 3].0, v[r * 3 + 2].0);
         assert!(width(10) > width(0) && (width(0) - fall.jet.width).abs() < 1e-9);
-        assert_eq!(fall.alcove(fall.point(0.5, 0.)).map(|a| a.0), Some(fall.foot - 0.5));
+        // Under the jet: just past the lip, cut only to clear it; where it lands, down to the
+        // pool a little below the river.
+        let near = fall.alcove(fall.point(0.5, 0.)).unwrap().0;
+        assert!(near > fall.foot + 0.5 * (fall.top - fall.foot) && near < fall.top - 1.5, "{}", near);
+        let landing = dist(fall.node.p, fall.landing);
+        assert_eq!(fall.alcove(fall.point(landing, 0.)).map(|a| a.0), Some(fall.foot - 0.5));
         assert!(fall.alcove(fall.point(-0.5, 0.)).is_none());
         // The rapids: down to the main river's level at the junction, never rising.
         assert!((levels[1][100] - 100.).abs() < 1e-9);

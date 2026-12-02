@@ -417,10 +417,11 @@ const THROUGH: f64 = 0.35;
 
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
 /// breaks up after falling `breakup` metres: whole above that; below, drops spreading apart,
-/// thinning to a fifth over a few break-up lengths (a model choice standing in for the spray
-/// as a medium, the next step).
+/// thinning to three fifths over some break-up lengths (a model choice: the drops of a broken
+/// jet still cover most of its width, so a fall is white from top to foot; down to a fifth,
+/// most of a tall fall vanished below its break-up), the rest in its spray (`object::spray`).
 pub fn curtain(z: f64, breakup: f64) -> f64 {
-    if z <= breakup { 1. } else { (-(z - breakup) / (2. * breakup + 5.)).exp().max(0.2) }
+    if z <= breakup { 1. } else { (-(z - breakup) / (4. * breakup + 20.)).exp().max(0.6) }
 }
 
 /// A waterfall's falling water: aerated, so white, streaked down its fall, and once broken up
@@ -537,8 +538,8 @@ mod tests {
     #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
-        assert!(curtain(20., 8.) < 0.7 && curtain(20., 8.) > curtain(40., 8.));
-        assert_eq!(curtain(1000., 8.), 0.2);
+        assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
+        assert_eq!(curtain(1000., 8.), 0.6);
     }
 
     #[test]

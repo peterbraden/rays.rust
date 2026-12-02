@@ -70,7 +70,7 @@ unsafe fn generate_intersection(q: &spirv_std::ray_tracing::RayQuery, t: f32) {
 /// candidate is read, confirmed or generated only while `proceed` returns true, and what it
 /// committed only once it has returned false. So it never asks the query how near its
 /// committed hit is during the traversal. Without boxes it needn't: the triangles are opaque,
-/// the hardware commits them itself and no candidate comes back. With boxes (spheres), whose
+/// the hardware commits them itself and no candidate comes back. With boxes (spheres, tori), whose
 /// hits must be nearer than what is committed, the triangles come back too (`NO_OPAQUE`), and
 /// it confirms those nearer than the nearest it has kept, which bounds the boxes' hits.
 #[cfg(all(target_arch = "spirv", feature = "ray_query"))]

@@ -110,6 +110,10 @@ pub struct PartsMaterial {
 }
 
 impl MaterialModel for PartsMaterial {
+    fn face_parts(&self) -> Option<Vec<Option<crate::wavefront::flat::FlatMaterial>>> {
+        Some(self.parts.iter().map(|p| p.flat_material()).collect())
+    }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let part = (intersection.face >> PART_SHIFT) as usize;
         let own = Intersection { face: intersection.face & ((1 << PART_SHIFT) - 1), ..*intersection };

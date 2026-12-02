@@ -175,6 +175,11 @@ pub trait MaterialModel: Sync{
     /// can't be.
     fn flat(&self) -> Option<crate::wavefront::flat::FlatMaterial> { None }
 
+    // For a material of parts, each shading the hits whose faces' bits from `forest::PART_SHIFT`
+    // name it (`forest::PartsMaterial`): each part's material as data, where it is one, for
+    // flattening to give each primitive its part's (`wavefront::flat`).
+    fn face_parts(&self) -> Option<Vec<Option<crate::wavefront::flat::FlatMaterial>>> { None }
+
     /// Its parameters at the hit, as a plastic's (`Baked`), for shading at vertices; None for a
     /// material that isn't a plastic, a Lambertian surface or a blend of them.
     fn bake(&self, _i: &Intersection, _s: &Scene) -> Option<Baked> { None }

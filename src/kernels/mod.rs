@@ -67,6 +67,9 @@ fn push_material(m: &FlatMaterial, out: &mut Vec<GpuMaterial>, kernels: &[Option
         FlatMaterial::Host { object } => kernels[*object as usize].unwrap_or(GpuMaterial { kind: pathtrace::MAT_HOST, a: *object, ..blank }),
         // Its record's place set once there are tables (`Buffers::build`).
         FlatMaterial::Rock { .. } => GpuMaterial { kind: pathtrace::MAT_ROCK, ..blank },
+        // (Its seasons' block's place set once there are tables, `Buffers::build`.)
+        FlatMaterial::Leaf { reflectance, transmittance, refractive_index, roughness, .. } => GpuMaterial {
+            kind: pathtrace::MAT_LEAF, c0: c4(reflectance), c1: c4(transmittance), p: Vec4::new(*refractive_index as f32, *roughness as f32, 0., 0.), ..blank },
     };
     out[index as usize] = g;
     index
@@ -511,7 +514,7 @@ impl Buffers {
     /// The buffers as the kernels' functions take them, on the CPU; `host` answers shadow
     /// rays for the shapes the kernels can't test.
     pub fn scene<'a>(&'a self, host: Option<&'a dyn pathtrace::HostShapes>) -> pathtrace::Scene<'a> {
-        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host }
+        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host, analytic: true }
     }
 }
 
@@ -551,8 +554,10 @@ impl Buffers {
         // A shape its own code intersects needs a kernel of its kind: there is one for the
         // sea (`pathtrace::ocean_hit`), of which the kernels take one. The rest are the
         // host's (`pathtrace::PRIM_HOST`), where the device can ask it.
-        // (Not a transparent one, which lets shadow rays through: the host's.)
-        let sea = flat.shapes.iter().position(|(o, _)| o.geometry.ocean().is_some() && !o.geometry.transmits());
+        // (Not a transparent one, which lets shadow rays through: the host's. Nor one not
+        // meshed, `"mesh": false`: the kernels meet the displaced sea as its triangles, and
+        // have no march, `pathtrace::ocean_hit`.)
+        let sea = flat.shapes.iter().position(|(o, _)| o.geometry.ocean().is_some_and(|o| o.flattened.get().is_some()) && !o.geometry.transmits());
         let host_shapes: Vec<usize> = (0..flat.shapes.len()).filter(|k| Some(*k) != sea).collect();
         let unported: Vec<String> = host_shapes.iter().map(|&k| {
             let o = &flat.shapes[k].0;
@@ -615,7 +620,13 @@ impl Buffers {
             let FlatMaterial::Host { object } = flat.materials[m as usize] else { return None };
             grounds[object as usize].as_ref().map(|(material, _)| (*material, corners))
         };
-        let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>| -> GpuPrim {
+        // The tori and cones, in the order of their records (`pathtrace::SHAPE_SIZE`); and the
+        // curves' segments, in theirs (`pathtrace::CURVE_SIZE`).
+        let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. } | Prim::Cone { .. })).collect();
+        let curves: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Curve { .. })).collect();
+        let curve_of: std::collections::HashMap<*const Prim, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
+        let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
+        let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>, face: u32| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
             match p {
@@ -627,16 +638,35 @@ impl Buffers {
                     }
                     if let Some((_, c)) = ground {
                         (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
+                    } else {
+                        // Its face, for a leaf's state (`pathtrace::leaf_face`).
+                        g.n1.w = f32::from_bits(face);
                     }
                 },
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
                 Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
+                // Its record among the shapes' (`pathtrace::shape_record`), by its place among
+                // them; its box in the shading record's spare vertices, for the ray queries'
+                // boxes (`gpu::rt`).
+                Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => {
+                    let (k, kind) = match p {
+                        Prim::Torus { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_TORUS),
+                        Prim::Cone { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_CONE),
+                        _ => (curve_of[&(p as *const Prim)], pathtrace::PRIM_CURVE),
+                    };
+                    g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
+                    g.info.x = kind;
+                    let b = p.bounds();
+                    let (lo, hi) = (b.min.coords - origin, b.max.coords - origin);
+                    g.v1 = Vec4::new((lo.x as f32).next_down(), (lo.y as f32).next_down(), (lo.z as f32).next_down(), g.v1.w);
+                    g.v2 = Vec4::new((hi.x as f32).next_up(), (hi.y as f32).next_up(), (hi.z as f32).next_up(), g.v2.w);
+                },
             }
             g
         };
         let mut prims: Vec<GpuPrim> = flat.prims.iter().enumerate().map(|(i, p)| {
-            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]))
+            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
         }).collect();
         // The sea's triangles take their normal from the waves (`pathtrace::normals`).
         if let Some((_, m)) = flat.sea {
@@ -646,7 +676,7 @@ impl Buffers {
                 }
             }
         }
-        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None)));
+        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None, 0)));
         // The shapes, after the planes and tested as they are, outside the tree: the sea by
         // its kernel, the others never (the host's, as their vertices are: `MAT_HOST`).
         let ocean = sea.map(|k| (flat.shapes[k].0.geometry.ocean().expect("the sea"), flat.shapes[k].1));
@@ -666,22 +696,23 @@ impl Buffers {
         // The prototypes' triangles, in their own space (`pathtrace::PRIM_INSTANCE`).
         let mut prototype_prims = 0usize;
         for p in &flat.prototypes {
-            let m = material_index[p.material as usize];
-            for (prim, &cluster) in p.prims.iter().zip(&p.cluster) {
+            for (local, (prim, &cluster)) in p.prims.iter().zip(&p.cluster).enumerate() {
                 let Prim::Triangle { v, n } = prim else { unreachable!("a prototype is triangles") };
                 let mut g = GpuPrim::zeroed();
+                let m = material_index[p.materials.get(local).copied().unwrap_or(p.material) as usize];
                 g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, m, 0, 0);
                 let at = |v: &Vector3<f64>| Vec4::new(v.x as f32, v.y as f32, v.z as f32, 0.);
                 (g.v0, g.v1, g.v2) = (at(&v[0]), at(&v[1]), at(&v[2]));
-                // A card of a cluster a ray leaving it passes: the cluster, plus one
-                // (`pathtrace::skipped`).
-                if cluster != crate::wavefront::flat::NOT_CARD && flat.clusters[cluster as usize].own {
+                // A card: its cluster, plus one (`pathtrace::card_leaf`, `skipped`).
+                if cluster != crate::wavefront::flat::NOT_CARD {
                     g.v0.w = (cluster + 1) as f32;
                 }
                 if let Some(n) = n {
                     (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
                     g.info.w = 1;
                 }
+                // Its face, for a leaf's state (`pathtrace::leaf_face`).
+                g.n1.w = f32::from_bits(p.faces[local]);
                 prims.push(g);
             }
             prototype_prims += p.prims.len();
@@ -765,6 +796,21 @@ impl Buffers {
                 materials[material_index[m] as usize].a = block;
             }
         }
+        // Leaves through the seasons (`pathtrace::leaf_colours`): the autumn colour of a shaded
+        // leaf and a sunlit one and the dead one, each reflectance then transmittance, then
+        // each leaf's age and exposure; the material's `a` the block, `b` how many leaves.
+        for (m, material) in flat.materials.iter().enumerate() {
+            if let FlatMaterial::Leaf { seasons: Some(seasons), .. } = material {
+                let block = tables.len() as u32;
+                for c in [&seasons.autumn, &seasons.autumn_sun, &seasons.dead] {
+                    tables.extend([c.reflectance, c.transmittance].iter().flat_map(|x| [x.rgb.x as f32, x.rgb.y as f32, x.rgb.z as f32]));
+                }
+                tables.extend(seasons.states.iter().flat_map(|state| [state.age, state.exposure]));
+                let g = &mut materials[material_index[m] as usize];
+                g.a = block;
+                g.b = seasons.states.len() as u32;
+            }
+        }
         // The instances (`pathtrace::instance_record`): each one's map from the kernels' frame
         // into its prototype's space, and its prototype's root.
         let instances_off = tables.len() as u32;
@@ -778,6 +824,53 @@ impl Buffers {
             tables.push(f32::from_bits(roots[i.prototype as usize]));
             // (`pathtrace::INSTANCE_FIRST`.)
             tables.extend([f32::from_bits(flat.prototype_start[i.prototype as usize]), 0., 0.]);
+        }
+        // Each torus's and cone's map from the kernels' frame into its space (where it is the
+        // unit torus, or the cone of height 1), three rows of four, and its own numbers: a
+        // torus's minor radius; a cone's radii and whether it is open (`pathtrace::SHAPE_SIZE`).
+        let tori_off = tables.len() as u32;
+        for t in &analytic {
+            let (to_world, own) = match t {
+                Prim::Torus { to_world, minor } => (to_world, [*minor as f32, 0., 0., 0.]),
+                Prim::Cone { to_world, base, cap, open } => (to_world, [*base as f32, *cap as f32, if *open { 1. } else { 0. }, 0.]),
+                _ => unreachable!(),
+            };
+            let into = to_world.try_inverse().ok_or("a shape that can't be undone")?
+                * crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(origin));
+            let m = into.matrix();
+            for row in 0..3 {
+                tables.extend((0..4).map(|c| m[(row, c)] as f32));
+            }
+            tables.extend(own);
+        }
+        // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
+        // constituent and how many, how much light its own leaves let through and whether a ray
+        // leaving it passes its cards; then the constituents, each its normal (folded onto the
+        // octahedron, 16 bits a coordinate), its area and its face.
+        let clusters_off = tables.len() as u32;
+        let items_off = clusters_off + flat.clusters.len() as u32 * pathtrace::CLUSTER_SIZE;
+        let mut first = 0u32;
+        for c in &flat.clusters {
+            tables.extend([f32::from_bits(items_off + first * pathtrace::CONSTITUENT_SIZE), f32::from_bits(c.items.len() as u32), c.lit as f32, if c.own { 1. } else { 0. }]);
+            first += c.items.len() as u32;
+        }
+        for c in &flat.clusters {
+            for k in &c.items {
+                let (normal, area) = k.encoded();
+                tables.extend([f32::from_bits(((normal[0] as u16 as u32) << 16) | normal[1] as u16 as u32), area as f32, f32::from_bits(k.face)]);
+            }
+        }
+        // Each curve segment's control points (in the kernels' frame), its curve's widths at
+        // its start and end and its own range of u, how finely to split it and its kind, and a
+        // ribbon's normals at the curve's start and end (`pathtrace::CURVE_SIZE`).
+        let curves_off = tables.len() as u32;
+        for c in &curves {
+            let Prim::Curve { cp, width, u, eps, kind, normals } = c else { unreachable!() };
+            for p in cp {
+                tables.extend([(p.x - origin.x) as f32, (p.y - origin.y) as f32, (p.z - origin.z) as f32]);
+            }
+            tables.extend([width[0] as f32, width[1] as f32, u[0], u[1], *eps, *kind as f32, 0., 0.]);
+            tables.extend([normals[0][0], normals[0][1], normals[0][2], 0., normals[1][0], normals[1][1], normals[1][2], 0.]);
         }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
@@ -898,7 +991,8 @@ impl Buffers {
             // octaves (the Oz approximation's in a medium that takes it), an area light, the sky.
             // (And the prototypes' triangles, which follow every other primitive, and where the
             // instances are in `tables`.)
-            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, 0),
+            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
+            cards: UVec4::new(clusters_off, flat.clusters.len() as u32, curves_off, 0),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }
@@ -1569,7 +1663,7 @@ mod ground_tests {
         let materials = [GpuMaterial { kind: pathtrace::MAT_GROUND, a: 0, b: 1, ..GpuMaterial::zeroed() }, water];
         let mut params = pathtrace::Params::zeroed();
         params.counts.x = 1;
-        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None };
+        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None, analytic: true };
         let mut rng = seed;
         pathtrace::ground_material(&s, &materials[0], 0, h, &mut rng)
     }
@@ -1614,5 +1708,158 @@ mod ground_tests {
         let mut snowy = tilted(0.3);
         snowy[6] = 1.;
         assert_eq!(resolve_tilted([snowy; 3], middle, 1).1, Vec3::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod analytic_tests {
+    use crate::na::Vector3;
+    use crate::ray::Ray;
+    use crate::wavefront::flat::{FlatScene, Prim};
+    use pathtrace::glam::Vec3;
+
+    /// The kernels' own analytic shapes in `objects` (as the scene file's) found as the
+    /// renderer's own code (`Prim::intersect`, in f64) finds them, ray by ray: whether there is
+    /// a hit, but for rays grazing within single precision; and where, to a ten-thousandth of
+    /// the shape's size for all but a thousandth of the hits, and a thousandth for all (along
+    /// such a graze); and a ray leaving one from as far off it as the kernels start rays finds
+    /// no hit at its start.
+    fn agrees_ray_by_ray(objects: &str, count: usize, least_hits: usize) {
+        let s = crate::scenefile::SceneFile::from_string(format!(r#"{{
+            "width": 4, "height": 4, "background": [0, 0, 0],
+            "camera": {{ "location": [0, 1, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
+            "materials": {{ "M": {{ "type": "lambertian", "albedo": [0.5, 0.5, 0.5] }} }},
+            "objects": [{objects}]
+        }}"#, objects = objects));
+        let flat = FlatScene::build(&s).unwrap();
+        let shapes: Vec<Prim> = flat.prims.iter().filter(|p| p.is_analytic()).copied().collect();
+        assert!(shapes.len() == count && flat.shapes.is_empty(), "{} of the kernels' shapes, {} of the host's", shapes.len(), flat.shapes.len());
+        let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+        let shader = b.scene(None);
+        let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let mut rng = crate::geometry::Pcg32::new(5, 1);
+        let (mut agree, mut hits, mut close, mut worst) = (0, 0, 0, 0f64);
+        let n = 20000;
+        for k in 0..n {
+            // At a point in one shape's box, from all round it.
+            let bounds = shapes[k % shapes.len()].bounds();
+            let size = (bounds.max - bounds.min).norm();
+            let target = bounds.min.coords + (bounds.max - bounds.min).component_mul(&Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()));
+            let from = target + crate::geometry::point_on_unit_sphere(rng.next_f64(), rng.next_f64()) * size * 2.;
+            let r = Ray { ro: from, rd: (target - from).normalize() };
+            let (exact, normal) = flat.prims.iter().filter_map(|p| p.intersect(&r, 0., f64::INFINITY))
+                .fold((f64::INFINITY, Vector3::zeros()), |best, h| if h.0 < best.0 { (h.0, h.1) } else { best });
+            let (t, prim) = pathtrace::nearest(&shader, v(r.ro), v(r.rd), 0., f32::MAX, false);
+            let found = prim != u32::MAX;
+            if found == exact.is_finite() {
+                agree += 1;
+            }
+            if found && exact.is_finite() {
+                hits += 1;
+                let error = (t as f64 - exact).abs() / size;
+                worst = worst.max(error);
+                if error < 1e-4 {
+                    close += 1;
+                }
+                // Leaving it from as far off as the kernels start a ray, back the way it came,
+                // on the side it came from (an open cylinder's inside too).
+                let at = r.ro + r.rd * exact;
+                let off = 2. * 2e-5 * (1. + at.amax());
+                let side = if normal.dot(&r.rd) < 0. { normal } else { -normal };
+                let back = Ray { ro: at + side * off, rd: -r.rd };
+                let (t, _) = pathtrace::nearest(&shader, v(back.ro), v(back.rd), 0., f32::MAX, false);
+                assert!(t as f64 > 10. * off, "a ray leaving a shape met it {} along", t);
+            }
+        }
+        assert!(agree as f64 > 0.999 * n as f64, "{} of {} rays agree on whether they hit", agree, n);
+        assert!(hits > least_hits && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
+                "{} of {} hits within a ten-thousandth of the shape's size, the worst {} out", close, hits, worst);
+        eprintln!("{} of {} rays agree; {} of {} hits within 1e-4 of the size, the worst {:e}", agree, n, close, hits, worst);
+    }
+
+    /// Tori turned, stretched and moved, as the kernels' own primitives (`PRIM_TORUS`): the
+    /// march finds what the renderer's quartic does.
+    #[test]
+    fn test_the_kernels_torus_is_the_renderers() {
+        agrees_ray_by_ray(r#"
+            { "type": "torus", "major": 1, "minor": 0.3, "material": "M" },
+            { "type": "transform", "item": { "type": "torus", "major": 0.035, "minor": 0.009, "material": "M" },
+              "rotate": { "roll": 90, "yaw": 35 }, "translate": [1.8, 0.4, 0.2] },
+            { "type": "transform", "item": { "type": "torus", "major": 0.6, "minor": 0.25, "material": "M" },
+              "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }"#, 3, 5000);
+    }
+
+    /// Cones and cylinders, closed and open, upright, tilted and stretched, a small one and a
+    /// long one, as the kernels' own primitives (`PRIM_CONE`): their quadratic, from where the
+    /// ray enters the box, finds what the renderer's does in f64.
+    #[test]
+    fn test_the_kernels_cone_is_the_renderers() {
+        agrees_ray_by_ray(r#"
+            { "type": "cone", "base": [0, 0, 0], "cap": [0, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "M" },
+            { "type": "cone", "base": [1.5, -0.3, 0.2], "cap": [2.2, 0.9, -0.4], "base_radius": 0.2, "cap_radius": 0.45, "material": "M" },
+            { "type": "cylinder", "base": [-1.6, 0, 0], "cap": [-1.2, 1, 0.3], "radius": 0.3, "material": "M" },
+            { "type": "cylinder", "base": [0, -1, 1], "cap": [0.3, -1.1, 1.5], "radius": 0.2, "open": true, "material": "M" },
+            { "type": "cylinder", "base": [0.4, 1.5, -0.5], "cap": [0.4, 1.53, -0.5], "radius": 0.012, "material": "M" },
+            { "type": "cylinder", "base": [-3, -1.5, 2], "cap": [3, -1.4, 2], "radius": 0.05, "material": "M" },
+            { "type": "transform", "item": { "type": "cylinder", "base": [0, 0, 0], "cap": [0, 1, 0], "radius": 0.3, "material": "M" },
+              "scale": [1.6, 0.8, 0.7], "rotate": { "roll": 30 }, "translate": [-1, -1.2, -0.6] }"#, 7, 5000);
+    }
+
+    /// Curves, flat, round and ribbons, bent, tapering, and a ball of fur, their segments the
+    /// kernels' own primitives (`PRIM_CURVE`): the kernels' split and test, in single precision,
+    /// find what the curve's own code does (`curve::segment_hit`).
+    #[test]
+    fn test_the_kernels_curve_is_the_renderers() {
+        let flat = r#"{ "type": "curves", "kind": "flat", "split": 2, "material": "M", "curves": [
+            { "points": [[-1, 0, 0], [-0.5, 1, 0.2], [0.5, -1, -0.2], [1, 0.3, 0]], "width": [0.08, 0.02] },
+            { "points": [[0, -1, 0.5], [0.3, -0.5, 0.4], [0.2, 0.5, 0.6], [0.6, 1, 0.5]], "width": 0.05 } ] }"#;
+        let round = r#"{ "type": "curves", "kind": "cylinder", "split": 3, "material": "M", "curves": [
+            { "points": [[-1, 0.5, 1], [0, 1.5, 1], [1, -0.5, 1], [1.5, 0.5, 1.2]], "width": 0.1 },
+            { "points": [[1.4236, 0.429, 0.2862], [1.3874, 0.3998, 0.2545], [1.3511, 0.4071, 0.2229], [1.315, 0.4508, 0.1913]], "width": 0.004 } ] }"#;
+        let ribbon = r#"{ "type": "curves", "kind": "ribbon", "split": 2, "material": "M", "curves": [
+            { "points": [[-1, -1, -0.5], [-0.3, -0.6, -0.4], [0.3, -1.2, -0.6], [1, -0.8, -0.5]], "width": 0.12, "normals": [[0, 1, 0], [0, 0.5, 1]] } ] }"#;
+        let fur = r#"{ "type": "fur", "center": [0, 1.2, -1], "radius": 0.1, "count": 30, "length": 0.15, "width": [0.01, 0.004], "droop": 0.15, "curl": 0.35, "kind": "flat", "seed": 0, "material": "M" }"#;
+        agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
+    }
+}
+
+#[cfg(test)]
+mod sobol_tests {
+    /// The kernels' Sobol' points on a CPU (`pathtrace::sobol4`, over the index's set bits)
+    /// are the shader's (over all 32 of its bits), bit for bit, for indices of every kind.
+    #[test]
+    fn test_scrambled_points_in_reversed_bits_are_the_shaders() {
+        let directions = pathtrace::sobol_directions();
+        let tables: Vec<f32> = directions.iter().flat_map(|v| v.map(f32::from_bits)).collect();
+        let mut rng = crate::geometry::Pcg32::new(5, 9);
+        for k in 0..200_000u32 {
+            let sample = if k % 2 == 0 { k / 2 } else { rng.next_u32() };
+            let h = rng.next_u32();
+            let x = pathtrace::sobol4(&tables, 0, pathtrace::owen_scramble(sample, h));
+            let want = [x.x, x.y, x.z, x.w]
+                .iter()
+                .enumerate()
+                .map(|(d, &x)| pathtrace::owen_scramble(x, pathtrace::pcg(h ^ (d as u32 + 1))))
+                .collect::<Vec<_>>();
+            let got = pathtrace::scrambled_point(&tables, 0, sample, h);
+            assert_eq!([got.x, got.y, got.z, got.w].to_vec(), want, "sample {sample}, seed {h}");
+        }
+    }
+
+    #[test]
+    fn test_sobol_points_over_set_bits_are_over_all_bits() {
+        let directions = pathtrace::sobol_directions();
+        let tables: Vec<f32> = directions.iter().flat_map(|v| v.map(f32::from_bits)).collect();
+        let mut rng = crate::geometry::Pcg32::new(3, 7);
+        for k in 0..200_000u32 {
+            let index = match k % 4 { 0 => k, 1 => u32::MAX - k, 2 => 1u32.rotate_left(k), _ => rng.next_u32() };
+            let mut all = pathtrace::glam::UVec4::ZERO;
+            for bit in 0..32 {
+                if (index >> bit) & 1 != 0 {
+                    all ^= pathtrace::glam::UVec4::from_array(directions[bit]);
+                }
+            }
+            assert_eq!(pathtrace::sobol4(&tables, 0, index), all, "index {:#x}", index);
+        }
     }
 }

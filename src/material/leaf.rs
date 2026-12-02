@@ -134,6 +134,17 @@ fn luminance(c: &Color) -> f64 {
 }
 
 impl MaterialModel for Leaf {
+    // The kernels' (`pathtrace::MAT_LEAF`): of one colour where every leaf is still green
+    // (summer's), else with its seasons' colours and each leaf's state.
+    fn flat(&self) -> Option<crate::wavefront::flat::FlatMaterial> {
+        let seasons = self.states.as_ref().filter(|states| states.iter().any(|s| s.age != 0.)).map(|states| crate::wavefront::flat::LeafSeasons {
+            autumn: self.autumn, autumn_sun: self.autumn_sun, dead: self.dead, states: states.clone(),
+        });
+        Some(crate::wavefront::flat::FlatMaterial::Leaf {
+            reflectance: self.reflectance, transmittance: self.transmittance, refractive_index: self.refractive_index, roughness: self.roughness, seasons,
+        })
+    }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let near = intersection.facing(r);
         let cos_i = (r.rd.dot(&near.normal) / r.rd.norm()).abs();

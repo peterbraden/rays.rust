@@ -3646,8 +3646,19 @@ renders of rivers, a lake and a waterfall in the coast world.
   second time: on the coast world's close level, beds 85 m below those of the rivers about
   them, which `take_shape` (a coarser cell's mean) barely moved, drawn by `Relief::base` as
   trenches with 55° walls. With the shorter run the same valley is a V of slopes under 25°,
-  the close level's river along the 750 m patch's (its bed still some 50 m lower: to watch).
+  the close level's river along the 750 m patch's. Its bed is some 50 m below the 750 m
+  patch's, which is as it should be: a coarse cell's height is its ground's mean over the
+  cell, not its channel's floor, which a finer simulation resolves; taking the coarser shape
+  keeps the means equal (the finer patch's interfluves stand higher where its valley is
+  deeper).
 - `world::take_shape` after the run, for every refined patch and the close level.
+- Drawn, the layers meet without steps: `Relief::base` pulls valley floors to every layer's
+  river beds blended by the layers' weights (from the finest layer alone, the pull vanished
+  at its edge and came back whole past it: a straight cliff 43 m high along the close level's
+  edge, a river falling over it); and the planet's noise put back below a coarser layer's
+  cells (`Relief::splined`) is kept off that layer's valley floors, as a refined patch keeps
+  its own relief off them (it stood the layer's rivers on embankments 50 m high and dug
+  hollows on their floors that filled as lakes).
 - One sea: `Terrain::sea_cells` (below sea level among the outlets), a `sea` field, and an
   `ocean` after a landscape drawn only where it is above 0 (`Ocean::sea`); the drawn ground's
   basins (`basins::Basins::build`) flood from the sea only there (widened a cell), so a hollow

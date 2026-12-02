@@ -556,11 +556,24 @@ impl Relief {
     /// next, coarser layers with the planet's own relief finer than their cells put back.
     pub fn base(&self, d: &Vector3<f64>) -> f64 {
         let h = self.splined(d);
-        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`).
-        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return h };
-        let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) else { return h };
-        let w = l.weight(d) * (1. - smoothstep(n.half, n.half + l.spacing, n.centre));
-        h + w * (n.bed - h)
+        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`):
+        // each layer's, blended between layers as their surfaces are (`splined`). (From the
+        // finest layer about `d` alone, by its weight, the pull vanished towards that layer's
+        // edge and came back whole from the next layer's rivers past it: walls tens of metres
+        // high along the edge where that layer's river bed stood above the drawn ground.)
+        let mut rest = 1.;
+        let mut pull = 0.;
+        for l in self.layers.iter() {
+            let w = l.weight(d) * rest;
+            if w > 0. {
+                if let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) {
+                    pull += w * (1. - smoothstep(n.half, n.half + l.spacing, n.centre)) * (n.bed - h);
+                }
+                rest -= w;
+            }
+            if rest <= 1e-12 { break; }
+        }
+        h + pull
     }
 
     /// The large-scale height from the layers' splines and the planet's relief.
@@ -573,10 +586,17 @@ impl Relief {
                 let mut v = l.simulated(d);
                 if l.spacing > 1.01 * self.finest {
                     // Relief between twice this layer's spacing and twice the finest's: none on
-                    // a closed basin's level floor (as the finest has none there).
-                    let floor = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
+                    // a closed basin's level floor (as the finest has none there), nor on the
+                    // floors of its valleys, from two of its cells' drainage to twenty, as a
+                    // patch refining it leaves them (`world::start_from`): the planet's noise
+                    // there, tens of metres up or down over a kilometre, stood the layer's
+                    // rivers on embankments and dug hollows on its valley floors, which filled
+                    // as lakes.
+                    let playa = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
+                    let flow = l.fields.at(&l.domain, crate::graph::Field::Flow, d, 0.).unwrap_or(0.);
+                    let valley = smoothstep(0.3, 1.3, flow - (l.spacing * l.spacing).log10());
                     let relief = self.planet.elevation(d, 2. * self.finest) - self.planet.elevation(d, 2. * l.spacing);
-                    v += relief * (1. - smoothstep(0.02, 0.2, floor));
+                    v += relief * (1. - smoothstep(0.02, 0.2, playa)) * (1. - valley);
                 }
                 h += w * v;
                 rest -= w;

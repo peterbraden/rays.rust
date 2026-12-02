@@ -243,7 +243,10 @@ pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f6
             Rock::Schist => 0.6 * fbm(FractalStyle::Ridged, 3., 0.05, 0.6),
             // Blocks bounded by joints: the joints are grooves.
             Rock::Sandstone | Rock::Quartzite => {
-                let k = keep(0.5);
+                // Kept only where the vertices are close enough to draw a joint's groove,
+                // four or more across it: diced coarser, a groove a hand wide cut its cells
+                // into a row of teeth, a dark line straight across the ground from afar.
+                let k = keep(2. * JOINT_WIDTH);
                 let (groove, block) = joints(c, noise, 3.);
                 // Blocks between the joints stand a little proud of each other.
                 k * (-0.4 * groove + 0.3 * (block - 0.5)) + 0.3 * fbm(FractalStyle::Perlin, 6., 0.1, 0.5)
@@ -311,6 +314,10 @@ pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f6
     amplitude * ((1. - ice) * soften * h.clamp(-REACH, REACH) + ice * glacier)
 }
 
+/// How wide a joint's groove is each side of it, metres, and how far each side of it the
+/// blocks meet (`joints`).
+const JOINT_WIDTH: f64 = 0.15;
+
 /// How deep in a joint `c` is, 0 to 1, and the height of the block it is on, 0 to 1 (meeting
 /// its neighbours' halfway at the joints between them): two
 /// sets of nearly parallel vertical joints, at right angles to each other (as joints in bedded
@@ -318,8 +325,7 @@ pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f6
 /// the joints' line wandering a little; each joint a rounded groove a hand or two wide where
 /// weathering has opened it.
 fn joints(c: &Context, noise: &SeededNoise, spacing: f64) -> (f64, f64) {
-    // How wide a joint's groove is, metres, and how far each side of it the blocks meet.
-    const WIDTH: f64 = 0.15;
+    const WIDTH: f64 = JOINT_WIDTH;
     let p = c.p;
     // The sets' directions turn slowly across the country.
     let angle = 0.6 * noise.noise(p / 300. + crate::na::Vector3::new(4.1, 0.7, 2.3));
@@ -441,6 +447,25 @@ mod tests {
         // And on sand, small cells' bounds are a few tens of centimetres, not metres (on this
         // 42° slope, steeper than sand rests, a third of the ground counts as bare rock).
         assert!(worst < 0.5, "{}", worst);
+    }
+
+    #[test]
+    fn test_joints_are_drawn_only_where_the_vertices_resolve_them() {
+        // Bare sandstone diced an eighth of a metre apart (the filter its vertices are evaluated
+        // with) has no grooves too narrow for them: neighbouring vertices across a joint differ
+        // by little more than the rock's roughness, where at a few centimetres' spacing the
+        // grooves are cut.
+        let f = bare(Rock::Sandstone);
+        let noise = SeededNoise::new(2);
+        let level = Vector3::y();
+        let step = |filter: f64| (0..4000).map(|k| {
+            let p = Vector3::new(k as f64 * filter, 0., 0.37 * k as f64 * filter);
+            let at = |q: Vector3<f64>| ground(&Context::new(q, level, filter).with_fields(Some(&f)), &noise, 1, 1.);
+            (at(p + Vector3::new(filter, 0., 0.)) - at(p)).abs()
+        }).fold(0f64, f64::max);
+        let (coarse, fine) = (step(0.125), step(0.03));
+        assert!(coarse < 0.06, "steps of {} between vertices an eighth of a metre apart", coarse);
+        assert!(fine > 0.03, "no grooves close up: {}", fine);
     }
 
     #[test]

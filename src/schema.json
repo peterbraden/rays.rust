@@ -3089,6 +3089,12 @@
           "min": 1
         },
         {
+          "name": "mesh",
+          "kind": "boolean",
+          "default": true,
+          "doc": "Draw the displaced sea as triangles, finest under the camera; false marches rays through the waves instead (slower). A sea with swell or surf is always marched."
+        },
+        {
           "name": "surf_grid",
           "kind": "number",
           "default": 1,
@@ -9822,7 +9828,8 @@
           "doc": "Scene units per metre of the texture (for a scene not in metres)."
         },
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Chooses the pattern."},
-        {"name": "wetness", "kind": "number", "default": 0, "doc": "Darker and glossier.", "min": 0, "max": 1}
+        {"name": "wetness", "kind": "number", "default": 0, "doc": "Darker and glossier.", "min": 0, "max": 1},
+        {"name": "roughness", "kind": "number", "default": 0, "doc": "Spread of the grains' slopes, degrees: rough diffuse reflection (Oren and Nayar), flatter and brighter back towards the light; 0 for Lambertian.", "min": 0, "max": 90}
       ],
       "example": {"type": "soil", "preset": "loam"}
     },

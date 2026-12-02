@@ -179,7 +179,11 @@ pub trait Geometry: Sync{
     // (`TESSELLATION`): for a light the wavefront's kernels must sample by area, a sphere
     // stretched by a transform or a cylinder, where flattening needs the exact shape. Its
     // triangles face outwards and their area is the shape's.
-    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { self.flatten_faces() }
+    // (Primitives a light can be sampled by: not a shape the kernels intersect by its own
+    // formula, `Prim::is_analytic`.)
+    fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        self.flatten_faces().filter(|p| !p.iter().any(|(q, _)| q.is_analytic()))
+    }
     fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { self.occludes(r, min, max) }
 
     // Whether a hit's `face` is which of `flatten`'s primitives was hit, as a mesh's is (its

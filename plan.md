@@ -3677,6 +3677,95 @@ same to the bit:
 Left: #193 (instancing, forests' cards) made every GPU scene 7 to 20% slower than 956779d without
 changing what they execute, as #188 had; and 104c401's 16 s for ocean-boat against 24 s now.
 
+#193, bisected with ray queries (the GPU's own traversal here): only its leaf cards (55aa5a3)
+cost, 0.21 s of intersect at 600x600; instancing nothing. Looking a candidate's primitive up only
+when it is nearer made no difference (the compiler already does so). The sea is most of what is
+left: with the sea alone intersect is 0.89 s, the boat alone 0.35 s; each step of its march reads
+about 150 texels. A march no longer reads the tiles that only tilt normals: 2% of intersect.
+
+The "device" total is the time from a block's submission to its read, less the host's: idle gaps
+included, 15 to 40% of it at 600x600 (stages 1.4 s, total 1.6 to 2.3 s), 9% at full size.
+Compare kernels by their stage timers, and binaries by alternating runs.
+
+Next, to decide: a map of the sea's greatest slope by region, for longer steps where it is calm
+(as the clouds' majorant grids); and the GPU's idle gaps, which short renders feel most.
+
 Steps: bisect #188's branch by the stage table at a reduced size (600x600, 32 samples), then
 104c401..a636f59; for each step found, read what the kernel does that it didn't, and recover it
 for scenes that don't need it (as `5e6be966` left probe code out of scenes without media).
+
+## 27. The sea near the camera as triangles
+
+Why: the sea's march is most of ocean-boat's GPU time (section 26: intersect 0.89 s with the sea
+alone, 0.35 s with the boat alone, at 600x600). Each step inverts the choppy map (three rounds,
+two tiles, four texels of five values) and reads the heights: about 150 texels a step. Until
+2026-11-13 the sea was a mesh (one FFT tile, 131072 triangles, tiled by `RepeatingMesh`; 3cc19a3
+made it 1.3 s on 4 cores). The march came with the curved sea (4faa3a1: the planet's surface,
+waves standing against the horizon, two incommensurate tiles, wind-calibrated heights), and the
+mesh went when the two oceans became one (b2d0d31), for one sea's physics, not for speed. The
+backfill shows the cost: the CPU's ocean-boat 16.6 s at 9ea7d2f, 59 s at 9938bfd.
+
+Known:
+- The displaced surface is {P : altitude(P) = a(P) h(source(P))}: `a` fades the waves out from
+  half `detail_distance` to it, `source` inverts the choppy map p + λD(p) (three rounds),
+  `h` sums the displaced tiles (two: 487 m at 256 texels, 1.9 m apart, and 61.3 m at 128,
+  0.48 m apart). Beyond `detail_distance` the sea is smooth, its normals the waves' slopes.
+- A mesh needs no inversion: a vertex of the undisplaced grid at p is at p + λD(p), height h(p).
+- Shading reads only the hit point (`Ocean::normal_at`, `pathtrace::ocean_normal`): a mesh
+  can keep the march's normals, foam and glitter by shading where it is hit.
+- The kernels already trace triangles by the hardware (ray queries) and by the BVH; flattened
+  triangles go to both. The sea is one `PRIM_OCEAN`, outside the tree.
+- Displaced terrain already dices a surface to triangles about the camera
+  (`shapes::displaced`), and `scenery::Clipmap` nests grids: patterns to follow, not to share.
+
+Assumed, to check:
+- Vertices half the finest displaced texel apart near the centre (0.24 m), doubling with each
+  ring outwards (clipmap rings, square, the finer ring's edge vertices moved onto the coarser
+  ring's edges so there are no cracks), keep the silhouette within what the march resolves,
+  and come to several hundred thousand triangles within 300 m. Measure: hit distance against
+  the march over many camera rays, FLIP of renders.
+- The hardware traces those triangles much faster than the march: measure intersect.
+- Building them (one tile evaluation a vertex, no inversion, and a BVH) takes well under a
+  second.
+
+Decisions:
+- One sea, on both renderers: `Ocean` holds the mesh, which `intersects` uses within the
+  detail region (the CPU's path tracer), and the kernels take its triangles as primitives
+  marked to take the sea's normal (`PRIM_OCEAN` keeps the smooth sea beyond). Pictures change
+  by the mesh against the march; the CPU and the kernels still agree with each other.
+- The march stays where there is no mesh: swell or surf (which the kernels don't take), so
+  the CPU's shorebreak and swell scenes are unchanged.
+- The mesh is about `detail_center`, fixed by the scene: a camera moved far needs it moved.
+
+Done (sea-mesh): rings about the camera's place, not the detail centre (ocean-boat's camera is
+220 m from it, where rings about the centre were 2 m apart and grazing reflections caught the next
+facet: 19 near-black pixels against the march's 1). 367k triangles, built in 0.07 s. Measured:
+- The mesh against the marched surface, by ring: median gaps 0.1, 0.3, 1.0 and 1.6 cm at 0.25,
+  0.5, 1 and 2 m apart, 99% within 0.8 to 9 cm (waves' standard deviation 30 cm); from
+  ocean-boat's camera, within a pixel's angle.
+- ocean-boat, the path tracer at 400x400: 0.99 s against 1.35 s; 8x8-block difference 0.08 levels.
+- The GPU at 600x600: intersect 0.981 to 0.589 s, difference 0.06 levels. At full size the
+  render 24.1 to 20.4 s, intersect 13.2 to 9.1 s. What intersect is left is the boat and the
+  smooth sea's own kernel: next to look at.
+
+The boat wasn't the rest of intersect: with nothing in the scene but the sky the kernel took
+0.366 s at 600x600, the boat alone 0.351 s; the trivial `start_paths`, which also reads and
+writes each path and appends it to a queue, takes a sixth of that. Halving the traversal's stack
+saved 3%. Leaving code out of the kernel did it: without the march, boat alone 0.300 s; without
+crepuscular rays' sampling as well, 0.101 s, though neither ran. Now the kernels take only a
+meshed sea and have no march, and crepuscular sampling is in its own intersection kernels
+(`pathtrace::Crepuscular`) for scenes that have it. ocean-boat at full size: 20.4 to 15.0 s,
+intersect 9.1 to 3.4 s.
+
+Known: on Metal, a kernel's code costs every path through it whether it runs or not (registers
+or occupancy, by the pattern; no profiler here to say which). Assumed: the same holds of the
+shading kernels and of each primitive's intersection code in `intersect_prim`.
+
+Steps:
+1. `ocean::SeaMesh`: rings of triangles about the centre, on the sphere or plane, faded as the
+   march is, crack-free; `Ocean::intersects` by it within the detail region. Tests: no cracks
+   (rays down through every ring's seams hit), the mesh within a tolerance of the march.
+2. The kernels: its triangles flattened with the sea's material, `normals` taking the sea's
+   normal for them (`info.w` 2), `ocean_hit` the smooth sea alone where there is a mesh.
+3. Measure (suite, ocean-boat stages), update the module's documentation (it still describes
+   the old tiled mesh), CLAUDE.md, and the stale imports.

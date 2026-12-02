@@ -114,6 +114,9 @@ pub struct Soil {
     pub scale: f64,
     /// 0 for dry, 1 for soaked.
     pub wetness: f64,
+    /// The spread of its grains' slopes, radians: 0 for Lambertian, else Oren and Nayar's
+    /// rough diffuse reflection (`bsdf::OrenNayarBSDF`), as a landscape's ground is.
+    pub roughness: f64,
     noise: SeededNoise,
     seed: u64,
     crumb_threshold: f64,
@@ -167,7 +170,7 @@ impl Soil {
         };
         let crumb_threshold = quantile(style.crumbs, &|p| noise.noise(p));
         let moss_threshold = quantile(style.moss, &|p| noise.fbm(p + Vector3::new(70., 0., 0.), 4));
-        Soil { style, scale, wetness: 0., noise, seed, crumb_threshold, moss_threshold }
+        Soil { style, scale, wetness: 0., roughness: 0., noise, seed, crumb_threshold, moss_threshold }
     }
 
     /// The stone at q (scaled), if any: its height above the soil, and its tone.
@@ -313,6 +316,24 @@ impl Soil {
 impl MaterialModel for Soil {
     fn direct_emit(&self) -> bool { true }
 
+    /// Lambertian of its albedo averaged over what a vertex stands for: a square two of the
+    /// camera's pixels wide there (`BAKE_PIXELS`), on a 4 by 4 grid, so the crumbs, stones and
+    /// litter, centimetres across, average out as a pixel's samples average them at a hit, and
+    /// the mottling, a metre across, stays. Not a wet soil, whose film is a mirror.
+    fn bake(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Baked> {
+        if self.wetness > 0. { return None; }
+        let width = s.footprint.as_ref().map_or(0., |f| 2. * (i.point - f.location).norm() * f.spread);
+        let n = i.normal;
+        let u = n.cross(&if n.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() }).normalize();
+        let v = n.cross(&u);
+        let mut sum = Color::black();
+        for k in 0..16 {
+            let (a, b) = (((k % 4) as f64 + 0.5) / 4. - 0.5, ((k / 4) as f64 + 0.5) / 4. - 0.5);
+            sum = sum + self.albedo(i.point + (u * a + v * b) * width, n);
+        }
+        Some(crate::material::model::Baked::diffuse(sum * (1. / 16.)))
+    }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let geometric = intersection.facing_normal(r);
         let normal = self.bumped_normal(intersection.point, geometric);
@@ -331,6 +352,12 @@ impl MaterialModel for Soil {
         }
 
         let albedo = self.albedo(intersection.point, normal);
+        if self.roughness > 0. {
+            // (Turned back above the surface as below, if the bump tilts it past the ray's side.)
+            let n = if normal.dot(&r.rd) < 0. { normal } else { geometric };
+            let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: albedo.as_reflectance(), normal: n, sigma: self.roughness };
+            return crate::material::functions::scatter_bsdf(&bsdf, r, &intersection.point, s);
+        }
         let shaded = Intersection { normal, ..*intersection };
         let mut rd = normal + random_point_on_unit_sphere();
         if rd.norm() < 1e-9 { rd = normal }

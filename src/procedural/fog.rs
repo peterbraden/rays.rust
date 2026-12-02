@@ -333,7 +333,7 @@ impl DensityField for Fog {
         if fog + haze <= 0. {
             return None;
         }
-        let bits = [p.x, p.y, p.z].iter().fold(0x666f_67u64, |h, c| crate::sobol::hash(h, c.to_bits()));
+        let bits = [p.x, p.y, p.z].iter().fold(0x0066_6f67_u64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let u = (bits >> 11) as f64 / (1u64 << 53) as f64;
         Some(if u * (fog + haze) < fog {
             PhaseFunction::water_droplets((2. * r).clamp(5., 50.))

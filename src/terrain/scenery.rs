@@ -1582,12 +1582,27 @@ fn weathered(m: &mut serde_json::Value) {
                 o.remove("roughness");
                 o.remove("refractive_index");
             }
-            if o.get("type").and_then(|t| t.as_str()) == Some("lambertian") && o.get("roughness").is_none() {
-                o.insert("roughness".into(), serde_json::json!(GROUND_ROUGHNESS));
-            }
             for v in o.values_mut() { weathered(v); }
         }
         serde_json::Value::Array(a) => for v in a.iter_mut() { weathered(v); },
+        _ => {}
+    }
+    rough(m);
+}
+
+/// A material's diffuse layers (`lambertian`, `soil`) made rough (`GROUND_ROUGHNESS`), as the
+/// ground's are wherever it is shaded at its vertices (`LandscapeMedium::scatter_covered`): a
+/// Lambertian layer reflected a fifth more than its vertices' Oren and Nayar's from above, and
+/// drew rings about the camera where the mesh changed between the two.
+fn rough(m: &mut serde_json::Value) {
+    match m {
+        serde_json::Value::Object(o) => {
+            if matches!(o.get("type").and_then(|t| t.as_str()), Some("lambertian") | Some("soil")) && o.get("roughness").is_none() {
+                o.insert("roughness".into(), serde_json::json!(GROUND_ROUGHNESS));
+            }
+            for v in o.values_mut() { rough(v); }
+        }
+        serde_json::Value::Array(a) => for v in a.iter_mut() { rough(v); },
         _ => {}
     }
 }
@@ -1643,7 +1658,7 @@ impl Ground {
                 if !p.ground_materials { return None; }
                 let salt = seed.wrapping_mul(31).wrapping_add(k as u64);
                 // Forest floor is the soil material's (`material::soil`); the rest the library's.
-                let (definition, name) = match s {
+                let (mut definition, name) = match s {
                     Bare::Floor => (serde_json::json!({"type": "soil", "preset": "forest_floor", "seed": salt}), "forest_floor"),
                     Bare::Woods => (canopy_material(8., [0.017, 0.028, 0.011], [0.042, 0.07, 0.028], [0.105, 0.17, 0.056], salt), "woods"),
                     Bare::Conifers => (canopy_material(5., [0.011, 0.017, 0.01], [0.028, 0.045, 0.022], [0.063, 0.1, 0.05], salt), "conifers"),
@@ -1656,6 +1671,7 @@ impl Ground {
                         (m, name)
                     }
                 };
+                rough(&mut definition);
                 Some(crate::scenefile::SceneFile::parse_material_definition(&definition, name, &serde_json::Map::new()))
             }).collect(),
             canopy: Default::default(),
@@ -2402,11 +2418,15 @@ impl Ground {
         use crate::material::model::{Baked, Covered};
         let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let mut out = Covered::bare(Baked::diffuse(Color::black()));
+        // Each kind's material baked once a vertex: it is the point's, whichever evaluation
+        // of the cover chose it.
+        let mut materials: [Option<Option<Baked>>; Bare::COUNT] = [None; Bare::COUNT];
         for k in 0..BAKE_SAMPLES {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
-            let mut bare = self.materials.get(c.surface.index()).and_then(|m| m.as_deref())
-                .and_then(|m| m.bake(i, s)).unwrap_or_else(|| Baked::diffuse(c.ground));
+            let kind = c.surface.index();
+            let material = *materials[kind].get_or_insert_with(|| self.materials.get(kind).and_then(|m| m.as_deref()).and_then(|m| m.bake(i, s)));
+            let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
             // Rock greyed and given its lithology's hue as a hit's is (`palest_rock`,
             // `rock_hue`); its faceting and weathering are drawn where it is shaded
             // (`LandscapeMedium::scatter_covered`).
@@ -2971,6 +2991,49 @@ mod tests {
         // None shows coated rock: the landscape's ground is matte, its library plastics drawn
         // diffuse (`weathered`).
         assert!(here.iter().all(|c| c.bare.coat == 0.), "coated rock among {:?}", here.iter().map(|c| c.bare.coat).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_every_ground_material_bakes_to_what_its_hits_average() {
+        // Each kind of bare ground's library material bakes (one that didn't was drawn in the
+        // cover's plain colour wherever the ground was shaded at its vertices, in rings about
+        // the camera), to about the mean of what its hits reflect over the same ground.
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 1, -5], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        let lum = |c: Color| 0.2126 * c.rgb.x + 0.7152 * c.rgb.y + 0.0722 * c.rgb.z;
+        let mut rng = crate::geometry::Pcg32::new(5, 1);
+        crate::geometry::seed_rand(2, 3);
+        let mut far = Vec::new();
+        for (k, m) in ground.materials.iter().enumerate() {
+            let Some(m) = m.as_deref() else { continue };
+            let (mut baked, mut hits) = (0., 0.);
+            let n = 2000;
+            for _ in 0..n {
+                let point = Vector3::new(rng.next_f64() * 8. - 4., 0., rng.next_f64() * 8. - 4.);
+                let i = Intersection { dist: 1., point, normal: Vector3::y(), face: 0, object, part: 0 };
+                let b = m.bake(&i, &s).unwrap_or_else(|| panic!("{:?} doesn't bake", Bare::from_index(k)));
+                let r = Ray { ro: point + Vector3::new(0.3, 2., 0.), rd: Vector3::new(-0.3, -2., 0.).normalize() };
+                // Shaded at a vertex as `scatter_covered` shades bare ground.
+                baked += lum(if rand() < b.coat {
+                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(&r, &i, &s).attenuate
+                } else {
+                    let at_vertex = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: i.normal, sigma: GROUND_ROUGHNESS.to_radians() };
+                    scatter_bsdf(&at_vertex, &r, &point, &s).attenuate
+                });
+                let i = Intersection { dist: 2., ..i };
+                // (Unbumped: a vertex stands for its relief as the surface, `BumpedMaterial::bake`,
+                // and scree's stones tilted towards the view reflect a sixth more from above.)
+                hits += lum(m.scatter(&r, &i, &s).attenuate);
+            }
+            let (baked, hits) = (baked / n as f64, hits / n as f64);
+            if (baked / hits - 1.).abs() >= 0.15 { far.push(format!("{:?}: baked {:.3}, hits {:.3}", Bare::from_index(k), baked, hits)); }
+        }
+        assert!(far.is_empty(), "{:?}", far);
     }
 
     #[test]

@@ -28,6 +28,13 @@ impl Mix {
 impl MaterialModel for Mix {
     fn direct_emit(&self) -> bool { self.materials.iter().all(|m| m.direct_emit()) }
 
+    /// Both materials baked, blended by the amount there, as `scatter` chooses between them
+    /// sample by sample.
+    fn bake(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Baked> {
+        let (a, b) = (self.materials[0].bake(i, s)?, self.materials[1].bake(i, s)?);
+        Some(a.mix(&b, self.amount_at(i, s)))
+    }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let which = (crate::geometry::rand() < self.amount_at(intersection, s)) as usize;
         // The chosen material's own bump, if it has one (rust raised over pitted steel).

@@ -42,6 +42,11 @@ pub struct RoughLambertian {
 }
 
 impl MaterialModel for RoughLambertian {
+    /// Lambertian of its albedo there: Oren and Nayar's facets average out to about it.
+    fn bake(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Baked> {
+        Some(crate::material::model::Baked::diffuse(self.albedo.eval(i, s)))
+    }
+
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let intersection = &intersection.facing(r);
         let albedo = self.albedo.eval(intersection, s).as_reflectance();

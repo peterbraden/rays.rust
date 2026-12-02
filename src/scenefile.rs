@@ -4051,7 +4051,8 @@ impl SceneFile {
     /// overridden: the colours `color`, `humus`, `stone_color`, `crumb_color`, `litter_color`
     /// and `moss_color`; the fractions of the ground covered by `stones`, `crumbs`, `litter`
     /// and `moss`; the sizes (m) `mottle_size`, `stone_size`, `litter_length`, `litter_width`
-    /// and `clod_size`; and `bump`, the strength of the relief. Also `"scale"` (for a scene not
+    /// and `clod_size`; and `bump`, the strength of the relief. Also `"roughness"` (degrees: Oren and Nayar's
+    /// rough diffuse reflection; 0, Lambertian), `"scale"` (for a scene not
     /// in metres), `"seed"` and `"wetness"` (0 to 1).
     pub fn parse_soil(o: &Value) -> Soil {
         let p = SoilStyle::preset(o["preset"].as_str().unwrap_or("loam"));
@@ -4077,6 +4078,7 @@ impl SceneFile {
         };
         let mut soil = Soil::new(style, n("scale", 1.).max(1e-9), SceneFile::parse_int(&o["seed"], 0) as u64);
         soil.wetness = n("wetness", 0.).clamp(0., 1.);
+        soil.roughness = n("roughness", 0.).clamp(0., 90.).to_radians();
         soil
     }
 

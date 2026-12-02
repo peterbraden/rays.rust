@@ -750,6 +750,20 @@ pub const fn sobol_directions() -> [[u32; 4]; SOBOL_BITS] {
 /// `sobol::sobol` (whose tables are these by the byte).
 pub fn sobol4(tables: &[f32], directions: u32, index: u32) -> UVec4 {
     let mut x = UVec4::ZERO;
+    // On a CPU, only the set bits, lowest first: the same XOR, without a branch on each of 32
+    // bits that, the index being scrambled, a CPU mispredicts half the time.
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let mut bits = index;
+        while bits != 0 {
+            let v = directions + 4 * bits.trailing_zeros();
+            x ^= UVec4::new(at(tables, v).to_bits(), at(tables, v + 1).to_bits(), at(tables, v + 2).to_bits(), at(tables, v + 3).to_bits());
+            bits &= bits - 1;
+        }
+        #[allow(clippy::needless_return)]
+        return x;
+    }
+    #[allow(unreachable_code)]
     let mut k = 0;
     while k < SOBOL_BITS as u32 {
         if (index >> k) & 1 != 0 {
@@ -1792,7 +1806,29 @@ fn slab(p: f32, q: f32, near: f32, far: f32) -> (f32, f32) {
     }
 }
 
+/// Where the ray enters the box, if it does before `tmax`; otherwise `INF`. On a CPU, the
+/// three slabs at once in SIMD lanes, each by a minimum and maximum whose ties and order are
+/// `slab`'s comparisons', NaN lanes masked to limit nothing: no branch on the box's numbers,
+/// which a CPU mispredicts as the tree is descended (the slabs' comparisons were the most
+/// mispredicted branches of the traversal).
+#[cfg(not(target_arch = "spirv"))]
+#[inline(always)]
+fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
+    use spirv_std::glam::Vec3A;
+    count_box();
+    let (o, inv) = (Vec3A::from(ro), Vec3A::from(inv));
+    let t1 = (Vec3A::from(bmin) - o) * inv;
+    let t2 = (Vec3A::from(bmax) - o) * inv;
+    // (`slab`'s lo is t1 if t1 < t2, else t2; its hi t2 if t1 < t2, else t1.)
+    let nan = t1.cmpne(t1) | t2.cmpne(t2);
+    let lo = Vec3A::select(nan, Vec3A::splat(-INF), t1.min(t2));
+    let hi = Vec3A::select(nan, Vec3A::splat(INF), t2.max(t1));
+    let (near, far) = (lo.max_element(), hi.min_element());
+    if (far < 0.0) | (near > far) | (near > tmax) { INF } else { near }
+}
+
 /// Where the ray enters the box, if it does before `tmax`; otherwise `INF`.
+#[cfg(target_arch = "spirv")]
 fn box_entry(bmin: Vec3, bmax: Vec3, ro: Vec3, inv: Vec3, tmax: f32) -> f32 {
     count_box();
     let t1 = (bmin - ro) * inv;

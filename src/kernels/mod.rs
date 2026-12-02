@@ -1805,3 +1805,25 @@ mod analytic_tests {
         agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
     }
 }
+
+#[cfg(test)]
+mod sobol_tests {
+    /// The kernels' Sobol' points on a CPU (`pathtrace::sobol4`, over the index's set bits)
+    /// are the shader's (over all 32 of its bits), bit for bit, for indices of every kind.
+    #[test]
+    fn test_sobol_points_over_set_bits_are_over_all_bits() {
+        let directions = pathtrace::sobol_directions();
+        let tables: Vec<f32> = directions.iter().flat_map(|v| v.map(f32::from_bits)).collect();
+        let mut rng = crate::geometry::Pcg32::new(3, 7);
+        for k in 0..200_000u32 {
+            let index = match k % 4 { 0 => k, 1 => u32::MAX - k, 2 => 1u32.rotate_left(k), _ => rng.next_u32() };
+            let mut all = pathtrace::glam::UVec4::ZERO;
+            for bit in 0..32 {
+                if (index >> bit) & 1 != 0 {
+                    all ^= pathtrace::glam::UVec4::from_array(directions[bit]);
+                }
+            }
+            assert_eq!(pathtrace::sobol4(&tables, 0, index), all, "index {:#x}", index);
+        }
+    }
+}

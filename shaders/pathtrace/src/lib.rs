@@ -61,7 +61,8 @@ pub struct Params {
     pub origin: Vec4,
     /// How many shadow rays a vertex may leave (`SHADOW_*`, `trace_shadows`): one for each
     /// point light, each octave of the sun (the Oz approximation's, or one), an area light and
-    /// the sky.
+    /// the sky. Then the prototypes' triangles (`PRIM_INSTANCE`), and where in `tables` the
+    /// instances' records begin and the tori's (`PRIM_TORUS`).
     pub shadows: UVec4,
 }
 
@@ -193,6 +194,13 @@ pub const PRIM_HOST: u32 = 4;
 /// top tree's. The traversal goes into the prototype's own tree, its ray in the prototype's
 /// space (`traverse`); a hit inside one has `hit.w` = 2 + the instance (`hit_instance`).
 pub const PRIM_INSTANCE: u32 = 5;
+/// A torus (the renderer's `flat::Prim::Torus`): its test record's `v0.x` its number, as
+/// bits, among the tori's records in `tables` from `Params::shadows.w` (`TORUS_SIZE` each: its
+/// map from the kernels' frame into its space, three rows of four, where it is the unit torus
+/// about y, and its minor radius); its box in its shading record's `v1` and `v2`.
+pub const PRIM_TORUS: u32 = 6;
+/// The floats of a torus's record.
+pub const TORUS_SIZE: u32 = 16;
 
 /// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
 /// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
@@ -747,10 +755,125 @@ fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -
             return Vec4::ZERO;
         }
         Vec4::new(t, 0.0, 0.0, 1.0)
+    } else if kind == PRIM_TORUS {
+        torus_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else {
         // A shape the host intersects (`PRIM_HOST`): never by this.
         Vec4::ZERO
     }
+}
+
+/// Torus `k`'s map into its space, and its minor radius.
+fn torus_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, f32) {
+    let at_record = s.params.shadows.w + k * TORUS_SIZE;
+    (table_vec4(s.tables, at_record), table_vec4(s.tables, at_record + 4), table_vec4(s.tables, at_record + 8), at(s.tables, at_record + 12))
+}
+
+/// The distance from `p` to the unit torus of minor radius `minor` about y, negative inside.
+fn torus_distance(p: Vec3, minor: f32) -> f32 {
+    let ring = Vec2::new(p.x, p.z).length() - 1.0;
+    Vec2::new(ring, p.y).length() - minor
+}
+
+/// The most steps of `torus_hit`'s march.
+const TORUS_STEPS: u32 = 160;
+/// How near the unit torus `torus_hit` tries Newton's method onto it.
+const NEAR_TORUS: f32 = 1e-3;
+
+/// Where a ray meets torus `k`, within (tmin, tmax), as `intersect_prim` gives it: in the
+/// torus's space, by sphere tracing its distance (John C. Hart, "Sphere tracing: a geometric
+/// method for the antialiased ray tracing of implicit surfaces", The Visual Computer 12(10),
+/// 527-545, 1996), which is exact for a torus, so the march never steps through it, from where
+/// the ray enters its box to where it leaves, to within 1e-5 of its major radius: in f32,
+/// where the renderer solves its quartic in f64 (`algebraic::Torus`), which single precision
+/// can't. A ray starting on its surface (within that of it, at its origin or where it enters
+/// the box, which the tube touches) and heading out of it counts no hit until it has stood
+/// clear of it; heading in, it is a hit there.
+fn torus_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let (r0, r1, r2, minor) = torus_record(s, k);
+    let o = ro.extend(1.0);
+    let lo = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let ld = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd));
+    let scale = ld.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let d = ld / scale;
+    // The box, in distances along the unit direction there.
+    let reach = 1.0 + minor;
+    let inv = Vec3::ONE / d;
+    let t1 = (Vec3::new(-reach, -minor, -reach) - lo) * inv;
+    let t2 = (Vec3::new(reach, minor, reach) - lo) * inv;
+    let (n0, f0) = slab(t1.x, t2.x, -INF, INF);
+    let (n1, f1) = slab(t1.y, t2.y, n0, f0);
+    let (near, far) = slab(t1.z, t2.z, n1, f1);
+    let start = near.max(tmin * scale);
+    let end = far.min(tmax * scale);
+    if !(start <= end) {
+        return Vec4::ZERO;
+    }
+    let eps = 1e-5;
+    let mut t = start;
+    let first = torus_distance(lo + d * t, minor);
+    // (Inside, the march is towards the surface from within; within that of it, by the way the
+    // ray heads, as outside.)
+    let sign = if first < -eps { -1.0 } else { 1.0 };
+    let mut clear = sign * first >= eps || sign * torus_outward(lo + d * t).dot(d) < 0.0;
+    let mut step = 0;
+    while step < TORUS_STEPS && t <= end {
+        let gap = sign * torus_distance(lo + d * t, minor);
+        if !clear && gap >= 2.0 * eps {
+            clear = true;
+        }
+        if clear && gap < NEAR_TORUS {
+            // Near it: on to where the ray crosses it by Newton's method on the distance along
+            // the ray, a step kept only if it comes nearer (along a shallow chord it may
+            // overshoot). Sphere tracing alone creeps along a ray nearly tangent to it, its
+            // steps shrinking by a few per cent each; and stops short along one at a shallow
+            // angle, by `eps` over the angle's cosine. A ray that passes it isn't brought onto
+            // it, and marches on.
+            let (mut u, mut g) = (t, gap);
+            let mut k = 0;
+            while k < 4 {
+                let slope = sign * torus_outward(lo + d * u).normalize().dot(d);
+                if slope >= -1e-4 {
+                    break;
+                }
+                let next = u - g / slope;
+                let after = sign * torus_distance(lo + d * next, minor);
+                if after.abs() >= g.abs() {
+                    break;
+                }
+                u = next;
+                g = after;
+                k += 1;
+            }
+            if g.abs() < eps && u <= end {
+                let at = u / scale;
+                return if at > tmin && at < tmax { Vec4::new(at, 0.0, 0.0, 1.0) } else { Vec4::ZERO };
+            }
+        }
+        t += gap.max(eps);
+        step += 1;
+    }
+    Vec4::ZERO
+}
+
+/// Out of the unit torus at `q` (in its space), from the nearest point of its core circle: the
+/// direction its distance grows fastest.
+fn torus_outward(q: Vec3) -> Vec3 {
+    let around = Vec2::new(q.x, q.z);
+    let centre = if around.length() > 0.0 { around.normalize() } else { Vec2::new(1.0, 0.0) };
+    q - Vec3::new(centre.x, 0.0, centre.y)
+}
+
+/// The normal of torus `k` at `p` (in the kernels' frame), out of the torus.
+fn torus_normal(s: &Scene, k: u32, p: Vec3) -> Vec3 {
+    let (r0, r1, r2, _) = torus_record(s, k);
+    let o = p.extend(1.0);
+    let n = torus_outward(Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o)));
+    // Out of its space by the transpose of its map's inverse's (as `instance_normal`).
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
 }
 
 // ---- The sea: the renderer's `ocean::Ocean`, its shape. A sphere (the planet) or a plane,
@@ -1162,6 +1285,9 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         (n, n)
     } else if kind == PRIM_OCEAN {
         let n = ocean_normal(s, ro + rd * h.x);
+        (n, n)
+    } else if kind == PRIM_TORUS {
+        let n = torus_normal(s, p.v0.x.to_bits(), ro + rd * h.x);
         (n, n)
     } else if kind == PRIM_HOST {
         // The host's to find, with the rest of its vertex.

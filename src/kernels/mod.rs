@@ -615,6 +615,9 @@ impl Buffers {
             let FlatMaterial::Host { object } = flat.materials[m as usize] else { return None };
             grounds[object as usize].as_ref().map(|(material, _)| (*material, corners))
         };
+        // The tori, in the order of their records (`pathtrace::PRIM_TORUS`).
+        let tori: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. })).collect();
+        let torus_number: std::collections::HashMap<*const Prim, u32> = tori.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
         let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
@@ -632,6 +635,18 @@ impl Buffers {
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
                 Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
+                // Its record in the tori's table (`pathtrace::torus_record`), by its place
+                // among them; its box in the shading record's spare vertices, for the ray
+                // queries' boxes (`gpu::rt`).
+                Prim::Torus { .. } => {
+                    let k = torus_number[&(p as *const Prim)];
+                    g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
+                    g.info.x = pathtrace::PRIM_TORUS;
+                    let b = p.bounds();
+                    let (lo, hi) = (b.min.coords - origin, b.max.coords - origin);
+                    g.v1 = Vec4::new((lo.x as f32).next_down(), (lo.y as f32).next_down(), (lo.z as f32).next_down(), g.v1.w);
+                    g.v2 = Vec4::new((hi.x as f32).next_up(), (hi.y as f32).next_up(), (hi.z as f32).next_up(), g.v2.w);
+                },
             }
             g
         };
@@ -770,6 +785,19 @@ impl Buffers {
             // (`pathtrace::INSTANCE_FIRST`.)
             tables.extend([f32::from_bits(flat.prototype_start[i.prototype as usize]), 0., 0.]);
         }
+        // Each torus's map from the kernels' frame into its space (where it is the unit torus),
+        // three rows of four, and its minor radius (`pathtrace::TORUS_SIZE`).
+        let tori_off = tables.len() as u32;
+        for t in &tori {
+            let Prim::Torus { to_world, minor } = t else { unreachable!() };
+            let into = to_world.try_inverse().ok_or("a torus that can't be undone")?
+                * crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(origin));
+            let m = into.matrix();
+            for row in 0..3 {
+                tables.extend((0..4).map(|c| m[(row, c)] as f32));
+            }
+            tables.extend([*minor as f32, 0., 0., 0.]);
+        }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
         tables.extend(cdf(&powers));
@@ -889,7 +917,7 @@ impl Buffers {
             // octaves (the Oz approximation's in a medium that takes it), an area light, the sky.
             // (And the prototypes' triangles, which follow every other primitive, and where the
             // instances are in `tables`.)
-            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, 0),
+            shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
         };
         Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
     }
@@ -1591,5 +1619,76 @@ mod ground_tests {
         // Half snow: about half the hits snow, over many.
         let snowy = (0..2000).filter(|&k| (resolve([cover(0.2, 0., 1., 0.5, 0., 0.); 3], middle, k * 7919 + 1).c0.x - 0.8).abs() < 1e-6).count();
         assert!((snowy as f64 / 2000. - 0.5).abs() < 0.05, "{} of 2000 snow", snowy);
+    }
+}
+
+#[cfg(test)]
+mod torus_tests {
+    use crate::na::Vector3;
+    use crate::ray::Ray;
+    use crate::wavefront::flat::{FlatScene, Prim};
+    use pathtrace::glam::Vec3;
+
+    /// Tori turned, stretched and moved, as the kernels' own primitives (`PRIM_TORUS`): the
+    /// march finds what the renderer's quartic does (`Prim::intersect`, in f64), ray by ray:
+    /// whether there is a hit, but for rays grazing within single precision of a tube, and
+    /// where, to a ten-thousandth of the torus's size (a thousandth along such a graze); and a
+    /// ray leaving one from as far off it as the kernels start rays finds no hit at its start.
+    #[test]
+    fn test_the_kernels_torus_is_the_renderers() {
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 4, "height": 4, "background": [0, 0, 0],
+            "camera": { "location": [0, 1, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [
+                { "type": "torus", "major": 1, "minor": 0.3, "material": "M" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.035, "minor": 0.009, "material": "M" },
+                  "rotate": { "roll": 90, "yaw": 35 }, "translate": [1.8, 0.4, 0.2] },
+                { "type": "transform", "item": { "type": "torus", "major": 0.6, "minor": 0.25, "material": "M" },
+                  "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let tori: Vec<Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. })).copied().collect();
+        assert!(tori.len() == 3 && flat.shapes.is_empty(), "{} tori, {} shapes", tori.len(), flat.shapes.len());
+        let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+        let shader = b.scene(None);
+        let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let mut rng = crate::geometry::Pcg32::new(5, 1);
+        let (mut agree, mut hits, mut close, mut worst) = (0, 0, 0, 0f64);
+        let n = 20000;
+        for k in 0..n {
+            // At a point in one torus's box, from all round it.
+            let bounds = tori[k % tori.len()].bounds();
+            let size = (bounds.max - bounds.min).norm();
+            let target = bounds.min.coords + (bounds.max - bounds.min).component_mul(&Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()));
+            let from = target + crate::geometry::point_on_unit_sphere(rng.next_f64(), rng.next_f64()) * size * 2.;
+            let r = Ray { ro: from, rd: (target - from).normalize() };
+            let (exact, normal) = flat.prims.iter().filter_map(|p| p.intersect(&r, 0., f64::INFINITY))
+                .fold((f64::INFINITY, Vector3::zeros()), |best, h| if h.0 < best.0 { (h.0, h.1) } else { best });
+            let (t, prim) = pathtrace::nearest(&shader, v(r.ro), v(r.rd), 0., f32::MAX, false);
+            let found = prim != u32::MAX;
+            if found == exact.is_finite() {
+                agree += 1;
+            }
+            if found && exact.is_finite() {
+                hits += 1;
+                let error = (t as f64 - exact).abs() / size;
+                worst = worst.max(error);
+                if error < 1e-4 {
+                    close += 1;
+                }
+                // Leaving it from as far off as the kernels start a ray, back the way it came.
+                let at = r.ro + r.rd * exact;
+                let off = 2. * 2e-5 * (1. + at.amax());
+                let back = Ray { ro: at + normal * off, rd: -r.rd };
+                let (t, _) = pathtrace::nearest(&shader, v(back.ro), v(back.rd), 0., f32::MAX, false);
+                assert!(t as f64 > 10. * off, "a ray leaving a torus met it {} along", t);
+            }
+        }
+        assert!(agree as f64 > 0.999 * n as f64, "{} of {} rays agree on whether they hit", agree, n);
+        assert!(hits > n / 2 && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
+                "{} of {} hits within a ten-thousandth of the torus's size, the worst {} out", close, hits, worst);
+        eprintln!("{} of {} rays agree; {} of {} hits within 1e-4 of the size, the worst {:e}", agree, n, close, hits, worst);
     }
 }

@@ -293,7 +293,17 @@ impl GpuRenderer {
         let Buffers { mut params, prims, prim_records, nodes, materials, lights, mut tables, hosts: any_host, unported, origin, .. } = Buffers::build(s, flat)?;
         // A kernel can't stop for the host in the midst of a shadow ray.
         if !unported.is_empty() {
-            return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
+            // (By kind, how many, then the first few by name.)
+            let mut kinds: Vec<(String, usize)> = Vec::new();
+            for name in &unported {
+                let kind = name.rsplit_once(" (").map_or(name.as_str(), |(_, k)| k.trim_end_matches(')')).to_string();
+                match kinds.iter_mut().find(|(k, _)| *k == kind) {
+                    Some((_, n)) => *n += 1,
+                    None => kinds.push((kind, 1)),
+                }
+            }
+            let kinds = kinds.iter().map(|(k, n)| format!("{} {}", n, k)).collect::<Vec<_>>().join(", ");
+            return Err(format!("shapes the kernels can't intersect yet: {} ({}{})", kinds, unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { ", ..." } else { "" }));
         }
         // A crop's pixels are numbered by the frame's (`kernels::frame_pixel`), the device's by
         // its slots.
@@ -2511,6 +2521,52 @@ mod tests {
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
         crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_tori_on_the_device_are_the_cpus() {
+        // Tori as the kernels' own primitives (`pathtrace::PRIM_TORUS`; with ray queries,
+        // boxes the march tests, `rt::prim_box`): the device's picture is the CPU's kernels'.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 64, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.7, "minor": 0.25, "material": "R" },
+                  "rotate": { "roll": 90, "yaw": 30 }, "translate": [-0.6, 0.95, 0.3] },
+                { "type": "transform", "item": { "type": "torus", "major": 0.5, "minor": 0.2, "material": "G" },
+                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("tori traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // Pixel by pixel too: a torus missed or its normals turned would show in a few.
+        let mut worst = 0f64;
+        for (g, c) in gpu_image.pixels.iter().zip(&cpu_image.pixels) {
+            worst = worst.max((g.rgb - c.rgb).norm() / (0.05 + c.rgb.norm()));
+        }
+        assert!(worst < 0.25, "a pixel off by {}", worst);
         let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
         let (g, c) = (total(&gpu_image), total(&cpu_image));
         for ch in 0..3 {

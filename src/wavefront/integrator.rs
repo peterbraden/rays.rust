@@ -1021,7 +1021,7 @@ pub mod tests {
     ///
     /// Only the kernels' part of a scene: what the scene's own code does, it does in the
     /// world's frame, in f64, and not all of it the same everywhere. Found with this test: a
-    /// torus (the host's to intersect: a quartic in the world's coordinates) and rough glass
+    /// torus (then the host's to intersect: a quartic in the world's coordinates) and rough glass
     /// (the host's to shade: its rays start off the surface by a fraction of the point's
     /// distance from the world's origin, `Intersection::spawn_offset`) each change a tenth of
     /// this picture's pixels out there. Moving a shape or a material into the kernels is what
@@ -1266,7 +1266,7 @@ pub mod tests {
         }
     }
 
-    /// Media beside vertices the host shades (a layered floor, a torus of its own code): the
+    /// Media beside vertices the host shades (a layered floor, a superellipsoid of its own code): the
     /// host's shadow rays cross the medium by the scene's own code with the path's state
     /// there (`kernels::host::volume_state`: truncated once the path has left a vertex, and as
     /// its last scattering in the medium left it), so the picture is the path tracer's, with
@@ -1286,7 +1286,7 @@ pub mod tests {
                 }},
                 "objects": [
                     {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
-                    {{ "type": "torus", "location": [1.5, 0.3, 0], "major": 0.5, "minor": 0.2, "material": "M" }},
+                    {{ "type": "transform", "item": {{ "type": "superellipsoid", "e": 0.5, "n": 0.5 }}, "scale": [0.6, 0.25, 0.6], "translate": [1.5, 0.3, 0], "material": "M" }},
                     {{ "type": "sphere", "location": [-0.3, 1.6, -0.2], "radius": 0.25, "material": "M" }},
                     {{ "type": "quad", "points": [[-0.5, 2.5, 0.5], [0.5, 2.5, 0.5], [-0.5, 2.5, 1.5], [0.5, 2.5, 1.5]], "material": "E" }},
                     {{ "type": "volume", "min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], {density}, "albedo": [0.9, 0.8, 0.7], "g": 0.8 }}
@@ -1706,6 +1706,36 @@ pub mod tests {
         }).collect()
     }
 
+    /// Tori as the kernels' own primitives (`flat::Prim::Torus`, `pathtrace::PRIM_TORUS`), one
+    /// turned and stretched, in materials the kernels shade, casting shadows on each other and
+    /// the floor: the picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_tori_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.7, "minor": 0.25, "material": "R" },
+                  "rotate": { "roll": 90, "yaw": 30 }, "translate": [-0.6, 0.95, 0.3] },
+                { "type": "transform", "item": { "type": "torus", "major": 0.5, "minor": 0.2, "material": "G" },
+                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| matches!(p, crate::wavefront::flat::Prim::Torus { .. })).count() == 2);
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
     /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
     fn cards_scene() -> Scene {
@@ -1860,7 +1890,7 @@ pub mod tests {
         assert!(lost > 0.03, "the shadowed air takes {} of the picture's blue", lost);
     }
 
-    /// Shapes that aren't primitives (a torus, a cone) are kept whole and intersected by their
+    /// Shapes that aren't primitives (a superellipsoid, a cone) are kept whole and intersected by their
     /// own code, among primitives, whether their materials are the stages' or their own; they
     /// shadow and are shadowed as the rest.
     #[test]
@@ -1959,7 +1989,7 @@ pub mod tests {
         }
     }
 
-    /// A torus and a cone, which the host intersects, on a floor the kernels shade, under a sun
+    /// A superellipsoid and a cone, which the host intersects, on a floor the kernels shade, under a sun
     /// and a point light.
     fn shapes_scene() -> Scene {
         SceneFile::from_string(r#"{
@@ -1974,7 +2004,7 @@ pub mod tests {
             },
             "objects": [
                 { "type": "plane", "y": 0, "material": "F" },
-                { "type": "torus", "center": [-0.9, 0.3, 0], "major": 0.7, "minor": 0.3, "material": "C" },
+                { "type": "transform", "item": { "type": "superellipsoid", "e": 0.5, "n": 0.5 }, "scale": [0.9, 0.35, 0.9], "translate": [-0.9, 0.35, 0], "material": "C" },
                 { "type": "cone", "base": [1, 0, 0], "cap": [1, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "P" },
                 { "type": "sphere", "location": [0, 0.3, -1.2], "radius": 0.3, "material": "F" }
             ]

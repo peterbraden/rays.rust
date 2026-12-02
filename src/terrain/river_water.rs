@@ -118,13 +118,25 @@ pub fn concentration(flux: f64, q: f64) -> f64 {
 /// Mineral particles' absorption per g/m³ at wavelength `l` nm.
 fn particle_absorption(l: f64) -> f64 { 0.04 * (-0.012 * (l - 440.)).exp() }
 
-/// The water's optics for suspended sediment `c` g/m³: the colour it sends back (an
-/// irradiance reflectance) and its attenuation per metre, per channel.
-pub fn optics(c: f64) -> (Color, Color) {
-    let c = c.max(0.);
+/// Dissolved organic matter's absorption at 440 nm, m⁻¹, in water draining wet, wooded ground:
+/// humic and fulvic acids leached from soil, litter and peat, which stain forest and bog
+/// waters the colour of tea. Lakes' range from under 0.1 in alpine and arid catchments to over
+/// 10 in bogs (Kirk, "Light and Photosynthesis in Aquatic Ecosystems", 3rd ed., 2011, ch. 3);
+/// this, mid-range for forest lakes, is a model choice.
+pub const HUMIC: f64 = 1.5;
+
+/// Its absorption at wavelength `l` nm for 1 m⁻¹ at 440 nm: falling exponentially to the red,
+/// slope 0.018 nm⁻¹ (typical of lakes' coloured dissolved organic matter; the same source).
+fn humic_absorption(l: f64) -> f64 { (-0.018 * (l - 440.)).exp() }
+
+/// The water's optics for suspended sediment `c` g/m³ and dissolved organic matter absorbing
+/// `humic` m⁻¹ at 440 nm: the colour it sends back (an irradiance reflectance) and its
+/// attenuation per metre, per channel.
+pub fn optics(c: f64, humic: f64) -> (Color, Color) {
+    let (c, humic) = (c.max(0.), humic.max(0.));
     let channel = |k: usize| {
         let l = WAVELENGTHS[k];
-        let a = CLEAR[k] + c * particle_absorption(l);
+        let a = CLEAR[k] + c * particle_absorption(l) + humic * humic_absorption(l);
         let bb = WATER_BACKSCATTER * (l / 500.).powf(-4.32) + c * BACKSCATTER;
         (0.33 * bb / (a + bb), a + bb + c * SCATTER)
     };
@@ -303,7 +315,7 @@ impl LakeWaves {
 impl RiverWater {
     /// The water's attenuation per metre at scene point `p` (for light up through the surface).
     pub fn attenuation(&self, p: &Vector3<f64>) -> Color {
-        optics(self.flow(p).map_or(0., |f| f.0.turbidity)).1
+        optics(self.flow(p).map_or(0., |f| f.0.turbidity), self.relief.humic(&self.frame.on_planet(p).0)).1
     }
 
     /// The flow at scene point `p`, and its direction there (scene, unit); its Froude number
@@ -321,8 +333,8 @@ impl RiverWater {
     }
 
     /// The sea's water as it is here.
-    fn water(&self, node: &Node, foam: f64) -> PhysicalOcean {
-        let (body, attenuation) = optics(node.turbidity);
+    fn water(&self, node: &Node, foam: f64, p: &Vector3<f64>) -> PhysicalOcean {
+        let (body, attenuation) = optics(node.turbidity, self.relief.humic(&self.frame.on_planet(p).0));
         // Bubbles left by the foam pale the water and turn it green-blue.
         let bubbles = Color::new(0.01, 0.05, 0.06) * foam;
         PhysicalOcean {
@@ -377,7 +389,7 @@ impl MaterialModel for RiverWater {
         let waved = self.on_waves(r, intersection, flow.as_ref());
         let intersection = &waved;
         let Some((node, along, _)) = flow else {
-            return self.water(&Node::still(), 0.).scatter(r, intersection, s);
+            return self.water(&Node::still(), 0., &intersection.point).scatter(r, intersection, s);
         };
         let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4));
         // From above, foam scatters diffusely about the mean surface.
@@ -386,7 +398,7 @@ impl MaterialModel for RiverWater {
             let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
             return crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, &intersection.point, s);
         }
-        self.water(&node, cover).scatter(r, intersection, s)
+        self.water(&node, cover, &intersection.point).scatter(r, intersection, s)
     }
 
     fn sun_glint(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> Option<Color> {
@@ -394,7 +406,7 @@ impl MaterialModel for RiverWater {
         let waved = self.on_waves(r, intersection, flow.as_ref());
         let intersection = &waved;
         let node = self.flow(&intersection.point).map_or(Node::still(), |f| f.0);
-        self.water(&node, 0.).sun_glint(r, intersection, s)
+        self.water(&node, 0., &intersection.point).sun_glint(r, intersection, s)
     }
 }
 
@@ -481,8 +493,8 @@ mod tests {
 
     #[test]
     fn test_silt_brightens_and_browns_the_water_and_clouds_it() {
-        let (clear, clear_c) = optics(0.);
-        let (silty, silty_c) = optics(200.);
+        let (clear, clear_c) = optics(0., 0.);
+        let (silty, silty_c) = optics(200., 0.);
         // Clear water sends back little, most of it blue; silty water much more, most of it
         // red and green.
         assert!(clear.rgb.max() < 0.02 && clear.rgb.z > clear.rgb.x, "{:?}", clear);
@@ -491,8 +503,19 @@ mod tests {
         assert!((-clear_c.rgb.y).exp() > 0.8);
         assert!((-0.1 * silty_c.rgb.y).exp() < 0.01);
         // Reflectance saturates towards 0.33 b_b / b_b's limit as the water thickens with silt.
-        let (thick, _) = optics(5000.);
+        let (thick, _) = optics(5000., 0.);
         assert!(thick.rgb.max() < 0.33 && thick.rgb.x > silty.rgb.x);
+    }
+
+    #[test]
+    fn test_forest_water_is_brown_and_dark() {
+        let (clear, clear_c) = optics(0., 0.);
+        let (forest, forest_c) = optics(0., HUMIC);
+        // Its dissolved organic matter takes the blue most: the light it sends back is no
+        // longer bluest, and less of it.
+        assert!(forest.rgb.z < forest.rgb.y && forest.rgb.z < 0.5 * clear.rgb.z, "{:?} {:?}", forest, clear);
+        // Through a metre of it the bed's blue is mostly gone, its red barely touched.
+        assert!((-forest_c.rgb.z).exp() < 0.3 && (-forest_c.rgb.x).exp() > 0.5 * (-clear_c.rgb.x).exp());
     }
 
     #[test]

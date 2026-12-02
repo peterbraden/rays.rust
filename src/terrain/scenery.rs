@@ -743,6 +743,18 @@ impl Relief {
         self.treeline.or_else(|| self.climate.as_ref().map(|c| c.local(d, 0.).treeline(0.)))
     }
 
+    /// How much dissolved organic matter the water at `d` carries, as its absorption at 440 nm
+    /// (m⁻¹, `river_water::HUMIC` at most): water draining wet, wooded ground (from 400 to
+    /// 1200 mm of rain a year), none above the treeline, where little grows to stain it.
+    pub fn humic(&self, d: &Vector3<f64>) -> f64 {
+        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return 0. };
+        let rain = l.fields.at(&l.domain, crate::graph::Field::Precipitation, d, 0.).unwrap_or(0.);
+        // (Above the snowline is how far over the treeline plus `TREELINE_BELOW_SNOWLINE`.)
+        let h = self.base(d);
+        let above = l.fields.at(&l.domain, crate::graph::Field::Treeline, d, h).unwrap_or(0.);
+        crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
+    }
+
     /// The large-scale height at `d`, before synthetic detail: each layer blending into the
     /// next, coarser layers with the planet's own relief finer than their cells put back.
     pub fn base(&self, d: &Vector3<f64>) -> f64 {

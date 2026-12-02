@@ -218,6 +218,15 @@ impl Basins {
         hi - lo + self.step
     }
 
+    /// The level of the water drawn over `q` (`water`): the highest lake among the four samples
+    /// about it. (Where `q`'s ground is above it, the water is under the ground there.)
+    pub fn water_level(&self, q: Point) -> Option<f64> {
+        let (u, v) = self.at(q)?;
+        let m = self.n - 2;
+        let (i, j) = ((u.floor() as usize).min(m), (v.floor() as usize).min(m));
+        [(0, 0), (1, 0), (0, 1), (1, 1)].iter().filter_map(|&(a, b)| self.lake_level((j + b) * self.n + i + a)).reduce(f64::max)
+    }
+
     /// The level of the lake over `q`, if the sample nearest it is under one.
     pub fn lake(&self, q: Point) -> Option<f64> {
         let (u, v) = self.at(q)?;

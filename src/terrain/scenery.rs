@@ -410,7 +410,9 @@ impl Layer {
             Some(carve) => match carve.level(q, self.min_river_width) {
                 Some((level, half, grain)) if h < level - 0.05 || surfaced(half) => if h < level + 0.05 { RiverAt::Bed(grain) } else { RiverAt::Land },
                 Some(_) => RiverAt::Water,
-                None => match self.rivers.as_ref().and_then(|r| r.basins.get()?.lake(q)) {
+                // (By where the lakes' water is drawn, `Basins::water`, so that nothing is
+                // planted in it: by the sample nearest alone, trees stood in its shallows.)
+                None => match self.rivers.as_ref().and_then(|r| r.basins.get()?.water_level(q)) {
                     // Under a lake's surface (`terrain::basins`), its bed.
                     Some(level) if h < level + 0.05 => RiverAt::Bed(0.0005),
                     // In a river's channel above its water, where the mesh draws the channel:

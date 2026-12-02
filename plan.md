@@ -3652,6 +3652,22 @@ traversal, and 53fb484 wraps the traversal in a branch for shadows-only paths. S
 shape, not its work: register pressure or the translators' handling of a branch about an inlined
 traversal. #190 moved 0.33 s out of shade and added 0.16 s to intersect.
 
+Done (gpu-intersect-shape): the traversal outside any branch, and the deferred rays' state read
+from the path where used. The suite against its base (3ecaaa4, master with #193), pictures the
+same to the bit:
+
+| scene | before | after |
+|---|---|---|
+| ocean-boat, 1200x1200 at 128 | 29.5 s | 24.0 s |
+| lamps | 1.53 s | 1.14 s |
+| demo | 1.50 s | 1.20 s |
+| teapot-sky, glossy-sun | 0.27, 0.35 s | 0.21, 0.27 s |
+| block-terrain (the kernels on the CPU) | 3.88 s | 3.61 s |
+| cirrocumulus, cumulus, forest-aerial | | within 2% |
+
+Left: #193 (instancing, forests' cards) made every GPU scene 7 to 20% slower than 956779d without
+changing what they execute, as #188 had; and 104c401's 16 s for ocean-boat against 24 s now.
+
 Steps: bisect #188's branch by the stage table at a reduced size (600x600, 32 samples), then
 104c401..a636f59; for each step found, read what the kernel does that it didn't, and recover it
 for scenes that don't need it (as `5e6be966` left probe code out of scenes without media).

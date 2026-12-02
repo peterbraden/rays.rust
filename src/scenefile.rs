@@ -1147,6 +1147,7 @@ impl SceneFile {
             ground, temperature, dew_point,
             surface_inversion: num("surface_inversion", d.surface_inversion).max(0.),
             surface_depth: num("surface_depth", d.surface_depth).max(1.),
+            mixed_below: num("mixed_below", d.mixed_below).max(0.),
             lapse_rate: num("lapse_rate", d.lapse_rate * 1000.) / 1000.,
             inversion_base: num("inversion_base", d.inversion_base).max(0.),
             inversion_strength: num("inversion_strength", d.inversion_strength),

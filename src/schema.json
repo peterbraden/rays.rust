@@ -8656,6 +8656,7 @@
         {"name": "humidity", "kind": "number", "default": null, "doc": "Relative humidity at the ground's temperature, instead of a dew point.", "min": 0, "max": 1.2},
         {"name": "surface_inversion", "kind": "number", "default": 0, "doc": "How much colder the ground's air is than the top of the surface layer, K: a clear, calm night's chill.", "min": 0},
         {"name": "surface_depth", "kind": "number", "default": 150, "doc": "How deep the surface inversion is, m.", "min": 1},
+        {"name": "mixed_below", "kind": "number", "default": 0, "doc": "How high the morning's heating has mixed the surface layer, m: the fog's base lifts to it.", "min": 0},
         {"name": "lapse_rate", "kind": "number", "default": 9.76, "doc": "How the mixed layer cools with height, K/km."},
         {"name": "inversion_base", "kind": "number", "default": 1200, "doc": "The capping inversion's base above the ground, m.", "min": 0},
         {"name": "inversion_strength", "kind": "number", "default": 2, "doc": "How much warmer the cap's top is than its base, K."},

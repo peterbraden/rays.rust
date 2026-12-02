@@ -258,6 +258,8 @@ pub struct Weather {
     /// afternoon's lag, for heating.
     declination: f64,
     heating_sun: Option<Vector3<f64>>,
+    /// The sun's direction (geographic), not lagged: the surface layer's heat budget.
+    sun_geo: Option<Vector3<f64>>,
     synoptic: PerlinNoise,
     mesoscale: PerlinNoise,
     aloft: PerlinNoise,
@@ -321,7 +323,7 @@ impl Weather {
         let zonal = climate::energy_balance(&params.climate, 180);
         let seed = params.seed;
         let mut w = Weather {
-            frame, systems: vec![], ground, zonal, declination, heating_sun,
+            frame, systems: vec![], ground, zonal, declination, heating_sun, sun_geo,
             synoptic: PerlinNoise::shuffled(seed.wrapping_mul(7).wrapping_add(1)),
             mesoscale: PerlinNoise::shuffled(seed.wrapping_mul(7).wrapping_add(2)),
             aloft: PerlinNoise::shuffled(seed.wrapping_mul(7).wrapping_add(3)),
@@ -554,6 +556,59 @@ impl Weather {
         stretched(0.5 + a * w.cos() + b * w.sin())
     }
 
+    /// The surface layer's heat budget at `g` over the last day and a half (K·m, per unit of
+    /// the air's heat capacity, ρ c_p = 1200 J/(m³ K)): the cold it holds, and how much of that
+    /// the morning's heating has spent.
+    ///
+    /// By night the ground loses heat by longwave radiation, a net 12 to 27 W/m² once its own
+    /// heat flowing up from below is counted (more in dry air, more over snow, which insulates
+    /// the ground and radiates well), only when the air is `still` (clear and calm: cloud sends
+    /// the radiation back, wind mixes warmer air down). That cold gathers in the surface
+    /// inversion. By day the sun's heating, half of what the ground absorbs going into the air
+    /// (the rest into the ground and into evaporation), less what snow and fog reflect and
+    /// cloud stops, spends it from below, mixing the layer from the ground up, until it is
+    /// gone; then nothing gathers until the cooling outruns the heating again in the evening.
+    /// So the inversion deepens through the night, lingers a while after dawn, and in a snowy
+    /// winter, where the low sun on the snow can't spend it, lasts all day (R. B. Stull, "An
+    /// Introduction to Boundary Layer Meteorology", chapters 7 and 12: nocturnal cooling of
+    /// 500 to 1000 K·m; the mixed layer's growth by the heat put in).
+    fn surface_budget(&self, g: &Vector3<f64>, snow: f64, humidity: f64, overcast: f64, still: f64) -> (f64, f64) {
+        let Some(sun) = self.sun_geo else { return (0., 0.) };
+        const STEP: f64 = 0.5;
+        const HOURS: f64 = 36.;
+        let capacity = 1200.;
+        let loss = (12. + 15. * (1. - humidity).clamp(0., 1.) + 12. * snow) * still;
+        let albedo = 0.2 + 0.6 * snow;
+        let (mut cold, mut spent) = (0f64, 0f64);
+        let steps = (HOURS / STEP) as usize;
+        for k in 0..steps {
+            let hours_ago = HOURS - k as f64 * STEP;
+            // The sun as it was then: back about the axis, as `heating_sun` is.
+            let a = hours_ago / 24. * TAU;
+            let (c, sn) = (a.cos(), a.sin());
+            let then = Vector3::new(sun.x * c + sun.z * sn, sun.y, -sun.x * sn + sun.z * c);
+            let height = g.dot(&then).max(0.);
+            // Fog reflects much of the sunlight back up before it reaches the ground.
+            let fog = smoothstep(0., 400., cold - spent);
+            let heating = 0.5 * 1000. * height * (1. - albedo) * (1. - 0.75 * overcast) * (1. - 0.5 * fog);
+            let mut cooled = (loss - heating) * STEP * 3600. / capacity;
+            if cooled > 0. {
+                // Cooling first undoes the day's mixing, then chills further.
+                let undone = cooled.min(spent);
+                spent -= undone;
+                cooled -= undone;
+                cold += cooled;
+            } else {
+                spent -= cooled;
+                if spent >= cold {
+                    cold = 0.;
+                    spent = 0.;
+                }
+            }
+        }
+        (cold, spent)
+    }
+
     /// The boundary layer's sounding at `g` (`boundary_layer`), by the time of day.
     ///
     /// Over land the air at the ground warms by day and cools by night about the day's mean
@@ -578,24 +633,36 @@ impl Weather {
         let shape = 2. * smoothstep(-0.25, 0.55, sun * (1. - 0.6 * snow)) - 1.;
         let range = land * (3. + 7. * (1. - humidity).clamp(0., 1.));
         let calm = 1. - smoothstep(2.5, 7., wind);
-        let still = calm * (1. - 0.9 * overcast);
+        let still = calm * (1. - overcast);
         let night = (-shape).max(0.);
-        // Snow's chill: radiating through a still night and a short day, the inversion deepest
-        // in the dark of a high winter.
-        let snow_chill = 6. * snow * still * (1. - 0.6 * shape.max(0.));
-        let land_chill = range * night * still + snow_chill;
+        // The surface layer's cold, from the night's cooling less the morning's heating.
+        let (cold, spent) = self.surface_budget(g, snow, humidity, overcast, still);
+        let (surface_depth, chill, mixed_below) = if cold > 0. && land > 0. {
+            let depth = (7. * cold.sqrt()).clamp(30., 800.);
+            // How far up the heating has mixed it: what of the cold it has spent, of a layer
+            // chilled as (1 - h/depth)², is 1 - (1 - u)² (1 + 2u) at u = mixed / depth.
+            let f = (spent / cold).clamp(0., 1.);
+            let (mut lo, mut hi) = (0f64, 1f64);
+            for _ in 0..30 {
+                let u = 0.5 * (lo + hi);
+                if 1. - (1. - u) * (1. - u) * (1. + 2. * u) < f { lo = u } else { hi = u }
+            }
+            (depth, land * 3. * cold / depth, lo * depth)
+        } else {
+            (60., 0., 0.)
+        };
         let sea_chill = sea * 3. * remap(humidity, 0.85, 1.) * (1. - instability) * (1. - 0.5 * smoothstep(5., 12., wind));
-        let warming = range * shape.max(0.) - range * night * (0.3 + 0.7 * still);
-        let surface_inversion = land_chill + sea_chill;
-        let t = temperature + warming - snow_chill - sea_chill;
-        let surface_depth = 60. + 140. * night + 250. * snow * still;
+        // The residual layer warms by day and cools a little at night; the ground's air is
+        // colder by the surface layer's chill.
+        let t = temperature + range * shape.max(0.) - 0.3 * range * night - chill - sea_chill;
+        let surface_inversion = (chill - DRY_LAPSE * surface_depth).max(0.) + sea_chill;
         // The mixed layer holds the vapour of air at the day's mean temperature and humidity,
         // short of saturating at the ground itself (that is the low cloud's, as stratus).
         let p = BoundaryLayer::pressure(ground);
         let q = humidity * saturation_mixing_ratio(temperature + 273.15, p);
         let td = dew_point(q, p) - 273.15;
         let mut air = BoundaryLayer {
-            ground, temperature: t, dew_point: td, surface_inversion, surface_depth: surface_depth.max(1.),
+            ground, temperature: t, dew_point: td, surface_inversion, surface_depth: surface_depth.max(1.), mixed_below,
             // The subsidence inversion lies on the surface layer's, where they meet.
             lapse_rate: DRY_LAPSE, inversion_base: inversion.max(surface_depth + 100.), inversion_strength: (0.8 + 5. * subsidence) * (1. - 0.7 * instability),
             inversion_depth: 200., free_lapse: 0.006 + 0.0025 * instability, dryness: (0.6 - 0.4 * subsidence).clamp(0.1, 1.),
@@ -734,7 +801,7 @@ impl Weather {
         // fall shows several times the extinction.
         let mut rain_rate = e.rain + 1.5 * stratiform * (1. - smoothstep(2000., 3500., mid.base)) * mid.cover;
         rain_rate *= p.humidity.min(1.5);
-        let snow = if air.temperature < 1. { 3. } else { 1. };
+        let snow = if air.temperature_at(ground, 0., 1.) < 1. { 3. } else { 1. };
         let rain = crate::procedural::precipitation::rain_extinction(rain_rate) * snow;
         let rain_base = if mid.cover > low.cover { mid.base } else { low.base.min(mid.base) };
         // Falling through dry air it evaporates within a few hundred metres: virga.
@@ -745,7 +812,7 @@ impl Weather {
             deep: Cloud { cover: deep, base, top: deep_top.max(base + 2000.), form: 1. },
             rain, rain_base, rain_fall,
             wind: self.wind_aloft(g, latd),
-            temperature: air.temperature, humidity, ground, tropopause, air,
+            temperature: air.temperature_at(ground, 0., 1.), humidity, ground, tropopause, air,
         }
     }
 
@@ -1020,6 +1087,55 @@ mod tests {
         Weather::new(p, None)
     }
 
+    /// The sounding at 50°N, 10°E, inland and still, `hour` hours after noon, the sun at
+    /// declination `declination` degrees: (temperature, humidity) the day's mean.
+    fn sounding_at(hour: f64, declination: f64, temperature: f64, humidity: f64) -> crate::weather::boundary_layer::BoundaryLayer {
+        let mut p = WeatherParams::new(1);
+        p.map_size = 32;
+        p.site = (50., 10.);
+        let frame = GeoFrame::new(50., 10.);
+        p.sun = Some(frame.to_scene(&Weather::geo(declination, 10. - 15. * hour)));
+        let w = Weather::new(p, None);
+        w.boundary_layer(&w.frame.up, temperature, 100., humidity, 1., 0., 800., 0.1, 0.2, 900., 0., 1.)
+    }
+
+    #[test]
+    fn test_fog_forms_overnight_and_burns_off_in_the_morning() {
+        // An autumn night, the sun rising about 6:40.
+        let fog = |hour: f64| {
+            let a = sounding_at(hour - 12., -5., 9., 0.9);
+            (a.fog_layer(a.ground, 1., 0.), a)
+        };
+        let (evening, _) = fog(19.);
+        let (dawn, a) = fog(6.5);
+        let (morning, m) = fog(10.);
+        let (noon, n) = fog(12.5);
+        assert!(evening.is_none_or(|l| l.1 < dawn.unwrap().1), "{:?} {:?}", evening, dawn);
+        let (base, top) = dawn.unwrap_or_else(|| panic!("fog at dawn: {:?}", a));
+        assert!(base == 0. && top > 20., "{} {}", base, top);
+        // Mid-morning it lifts from the ground, or has gone; by noon it is gone.
+        assert!(m.mixed_below > 0. && morning.is_none_or(|l| l.0 > 0.), "{:?} {:?}", morning, m);
+        assert!(noon.is_none() && n.surface_inversion < 0.5, "{:?} {:?}", noon, n);
+    }
+
+    #[test]
+    #[ignore]
+    fn print_a_morning() {
+        for k in 0..30 {
+            let hour = 16. + k as f64;
+            let a = sounding_at(hour % 24. - 12., -5., 9., 0.9);
+            println!("{:4.1} h: T {:5.1} Td {:5.1} S {:4.1} over {:4.0} mixed {:4.0}  fog {:?}", hour % 24., a.temperature, a.dew_point,
+                a.surface_inversion, a.surface_depth, a.mixed_below, a.fog_layer(a.ground, 1., 0.));
+        }
+    }
+
+    #[test]
+    fn test_inversion_lasts_the_day_over_snow() {
+        // Midwinter, a snowy mean of -6 °C: at noon the low sun hasn't spent the night's cold.
+        let a = sounding_at(0.5, -22., -6., 0.85);
+        assert!(a.surface_inversion > 3. && a.mixed_below < a.surface_depth, "{:?}", a);
+    }
+
     #[test]
     fn test_clear_calm_winter_nights_make_ground_fog() {
         let w = with_sun(-30.);
@@ -1037,9 +1153,7 @@ mod tests {
         // By day it has gone.
         let day = with_sun(15.).boundary_layer(&g, 1., 100., 0.85, 1., 0., 800., 0.1, 0.2, 900., 0., 1.);
         assert_eq!(day.fog_depth(100., 1., 0.), 0.);
-        // Unless the ground is snowy: the low winter sun doesn't break the inversion.
-        let snowy = with_sun(15.).boundary_layer(&g, -6., 100., 0.85, 1., 0., 800., 0.1, 0.2, 900., 0., 1.);
-        assert!(snowy.surface_inversion > 3., "{:?}", snowy);
+        // (Over snow it lasts the day: `test_inversion_lasts_the_day_over_snow`.)
         assert!(day.surface_inversion < 0.5, "{:?}", day);
     }
 

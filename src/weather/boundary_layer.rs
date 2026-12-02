@@ -114,6 +114,10 @@ pub struct BoundaryLayer {
     /// ground, and how deep it is (m).
     pub surface_inversion: f64,
     pub surface_depth: f64,
+    /// How high (m) the morning's heating has mixed the surface layer from the ground up:
+    /// below it the air is stirred to the same potential temperature, so the inversion and
+    /// any fog in it begin there, the fog's base lifting as the sun burns it off from below.
+    pub mixed_below: f64,
     /// How the mixed layer cools with height, K/m (dry adiabatic when mixed).
     pub lapse_rate: f64,
     /// The capping inversion: its base above the ground (m, the mixed layer's top), how much
@@ -168,7 +172,7 @@ impl Default for BoundaryLayer {
     /// 2 K cap, continental aerosol.
     fn default() -> BoundaryLayer {
         BoundaryLayer {
-            ground: 0., temperature: 15., dew_point: 8., surface_inversion: 0., surface_depth: 150.,
+            ground: 0., temperature: 15., dew_point: 8., surface_inversion: 0., surface_depth: 150., mixed_below: 0.,
             lapse_rate: DRY_LAPSE, inversion_base: 1200., inversion_strength: 2., inversion_depth: 200.,
             free_lapse: 0.0065, dryness: 0.5, aerosol: Aerosol::preset("continental").unwrap(), trapping: 1.,
         }
@@ -259,16 +263,26 @@ impl BoundaryLayer {
     /// cold air pools on, `pool` times as much as over open ground: as first chilled, most at
     /// the floor and none at the layer's top; and as fog matures (`mature_fog`), the air through
     /// the fog's depth held just below its dew point (by `SUBSATURATION`, more towards the top,
-    /// where mature fog holds most water), the inversion over its top.
+    /// where mature fog holds most water), the inversion over its top. Below `mixed_below`
+    /// (deeper in a pool, as the layer is) the morning's heating has mixed it.
     pub fn surface_chill(&self, z: f64, above: f64, pool: f64) -> f64 {
         if self.surface_inversion <= 0. {
             return 0.;
         }
         let depth = self.layer_depth(pool);
-        let x = (above / depth).clamp(0., 1.);
-        let first = self.chill() * pool * (1. - x) * (1. - x);
         let floor = z - above;
+        // The morning's heating: below `mixed` the air is stirred to the potential temperature
+        // the night's inversion had at its top, having spent `burned` of the night's cold.
+        let mixed = (self.mixed_below * pool.sqrt()).min(depth);
+        let u = mixed / depth;
+        let burned = 1. - (1. - u) * (1. - u) * (1. + 2. * u);
+        let x = (above.max(mixed) / depth).clamp(0., 1.);
+        let first = self.chill() * pool * (1. - x) * (1. - x);
+        if mixed > 0. && above < mixed {
+            return first;
+        }
         let (fog, maturity) = self.mature_fog(floor, pool);
+        let maturity = maturity * (1. - burned);
         if maturity <= 0. {
             return first;
         }
@@ -390,16 +404,28 @@ impl BoundaryLayer {
         1. + if self.surface_inversion > 0. { self.trapping.max(0.) * (self.surface_inversion * pool).min(10.) / 5. } else { 0. }
     }
 
-    /// How deep fog is over a floor at altitude `floor` (m): the height above it up to which
+    /// The fog over a floor at altitude `floor` (m): its base and top above the floor, where
     /// the surface layer, chilled `pool` times as much as over open ground and warmed by
-    /// `warmth` K, condenses fog (`liquid_at`); 0 if it doesn't at the floor.
-    pub fn fog_depth(&self, floor: f64, pool: f64, warmth: f64) -> f64 {
+    /// `warmth` K, condenses fog (`liquid_at`); None where there is none. Its base is above the
+    /// floor once the morning's heating has mixed the air under it (`mixed_below`).
+    pub fn fog_layer(&self, floor: f64, pool: f64, warmth: f64) -> Option<(f64, f64)> {
         let step = 1.;
+        let limit = self.chilled_height(floor, pool);
+        let mut layer: Option<(f64, f64)> = None;
         let mut h = 0.;
-        while self.liquid_at(floor + h, h, pool, warmth) > 0. {
+        while h <= limit {
+            if self.liquid_at(floor + h, h, pool, warmth) > 0. {
+                layer = Some(layer.map_or((h, h + step), |(b, _)| (b, h + step)));
+            }
             h += step;
         }
-        h
+        layer
+    }
+
+    /// How high fog reaches over a floor at altitude `floor` (m): its top (`fog_layer`), 0
+    /// where there is none.
+    pub fn fog_depth(&self, floor: f64, pool: f64, warmth: f64) -> f64 {
+        self.fog_layer(floor, pool, warmth).map_or(0., |l| l.1)
     }
 
     /// A thermal's ascent from the ground: `excess` K warmer than the air there, mixing
@@ -477,6 +503,19 @@ mod tests {
         assert!(b.fog_depth(0., 2., 0.) > depth + 20.);
         // A drier night has none.
         assert_eq!(BoundaryLayer { dew_point: 1., ..b }.fog_depth(0., 1., 0.), 0.);
+    }
+
+    #[test]
+    fn test_morning_heating_lifts_the_fog() {
+        let night = BoundaryLayer { temperature: 4., dew_point: 6., surface_inversion: 6., surface_depth: 150., ..Default::default() };
+        let (base, top) = night.fog_layer(0., 1., 0.).unwrap();
+        assert_eq!(base, 0.);
+        // Mixed from below, the fog's base lifts from the ground, its top as it was.
+        let morning = BoundaryLayer { mixed_below: 0.5 * top, ..night };
+        let (b, t) = morning.fog_layer(0., 1., 0.).expect("lifted, not gone");
+        assert!(b > 0.2 * top && (t - top).abs() < 0.25 * top, "{} {} against {}", b, t, top);
+        // Mixed through, it is gone.
+        assert!(BoundaryLayer { mixed_below: 150., ..night }.fog_layer(0., 1., 0.).is_none());
     }
 
     #[test]

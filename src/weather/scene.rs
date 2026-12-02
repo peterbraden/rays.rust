@@ -140,7 +140,8 @@ pub fn expand(objects: Vec<Value>) -> Vec<Value> {
 
 /// The boundary layer at the scene's origin, as a `boundary_layer` object (fog and haze over
 /// the scene's ground, `procedural::fog`), its sounding the weather's there: added where the
-/// weather makes fog (with `"fog"` absent or `"auto"`), always with `"fog": true` or an object
+/// weather makes fog, or a surface inversion that may pool it in valleys (with `"fog"` absent
+/// or `"auto"`), always with `"fog": true` or an object
 /// (whose fields override the object's: `extent`, `resolution`, scattering...), never with
 /// `false`.
 pub fn boundary_layer(w: &Value, planet: bool) -> Option<Value> {
@@ -151,7 +152,9 @@ pub fn boundary_layer(w: &Value, planet: bool) -> Option<Value> {
     let weather = weather_of(w);
     let c = weather.column(&weather.frame.up);
     let depth = c.fog();
-    if !(spec.is_object() || *spec == Value::Bool(true)) && depth <= 0. {
+    // With a surface inversion there may be fog pooled in the valleys though none on the open
+    // ground at the origin (as it forms in the evening, and as it burns off).
+    if !(spec.is_object() || *spec == Value::Bool(true)) && depth <= 0. && c.air.surface_inversion < 0.5 {
         return None;
     }
     let a = &c.air;
@@ -159,7 +162,7 @@ pub fn boundary_layer(w: &Value, planet: bool) -> Option<Value> {
     let mut o = serde_json::json!({
         "type": "boundary_layer", "center": [0, 0], "extent": 15000, "resolution": 256,
         "ground": a.ground, "temperature": a.temperature, "dew_point": a.dew_point,
-        "surface_inversion": a.surface_inversion, "surface_depth": a.surface_depth, "lapse_rate": a.lapse_rate * 1000.,
+        "surface_inversion": a.surface_inversion, "surface_depth": a.surface_depth, "mixed_below": a.mixed_below, "lapse_rate": a.lapse_rate * 1000.,
         "inversion_base": a.inversion_base, "inversion_strength": a.inversion_strength, "inversion_depth": a.inversion_depth,
         "free_lapse": a.free_lapse * 1000., "dryness": a.dryness, "trapping": a.trapping,
         "aerosol": { "extinction": a.aerosol.extinction, "nuclei": a.aerosol.nuclei, "growth": a.aerosol.growth },

@@ -64,12 +64,16 @@ Each column of the weather also has a sounding of its lowest kilometre or two
 (`weather::boundary_layer`), and fog, haze and whether cumulus can form all come from it
 rather than being separate cases:
 
-- **The time of day.** Over land the air at the ground warms by day and cools by night about
-  the day's mean temperature, more in dry air (3 to 10 K either way), following the sun
-  `convection_lag` hours behind. On a clear, calm night the cooling is held in a **surface
-  inversion**. It lasts into the morning, until the sun mixes it away. Over snow (a mean below
-  freezing) the low sun hardly warms the ground, so in winter it lasts all day, colder and
-  deeper. Near a high's centre the wind dies away, so its nights are calm. Over the sea, humid
+- **The time of day.** Over land the air warms by day and cools by night about the day's mean
+  temperature, more in dry air (3 to 10 K either way), following the sun `convection_lag` hours
+  behind. The **surface inversion** comes from a heat budget over the last day and a half
+  (`Weather::surface_budget`). On clear, calm nights the ground loses 12 to 27 W/m² net by
+  radiation, more in dry air and over snow, and that cold gathers in the inversion, which
+  deepens through the night. In the morning half of the sunlight the ground absorbs (less what
+  snow and fog reflect, or cloud stops) heats the air. That heat mixes the layer from the ground
+  up (`mixed_below`), so fog's base lifts from the ground and the fog thins as the night's cold
+  is spent, until it is gone. An autumn fog at 47°N clears by mid-morning. Over snow (a mean
+  below freezing) the low sun can't spend the cold, so in winter the inversion lasts all day. Near a high's centre the wind dies away, so its nights are calm. Over the sea, humid
   air over cooler water makes a shallow inversion of its own (advection fog).
 - **The cap.** The mixed layer is capped by an inversion as strong as the subsidence makes it,
   with dry air above. Over the sea it is low over cool water, under the stratocumulus, and

@@ -352,6 +352,16 @@ impl Layer {
         }
     }
 
+    /// The level of the water drawn over `d` by this layer's rivers (`rivers::Carve::level`)
+    /// or lakes (the flat water of `Basins::water`, over the squares between samples about a
+    /// lake), if any: the ground may stand above it, hiding it.
+    fn water_surface(&self, d: &Vector3<f64>) -> Option<f64> {
+        let q = self.tangent(d).map(|(x, z)| [x, z])?;
+        let rivers = self.rivers.as_ref()?;
+        rivers.carve.get().and_then(|c| c.level(q, self.min_river_width)).map(|(level, ..)| level)
+            .or_else(|| rivers.basins.get()?.water_level(q))
+    }
+
     fn half(&self) -> f64 {
         match self.domain.layout { Layout::Patch { n, spacing, .. } => n as f64 * spacing / 2., Layout::Sphere { .. } => f64::INFINITY }
     }
@@ -812,14 +822,19 @@ impl Relief {
         }).fold(0., f64::max)
     }
 
-    /// What a thing stands on at `d`: the ground (`height`), or over the sea (`Layer::near_sea`,
-    /// where an `ocean` after the landscape is drawn) its surface at sea level where that is
-    /// higher. (A camera put a height above the ground over the sea was under the water.)
+    /// What a thing stands on at `d`: the ground (`height`), or the water over it where that is
+    /// higher: a river's or a lake's the finest layer there draws (`Layer::water_surface`), or
+    /// over the sea (`Layer::near_sea`, where an `ocean` after the landscape is drawn) its
+    /// surface at sea level. (A camera put a height above the ground over the sea was under
+    /// the water.)
     pub fn surface(&self, d: &Vector3<f64>) -> f64 {
         let h = self.height(d, &self.slope(d), 1.);
+        let finest = self.layers.iter().find(|l| l.contains(d));
+        // Rivers' and lakes' water, where the finest layer draws them (a camera placed by
+        // the ground alone stood under a lake 3 m deep, seeing only its underside).
+        let h = finest.and_then(|l| l.water_surface(d)).map_or(h, |w| h.max(w));
         if h >= 0. { return h; }
-        let sea = self.layers.iter().find(|l| l.contains(d)).is_some_and(|l| l.near_sea(d));
-        if sea { 0. } else { h }
+        if finest.is_some_and(|l| l.near_sea(d)) { 0. } else { h }
     }
 
     /// The large-scale height at `d`, before synthetic detail: each layer blending into the

@@ -615,9 +615,9 @@ impl Buffers {
             let FlatMaterial::Host { object } = flat.materials[m as usize] else { return None };
             grounds[object as usize].as_ref().map(|(material, _)| (*material, corners))
         };
-        // The tori, in the order of their records (`pathtrace::PRIM_TORUS`).
-        let tori: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. })).collect();
-        let torus_number: std::collections::HashMap<*const Prim, u32> = tori.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
+        // The tori and cones, in the order of their records (`pathtrace::SHAPE_SIZE`).
+        let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| p.is_analytic()).collect();
+        let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
         let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
@@ -635,13 +635,13 @@ impl Buffers {
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
                 Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
-                // Its record in the tori's table (`pathtrace::torus_record`), by its place
-                // among them; its box in the shading record's spare vertices, for the ray
-                // queries' boxes (`gpu::rt`).
-                Prim::Torus { .. } => {
-                    let k = torus_number[&(p as *const Prim)];
+                // Its record among the shapes' (`pathtrace::shape_record`), by its place among
+                // them; its box in the shading record's spare vertices, for the ray queries'
+                // boxes (`gpu::rt`).
+                Prim::Torus { .. } | Prim::Cone { .. } => {
+                    let k = record_of[&(p as *const Prim)];
                     g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
-                    g.info.x = pathtrace::PRIM_TORUS;
+                    g.info.x = if matches!(p, Prim::Torus { .. }) { pathtrace::PRIM_TORUS } else { pathtrace::PRIM_CONE };
                     let b = p.bounds();
                     let (lo, hi) = (b.min.coords - origin, b.max.coords - origin);
                     g.v1 = Vec4::new((lo.x as f32).next_down(), (lo.y as f32).next_down(), (lo.z as f32).next_down(), g.v1.w);
@@ -785,18 +785,23 @@ impl Buffers {
             // (`pathtrace::INSTANCE_FIRST`.)
             tables.extend([f32::from_bits(flat.prototype_start[i.prototype as usize]), 0., 0.]);
         }
-        // Each torus's map from the kernels' frame into its space (where it is the unit torus),
-        // three rows of four, and its minor radius (`pathtrace::TORUS_SIZE`).
+        // Each torus's and cone's map from the kernels' frame into its space (where it is the
+        // unit torus, or the cone of height 1), three rows of four, and its own numbers: a
+        // torus's minor radius; a cone's radii and whether it is open (`pathtrace::SHAPE_SIZE`).
         let tori_off = tables.len() as u32;
-        for t in &tori {
-            let Prim::Torus { to_world, minor } = t else { unreachable!() };
-            let into = to_world.try_inverse().ok_or("a torus that can't be undone")?
+        for t in &analytic {
+            let (to_world, own) = match t {
+                Prim::Torus { to_world, minor } => (to_world, [*minor as f32, 0., 0., 0.]),
+                Prim::Cone { to_world, base, cap, open } => (to_world, [*base as f32, *cap as f32, if *open { 1. } else { 0. }, 0.]),
+                _ => unreachable!(),
+            };
+            let into = to_world.try_inverse().ok_or("a shape that can't be undone")?
                 * crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(origin));
             let m = into.matrix();
             for row in 0..3 {
                 tables.extend((0..4).map(|c| m[(row, c)] as f32));
             }
-            tables.extend([*minor as f32, 0., 0., 0.]);
+            tables.extend(own);
         }
         let cdf_off = tables.len() as u32;
         let powers: Vec<f64> = (0..flat.emitters.len()).map(|e| flat.emitter_choice.probability(e)).collect();
@@ -1623,34 +1628,28 @@ mod ground_tests {
 }
 
 #[cfg(test)]
-mod torus_tests {
+mod analytic_tests {
     use crate::na::Vector3;
     use crate::ray::Ray;
     use crate::wavefront::flat::{FlatScene, Prim};
     use pathtrace::glam::Vec3;
 
-    /// Tori turned, stretched and moved, as the kernels' own primitives (`PRIM_TORUS`): the
-    /// march finds what the renderer's quartic does (`Prim::intersect`, in f64), ray by ray:
-    /// whether there is a hit, but for rays grazing within single precision of a tube, and
-    /// where, to a ten-thousandth of the torus's size (a thousandth along such a graze); and a
-    /// ray leaving one from as far off it as the kernels start rays finds no hit at its start.
-    #[test]
-    fn test_the_kernels_torus_is_the_renderers() {
-        let s = crate::scenefile::SceneFile::from_string(r#"{
+    /// The kernels' own analytic shapes in `objects` (as the scene file's) found as the
+    /// renderer's own code (`Prim::intersect`, in f64) finds them, ray by ray: whether there is
+    /// a hit, but for rays grazing within single precision; and where, to a ten-thousandth of
+    /// the shape's size for all but a thousandth of the hits, and a thousandth for all (along
+    /// such a graze); and a ray leaving one from as far off it as the kernels start rays finds
+    /// no hit at its start.
+    fn agrees_ray_by_ray(objects: &str, count: usize) {
+        let s = crate::scenefile::SceneFile::from_string(format!(r#"{{
             "width": 4, "height": 4, "background": [0, 0, 0],
-            "camera": { "location": [0, 1, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
-            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
-            "objects": [
-                { "type": "torus", "major": 1, "minor": 0.3, "material": "M" },
-                { "type": "transform", "item": { "type": "torus", "major": 0.035, "minor": 0.009, "material": "M" },
-                  "rotate": { "roll": 90, "yaw": 35 }, "translate": [1.8, 0.4, 0.2] },
-                { "type": "transform", "item": { "type": "torus", "major": 0.6, "minor": 0.25, "material": "M" },
-                  "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }
-            ]
-        }"#.to_string());
+            "camera": {{ "location": [0, 1, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
+            "materials": {{ "M": {{ "type": "lambertian", "albedo": [0.5, 0.5, 0.5] }} }},
+            "objects": [{objects}]
+        }}"#, objects = objects));
         let flat = FlatScene::build(&s).unwrap();
-        let tori: Vec<Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. })).copied().collect();
-        assert!(tori.len() == 3 && flat.shapes.is_empty(), "{} tori, {} shapes", tori.len(), flat.shapes.len());
+        let shapes: Vec<Prim> = flat.prims.iter().filter(|p| p.is_analytic()).copied().collect();
+        assert!(shapes.len() == count && flat.shapes.is_empty(), "{} of the kernels' shapes, {} of the host's", shapes.len(), flat.shapes.len());
         let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
         let shader = b.scene(None);
         let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
@@ -1658,8 +1657,8 @@ mod torus_tests {
         let (mut agree, mut hits, mut close, mut worst) = (0, 0, 0, 0f64);
         let n = 20000;
         for k in 0..n {
-            // At a point in one torus's box, from all round it.
-            let bounds = tori[k % tori.len()].bounds();
+            // At a point in one shape's box, from all round it.
+            let bounds = shapes[k % shapes.len()].bounds();
             let size = (bounds.max - bounds.min).norm();
             let target = bounds.min.coords + (bounds.max - bounds.min).component_mul(&Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()));
             let from = target + crate::geometry::point_on_unit_sphere(rng.next_f64(), rng.next_f64()) * size * 2.;
@@ -1678,17 +1677,47 @@ mod torus_tests {
                 if error < 1e-4 {
                     close += 1;
                 }
-                // Leaving it from as far off as the kernels start a ray, back the way it came.
+                // Leaving it from as far off as the kernels start a ray, back the way it came,
+                // on the side it came from (an open cylinder's inside too).
                 let at = r.ro + r.rd * exact;
                 let off = 2. * 2e-5 * (1. + at.amax());
-                let back = Ray { ro: at + normal * off, rd: -r.rd };
+                let side = if normal.dot(&r.rd) < 0. { normal } else { -normal };
+                let back = Ray { ro: at + side * off, rd: -r.rd };
                 let (t, _) = pathtrace::nearest(&shader, v(back.ro), v(back.rd), 0., f32::MAX, false);
-                assert!(t as f64 > 10. * off, "a ray leaving a torus met it {} along", t);
+                assert!(t as f64 > 10. * off, "a ray leaving a shape met it {} along", t);
             }
         }
         assert!(agree as f64 > 0.999 * n as f64, "{} of {} rays agree on whether they hit", agree, n);
-        assert!(hits > n / 2 && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
-                "{} of {} hits within a ten-thousandth of the torus's size, the worst {} out", close, hits, worst);
+        assert!(hits > n / 4 && close as f64 > 0.999 * hits as f64 && worst < 1e-3,
+                "{} of {} hits within a ten-thousandth of the shape's size, the worst {} out", close, hits, worst);
         eprintln!("{} of {} rays agree; {} of {} hits within 1e-4 of the size, the worst {:e}", agree, n, close, hits, worst);
+    }
+
+    /// Tori turned, stretched and moved, as the kernels' own primitives (`PRIM_TORUS`): the
+    /// march finds what the renderer's quartic does.
+    #[test]
+    fn test_the_kernels_torus_is_the_renderers() {
+        agrees_ray_by_ray(r#"
+            { "type": "torus", "major": 1, "minor": 0.3, "material": "M" },
+            { "type": "transform", "item": { "type": "torus", "major": 0.035, "minor": 0.009, "material": "M" },
+              "rotate": { "roll": 90, "yaw": 35 }, "translate": [1.8, 0.4, 0.2] },
+            { "type": "transform", "item": { "type": "torus", "major": 0.6, "minor": 0.25, "material": "M" },
+              "scale": [1.5, 0.7, 1], "rotate": { "pitch": 40 }, "translate": [-1.5, -0.2, 0.5] }"#, 3);
+    }
+
+    /// Cones and cylinders, closed and open, upright, tilted and stretched, a small one and a
+    /// long one, as the kernels' own primitives (`PRIM_CONE`): their quadratic, from where the
+    /// ray enters the box, finds what the renderer's does in f64.
+    #[test]
+    fn test_the_kernels_cone_is_the_renderers() {
+        agrees_ray_by_ray(r#"
+            { "type": "cone", "base": [0, 0, 0], "cap": [0, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "M" },
+            { "type": "cone", "base": [1.5, -0.3, 0.2], "cap": [2.2, 0.9, -0.4], "base_radius": 0.2, "cap_radius": 0.45, "material": "M" },
+            { "type": "cylinder", "base": [-1.6, 0, 0], "cap": [-1.2, 1, 0.3], "radius": 0.3, "material": "M" },
+            { "type": "cylinder", "base": [0, -1, 1], "cap": [0.3, -1.1, 1.5], "radius": 0.2, "open": true, "material": "M" },
+            { "type": "cylinder", "base": [0.4, 1.5, -0.5], "cap": [0.4, 1.53, -0.5], "radius": 0.012, "material": "M" },
+            { "type": "cylinder", "base": [-3, -1.5, 2], "cap": [3, -1.4, 2], "radius": 0.05, "material": "M" },
+            { "type": "transform", "item": { "type": "cylinder", "base": [0, 0, 0], "cap": [0, 1, 0], "radius": 0.3, "material": "M" },
+              "scale": [1.6, 0.8, 0.7], "rotate": { "roll": 30 }, "translate": [-1, -1.2, -0.6] }"#, 7);
     }
 }

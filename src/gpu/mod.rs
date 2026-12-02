@@ -2529,9 +2529,10 @@ mod tests {
     }
 
     #[test]
-    fn test_tori_on_the_device_are_the_cpus() {
-        // Tori as the kernels' own primitives (`pathtrace::PRIM_TORUS`; with ray queries,
-        // boxes the march tests, `rt::prim_box`): the device's picture is the CPU's kernels'.
+    fn test_tori_and_cones_on_the_device_are_the_cpus() {
+        // Tori, cones and cylinders as the kernels' own primitives (`pathtrace::PRIM_TORUS`,
+        // `PRIM_CONE`; with ray queries, boxes they test, `rt::prim_box`): the device's picture
+        // is the CPU's kernels'.
         let s = SceneFile::from_string(r#"{
             "width": 24, "height": 16, "supersamples": 64, "max_depth": 4, "background": [0.4, 0.5, 0.7],
             "sun": { "direction": [-1, 2, -1], "intensity": 2 },
@@ -2543,10 +2544,12 @@ mod tests {
                 { "type": "transform", "item": { "type": "torus", "major": 0.7, "minor": 0.25, "material": "R" },
                   "rotate": { "roll": 90, "yaw": 30 }, "translate": [-0.6, 0.95, 0.3] },
                 { "type": "transform", "item": { "type": "torus", "major": 0.5, "minor": 0.2, "material": "G" },
-                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] } ]
+                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] },
+                { "type": "cone", "base": [0.2, 0, 0.9], "cap": [0.2, 1.1, 0.9], "base_radius": 0.35, "cap_radius": 0.05, "material": "G" },
+                { "type": "cylinder", "base": [-1.2, 0.2, -0.6], "cap": [-0.5, 0.2, -0.8], "radius": 0.2, "open": true, "material": "R" } ]
         }"#.to_string());
         let flat = FlatScene::build(&s).unwrap();
-        assert!(flat.shapes.is_empty());
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| p.is_analytic()).count() == 4);
         let mut gpu = match GpuRenderer::new(&s, &flat) {
             Ok(g) => g,
             Err(e) => {
@@ -2554,14 +2557,14 @@ mod tests {
                 return;
             },
         };
-        eprintln!("tori traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        eprintln!("tori and cones traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
         gpu.render(&s, &flat, &rc, |_| ());
         let gpu_image = rc.lock().unwrap().snapshot();
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
         crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let cpu_image = rc.lock().unwrap().snapshot();
-        // Pixel by pixel too: a torus missed or its normals turned would show in a few.
+        // Pixel by pixel too: a shape missed or its normals turned would show in a few.
         let mut worst = 0f64;
         for (g, c) in gpu_image.pixels.iter().zip(&cpu_image.pixels) {
             worst = worst.max((g.rgb - c.rgb).norm() / (0.05 + c.rgb.norm()));

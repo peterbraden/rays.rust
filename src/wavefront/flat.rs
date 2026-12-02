@@ -53,6 +53,11 @@ pub enum Prim {
     /// (`algebraic::Torus`), moved by `to_world`: exactly, by its quartic here, and in the
     /// kernels by marching its distance (`pathtrace::PRIM_TORUS`). Never a light.
     Torus { to_world: crate::na::Affine3<f64>, minor: f64 },
+    /// A truncated cone (`cone::Cone`, a cylinder if its radii are equal) of height 1 up its
+    /// y axis from the origin, of radius `base` there and `cap` at the top, closed by discs
+    /// unless `open`, moved by `to_world`: exactly, by its quadratic, here and in the kernels
+    /// (`pathtrace::PRIM_CONE`). Never a light (as a light it is tessellated).
+    Cone { to_world: crate::na::Affine3<f64>, base: f64, cap: f64, open: bool },
 }
 
 /// The shape a set's copies share (a scatter's boulder), flattened once in its own space:
@@ -260,7 +265,17 @@ impl Prim {
             Prim::Plane { .. } => BBox::new(Vector3::repeat(f64::MIN), Vector3::repeat(f64::MAX)),
             Prim::Instance { bounds, .. } => *bounds,
             Prim::Torus { to_world, minor } => transformed_box(&Prim::torus_box(*minor), to_world),
+            Prim::Cone { to_world, base, cap, .. } => {
+                let r = base.max(*cap);
+                transformed_box(&BBox::new(Vector3::new(-r, 0., -r), Vector3::new(r, 1., r)), to_world)
+            },
         }
+    }
+
+    /// Whether this is a shape the kernels intersect by its own formula (a torus, a cone), which
+    /// they don't sample as a light.
+    pub fn is_analytic(&self) -> bool {
+        matches!(self, Prim::Torus { .. } | Prim::Cone { .. })
     }
 
     /// A unit torus's box, of minor radius `minor`.
@@ -274,7 +289,7 @@ impl Prim {
             Prim::Sphere { radius, .. } => 4. * PI * radius * radius,
             Prim::Plane { .. } => f64::INFINITY,
             // (Never lights.)
-            Prim::Instance { .. } | Prim::Torus { .. } => 0.,
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } => 0.,
         }
     }
 
@@ -340,20 +355,25 @@ impl Prim {
             },
             // (Its prototype's triangles are found through it: `FlatScene::refine`.)
             Prim::Instance { .. } => None,
-            Prim::Torus { to_world, minor } => {
-                // In the torus's space, where it is the CPU's torus; the ray's direction kept
-                // as it is mapped, so that a distance along it is the same in both.
-                let inverse = to_world.try_inverse()?;
-                let local = Ray { ro: inverse.transform_point(&crate::na::Point3::from(r.ro)).coords, rd: inverse.transform_vector(&r.rd) };
-                let scale = local.rd.norm();
-                let torus = crate::shapes::algebraic::Torus::new(1., *minor);
-                let hit = crate::shapes::geometry::Geometry::crossings(&torus, &local).into_iter()
-                    .map(|h| (h.dist / scale, h.normal)).find(|(t, _)| *t > min && *t < max)?;
-                let linear = to_world.matrix().fixed_view::<3, 3>(0, 0).into_owned();
-                let n = (linear.try_inverse()?.transpose() * hit.1).normalize();
-                Some((hit.0, n, n))
+            Prim::Torus { to_world, minor } => Prim::in_own_space(to_world, &crate::shapes::algebraic::Torus::new(1., *minor), r, min, max),
+            Prim::Cone { to_world, base, cap, open } => {
+                let cone = crate::shapes::cone::Cone::new(Vector3::zeros(), *base, Vector3::y(), *cap, *open);
+                Prim::in_own_space(to_world, &cone, r, min, max)
             },
         }
+    }
+
+    /// The nearest hit within (min, max) on `shape`, moved by `to_world`: found in its own
+    /// space by its own code, the ray's direction kept as it is mapped, so that a distance
+    /// along it is the same in both; its normal brought out.
+    fn in_own_space(to_world: &crate::na::Affine3<f64>, shape: &dyn crate::shapes::geometry::Geometry, r: &Ray, min: f64, max: f64) -> Option<(f64, Vector3<f64>, Vector3<f64>)> {
+        let inverse = to_world.try_inverse()?;
+        let local = Ray { ro: inverse.transform_point(&crate::na::Point3::from(r.ro)).coords, rd: inverse.transform_vector(&r.rd) };
+        let scale = local.rd.norm();
+        let hit = shape.crossings(&local).into_iter().map(|h| (h.dist / scale, h.normal)).find(|(t, _)| *t > min && *t < max)?;
+        let linear = to_world.matrix().fixed_view::<3, 3>(0, 0).into_owned();
+        let n = (linear.try_inverse()?.transpose() * hit.1).normalize();
+        Some((hit.0, n, n))
     }
 
     /// A point uniformly distributed over the surface by area, and its geometric normal.
@@ -370,7 +390,7 @@ impl Prim {
                 (center + n * *radius, n)
             },
             Prim::Plane { y } => (Vector3::new(0., *y, 0.), Vector3::new(0., 1., 0.)),
-            Prim::Instance { .. } | Prim::Torus { .. } => unreachable!("never a light"),
+            Prim::Instance { .. } | Prim::Torus { .. } | Prim::Cone { .. } => unreachable!("never a light"),
         }
     }
 
@@ -399,6 +419,7 @@ impl Prim {
                     .then(|| Prim::Sphere { center: point(center), radius: radius * s2.sqrt() })
             },
             Prim::Torus { to_world, minor } => Some(Prim::Torus { to_world: t * to_world, minor: *minor }),
+            Prim::Cone { to_world, base, cap, open } => Some(Prim::Cone { to_world: t * to_world, base: *base, cap: *cap, open: *open }),
             Prim::Plane { .. } | Prim::Instance { .. } => None,
         }
     }
@@ -720,7 +741,10 @@ impl FlatScene {
                 }
                 continue;
             }
-            let prims = match o.geometry.flatten_faces() {
+            // (A shape the kernels intersect by its own formula is never a light they sample: as
+            // a light it is tessellated, or samples itself.)
+            let emits = o.medium.material_at(Vector3::zeros()).is_emitter();
+            let prims = match o.geometry.flatten_faces().filter(|p| !(emits && p.iter().any(|(q, _)| q.is_analytic()))) {
                 Some(prims) => Some(prims),
                 // A light must be primitives, for the stages to sample by area: within a small
                 // fraction of its surface if not exactly.
@@ -735,8 +759,6 @@ impl FlatScene {
                 // Kept whole, for its own code to intersect.
                 None => None,
             };
-            // (A torus is never a light the kernels sample: such a light samples itself.)
-            let prims = prims.filter(|p| !(o.medium.material_at(Vector3::zeros()).is_emitter() && p.iter().any(|(q, _)| matches!(q, Prim::Torus { .. }))));
             // A light that can't be primitives but samples itself (a lightning channel) is a
             // shape the host intersects and samples (`HostShapes::sample_light`), its light the
             // host's to give (`HostShapes::emitted`).

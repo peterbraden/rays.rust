@@ -1736,6 +1736,37 @@ pub mod tests {
         }
     }
 
+    /// Cones and cylinders as the kernels' own primitives (`flat::Prim::Cone`,
+    /// `pathtrace::PRIM_CONE`): a cone, a tilted closed cylinder and an open one lying down,
+    /// seen into, in materials the kernels shade, casting shadows: the picture is the path
+    /// tracer's, tile by tile.
+    #[test]
+    fn test_cones_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] },
+                           "B": { "type": "lambertian", "albedo": [0.2, 0.3, 0.8] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "cone", "base": [-0.9, 0, 0.3], "cap": [-0.9, 1.3, 0.3], "base_radius": 0.5, "cap_radius": 0.05, "material": "R" },
+                { "type": "cylinder", "base": [0.1, 0, 0.6], "cap": [0.5, 1.1, 0.8], "radius": 0.3, "material": "G" },
+                { "type": "cylinder", "base": [0.6, 0.31, -0.6], "cap": [1.3, 0.31, -0.1], "radius": 0.3, "open": true, "material": "B" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| matches!(p, crate::wavefront::flat::Prim::Cone { .. })).count() == 3);
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
     /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
     /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
     fn cards_scene() -> Scene {
@@ -1890,7 +1921,7 @@ pub mod tests {
         assert!(lost > 0.03, "the shadowed air takes {} of the picture's blue", lost);
     }
 
-    /// Shapes that aren't primitives (a superellipsoid, a cone) are kept whole and intersected by their
+    /// Shapes that aren't primitives (superellipsoids) are kept whole and intersected by their
     /// own code, among primitives, whether their materials are the stages' or their own; they
     /// shadow and are shadowed as the rest.
     #[test]
@@ -1989,7 +2020,7 @@ pub mod tests {
         }
     }
 
-    /// A superellipsoid and a cone, which the host intersects, on a floor the kernels shade, under a sun
+    /// Two superellipsoids, which the host intersects, on a floor the kernels shade, under a sun
     /// and a point light.
     fn shapes_scene() -> Scene {
         SceneFile::from_string(r#"{
@@ -2005,7 +2036,7 @@ pub mod tests {
             "objects": [
                 { "type": "plane", "y": 0, "material": "F" },
                 { "type": "transform", "item": { "type": "superellipsoid", "e": 0.5, "n": 0.5 }, "scale": [0.9, 0.35, 0.9], "translate": [-0.9, 0.35, 0], "material": "C" },
-                { "type": "cone", "base": [1, 0, 0], "cap": [1, 1.2, 0], "base_radius": 0.6, "cap_radius": 0, "material": "P" },
+                { "type": "transform", "item": { "type": "superellipsoid", "e": 1, "n": 0.3 }, "scale": [0.5, 0.6, 0.5], "translate": [1, 0.6, 0], "material": "P" },
                 { "type": "sphere", "location": [0, 0.3, -1.2], "radius": 0.3, "material": "F" }
             ]
         }"#.to_string())

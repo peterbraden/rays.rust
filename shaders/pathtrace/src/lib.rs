@@ -62,7 +62,7 @@ pub struct Params {
     /// How many shadow rays a vertex may leave (`SHADOW_*`, `trace_shadows`): one for each
     /// point light, each octave of the sun (the Oz approximation's, or one), an area light and
     /// the sky. Then the prototypes' triangles (`PRIM_INSTANCE`), and where in `tables` the
-    /// instances' records begin and the tori's (`PRIM_TORUS`).
+    /// instances' records begin and the tori's and cones' (`SHAPE_SIZE`).
     pub shadows: UVec4,
 }
 
@@ -195,12 +195,21 @@ pub const PRIM_HOST: u32 = 4;
 /// space (`traverse`); a hit inside one has `hit.w` = 2 + the instance (`hit_instance`).
 pub const PRIM_INSTANCE: u32 = 5;
 /// A torus (the renderer's `flat::Prim::Torus`): its test record's `v0.x` its number, as
-/// bits, among the tori's records in `tables` from `Params::shadows.w` (`TORUS_SIZE` each: its
+/// bits, among the shapes' records in `tables` from `Params::shadows.w` (`SHAPE_SIZE` each: its
 /// map from the kernels' frame into its space, three rows of four, where it is the unit torus
-/// about y, and its minor radius); its box in its shading record's `v1` and `v2`.
+/// about y, then its minor radius); its box in its shading record's `v1` and `v2`.
 pub const PRIM_TORUS: u32 = 6;
-/// The floats of a torus's record.
-pub const TORUS_SIZE: u32 = 16;
+/// A truncated cone or a cylinder (`flat::Prim::Cone`), kept as a torus is: its record's map
+/// into the space where it rises from the origin up y to height 1, then its radii at the base
+/// and the top and whether it is open (1) or closed by discs (0). A hit's `y` says what it hit
+/// (`CONE_SIDE`, `CONE_BASE`, `CONE_CAP`).
+pub const PRIM_CONE: u32 = 7;
+/// The floats of a torus's or cone's record.
+pub const SHAPE_SIZE: u32 = 16;
+/// What of a cone a hit is on (its `y`).
+pub const CONE_SIDE: f32 = 0.0;
+pub const CONE_BASE: f32 = 1.0;
+pub const CONE_CAP: f32 = 2.0;
 
 /// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
 /// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
@@ -757,16 +766,141 @@ fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -
         Vec4::new(t, 0.0, 0.0, 1.0)
     } else if kind == PRIM_TORUS {
         torus_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
+    } else if kind == PRIM_CONE {
+        cone_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else {
         // A shape the host intersects (`PRIM_HOST`): never by this.
         Vec4::ZERO
     }
 }
 
+/// Shape `k`'s map into its space, and its own numbers.
+fn shape_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, Vec4) {
+    let at_record = s.params.shadows.w + k * SHAPE_SIZE;
+    (table_vec4(s.tables, at_record), table_vec4(s.tables, at_record + 4), table_vec4(s.tables, at_record + 8), table_vec4(s.tables, at_record + 12))
+}
+
 /// Torus `k`'s map into its space, and its minor radius.
 fn torus_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, f32) {
-    let at_record = s.params.shadows.w + k * TORUS_SIZE;
-    (table_vec4(s.tables, at_record), table_vec4(s.tables, at_record + 4), table_vec4(s.tables, at_record + 8), at(s.tables, at_record + 12))
+    let (r0, r1, r2, own) = shape_record(s, k);
+    (r0, r1, r2, own.x)
+}
+
+/// The nearer of a cone's crossings so far, (t, what), and one at `t` on `what`, if that is
+/// within (`from`, `to`) and isn't the surface the ray starts on heading out of it (within
+/// `eps` of its start, going the way `outward` points).
+fn nearer_crossing(best: Vec2, t: f32, what: f32, outward: Vec3, d: Vec3, from: f32, to: f32, eps: f32) -> Vec2 {
+    if t > from && t < to && t < best.x && !(t < eps && outward.dot(d) > 0.0) {
+        Vec2::new(t, what)
+    } else {
+        best
+    }
+}
+
+/// Out of the side of a cone of radii `base` and `cap` at `q` (in its space).
+fn cone_outward(q: Vec3, base: f32, cap: f32) -> Vec3 {
+    let around = Vec2::new(q.x, q.z);
+    let out = if around.length() > 0.0 { around.normalize() } else { Vec2::new(1.0, 0.0) };
+    Vec3::new(out.x, base - cap, out.y)
+}
+
+/// Where a ray meets cone `k` (`PRIM_CONE`), within (tmin, tmax), as `intersect_prim` gives
+/// it, with what it hit in `y`: in its space, by the side's quadratic and the end discs, as the
+/// renderer's `cone::Cone` does in f64. From where the ray enters its box, so that the
+/// quadratic's terms are of the cone's own size, which f32 holds well, however far off the ray
+/// began; the roots by the stable form (Press et al., Numerical Recipes, section 5.6). A ray
+/// starting on it heading out counts no hit there (within 1e-5 of the height of its start).
+fn cone_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let (r0, r1, r2, own) = shape_record(s, k);
+    let (base, cap, open) = (own.x, own.y, own.z > 0.5);
+    let o = ro.extend(1.0);
+    let lo = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let ld = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd));
+    let scale = ld.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let d = ld / scale;
+    let reach = base.max(cap);
+    let inv = Vec3::ONE / d;
+    let t1 = (Vec3::new(-reach, 0.0, -reach) - lo) * inv;
+    let t2 = (Vec3::new(reach, 1.0, reach) - lo) * inv;
+    let (n0, f0) = slab(t1.x, t2.x, -INF, INF);
+    let (n1, f1) = slab(t1.y, t2.y, n0, f0);
+    let (near, far) = slab(t1.z, t2.z, n1, f1);
+    // (A ray along a face of the box has none to find: NaN fails the comparison.)
+    let start = near.max(tmin * scale);
+    let end = far.min(tmax * scale);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(start <= end) {
+        return Vec4::ZERO;
+    }
+    // Distances from the box's entry (or the ray's start, within the box): `t` here.
+    let p = lo + d * start;
+    let eps = 1e-5;
+    // Past the ray's start, by as much as the box's entry is short of it.
+    let from = tmin * scale - start;
+    let to = end - start + eps;
+    let k_slope = cap - base;
+    let rho0 = base + k_slope * p.y;
+    let (op, dp) = (Vec2::new(p.x, p.z), Vec2::new(d.x, d.z));
+    let a = dp.dot(dp) - k_slope * k_slope * d.y * d.y;
+    let b = 2.0 * (dp.dot(op) - k_slope * d.y * rho0);
+    let c = op.dot(op) - rho0 * rho0;
+    let mut best = Vec2::new(INF, CONE_SIDE);
+    let (mut ta, mut tb) = (INF, INF);
+    if a.abs() > 1e-12 {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let q = -0.5 * (b + if b < 0.0 { -disc.sqrt() } else { disc.sqrt() });
+            ta = q / a;
+            tb = if q != 0.0 { c / q } else { ta };
+        }
+    } else if b != 0.0 {
+        ta = -c / b;
+    }
+    let mut root = 0;
+    while root < 2 {
+        let t = if root == 0 { ta } else { tb };
+        let q = p + d * t;
+        if t < INF && q.y >= 0.0 && q.y <= 1.0 && base + k_slope * q.y >= 0.0 {
+            best = nearer_crossing(best, t, CONE_SIDE, cone_outward(q, base, cap), d, from, to, eps);
+        }
+        root += 1;
+    }
+    if !open && d.y != 0.0 {
+        let mut end_disc = 0;
+        while end_disc < 2 {
+            let (y, radius, what, out) = if end_disc == 0 { (0.0, base, CONE_BASE, -1.0) } else { (1.0, cap, CONE_CAP, 1.0) };
+            let t = (y - p.y) / d.y;
+            let q = op + dp * t;
+            if q.dot(q) <= radius * radius {
+                best = nearer_crossing(best, t, what, Vec3::new(0.0, out, 0.0), d, from, to, eps);
+            }
+            end_disc += 1;
+        }
+    }
+    if best.x < INF {
+        Vec4::new((start + best.x) / scale, best.y, 0.0, 1.0)
+    } else {
+        Vec4::ZERO
+    }
+}
+
+/// The normal of cone `k` at `p` (in the kernels' frame) on what the hit's `y` names, out of
+/// it.
+fn cone_normal(s: &Scene, k: u32, p: Vec3, what: f32) -> Vec3 {
+    let (r0, r1, r2, own) = shape_record(s, k);
+    let o = p.extend(1.0);
+    let q = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let n = if what == CONE_BASE {
+        Vec3::new(0.0, -1.0, 0.0)
+    } else if what == CONE_CAP {
+        Vec3::Y
+    } else {
+        cone_outward(q, own.x, own.y)
+    };
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
 }
 
 /// The distance from `p` to the unit torus of minor radius `minor` about y, negative inside.
@@ -1288,6 +1422,9 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         (n, n)
     } else if kind == PRIM_TORUS {
         let n = torus_normal(s, p.v0.x.to_bits(), ro + rd * h.x);
+        (n, n)
+    } else if kind == PRIM_CONE {
+        let n = cone_normal(s, p.v0.x.to_bits(), ro + rd * h.x, h.y);
         (n, n)
     } else if kind == PRIM_HOST {
         // The host's to find, with the rest of its vertex.

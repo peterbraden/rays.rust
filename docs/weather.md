@@ -58,6 +58,60 @@ them, and the cirrus thickens ahead of the front that brings the rain. The map `
 occluded purple), lows (red), highs (blue), tropical cyclones (orange) and the scene's origin
 (yellow).
 
+## The boundary layer: fog, haze and cumulus
+
+Each column of the weather also has a sounding of its lowest kilometre or two
+(`weather::boundary_layer`), and fog, haze and whether cumulus can form all come from it
+rather than being separate cases:
+
+- **The time of day.** Over land the air at the ground warms by day and cools by night about
+  the day's mean temperature, more in dry air (3 to 10 K either way), following the sun
+  `convection_lag` hours behind. On a clear, calm night the cooling is held in a **surface
+  inversion**. It lasts into the morning, until the sun mixes it away. Over snow (a mean below
+  freezing) the low sun hardly warms the ground, so in winter it lasts all day, colder and
+  deeper. Near a high's centre the wind dies away, so its nights are calm. Over the sea, humid
+  air over cooler water makes a shallow inversion of its own (advection fog).
+- **The cap.** The mixed layer is capped by an inversion as strong as the subsidence makes it,
+  with dry air above. Over the sea it is low over cool water, under the stratocumulus, and
+  higher over warm water, over the trade cumulus.
+- **Cumulus, or not.** A thermal lifted from the ground, a little warmer than the air and
+  mixing with it as it rises, saturates at its condensation level (the cloud's base) and
+  rises until its buoyancy runs out. Cumulus form only where it condenses before the cap stops
+  it, and they rise as far as it does. A surface inversion stops thermals at the ground, so
+  there is none at night or over a winter's snow. A cap below the condensation level stops
+  them short, so there is none under a strong high; in humid air they spread out under it as
+  stratocumulus. Deep convection needs thermals that break through the cap.
+- **Fog** is the surface layer's own condensation. Air chilled below its dew point
+  condenses, and the fog then matures: it deepens into a saturated layer as deep as the
+  surface layer's cold allows, with the inversion over its top. Its water is shared among
+  droplets grown on the aerosol, so polluted air makes a denser fog from the same water.
+- **Haze** is the aerosol (the sea's, the land's, or desert dust), swollen in humid air
+  into mist and trapped under a strong surface inversion.
+
+The overhead report gives the sounding, for example "a surface inversion of 11.4 K over 416 m
+holding fog 12 m deep; a cap of 4.4 K at 516 m; thermals stop at 50 m, short of condensing".
+
+Where the weather makes fog at the scene's origin, it adds a **`boundary_layer`** object with
+its sounding there. That object draws the fog and haze over the scene's own ground, found by
+casting rays down, as `valley_fog` finds it. The surface inversion's chill hangs from the
+floor the cold air drains to (the lowest ground within `pool_size`), and deep valleys pool
+more of it, so the fog lies level across each valley and fills the lowlands to a common level,
+with the hills standing out above it. Its top billows as the air heaves (`heave`,
+`billow_size`) and frays where the temperature is stirred (`turbulence`). `"fog"` on the
+weather is `"auto"` (the default), `true`, `false`, or an object of the `boundary_layer`'s
+settings. Without a landscape the weather's planet is all sea; `"land": 1` makes it land, for
+scenes on other ground.
+
+A `boundary_layer` can also be used on its own, given a sounding:
+
+```json
+{ "type": "boundary_layer", "temperature": -1, "dew_point": -1.5, "surface_inversion": 6,
+  "aerosol": "continental", "center": [0, 0], "extent": 16000 }
+```
+
+`demo/scenes/winter-inversion.json` shows a winter high at dawn: the lowlands under fog and the
+hills above it.
+
 ## Animation
 
 `"time"` (seconds, default 0) runs the weather on, so `scripts/animate.py` can render it:

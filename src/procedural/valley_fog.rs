@@ -1,5 +1,7 @@
 //! Valley fog: cold, saturated air pooled in the low ground, as on a clear, still night and
 //! the morning after. A density field for `volume::Volume`, over whatever ground the scene has.
+//! Its depth and density are given; `procedural::fog` (`"boundary_layer"`) finds them from a
+//! sounding of the air instead.
 //!
 //! On a clear night the ground radiates its heat to the sky and chills the air touching it.
 //! Cold air is dense: on slopes it drains downhill, as a slow katabatic flow, and collects in

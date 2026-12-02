@@ -41,11 +41,11 @@ fn wanted_on(features: wgpu::Features, kind: wgpu::DeviceType, bvh: bool) -> boo
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && kind != wgpu::DeviceType::Cpu && !bvh
 }
 
-/// The bounded primitives' indices in `prims`: the triangles, then the spheres. (Not the
+/// The bounded primitives' indices in `prims`: the triangles, then the spheres, tori, cones and curves, as boxes. (Not the
 /// instances, which are the top-level structure's own: `Copies`.)
 fn split(prims: &[GpuPrim]) -> (Vec<u32>, Vec<u32>) {
     let (triangles, rest): (Vec<u32>, Vec<u32>) = (0..prims.len() as u32).partition(|&i| prims[i as usize].info.x == pathtrace::PRIM_TRIANGLE);
-    (triangles, rest.into_iter().filter(|&i| prims[i as usize].info.x == pathtrace::PRIM_SPHERE).collect())
+    (triangles, rest.into_iter().filter(|&i| matches!(prims[i as usize].info.x, pathtrace::PRIM_SPHERE | pathtrace::PRIM_TORUS | pathtrace::PRIM_CONE | pathtrace::PRIM_CURVE)).collect())
 }
 
 /// The copies of prototypes (`wavefront::flat::Instance`), as the top-level structure holds
@@ -66,6 +66,15 @@ pub(super) fn map_table(prims: &[GpuPrim], tables: &mut Vec<f32>) -> f32 {
     tables.extend([triangles.len() as u32, boxes.len() as u32].map(f32::from_bits));
     tables.extend(triangles.iter().chain(&boxes).map(|&i| f32::from_bits(i)));
     f32::from_bits(at + 1)
+}
+
+/// A box primitive's box: a sphere's (`sphere_box`), or a torus's, cone's or curve's, which it keeps rounded
+/// outwards already (`pathtrace::PRIM_TORUS`).
+fn prim_box(p: &GpuPrim) -> [f32; 6] {
+    if p.info.x == pathtrace::PRIM_TORUS || p.info.x == pathtrace::PRIM_CONE || p.info.x == pathtrace::PRIM_CURVE {
+        return [p.v1.x, p.v1.y, p.v1.z, p.v2.x, p.v2.y, p.v2.z];
+    }
+    sphere_box(p)
 }
 
 /// A sphere's box, rounded outwards to f32.
@@ -116,7 +125,7 @@ pub(super) fn build(device: &wgpu::Device, queue: &wgpu::Queue, prims: &[GpuPrim
     });
     let triangle_buffer = triangle_blas.as_ref().map(|_| buffers.len() - 1);
     let box_blas = (!boxes.is_empty()).then(|| {
-        let aabbs: Vec<[f32; 6]> = boxes.iter().map(|&i| sphere_box(&prims[i as usize])).collect();
+        let aabbs: Vec<[f32; 6]> = boxes.iter().map(|&i| prim_box(&prims[i as usize])).collect();
         buffers.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("boxes"), contents: bytemuck::cast_slice(&aabbs), usage: wgpu::BufferUsages::BLAS_INPUT,
         }));

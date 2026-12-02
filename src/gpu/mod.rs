@@ -293,7 +293,17 @@ impl GpuRenderer {
         let Buffers { mut params, prims, prim_records, nodes, materials, lights, mut tables, hosts: any_host, unported, origin, .. } = Buffers::build(s, flat)?;
         // A kernel can't stop for the host in the midst of a shadow ray.
         if !unported.is_empty() {
-            return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
+            // (By kind, how many, then the first few by name.)
+            let mut kinds: Vec<(String, usize)> = Vec::new();
+            for name in &unported {
+                let kind = name.rsplit_once(" (").map_or(name.as_str(), |(_, k)| k.trim_end_matches(')')).to_string();
+                match kinds.iter_mut().find(|(k, _)| *k == kind) {
+                    Some((_, n)) => *n += 1,
+                    None => kinds.push((kind, 1)),
+                }
+            }
+            let kinds = kinds.iter().map(|(k, n)| format!("{} {}", n, k)).collect::<Vec<_>>().join(", ");
+            return Err(format!("shapes the kernels can't intersect yet: {} ({}{})", kinds, unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { ", ..." } else { "" }));
         }
         // A crop's pixels are numbered by the frame's (`kernels::frame_pixel`), the device's by
         // its slots.
@@ -2566,12 +2576,173 @@ mod tests {
     }
 
     #[test]
+    fn test_tori_and_cones_on_the_device_are_the_cpus() {
+        // Tori, cones and cylinders as the kernels' own primitives (`pathtrace::PRIM_TORUS`,
+        // `PRIM_CONE`; with ray queries, boxes they test, `rt::prim_box`): the device's picture
+        // is the CPU's kernels'.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 64, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.6, -2.8], "lookat": [0.1, 0.45, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                           "R": { "type": "plastic", "albedo": [0.8, 0.1, 0.1], "refractive_index": 1.5, "roughness": 0.2 },
+                           "G": { "type": "lambertian", "albedo": [0.2, 0.7, 0.3] } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "torus", "major": 0.7, "minor": 0.25, "material": "R" },
+                  "rotate": { "roll": 90, "yaw": 30 }, "translate": [-0.6, 0.95, 0.3] },
+                { "type": "transform", "item": { "type": "torus", "major": 0.5, "minor": 0.2, "material": "G" },
+                  "scale": [1.4, 0.8, 1], "translate": [0.9, 0.16, -0.2] },
+                { "type": "cone", "base": [0.2, 0, 0.9], "cap": [0.2, 1.1, 0.9], "base_radius": 0.35, "cap_radius": 0.05, "material": "G" },
+                { "type": "cylinder", "base": [-1.2, 0.2, -0.6], "cap": [-0.5, 0.2, -0.8], "radius": 0.2, "open": true, "material": "R" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty() && flat.prims.iter().filter(|p| p.is_analytic()).count() == 4);
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("tori and cones traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // Pixel by pixel too: a shape missed or its normals turned would show in a few.
+        let mut worst = 0f64;
+        for (g, c) in gpu_image.pixels.iter().zip(&cpu_image.pixels) {
+            worst = worst.max((g.rgb - c.rgb).norm() / (0.05 + c.rgb.norm()));
+        }
+        assert!(worst < 0.25, "a pixel off by {}", worst);
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_leaves_on_the_device_are_the_cpus() {
+        // Leaves the kernels shade (`pathtrace::MAT_LEAF`): a forest at full detail, its bark
+        // and leaves each triangle its part's material (`MaterialModel::face_parts`), and
+        // sheets of leaf lit through from behind: the device's picture is the CPU's kernels'.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 128, "max_depth": 6, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.4, 1, 1.2], "intensity": 2 },
+            "camera": { "location": [0, 1.5, -6], "lookat": [0, 1, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.3, 0.5, 0.2], "transmittance": [0.35, 0.45, 0.15], "refractive_index": 1.5, "roughness": 0.3 } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "quad", "points": [[-1.2, 0.2, 0.2], [0.1, 0.3, 0], [-1.1, 1.5, 0.4], [0.2, 1.6, 0.2]], "material": "L" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 2.5, "variants": 2, "lod": false,
+                  "area": { "min": [-5, 1], "max": [5, 6] },
+                  "species": [ { "species": "shrub", "bark": "B", "leaves": "L", "params": { "leaves": 6 } } ] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty() && flat.shapes.is_empty(), "{} host materials, {} host shapes", flat.hosts.len(), flat.shapes.len());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("leaves traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_an_autumn_forest_on_the_device_is_the_cpus() {
+        // A forest in autumn as cards: each leaf's colours by its state (`pathtrace::leaf_colours`),
+        // found by the face of the leaf a card shows (`leaf_face`): the device's picture is the
+        // CPU's kernels' (by luminance and in red and green, the blue being mostly the sky's).
+        let mut s = crate::wavefront::integrator::tests::autumn_scene(r#"{ "pixels": 16 }"#);
+        s.render.supersamples = 128;
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.hosts.is_empty());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("autumn traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // Without the pixels either makes ten times the picture's median: a leaf's waxy coat
+        // reflects as a fuzzed mirror (`Leaf::scatter`), which once in thousands of samples finds
+        // the sun's disc and brings a pixel its whole radiance, the same estimator on both but
+        // landing where each one's rounding takes it (the CPU's at this seed: a pixel of 255,
+        // four times the rest of the picture together). No more than one or two such pixels.
+        let mut brightness: Vec<f64> = gpu_image.pixels.iter().chain(&cpu_image.pixels).map(|c| c.rgb.max()).collect();
+        brightness.sort_by(f64::total_cmp);
+        let median = brightness[brightness.len() / 2];
+        let outlier = |k: usize| gpu_image.pixels[k].rgb.max() > 10. * median || cpu_image.pixels[k].rgb.max() > 10. * median;
+        let outliers = (0..gpu_image.pixels.len()).filter(|&k| outlier(k)).count();
+        assert!(outliers <= 2, "{} pixels ten times the median", outliers);
+        let total = |img: &crate::output::LinearImage| (0..img.pixels.len()).filter(|&k| !outlier(k)).fold(Vector3::zeros(), |a, k| a + img.pixels[k].rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..2 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_curves_on_the_device_are_the_cpus() {
+        // Curves as the kernels' own primitives (`pathtrace::PRIM_CURVE`; with ray queries,
+        // boxes they test): the device's picture is the CPU's kernels'.
+        let mut s = crate::wavefront::integrator::tests::curves_scene();
+        s.render.supersamples = 128;
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.shapes.is_empty());
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("curves traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
     fn test_a_forest_of_cards_on_the_device_is_the_cpus() {
         // A forest at coarse levels of detail, its leaves cards (`lod::CardSet`) of prototypes:
-        // the host shades each hit on one, and its next ray passes the card's cluster on the
-        // device (`PathState::leave`, `pathtrace::skipped`; by ray queries' candidates where it
-        // traces so). The picture is the CPU's kernels'. (A forest's parts keep no shadow rays
-        // for the device: `PartsMaterial` has no `direct_emit`.)
+        // the device shades each hit on one as a leaf of its cluster (`pathtrace::card_leaf`),
+        // and its rays pass the card's cluster (`PathState::leave`, `pathtrace::skipped`; by
+        // ray queries' candidates where it traces so) unless its leaves stop them. The picture
+        // is the CPU's kernels'.
         let s = SceneFile::from_string(r#"{
             "width": 24, "height": 16, "supersamples": 256, "max_depth": 8, "background": [0.4, 0.5, 0.7],
             "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },

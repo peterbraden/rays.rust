@@ -61,8 +61,12 @@ pub struct Params {
     pub origin: Vec4,
     /// How many shadow rays a vertex may leave (`SHADOW_*`, `trace_shadows`): one for each
     /// point light, each octave of the sun (the Oz approximation's, or one), an area light and
-    /// the sky.
+    /// the sky. Then the prototypes' triangles (`PRIM_INSTANCE`), and where in `tables` the
+    /// instances' records begin and the tori's and cones' (`SHAPE_SIZE`).
     pub shadows: UVec4,
+    /// Where in `tables` the clusters of leaves cards stand for begin (`CLUSTER_SIZE` each, then
+    /// their constituents, `CONSTITUENT_SIZE` each: `card_leaf`), and how many there are.
+    pub cards: UVec4,
 }
 
 #[derive(Copy, Clone)]
@@ -193,6 +197,36 @@ pub const PRIM_HOST: u32 = 4;
 /// top tree's. The traversal goes into the prototype's own tree, its ray in the prototype's
 /// space (`traverse`); a hit inside one has `hit.w` = 2 + the instance (`hit_instance`).
 pub const PRIM_INSTANCE: u32 = 5;
+/// A torus (the renderer's `flat::Prim::Torus`): its test record's `v0.x` its number, as
+/// bits, among the shapes' records in `tables` from `Params::shadows.w` (`SHAPE_SIZE` each: its
+/// map from the kernels' frame into its space, three rows of four, where it is the unit torus
+/// about y, then its minor radius); its box in its shading record's `v1` and `v2`.
+pub const PRIM_TORUS: u32 = 6;
+/// A truncated cone or a cylinder (`flat::Prim::Cone`), kept as a torus is: its record's map
+/// into the space where it rises from the origin up y to height 1, then its radii at the base
+/// and the top and whether it is open (1) or closed by discs (0). A hit's `y` says what it hit
+/// (`CONE_SIDE`, `CONE_BASE`, `CONE_CAP`).
+pub const PRIM_CONE: u32 = 7;
+/// The floats of a torus's or cone's record.
+pub const SHAPE_SIZE: u32 = 16;
+/// A segment of a Bézier curve (`flat::Prim::Curve`): its test record's `v0.x` its number, as
+/// bits, among the curves' records in `tables` from `Params::cards.z` (`CURVE_SIZE` each: its
+/// four control points, three floats each; its curve's width at its start and end and its own
+/// range of u along the curve; how finely to split it and its kind, `CURVE_*`, and two unused;
+/// and a ribbon's normals at the curve's start and end, four floats each); its box in its
+/// shading record's `v1` and `v2`. A hit's `y` and `z` are u along the curve and v across it.
+pub const PRIM_CURVE: u32 = 8;
+pub const CURVE_SIZE: u32 = 28;
+/// A curve's kinds (`flat::CURVE_*`): facing the ray, round, a ribbon turned by its normals.
+pub const CURVE_FLAT: f32 = 0.0;
+pub const CURVE_CYLINDER: f32 = 1.0;
+pub const CURVE_RIBBON: f32 = 2.0;
+/// The deepest a curve's segment is split (`curve::segment_hit`'s cap), and so its stack.
+const CURVE_DEPTH: u32 = 10;
+/// What of a cone a hit is on (its `y`).
+pub const CONE_SIDE: f32 = 0.0;
+pub const CONE_BASE: f32 = 1.0;
+pub const CONE_CAP: f32 = 2.0;
 
 /// Floats an instance takes in `tables` (from `Params::shadows.z`): the rows of the map from
 /// the kernels' frame into its prototype's space, then its prototype's root node (as bits).
@@ -228,6 +262,144 @@ fn table_vec4(tables: &[f32], i: u32) -> Vec4 {
 fn instance_normal(s: &Scene, k: u32, n: Vec3) -> Vec3 {
     let (r0, r1, r2, _) = instance_record(s, k);
     (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
+}
+
+/// The floats of a cluster's record (`Params::cards`): where its constituents begin in
+/// `tables` and how many (as bits), how much light its own leaves let through (the renderer's
+/// `Clusters::lit`), and whether a ray leaving one of its cards passes the rest (1) or not.
+pub const CLUSTER_SIZE: u32 = 4;
+/// The floats of a constituent's: its normal, each coordinate folded onto the octahedron in 16
+/// bits (the renderer's `lod::encode_normal`), its area relative to its cluster's largest, and
+/// its face (as bits).
+pub const CONSTITUENT_SIZE: u32 = 3;
+/// The bits of a face below a forest's part (the renderer's `forest::PART_SHIFT`): a leaf's
+/// number among its tree's.
+pub const LEAF_FACE_BITS: u32 = (1 << 22) - 1;
+
+/// The cluster a hit is on a card of, plus one (0 if it isn't on a card): a prototype's card
+/// keeps it in its first vertex's `w` (`skipped`).
+fn card_of(s: &Scene, prim: u32, h: Vec4) -> u32 {
+    if hit_instance(h) == NONE || prim >= MEDIUM_HIT {
+        return 0;
+    }
+    at(s.prims, PRIM_TEST * prim).w as u32
+}
+
+/// Cluster `c`'s record (`CLUSTER_SIZE`).
+fn cluster_record(s: &Scene, c: u32) -> Vec4 {
+    table_vec4(s.tables, s.params.cards.x + c * CLUSTER_SIZE)
+}
+
+/// A unit vector from its 16-bit octahedral coordinates (`lod::decode_normal`).
+fn decode_octahedral(bits: u32) -> Vec3 {
+    // (Each half sign-extended by an arithmetic shift: a shader has no 16-bit integers.)
+    let x = ((bits as i32) >> 16) as f32 / 32767.0;
+    let y = (((bits << 16) as i32) >> 16) as f32 / 32767.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let (x, y) = if z < 0.0 { ((1.0 - y.abs()) * sign_of(x), (1.0 - x.abs()) * sign_of(y)) } else { (x, y) };
+    Vec3::new(x, y, z).normalize()
+}
+
+/// 1 or -1 by the sign of `x` (+1 for 0), as f64's `signum` folds.
+fn sign_of(x: f32) -> f32 {
+    if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The leaf of cluster `c` a ray along `d` (in the prototype's space, unit) sees on one of its
+/// cards, given `u` uniform in [0, 1): where its record is in `tables`, chosen in proportion to
+/// the area each shows the ray, as the renderer's `lod::choose_among`.
+fn card_leaf(s: &Scene, c: u32, d: Vec3, u: f32) -> u32 {
+    let record = cluster_record(s, c);
+    let (first, count) = (record.x.to_bits(), record.y.to_bits());
+    let mut total = 0.0;
+    let mut k = 0;
+    while k < count {
+        let at_item = first + k * CONSTITUENT_SIZE;
+        total += at(s.tables, at_item + 1) * decode_octahedral(at(s.tables, at_item).to_bits()).dot(d).abs();
+        k += 1;
+    }
+    let mut left = u * total;
+    let mut chosen = 0;
+    k = 0;
+    while k < count {
+        let at_item = first + k * CONSTITUENT_SIZE;
+        let shown = at(s.tables, at_item + 1) * decode_octahedral(at(s.tables, at_item).to_bits()).dot(d).abs();
+        chosen = k;
+        if total <= 0.0 {
+            // (None shows the ray any area: one by `u` alone.)
+            chosen = ((u * count as f32) as u32).min(count - 1);
+            break;
+        }
+        left -= shown;
+        if left < 0.0 {
+            break;
+        }
+        k += 1;
+    }
+    first + chosen * CONSTITUENT_SIZE
+}
+
+/// The constituent a ray (`ro`, `rd`) sees where it hits card `prim` of cluster `card` - 1 in
+/// copy `k` (`card_leaf`, by `ray_hash`): where its record is.
+fn card_leaf_at(s: &Scene, k: u32, card: u32, ro: Vec3, rd: Vec3, h: Vec4) -> u32 {
+    let (r0, r1, r2, _) = instance_record(s, k);
+    let local = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd)).normalize();
+    card_leaf(s, card - 1, local, ray_hash(ro, rd, h))
+}
+
+/// The face of the leaf a hit on `prim` is of, for its state (`leaf_colours`): a card's leaf
+/// the ray sees (`card_leaf_at`), or the triangle's own (its shading record's `n1.w`).
+fn leaf_face(s: &Scene, prim: u32, ro: Vec3, rd: Vec3, h: Vec4) -> u32 {
+    let p = whole_prim(s, prim);
+    let k = hit_instance(h);
+    let card = p.v0.w as u32;
+    let face = if k != NONE && card > 0 {
+        at(s.tables, card_leaf_at(s, k, card, ro, rd, h) + 2).to_bits()
+    } else {
+        p.n1.w.to_bits()
+    };
+    face & LEAF_FACE_BITS
+}
+
+/// Three floats of `tables` from `i`.
+fn table_vec3(s: &Scene, i: u32) -> Vec3 {
+    Vec3::new(at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2))
+}
+
+/// A leaf's reflectance and transmittance (the renderer's `Leaf::color`): its healthy ones,
+/// or, through the seasons (its block `a` in `tables`, `b` leaves), its leaf's as far into
+/// autumn (its colour between a shaded and a sunlit leaf's by its exposure) or death as its
+/// age says.
+fn leaf_colours(s: &Scene, mat: &Material, face: u32) -> (Vec3, Vec3) {
+    let (green_r, green_t) = (mat.c0.xyz(), mat.c1.xyz());
+    if face >= mat.b {
+        return (green_r, green_t);
+    }
+    let age = at(s.tables, mat.a + 18 + 2 * face);
+    let exposure = at(s.tables, mat.a + 18 + 2 * face + 1).clamp(0.0, 1.0);
+    let autumn_r = table_vec3(s, mat.a) + (table_vec3(s, mat.a + 6) - table_vec3(s, mat.a)) * exposure;
+    let autumn_t = table_vec3(s, mat.a + 3) + (table_vec3(s, mat.a + 9) - table_vec3(s, mat.a + 3)) * exposure;
+    if age <= 1.0 {
+        let t = age.clamp(0.0, 1.0);
+        (green_r + (autumn_r - green_r) * t, green_t + (autumn_t - green_t) * t)
+    } else {
+        let t = (age - 1.0).clamp(0.0, 1.0);
+        (autumn_r + (table_vec3(s, mat.a + 12) - autumn_r) * t, autumn_t + (table_vec3(s, mat.a + 15) - autumn_t) * t)
+    }
+}
+
+/// A number uniform in [0, 1) from the bits of a ray and where it hit (as the renderer's
+/// `lod::hash01`): a function of the ray, so a card's leaf is the same for the same ray.
+fn ray_hash(ro: Vec3, rd: Vec3, h: Vec4) -> f32 {
+    let mut x = pcg(ro.x.to_bits() ^ 0x9e37_79b9);
+    x = pcg(x ^ ro.y.to_bits());
+    x = pcg(x ^ ro.z.to_bits());
+    x = pcg(x ^ rd.x.to_bits());
+    x = pcg(x ^ rd.y.to_bits());
+    x = pcg(x ^ rd.z.to_bits());
+    x = pcg(x ^ h.y.to_bits());
+    x = pcg(x ^ h.z.to_bits());
+    (x >> 8) as f32 * (1.0 / 16777216.0)
 }
 /// The sea's record: the planet's radius (0 for the plane y = 0), where its waves displace the
 /// surface (the centre's x and z, and how far from it), the waves' greatest height and slope,
@@ -289,6 +461,14 @@ pub const MAT_GROUND: u32 = 10;
 /// albedo and its bumped normal, then shaded as diffuse. `a` is where its block is in `tables`
 /// (`ROCK_FOOTPRINT`, then its record: `load_rock`).
 pub const MAT_ROCK: u32 = 11;
+/// A leaf (the renderer's `material::leaf::Leaf`): diffuse on the side light arrives at, its
+/// reflectance in `c0`, and out of the other side, its transmittance in `c1`, under a glossy
+/// coat of refractive index `p.x` fuzzed by `p.y`; its lights counted by sampling them alone,
+/// those behind it from its far side (`LEAF_THROUGH`).
+pub const MAT_LEAF: u32 = 12;
+/// How far through a leaf its far side is (`leaf::THROUGH`): where its transmitted rays and
+/// the shadow rays to lights behind it start.
+pub const LEAF_THROUGH: f32 = 0.001;
 /// A rock's block begins with the camera's place (in the frame about the origin) and how wide
 /// a pixel is a unit away times the square root of the samples a pixel, for its relief's
 /// fractal detail to stop at the pixel's size (0 for no filtering).
@@ -744,10 +924,407 @@ fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -
             return Vec4::ZERO;
         }
         Vec4::new(t, 0.0, 0.0, 1.0)
+    } else if kind == PRIM_TORUS {
+        torus_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
+    } else if kind == PRIM_CONE {
+        cone_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
+    } else if kind == PRIM_CURVE {
+        curve_hit(s, v0.x.to_bits(), ro, rd, tmin, tmax)
     } else {
         // A shape the host intersects (`PRIM_HOST`): never by this.
         Vec4::ZERO
     }
+}
+
+/// Shape `k`'s map into its space, and its own numbers.
+fn shape_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, Vec4) {
+    let at_record = s.params.shadows.w + k * SHAPE_SIZE;
+    (table_vec4(s.tables, at_record), table_vec4(s.tables, at_record + 4), table_vec4(s.tables, at_record + 8), table_vec4(s.tables, at_record + 12))
+}
+
+/// Torus `k`'s map into its space, and its minor radius.
+fn torus_record(s: &Scene, k: u32) -> (Vec4, Vec4, Vec4, f32) {
+    let (r0, r1, r2, own) = shape_record(s, k);
+    (r0, r1, r2, own.x)
+}
+
+/// The nearer of a cone's crossings so far, (t, what), and one at `t` on `what`, if that is
+/// within (`from`, `to`) and isn't the surface the ray starts on heading out of it (within
+/// `eps` of its start, going the way `outward` points).
+fn nearer_crossing(best: Vec2, t: f32, what: f32, outward: Vec3, d: Vec3, from: f32, to: f32, eps: f32) -> Vec2 {
+    if t > from && t < to && t < best.x && !(t < eps && outward.dot(d) > 0.0) {
+        Vec2::new(t, what)
+    } else {
+        best
+    }
+}
+
+/// Out of the side of a cone of radii `base` and `cap` at `q` (in its space).
+fn cone_outward(q: Vec3, base: f32, cap: f32) -> Vec3 {
+    let around = Vec2::new(q.x, q.z);
+    let out = if around.length() > 0.0 { around.normalize() } else { Vec2::new(1.0, 0.0) };
+    Vec3::new(out.x, base - cap, out.y)
+}
+
+/// Where a ray meets cone `k` (`PRIM_CONE`), within (tmin, tmax), as `intersect_prim` gives
+/// it, with what it hit in `y`: in its space, by the side's quadratic and the end discs, as the
+/// renderer's `cone::Cone` does in f64. From where the ray enters its box, so that the
+/// quadratic's terms are of the cone's own size, which f32 holds well, however far off the ray
+/// began; the roots by the stable form (Press et al., Numerical Recipes, section 5.6). A ray
+/// starting on it heading out counts no hit there (within 1e-5 of the height of its start).
+fn cone_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let (r0, r1, r2, own) = shape_record(s, k);
+    let (base, cap, open) = (own.x, own.y, own.z > 0.5);
+    let o = ro.extend(1.0);
+    let lo = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let ld = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd));
+    let scale = ld.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let d = ld / scale;
+    let reach = base.max(cap);
+    let inv = Vec3::ONE / d;
+    let t1 = (Vec3::new(-reach, 0.0, -reach) - lo) * inv;
+    let t2 = (Vec3::new(reach, 1.0, reach) - lo) * inv;
+    let (n0, f0) = slab(t1.x, t2.x, -INF, INF);
+    let (n1, f1) = slab(t1.y, t2.y, n0, f0);
+    let (near, far) = slab(t1.z, t2.z, n1, f1);
+    // (A ray along a face of the box has none to find: NaN fails the comparison.)
+    let start = near.max(tmin * scale);
+    let end = far.min(tmax * scale);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(start <= end) {
+        return Vec4::ZERO;
+    }
+    // Distances from the box's entry (or the ray's start, within the box): `t` here.
+    let p = lo + d * start;
+    let eps = 1e-5;
+    // Past the ray's start, by as much as the box's entry is short of it.
+    let from = tmin * scale - start;
+    let to = end - start + eps;
+    let k_slope = cap - base;
+    let rho0 = base + k_slope * p.y;
+    let (op, dp) = (Vec2::new(p.x, p.z), Vec2::new(d.x, d.z));
+    let a = dp.dot(dp) - k_slope * k_slope * d.y * d.y;
+    let b = 2.0 * (dp.dot(op) - k_slope * d.y * rho0);
+    let c = op.dot(op) - rho0 * rho0;
+    let mut best = Vec2::new(INF, CONE_SIDE);
+    let (mut ta, mut tb) = (INF, INF);
+    if a.abs() > 1e-12 {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let q = -0.5 * (b + if b < 0.0 { -disc.sqrt() } else { disc.sqrt() });
+            ta = q / a;
+            tb = if q != 0.0 { c / q } else { ta };
+        }
+    } else if b != 0.0 {
+        ta = -c / b;
+    }
+    let mut root = 0;
+    while root < 2 {
+        let t = if root == 0 { ta } else { tb };
+        let q = p + d * t;
+        if t < INF && q.y >= 0.0 && q.y <= 1.0 && base + k_slope * q.y >= 0.0 {
+            best = nearer_crossing(best, t, CONE_SIDE, cone_outward(q, base, cap), d, from, to, eps);
+        }
+        root += 1;
+    }
+    if !open && d.y != 0.0 {
+        let mut end_disc = 0;
+        while end_disc < 2 {
+            let (y, radius, what, out) = if end_disc == 0 { (0.0, base, CONE_BASE, -1.0) } else { (1.0, cap, CONE_CAP, 1.0) };
+            let t = (y - p.y) / d.y;
+            let q = op + dp * t;
+            if q.dot(q) <= radius * radius {
+                best = nearer_crossing(best, t, what, Vec3::new(0.0, out, 0.0), d, from, to, eps);
+            }
+            end_disc += 1;
+        }
+    }
+    if best.x < INF {
+        Vec4::new((start + best.x) / scale, best.y, 0.0, 1.0)
+    } else {
+        Vec4::ZERO
+    }
+}
+
+/// The point of the cubic Bézier curve `c` at `u`, and its derivative there (the renderer's
+/// `curve::evaluate`).
+fn bezier(c0: Vec3, c1: Vec3, c2: Vec3, c3: Vec3, u: f32) -> (Vec3, Vec3) {
+    let (a0, a1, a2) = (c0.lerp(c1, u), c1.lerp(c2, u), c2.lerp(c3, u));
+    let (b0, b1) = (a0.lerp(a1, u), a1.lerp(a2, u));
+    let d = b1 - b0;
+    let deriv = if d.dot(d) > 0.0 { d * 3.0 } else { c3 - c0 };
+    (b0.lerp(b1, u), deriv)
+}
+
+/// The blossom of the curve `c` at (`u0`, `u1`, `u2`) (`curve::blossom`): a control point of
+/// one of its parts.
+fn blossom(c0: Vec3, c1: Vec3, c2: Vec3, c3: Vec3, u0: f32, u1: f32, u2: f32) -> Vec3 {
+    let (a0, a1, a2) = (c0.lerp(c1, u0), c1.lerp(c2, u0), c2.lerp(c3, u0));
+    let (b0, b1) = (a0.lerp(a1, u1), a1.lerp(a2, u1));
+    b0.lerp(b1, u2)
+}
+
+/// Spherical interpolation between unit vectors (`curve::slerp`).
+fn slerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+    if angle < 1e-6 {
+        return a;
+    }
+    ((a * ((1.0 - t) * angle).sin() + b * (t * angle).sin()) / angle.sin()).normalize()
+}
+
+/// The largest of a vector's coordinates' sizes.
+fn max_abs(v: Vec3) -> f32 {
+    v.x.abs().max(v.y.abs()).max(v.z.abs())
+}
+
+/// Where a ray meets curve segment `k` (`PRIM_CURVE`), within (tmin, tmax), with u along the
+/// curve and v across it in the hit's `y` and `z`: as the renderer's `curve::segment_hit` finds
+/// it, in the ray's frame, split as often as its control polygon bends, then tested as a line
+/// of its width. Its recursion is a stack of parts, each a range of the segment's own u whose
+/// control points are found again by blossoming, so the stack holds two numbers a part.
+fn curve_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let record = s.params.cards.z + k * CURVE_SIZE;
+    let (p0, p1, p2, p3) = (table_vec3(s, record), table_vec3(s, record + 3), table_vec3(s, record + 6), table_vec3(s, record + 9));
+    let ends = table_vec4(s.tables, record + 12);
+    let (eps, kind) = (at(s.tables, record + 16), at(s.tables, record + 17));
+    let (n0, n1) = (table_vec3(s, record + 20), table_vec3(s, record + 24));
+    let scale = rd.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let z = rd / scale;
+    // An x axis across the curve keeps its bounds in the frame tight.
+    let across = z.cross(p3 - p0);
+    let (x, y) = if across.dot(across) > 1e-30 {
+        let x = across.normalize();
+        (x, z.cross(x))
+    } else {
+        basis(z)
+    };
+    let to_ray = |p: Vec3| Vec3::new((p - ro).dot(x), (p - ro).dot(y), (p - ro).dot(z));
+    let (c0, c1, c2, c3) = (to_ray(p0), to_ray(p1), to_ray(p2), to_ray(p3));
+    let l0 = max_abs(c0 - c1 * 2.0 + c2).max(max_abs(c1 - c2 * 2.0 + c3));
+    let mut depth = 0;
+    if l0 > 0.0 && eps > 0.0 {
+        let r0 = ((core::f32::consts::SQRT_2 * 6.0 * l0 / (8.0 * eps)).log2().floor() as i32) / 2;
+        depth = r0.clamp(0, CURVE_DEPTH as i32) as u32;
+    }
+    let (min, max) = (tmin * scale, tmax * scale);
+    let (u_start, u_end) = (ends.z, ends.w);
+    let mut best = Vec3::new(INF, 0.0, 0.0);
+    let mut from = [0f32; CURVE_DEPTH as usize + 1];
+    let mut to = [0f32; CURVE_DEPTH as usize + 1];
+    let mut deep = [0u32; CURVE_DEPTH as usize + 1];
+    from[0] = 0.0;
+    to[0] = 1.0;
+    deep[0] = depth;
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, d) = (from[sp], to[sp], deep[sp]);
+        let (q0, q1, q2, q3) = (blossom(c0, c1, c2, c3, a, a, a), blossom(c0, c1, c2, c3, a, a, b), blossom(c0, c1, c2, c3, a, b, b), blossom(c0, c1, c2, c3, b, b, b));
+        let (ga, gb) = (u_start + (u_end - u_start) * a, u_start + (u_end - u_start) * b);
+        let half = 0.5 * (ends.x * (1.0 - ga) + ends.y * ga).max(ends.x * (1.0 - gb) + ends.y * gb);
+        let limit = best.x.min(max);
+        let lo = q0.min(q1).min(q2.min(q3));
+        let hi = q0.max(q1).max(q2.max(q3));
+        if hi.x + half < 0.0 || lo.x - half > 0.0 || hi.y + half < 0.0 || lo.y - half > 0.0 || hi.z + half < min || lo.z - half > limit {
+            continue;
+        }
+        if d > 0 {
+            // The second half beneath the first, which is tried first.
+            let m = 0.5 * (a + b);
+            from[sp] = m;
+            to[sp] = b;
+            deep[sp] = d - 1;
+            from[sp + 1] = a;
+            to[sp + 1] = m;
+            deep[sp + 1] = d - 1;
+            sp += 2;
+            continue;
+        }
+        // The ray must pass between the planes perpendicular to the part at its ends.
+        if (q1.y - q0.y) * -q0.y + q0.x * (q0.x - q1.x) < 0.0 || (q2.y - q3.y) * -q3.y + q3.x * (q3.x - q2.x) < 0.0 {
+            continue;
+        }
+        let dir = Vec2::new(q3.x - q0.x, q3.y - q0.y);
+        let denom = dir.dot(dir);
+        if denom == 0.0 {
+            continue;
+        }
+        let w = (-Vec2::new(q0.x, q0.y)).dot(dir) / denom;
+        let u = (ga + (gb - ga) * w).clamp(ga, gb);
+        let mut width = ends.x * (1.0 - u) + ends.y * u;
+        if kind == CURVE_RIBBON {
+            // Narrower as the ribbon turns edge-on to the ray.
+            width *= slerp(n0, n1, u).dot(z).abs();
+        }
+        let (pc, deriv) = bezier(q0, q1, q2, q3, w.clamp(0.0, 1.0));
+        let d2 = pc.x * pc.x + pc.y * pc.y;
+        if d2 > width * width * 0.25 || pc.z < min || pc.z > limit {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let side = deriv.x * -pc.y + pc.x * deriv.y;
+        let v = if side > 0.0 { 0.5 + dist / width.max(1e-30) } else { 0.5 - dist / width.max(1e-30) };
+        best = Vec3::new(pc.z, u, v);
+    }
+    if best.x < INF && best.x > min {
+        Vec4::new(best.x / scale, best.y, best.z, 1.0)
+    } else {
+        Vec4::ZERO
+    }
+}
+
+/// The normal of curve segment `k` where a ray along `rd` hits it at u and v (the hit's `y` and
+/// `z`), facing back along the ray (`curve::normal_from`).
+fn curve_normal(s: &Scene, k: u32, rd: Vec3, u: f32, v: f32) -> Vec3 {
+    let record = s.params.cards.z + k * CURVE_SIZE;
+    let ends = table_vec4(s.tables, record + 12);
+    let kind = at(s.tables, record + 17);
+    let local = if ends.w > ends.z { ((u - ends.z) / (ends.w - ends.z)).clamp(0.0, 1.0) } else { 0.0 };
+    let (_, d) = bezier(table_vec3(s, record), table_vec3(s, record + 3), table_vec3(s, record + 6), table_vec3(s, record + 9), local);
+    let tangent = if d.dot(d) > 0.0 { d.normalize() } else { Vec3::X };
+    let toward = -rd.normalize();
+    let off = toward - tangent * toward.dot(tangent);
+    let facing = if off.dot(off) > 0.0 { off.normalize() } else { toward };
+    if kind == CURVE_CYLINDER {
+        let side = tangent.cross(facing);
+        let o = (2.0 * v - 1.0).clamp(-1.0, 1.0);
+        (facing * (1.0 - o * o).max(0.0).sqrt() + side * o).normalize()
+    } else if kind == CURVE_RIBBON {
+        let n = slerp(table_vec3(s, record + 20), table_vec3(s, record + 24), u);
+        if n.dot(toward) < 0.0 { -n } else { n }
+    } else {
+        facing
+    }
+}
+
+/// The normal of cone `k` at `p` (in the kernels' frame) on what the hit's `y` names, out of
+/// it.
+fn cone_normal(s: &Scene, k: u32, p: Vec3, what: f32) -> Vec3 {
+    let (r0, r1, r2, own) = shape_record(s, k);
+    let o = p.extend(1.0);
+    let q = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let n = if what == CONE_BASE {
+        Vec3::new(0.0, -1.0, 0.0)
+    } else if what == CONE_CAP {
+        Vec3::Y
+    } else {
+        cone_outward(q, own.x, own.y)
+    };
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
+}
+
+/// The distance from `p` to the unit torus of minor radius `minor` about y, negative inside.
+fn torus_distance(p: Vec3, minor: f32) -> f32 {
+    let ring = Vec2::new(p.x, p.z).length() - 1.0;
+    Vec2::new(ring, p.y).length() - minor
+}
+
+/// The most steps of `torus_hit`'s march.
+const TORUS_STEPS: u32 = 160;
+/// How near the unit torus `torus_hit` tries Newton's method onto it.
+const NEAR_TORUS: f32 = 1e-3;
+
+/// Where a ray meets torus `k`, within (tmin, tmax), as `intersect_prim` gives it: in the
+/// torus's space, by sphere tracing its distance (John C. Hart, "Sphere tracing: a geometric
+/// method for the antialiased ray tracing of implicit surfaces", The Visual Computer 12(10),
+/// 527-545, 1996), which is exact for a torus, so the march never steps through it, from where
+/// the ray enters its box to where it leaves, to within 1e-5 of its major radius: in f32,
+/// where the renderer solves its quartic in f64 (`algebraic::Torus`), which single precision
+/// can't. A ray starting on its surface (within that of it, at its origin or where it enters
+/// the box, which the tube touches) and heading out of it counts no hit until it has stood
+/// clear of it; heading in, it is a hit there.
+fn torus_hit(s: &Scene, k: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+    let (r0, r1, r2, minor) = torus_record(s, k);
+    let o = ro.extend(1.0);
+    let lo = Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+    let ld = Vec3::new(r0.xyz().dot(rd), r1.xyz().dot(rd), r2.xyz().dot(rd));
+    let scale = ld.length();
+    if scale <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let d = ld / scale;
+    // The box, in distances along the unit direction there.
+    let reach = 1.0 + minor;
+    let inv = Vec3::ONE / d;
+    let t1 = (Vec3::new(-reach, -minor, -reach) - lo) * inv;
+    let t2 = (Vec3::new(reach, minor, reach) - lo) * inv;
+    let (n0, f0) = slab(t1.x, t2.x, -INF, INF);
+    let (n1, f1) = slab(t1.y, t2.y, n0, f0);
+    let (near, far) = slab(t1.z, t2.z, n1, f1);
+    let start = near.max(tmin * scale);
+    let end = far.min(tmax * scale);
+    if !(start <= end) {
+        return Vec4::ZERO;
+    }
+    let eps = 1e-5;
+    let mut t = start;
+    let first = torus_distance(lo + d * t, minor);
+    // (Inside, the march is towards the surface from within; within that of it, by the way the
+    // ray heads, as outside.)
+    let sign = if first < -eps { -1.0 } else { 1.0 };
+    let mut clear = sign * first >= eps || sign * torus_outward(lo + d * t).dot(d) < 0.0;
+    let mut step = 0;
+    while step < TORUS_STEPS && t <= end {
+        let gap = sign * torus_distance(lo + d * t, minor);
+        if !clear && gap >= 2.0 * eps {
+            clear = true;
+        }
+        if clear && gap < NEAR_TORUS {
+            // Near it: on to where the ray crosses it by Newton's method on the distance along
+            // the ray, a step kept only if it comes nearer (along a shallow chord it may
+            // overshoot). Sphere tracing alone creeps along a ray nearly tangent to it, its
+            // steps shrinking by a few per cent each; and stops short along one at a shallow
+            // angle, by `eps` over the angle's cosine. A ray that passes it isn't brought onto
+            // it, and marches on.
+            let (mut u, mut g) = (t, gap);
+            let mut k = 0;
+            while k < 4 {
+                let slope = sign * torus_outward(lo + d * u).normalize().dot(d);
+                if slope >= -1e-4 {
+                    break;
+                }
+                let next = u - g / slope;
+                let after = sign * torus_distance(lo + d * next, minor);
+                if after.abs() >= g.abs() {
+                    break;
+                }
+                u = next;
+                g = after;
+                k += 1;
+            }
+            if g.abs() < eps && u <= end {
+                let at = u / scale;
+                return if at > tmin && at < tmax { Vec4::new(at, 0.0, 0.0, 1.0) } else { Vec4::ZERO };
+            }
+        }
+        t += gap.max(eps);
+        step += 1;
+    }
+    Vec4::ZERO
+}
+
+/// Out of the unit torus at `q` (in its space), from the nearest point of its core circle: the
+/// direction its distance grows fastest.
+fn torus_outward(q: Vec3) -> Vec3 {
+    let around = Vec2::new(q.x, q.z);
+    let centre = if around.length() > 0.0 { around.normalize() } else { Vec2::new(1.0, 0.0) };
+    q - Vec3::new(centre.x, 0.0, centre.y)
+}
+
+/// The normal of torus `k` at `p` (in the kernels' frame), out of the torus.
+fn torus_normal(s: &Scene, k: u32, p: Vec3) -> Vec3 {
+    let (r0, r1, r2, _) = torus_record(s, k);
+    let o = p.extend(1.0);
+    let n = torus_outward(Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o)));
+    // Out of its space by the transpose of its map's inverse's (as `instance_normal`).
+    (r0.xyz() * n.x + r1.xyz() * n.y + r2.xyz() * n.z).normalize()
 }
 
 // ---- The sea: the renderer's `ocean::Ocean`, its shape. A sphere (the planet) or a plane,
@@ -1041,6 +1618,13 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);
         if k != NONE {
+            // A card: the leaf of its cluster the ray sees (`card_leaf`), as the renderer's
+            // `CardSet::shade`, its normal both.
+            let card = p.v0.w as u32;
+            if card > 0 {
+                let leaf = instance_normal(s, k, decode_octahedral(at(s.tables, card_leaf_at(s, k, card, ro, rd, h)).to_bits()));
+                return (leaf, leaf);
+            }
             return (instance_normal(s, k, g), instance_normal(s, k, n));
         }
         (g, n)
@@ -1049,6 +1633,15 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         (n, n)
     } else if kind == PRIM_OCEAN {
         let n = ocean_normal(s, ro + rd * h.x);
+        (n, n)
+    } else if kind == PRIM_TORUS {
+        let n = torus_normal(s, p.v0.x.to_bits(), ro + rd * h.x);
+        (n, n)
+    } else if kind == PRIM_CONE {
+        let n = cone_normal(s, p.v0.x.to_bits(), ro + rd * h.x, h.y);
+        (n, n)
+    } else if kind == PRIM_CURVE {
+        let n = curve_normal(s, p.v0.x.to_bits(), rd, h.y, h.z);
         (n, n)
     } else if kind == PRIM_HOST {
         // The host's to find, with the rest of its vertex.
@@ -1245,8 +1838,8 @@ pub fn nearest(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: boo
 
 /// The light in each channel that gets past what is in the way of a shadow ray: none if a
 /// primitive is, otherwise what the host's shapes let through.
-fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32) -> Vec3 {
-    if trace(s, ro, rd, 0.0, tmax, true, NO_SKIP).0 != NONE {
+fn shadow_through(s: &Scene, ro: Vec3, rd: Vec3, tmax: f32, skip: UVec2) -> Vec3 {
+    if trace(s, ro, rd, 0.0, tmax, true, skip).0 != NONE {
         return Vec3::ZERO;
     }
     #[cfg(not(target_arch = "spirv"))]
@@ -3011,6 +3604,8 @@ pub fn crepuscular_samples(s: &Scene, found: &PathState, rng: &mut u32) -> (Vec4
 /// `found`, whose random numbers it draws on), to be traced as one (`intersect`).
 pub fn shadow_ray(s: &Scene, found: &PathState, from: Vec4) -> PathState {
     let mut ray = *found;
+    // (Not stopped where the path's own ray was: `intersect_surface`.)
+    ray.leave.z = 0;
     ray.o = from.xyz().extend(found.o.w);
     ray.d = s.params.sun_dir.xyz().extend(0.0);
     ray.state.z = 0;
@@ -3352,6 +3947,14 @@ pub fn find_all<F: Finder>(s: &Scene, p: &PathState, finder: &F) -> PathState {
 
 /// The surface the path's ray hits, of those the kernels test.
 pub fn intersect_surface(s: &Scene, p: &PathState) -> PathState {
+    // A ray its own cluster's leaves stopped as it left (`shade`): it meets them there, on
+    // the card it left (`leave.z`, plus one), whose leaf its own direction chooses.
+    if p.leave.z != 0 {
+        let mut found = *p;
+        found.state.z = p.leave.z - 1;
+        found.hit = Vec4::new(0.0, 0.0, 0.0, 2.0 + p.leave.x as f32);
+        return found;
+    }
     let (prim, h) = trace(s, p.o.xyz(), p.d.xyz(), 0.0, INF, false, p.leave.xy());
     let mut found = *p;
     found.state.z = prim;
@@ -3611,6 +4214,35 @@ fn probe_sunlight(s: &Scene, p: &PathState, d: Vec4, hit: &PathState) -> (Vec3, 
 /// none), for `trace_shadows`, which adds their light; so a shading kernel has no traversal or
 /// walk through media of its own.
 pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: &mut [SkyQuery], base: usize) -> (PathState, SkyQuery, SkyQuery) {
+    let (mut next, q0, q1) = shade_vertex::<M, C>(s, p, pixel, shadows, base);
+    // A vertex the kernels shaded on a card of a cluster that a ray leaving it passes (the
+    // renderer's `CardSet::leaving_own`): its rays pass the cluster's cards (`leave`), and its
+    // next ray meets the cluster's own leaves first with the chance they stop light (the
+    // renderer's `CardSet::stopped`; its shadow rays likewise, in `shade_vertex`). (Where the
+    // host shades it, the host does all this: `kernels::host::shade`.)
+    let prim = p.state.z;
+    if next.state.y & PATH_HOST == 0 && p.state.y & PATH_SHADOWS_ONLY == 0 && prim != NONE && prim < MEDIUM_HIT {
+        let card = card_of(s, prim, p.hit);
+        if card > 0 {
+            let record = cluster_record(s, card - 1);
+            if record.w > 0.5 {
+                next.leave = UVec4::new(hit_instance(p.hit), card, 0, 0);
+                if next.state.y & PATH_ACTIVE != 0 {
+                    let mut rng = next.state.x;
+                    if rand(&mut rng) >= record.z {
+                        next.leave.z = prim + 1;
+                    }
+                    next.state.x = rng;
+                }
+            }
+        }
+    }
+    (next, q0, q1)
+}
+
+/// `shade`, but for the cards' leaving: the vertex itself.
+#[inline(always)]
+fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: &mut [SkyQuery], base: usize) -> (PathState, SkyQuery, SkyQuery) {
     shadows[base] = SkyQuery::NONE;
     let (ro, rd, prev_pdf) = (p.o.xyz(), p.d.xyz(), p.d.w);
     let mut beta = p.beta.xyz();
@@ -3754,6 +4386,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     // about the mean surface, as any diffuse surface does; between the patches, bubbles under
     // the surface pale the water.
     let mut foamed = false;
+    let mut leaf = false;
     let mut water_body = mat.c0.xyz();
     if water && has_sea(s) {
         let foam = sea_foam(s, point.x, point.z, &mut rng);
@@ -3815,6 +4448,26 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
             next_dir = reflect_about(rd, ns);
             attenuate = lobe.fresnel(wo.dot(ns).abs());
         }
+    } else if C::SURFACE && mat.kind == MAT_LEAF {
+        // As `Leaf::scatter`: its waxy coat reflects with Fresnel's chance, fuzzed (a
+        // reflection fuzzed into the leaf is lost); the rest is diffuse, both ways.
+        leaf = true;
+        // Its colours at this leaf, through the seasons (`b` leaves with states).
+        if mat.b > 0 {
+            let (r, t) = leaf_colours(s, &mat, leaf_face(s, hit.prim, ro, rd, p.hit));
+            mat.c0 = r.extend(0.0);
+            mat.c1 = t.extend(0.0);
+        }
+        let ior = mat.p.x;
+        if ior > 1.0 && rand(&mut rng) < fresnel_reflectance(wo.dot(ns).abs(), 1.0 / ior, ior) {
+            let ball = uniform_sphere(rand(&mut rng), rand(&mut rng)) * rand(&mut rng).powf(1.0 / 3.0);
+            let d = reflect_about(rd.normalize(), ns) + ball * mat.p.y;
+            if d.dot(ns) <= 0.0 {
+                return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+            }
+            delta = true;
+            next_dir = d;
+        }
     } else if C::SURFACE && mat.kind == MAT_DIELECTRIC {
         // As `functions::scatter_dielectric`.
         let n = hit_ns;
@@ -3851,12 +4504,18 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
     }
     // A medium's lights, like the sea's, are counted by sampling them alone, and the sun as a
     // point; the sky is found by the path's next ray.
-    let exclusive = water || in_medium || rock;
+    let exclusive = water || in_medium || rock || leaf;
+    // A leaf's far side, where its lights behind it are sampled from (`Leaf::scatter`'s `far`).
+    let through = point + ng * eps - ns * LEAF_THROUGH.max(eps);
     // Direct light, one shadow ray at a time, with one evaluation of the lobe and one call
     // of `shadow_through` (so one copy of each once rust-gpu inlines everything): every point
     // light, then the sun, one area light and the sky. Each gives a direction, a distance,
     // the light arriving if nothing is in the way, and its density (0 for a delta light, so
     // no MIS weight).
+    // On a card of a cluster whose own leaves shadow it: what they let through, each shadow
+    // ray stopped by them with the rest's chance (`shade`).
+    let card = if in_medium { 0 } else { card_of(s, hit.prim, p.hit) };
+    let card_lit = if card > 0 { let record = cluster_record(s, card - 1); if record.w > 0.5 { record.z } else { 1.0 } } else { 1.0 };
     let n_lights = s.params.counts.w;
     let mut written = 0usize;
     let mut k = 0;
@@ -3927,8 +4586,13 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                 li = Vec3::ONE;
             }
         }
+        // (A leaf's light from behind it reaches its far side.)
+        let behind = leaf && wi.dot(ns) < 0.0;
         if li.dot(li) > 0.0 {
             let (mut f, lobe_pdf) = lobe.eval_pdf(wo, wi);
+            if leaf {
+                f = if behind { mat.c1.xyz() } else { mat.c0.xyz() } * (wi.dot(ns).abs() / PI);
+            }
             let mut w = if pdf > 0.0 { power_heuristic(pdf, lobe_pdf) / pdf } else { 1.0 };
             if exclusive && pdf > 0.0 {
                 // Light sampling alone.
@@ -3949,7 +4613,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                     }
                 }
             }
-            if f.dot(f) > 0.0 {
+            if f.dot(f) > 0.0 && (card_lit >= 1.0 || rand(&mut rng) < card_lit) {
                 // Left for `trace_shadows`, which finds whether it arrives: past the media in
                 // the way too, and the sun, with Oz, an octave at a time, each its own ray.
                 let octaves = if M::ON && k == n_lights && oz > 0 { oz } else { 1 };
@@ -3961,7 +4625,7 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
                     let fi = if octave == 0 { f } else { medium_albedo * shared::phase::henyey_greenstein(rd.dot(wi), g) };
                     let light = if sky != 0 { beta * fi * (share * w) } else { beta * fi * li * (share * w) };
                     let same = if octave > 0 { SHADOW_SAME } else { 0 };
-                    shadows[base + written] = shadow_record(above, wi, dist, thinned, light, (flags_p & SHADOW_FLAGS) | sky | same);
+                    shadows[base + written] = shadow_record(if behind { through } else { above }, wi, dist, thinned, light, (flags_p & SHADOW_FLAGS) | sky | same);
                     written += 1;
                     thinned *= oz_by.x;
                     share *= oz_by.y;
@@ -4036,6 +4700,28 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
         return carry_on(p, from, reflected.normalize(), beta, l, rays, rng, flags_p | PATH_LIGHTS_COUNTED, 0.0, depth + 1, q0, q1);
     }
     let u = decide(s, pixel, p.state.w, depth, SOBOL_SCATTER, &mut rng);
+    if leaf {
+        // Reflected or transmitted in proportion to the luminance of each (`Leaf::scatter`),
+        // cosine-weighted about the normal on that side, from that side.
+        let (reflects, transmits) = (mat.c0.xyz(), mat.c1.xyz());
+        let luminance = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let (lr, lt) = (luminance(reflects), luminance(transmits));
+        if lr + lt <= 0.0 {
+            return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+        }
+        let p_reflect = lr / (lr + lt);
+        let (n_out, weight, from) = if u.w < p_reflect {
+            (ns, reflects / p_reflect, point + ng * eps)
+        } else {
+            (-ns, transmits / (1.0 - p_reflect), through)
+        };
+        let wi = cosine_sample(n_out, u.x, u.y);
+        if !survives(s, depth, weight, &mut beta, &mut rng) {
+            return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+        }
+        beta *= weight;
+        return carry_on(p, from, wi, beta, l, rays, rng, flags_p | PATH_LIGHTS_COUNTED, 0.0, depth + 1, q0, q1);
+    }
     if rock {
         // Cosine-weighted about the bumped normal, weighted by the albedo; mirrored in the
         // surface where the bump tilted it into it (`Rock::scatter`).
@@ -4089,7 +4775,8 @@ pub fn trace_shadows<M: Media>(s: &Scene, p: &PathState, shadows: &[SkyQuery], b
         let (from, distance, wi) = (r.o.xyz(), r.o.w, r.d.xyz());
         if bits & SHADOW_SAME == 0 {
             rays += 1;
-            through = shadow_through(s, from, wi, distance);
+            // (Past the cards of the cluster its vertex is on, as the path's own next ray.)
+            through = shadow_through(s, from, wi, distance, p.leave.xy());
         }
         if through.max_element() > 0.0 {
             let mut light = r.weight.xyz() * through;

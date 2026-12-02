@@ -111,12 +111,16 @@ struct BlockRays {
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// A round's three kernels, each over the queue of paths still alive: what each path's ray
-    /// hits, the rest of its vertex there, then the light its sky queries find
-    /// (`pathtrace::intersect_paths`, `bounce_paths`, `answer_sky`); and the one that ends a
-    /// pass, adding every path to the image (`add_paths`).
+    /// A round's kernels: what each live path's ray hits, which queues it by its vertex's class
+    /// (`pathtrace::intersect_paths`, `class_of`); the rest of its vertex there, by the kernel
+    /// of each class the scene has, over that class's queue (`shade_surfaces` and the others,
+    /// with the class); then the light its sky queries find, over the round's queue
+    /// (`answer_sky`); and the one that ends a pass, adding every path to the image
+    /// (`add_paths`).
     intersect_pipeline: wgpu::ComputePipeline,
-    bounce_pipeline: wgpu::ComputePipeline,
+    shade_pipelines: Vec<(u32, wgpu::ComputePipeline)>,
+    /// The shadow rays the round's vertices left (`pathtrace::trace_shadows`), over the round's queue.
+    trace_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::ComputePipeline,
     add_pipeline: wgpu::ComputePipeline,
     /// The paths started from their camera rays, and the first round's queue
@@ -291,6 +295,20 @@ impl GpuRenderer {
         if !unported.is_empty() {
             return Err(format!("shapes the kernels can't intersect yet: {}{}", unported.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if unported.len() > 4 { " ..." } else { "" }));
         }
+        // A crop's pixels are numbered by the frame's (`kernels::frame_pixel`), the device's by
+        // its slots.
+        if (s.image.width, s.image.height) != (s.image.frame.width, s.image.frame.height) {
+            return Err("a crop of the frame".into());
+        }
+        // A scene the host shades throughout (spectral, or media sampled equi-angularly) has
+        // nothing for the device to do but find hits.
+        if flat.all_host {
+            return Err("spectral rendering or media sampled equi-angularly: the host shades every vertex".into());
+        }
+        // Nor in the midst of sampling a light for the light the host gives it.
+        if flat.host_emitters > 0 {
+            return Err("lights whose light the host gives (textured lights)".into());
+        }
         // A browser's passes are queued without waiting on the device, which serving the
         // host's queue must (`host`).
         if cfg!(target_arch = "wasm32") && any_host {
@@ -309,21 +327,23 @@ impl GpuRenderer {
         let available = adapter.limits();
         // Refuse (and fall back) rather than let wgpu panic on a buffer the device can't bind.
         let pixels = (s.image.width * s.image.height) as u64;
+        // Each slot's two sky queries, then the shadow rays its vertex leaves (`pathtrace::shadow_slot`).
+        let queries_a_slot = 2 + params.shadows.x as u64;
         let largest = available.max_storage_buffer_binding_size.min(available.max_buffer_size);
         for (what, bytes) in [("primitives", std::mem::size_of_val(prims.as_slice()) as u64),
                               ("BVH nodes", std::mem::size_of_val(nodes.as_slice()) as u64),
                               ("tables", std::mem::size_of_val(tables.as_slice()) as u64),
                               ("paths", pixels * std::mem::size_of::<PathState>() as u64),
-                              ("sky queries", 2 * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
+                              ("sky queries and shadow rays", queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64)] {
             if bytes > largest {
                 return Err(format!("its {} need {} MB, more than the GPU's largest buffer ({} MB)", what, bytes >> 20, largest >> 20));
             }
         }
         // The wavefront's width (`pathtrace::slots`): as many lanes as the budget and the
         // device's largest buffer have room for.
-        let slot_bytes = std::mem::size_of::<PathState>() as u64 + 2 * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 12;
+        let slot_bytes = std::mem::size_of::<PathState>() as u64 + queries_a_slot * std::mem::size_of::<SkyQuery>() as u64 + std::mem::size_of::<GpuRay>() as u64 + 4 * (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64;
         let lanes = (WAVEFRONT_BUDGET / (pixels * slot_bytes).max(1))
-            .min(largest / (2 * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
+            .min(largest / (queries_a_slot * pixels * std::mem::size_of::<SkyQuery>() as u64).max(1))
             .clamp(1, PASSES_PER_READ as u64);
         let slots = lanes * pixels;
         limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
@@ -392,7 +412,19 @@ impl GpuRenderer {
             }
         });
         lap(&mut setup, "the device");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source });
+        let descriptor = wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source };
+        let module = if ray_query {
+            // Without wgpu's checks of each ray query, which on Metal test flags and trackers at
+            // every call (`pathtrace::ray_query::traverse` keeps to the rules they enforce); its
+            // bounds checks and the rest as for any shader.
+            // SAFETY: the shader initializes every query before it proceeds, reads, confirms or
+            // generates candidates only while `proceed` returns true, reads what is committed
+            // only once it has returned false, and its rays are finite.
+            let checks = wgpu::ShaderRuntimeChecks { ray_query_initialization_tracking: false, ..wgpu::ShaderRuntimeChecks::checked() };
+            unsafe { device.create_shader_module_trusted(descriptor, checks) }
+        } else {
+            device.create_shader_module(descriptor)
+        };
         lap(&mut setup, "the shader");
         // One layout for both kernels, so they share a bind group: the parameters, the scene's
         // buffers (read only), the paths, the image and the sky queries.
@@ -440,9 +472,20 @@ impl GpuRenderer {
         // Each kernel is compiled by the driver when its pipeline is made, the large ones
         // (shading, the sky) for a good part of a second: all at once, on threads, where there
         // are threads.
-        // A scene with media takes the kernels that have their code (`pathtrace::Media`).
-        let (intersect, bounce) = if params.media.y > 0 { ("intersect_paths_media", "bounce_paths_media") } else { ("intersect_paths", "bounce_paths") };
-        let wanted = [(intersect, &layout), (bounce, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout)];
+        // A scene with media takes the kernels that have their code (`pathtrace::Media`), and
+        // the shading kernels of the classes of vertex it can have (`pathtrace::Class`).
+        let media = params.media.y > 0;
+        let has = |kinds: &[u32]| materials.iter().any(|m| kinds.contains(&m.kind));
+        let classes: Vec<(u32, &str)> = [
+            (pathtrace::CLASS_SURFACE, true, "shade_surfaces"),
+            (pathtrace::CLASS_WATER, has(&[pathtrace::MAT_WATER]), "shade_water"),
+            (pathtrace::CLASS_ROCK, has(&[pathtrace::MAT_ROCK, pathtrace::MAT_GROUND]), "shade_rocks"),
+            (pathtrace::CLASS_MEDIUM, media, "shade_collisions"),
+        ].into_iter().filter(|c| c.1).map(|(class, _, name)| (class, name)).collect();
+        let intersect = if media { "intersect_paths_media" } else { "intersect_paths" };
+        let trace = if media { "trace_shadow_rays_media" } else { "trace_shadow_rays" };
+        let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout), (trace, &layout)];
+        wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {
             let threads: Vec<_> = wanted.iter().map(|&(name, layout)| { let kernel = &kernel; scope.spawn(move || kernel(name, layout)) }).collect();
@@ -450,9 +493,10 @@ impl GpuRenderer {
         });
         #[cfg(target_arch = "wasm32")]
         let made: Vec<wgpu::ComputePipeline> = wanted.iter().map(|&(name, layout)| kernel(name, layout)).collect();
-        let Ok([intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline]) = <[wgpu::ComputePipeline; 5]>::try_from(made) else {
-            unreachable!("five kernels were asked for")
-        };
+        let mut made = made.into_iter();
+        let mut next = || made.next().expect("a pipeline for each kernel asked for");
+        let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline, trace_pipeline) = (next(), next(), next(), next(), next());
+        let shade_pipelines: Vec<(u32, wgpu::ComputePipeline)> = classes.iter().map(|&(class, _)| (class, next())).collect();
         lap(&mut setup, "the kernels");
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE,
@@ -476,7 +520,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let queries_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sky queries"), size: 2 * slots * std::mem::size_of::<SkyQuery>() as u64,
+            label: Some("sky queries and shadow rays"), size: queries_a_slot * slots * std::mem::size_of::<SkyQuery>() as u64,
             usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -493,7 +537,16 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let acceleration = ray_query.then(|| rt::build(&device, &queue, &prim_records[..params.counts.x as usize]));
+        // (The copies of prototypes: each prototype's triangles, and each copy's map into the
+        // kernels' frame, about the origin as every position is.)
+        let copies = rt::Copies {
+            prototypes: flat.prototypes.iter().zip(&flat.prototype_start).map(|(p, &start)| &prim_records[start as usize..start as usize + p.prims.len()]).collect(),
+            instances: flat.instances.iter().map(|i| {
+                let m = (crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_translation(&-origin)) * i.to_world).to_homogeneous();
+                (i.prototype, std::array::from_fn(|e| m[(e / 4, e % 4)] as f32))
+            }).collect(),
+        };
+        let acceleration = ray_query.then(|| rt::build(&device, &queue, &prim_records[..params.counts.x as usize], &copies));
         if ray_query {
             lap(&mut setup, "the acceleration structures");
         }
@@ -518,11 +571,11 @@ impl GpuRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }));
             let queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + 3 * slots) * 4,
+                label: Some("queues"), size: (pathtrace::QUEUE_HEADER as u64 + (pathtrace::CLASS_QUEUE + pathtrace::CLASSES) as u64 * slots) * 4,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             let dispatch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("dispatch"), size: 16,
+                label: Some("dispatch"), size: 16 * (1 + pathtrace::CLASSES as u64),
                 usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             let round_groups = [0, 1].map(|side| {
@@ -579,7 +632,7 @@ impl GpuRenderer {
             let n = halves.len() as u64;
             buffers.extend([("host gathered", n * h.gathered.size()), ("host readback", n * h.readback.size())]);
         }
-        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, bounce_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
+        Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, trace_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
             add_group, params, halves, host_kernels,
             empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name,
             #[cfg(not(target_arch = "wasm32"))]
@@ -808,7 +861,7 @@ impl GpuRenderer {
         self.params.seed.w = lanes as u32;
         // Every queue starts empty: the kernel fills side 0, and the first round's dispatch is
         // copied from it.
-        let empty: Vec<u32> = (0..3).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
+        let empty: Vec<u32> = (0..pathtrace::CLASS_QUEUE + pathtrace::CLASSES).flat_map(|_| pathtrace::EMPTY_QUEUE).collect();
         for half in &self.halves {
             let mut own = self.params;
             own.offs2.w |= half.rows;
@@ -883,12 +936,24 @@ impl GpuRenderer {
             let side = (round % 2) as usize;
             // A compute pass a kernel, so that each can be timed (`Timers`).
             use crate::scheduler::Stage;
-            for (stage, pipeline) in [(Stage::Intersect, &self.intersect_pipeline), (Stage::Shade, &self.bounce_pipeline), (Stage::Sky, &self.sky_pipeline)] {
+            let kernel = |encoder: &mut wgpu::CommandEncoder, stage: Stage, pipeline: &wgpu::ComputePipeline, arguments: u64| {
                 let mut pass = self.timed_pass(encoder, stage);
                 pass.set_bind_group(0, &half.round_groups[side], &[]);
                 pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, 0);
+                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, arguments);
+            };
+            kernel(encoder, Stage::Intersect, &self.intersect_pipeline, 0);
+            // Each class's kernel over its queue, which the intersection filled: its header
+            // copied to the dispatch's arguments, then emptied for the next round.
+            for (class, pipeline) in &self.shade_pipelines {
+                let header = 16 * (pathtrace::CLASS_QUEUE + class) as u64;
+                let arguments = 16 * (1 + *class as u64);
+                encoder.copy_buffer_to_buffer(&half.queue_buffer, header, &half.dispatch_buffer, arguments, 16);
+                kernel(encoder, Stage::Shade, pipeline, arguments);
+                encoder.copy_buffer_to_buffer(&self.empty_header, 0, &half.queue_buffer, header, 16);
             }
+            kernel(encoder, Stage::Shadow, &self.trace_pipeline, 0);
+            kernel(encoder, Stage::Sky, &self.sky_pipeline, 0);
             // The next round reads the side this one filled, and fills the side it read.
             encoder.copy_buffer_to_buffer(&half.queue_buffer, 16 * (1 - side as u64), &half.dispatch_buffer, 0, 16);
             if let Some(slot) = slot.filter(|_| round < self.params.dims.w) {
@@ -2444,8 +2509,109 @@ mod tests {
         gpu.render(&s, &flat, &rc, |_| ());
         let gpu_image = rc.lock().unwrap().snapshot();
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
-        crate::rendercontext::render(&s, &rc, Some(&crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap()), |_| None::<()>, |_| ());
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let cpu_image = rc.lock().unwrap().snapshot();
+        let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
+        let (g, c) = (total(&gpu_image), total(&cpu_image));
+        for ch in 0..3 {
+            assert!((g[ch] - c[ch]).abs() < 0.02 * c[ch], "channel {}: GPU {} vs CPU {}", ch, g[ch], c[ch]);
+        }
+    }
+
+    #[test]
+    fn test_a_forest_of_cards_on_the_device_is_the_cpus() {
+        // A forest at coarse levels of detail, its leaves cards (`lod::CardSet`) of prototypes:
+        // the host shades each hit on one, and its next ray passes the card's cluster on the
+        // device (`PathState::leave`, `pathtrace::skipped`; by ray queries' candidates where it
+        // traces so). The picture is the CPU's kernels'. (A forest's parts keep no shadow rays
+        // for the device: `PartsMaterial` has no `direct_emit`.)
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 256, "max_depth": 8, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },
+            "camera": { "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.45, 0.5, 0.4], "transmittance": [0.45, 0.45, 0.4] } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": { "pixels": 16 },
+                "area": { "min": [-8, -4], "max": [8, 8] },
+                "species": [ { "species": "hazel", "bark": "B", "leaves": "L" } ] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.clusters.iter().any(|c| c.own), "no clusters a ray leaving passes");
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        eprintln!("cards traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // By halves of the picture, each pixel clamped (the sun through a gap is a firefly).
+        let halves = |img: &crate::output::LinearImage| {
+            let mut out = [Vector3::zeros(); 2];
+            for (i, c) in img.pixels.iter().enumerate() {
+                out[(i % 24) / 12] += c.rgb.map(|x| x.min(1.));
+            }
+            out
+        };
+        let (g, c) = (halves(&gpu_image), halves(&cpu_image));
+        for half in 0..2 {
+            for ch in 0..3 {
+                assert!((g[half][ch] - c[half][ch]).abs() < 0.03 * c[half][ch], "half {} channel {}: GPU {} vs CPU {}", half, ch, g[half][ch], c[half][ch]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_instances_on_the_device_are_the_cpus() {
+        // A scatter's boulders as instances of two prototypes (`pathtrace::PRIM_INSTANCE`):
+        // the device's traversal into them gives the CPU's kernels' picture.
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "supersamples": 64, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 2.5, -7], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "B": { "type": "lambertian", "albedo": [0.7, 0.4, 0.3] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "scatter", "seed": 4, "area": {"min": [-5, -4], "max": [5, 6]}, "spacing": 1.2,
+                  "items": [ { "boulder": { "angularity": 0.6, "detail": 2 }, "variants": 2, "size": [0.3, 0.7], "material": "B" } ] }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.prototypes.len() == 2 && flat.instances.len() > 10);
+        let mut gpu = match GpuRenderer::new(&s, &flat) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {}", e);
+                return;
+            },
+        };
+        // (By the hardware's ray queries where the adapter has them, `RAYS_GPU_RAY_QUERY=1`
+        // on a software one: the copies its top-level structure's instances, `rt::Copies`.)
+        eprintln!("instances traced by {}", if gpu.ray_queries() { "ray queries" } else { "the BVH" });
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        gpu.render(&s, &flat, &rc, |_| ());
+        let gpu_image = rc.lock().unwrap().snapshot();
+        let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
+        let cpu_image = rc.lock().unwrap().snapshot();
+        // Pixel by pixel too: an instance missed or its normals turned would show in a few.
+        let mut worst = 0f64;
+        for (g, c) in gpu_image.pixels.iter().zip(&cpu_image.pixels) {
+            worst = worst.max((g.rgb - c.rgb).norm() / (0.05 + c.rgb.norm()));
+        }
+        assert!(worst < 0.25, "a pixel off by {}", worst);
         let total = |img: &crate::output::LinearImage| img.pixels.iter().fold(Vector3::zeros(), |a, c| a + c.rgb);
         let (g, c) = (total(&gpu_image), total(&cpu_image));
         for ch in 0..3 {
@@ -2468,7 +2634,7 @@ mod tests {
         gpu.render(&s, &flat, &rc, |_| ());
         let (gpu_image, gpu_rays) = { let rc = rc.lock().unwrap(); (rc.snapshot(), rc.rays_cast) };
         let rc = Mutex::new(RenderContext::new(24, 16, false, "test.png"));
-        crate::rendercontext::render(&s, &rc, Some(&crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap()), |_| None::<()>, |_| ());
+        crate::rendercontext::render(&s, &rc, &crate::wavefront::integrator::Kernels::new(&s, &flat).unwrap(), |_| None::<()>, |_| ());
         let (cpu_image, cpu_rays) = { let rc = rc.lock().unwrap(); (rc.snapshot(), rc.rays_cast) };
         // Russian roulette ends paths by different random numbers, so the counts differ a little.
         assert!((gpu_rays as f64 - cpu_rays as f64).abs() < 0.02 * cpu_rays as f64, "rays: GPU {} vs CPU {}", gpu_rays, cpu_rays);

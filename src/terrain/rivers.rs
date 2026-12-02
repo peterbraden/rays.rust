@@ -948,12 +948,16 @@ pub struct Rivers {
     /// drawn ground's basins (`basins::Basins::build`), so the drawn ground's smoothing, which
     /// closes small valleys off, doesn't make lakes the simulation drains.
     paths: Vec<(Point, f64)>,
-    /// The simulation's sea (`Terrain::sea_cells`) on its square grid of `sea_n` cells
-    /// `sea_spacing` apart, widened by a cell: where the drawn ground below sea level drains
-    /// into the sea, rather than filling as a lake.
-    sea: Vec<bool>,
-    sea_n: usize,
-    sea_spacing: f64,
+    /// The simulation's closed basins (`Terrain::basins`): their cells, by their centres on a
+    /// grid of the simulation's spacing. Their water evaporates before it can spill, leaving a
+    /// playa or a shallow salt lake, drawn as such; the drawn ground's filling would flood them
+    /// to their rims, so lakes there are dropped (`level`). With them the cells lava flowed
+    /// over in the run, which drain.
+    terminal: std::collections::HashSet<(i64, i64)>,
+    /// The cells that are the sea (`scenery::sea`), keyed as `terminal`: the drawn ground below
+    /// sea level drains into them, and fills as lakes elsewhere.
+    sea: std::collections::HashSet<(i64, i64)>,
+    spacing: f64,
 }
 
 pub use crate::terrain::basins::LAKE_DEPTH;
@@ -979,25 +983,28 @@ fn flow_paths(t: &Terrain, spacing: f64) -> Vec<(Point, f64)> {
 }
 
 impl Rivers {
-    pub fn new(t: &Terrain, h: &Hydraulics) -> Rivers {
+    /// The rivers of `t`, whose cells `sea` are the sea (`scenery::sea`): where the drawn
+    /// ground below sea level drains to.
+    pub fn new(t: &Terrain, h: &Hydraulics, sea: &[bool]) -> Rivers {
         let courses = courses(t, h);
         let (extent, step) = match t.domain.layout {
             Layout::Patch { n, spacing, .. } => (0.5 * n as f64 * spacing, spacing / 8.),
             Layout::Sphere { .. } => (0., 1.),
         };
         let paths = if extent > 0. { flow_paths(t, step / 2.) } else { vec![] };
-        let (sea_n, sea_spacing) = match t.domain.layout { Layout::Patch { n, spacing, .. } => (n, spacing), Layout::Sphere { .. } => (0, 1.) };
-        let cells = t.sea_cells();
-        let sea = (0..cells.len()).map(|i| cells[i] || t.domain.links(i).iter().any(|l| cells[l.to])).collect();
-        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, sea, sea_n, sea_spacing }
-    }
-
-    /// Whether patch point `q` is in or beside the simulation's sea.
-    fn sea_at(&self, q: Point) -> bool {
-        let n = self.sea_n as f64;
-        let (i, j) = ((q[0] / self.sea_spacing + n / 2.).floor(), (q[1] / self.sea_spacing + n / 2.).floor());
-        if i < 0. || j < 0. || i >= n || j >= n { return false; }
-        self.sea[j as usize * self.sea_n + i as usize]
+        let spacing = 8. * step;
+        let terminal = if extent > 0. {
+            let b = t.basins();
+            // (And lava erupted in the run: fresh basalt, its flows' rubble and tubes, drains
+            // whatever falls on it; ponds drawn in the hollows of its fields shone like snow.)
+            (0..t.domain.len()).filter(|&i| b.closed[i] || t.lava_time.get(i).is_some_and(|&l| l > crate::terrain::simulation::NO_LAVA)).map(|i| {
+                let q = cell_point(&t.domain, i);
+                ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64)
+            }).collect()
+        } else { Default::default() };
+        let key = |i: usize| { let q = cell_point(&t.domain, i); ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64) };
+        let sea = if extent > 0. { (0..t.domain.len()).filter(|&i| sea[i]).map(key).collect() } else { Default::default() };
+        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, sea, spacing }
     }
 
     /// Level the courses over `ground` (patch point, spacing → height, metres, as drawn),
@@ -1037,7 +1044,18 @@ impl Rivers {
             .flat_map(|((c, l), k)| c.nodes.iter().zip(l).zip(k).filter(|x| !*x.1).map(|((n, &l), _)| (n.p, l - 1.5 * n.depth)))
             .chain(self.paths.iter().copied())
             .collect();
-        let basins = self.basins.get_or_init(|| crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), |q| self.sea_at(q), &channels));
+        let basins = self.basins.get_or_init(|| {
+            let s = self.spacing;
+            // (Within a cell of the sea's: the drawn ground dips below sea level between the
+            // cells along the shore.)
+            let sea = |q: Point| {
+                let (i, j) = ((q[0] / s).round() as i64, (q[1] / s).round() as i64);
+                (-1..=1).any(|a| (-1..=1).any(|b| self.sea.contains(&(i + a, j + b))))
+            };
+            let mut b = crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), sea, &channels);
+            b.drop_lakes(|q| self.terminal.contains(&((q[0] / s).round() as i64, (q[1] / s).round() as i64)));
+            b
+        });
         // The rivers' levels again, through the lakes the basins hold at the lakes' levels.
         let lake_levels: Vec<Vec<Option<f64>>> = self.courses.iter().map(|c| c.nodes.iter().map(|n| basins.lake(n.p)).collect()).collect();
         let mut lv = levels(&self.courses, &raw, &lake_levels);
@@ -1334,7 +1352,7 @@ mod tests {
         }
         assert!(cs.windows(2).all(|w| w[0].area <= w[1].area));
         // Levelled over the simulation's own surface, no course rises downstream.
-        let r = Rivers::new(&t, &h);
+        let r = Rivers::new(&t, &h, &crate::terrain::scenery::sea(&t, None));
         let corners = crate::terrain::scenery::corner_heights(&t);
         r.level(|q, _| crate::terrain::scenery::sample(&t.domain, &corners, &patch_dir(&t.domain, q)));
         let carve = r.carve.get().unwrap();

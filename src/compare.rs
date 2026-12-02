@@ -29,6 +29,9 @@ use crate::output::{LinearImage, OutputOpts};
 pub struct Comparison {
     /// The scale that best fits our image to the reference.
     pub exposure: f64,
+    /// Our image's mean over the reference's: unlike `exposure`, not swayed by where the
+    /// noise is, so for unbiased renders it tends to 1 as they converge.
+    pub mean_ratio: f64,
     /// Root-mean-square difference of linear values.
     pub rmse: f64,
     /// RMSE after scaling our image by `exposure`.
@@ -82,6 +85,8 @@ pub fn compare(ours: &LinearImage, reference: &LinearImage, opts: &OutputOpts) -
     let dot: f64 = ours.pixels.iter().zip(&reference.pixels).map(|(o, r)| o.rgb.dot(&r.rgb)).sum();
     let norm: f64 = ours.pixels.iter().map(|o| o.rgb.norm_squared()).sum();
     let exposure = if norm > 0. { dot / norm } else { 0. };
+    let total = |img: &LinearImage| -> f64 { img.pixels.iter().map(|c| c.rgb.sum()).sum() };
+    let mean_ratio = total(ours) / total(&reference);
 
     let error = nv_flip::flip(flip_image(&reference, opts), flip_image(ours, opts), nv_flip::DEFAULT_PIXELS_PER_DEGREE);
     let flip_mean = nv_flip::FlipPool::from_image(&error).mean() as f64;
@@ -91,6 +96,7 @@ pub fn compare(ours: &LinearImage, reference: &LinearImage, opts: &OutputOpts) -
 
     Ok(Comparison {
         exposure,
+        mean_ratio,
         rmse: rmse(ours, &reference, 1.),
         rmse_fitted: rmse(ours, &reference, exposure),
         flip_mean,

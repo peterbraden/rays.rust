@@ -79,6 +79,9 @@ impl Baked {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Covered {
     pub bare: Baked,
+    /// How much of the bare ground is rock, weathered and broken at shading time (a
+    /// landscape's: `terrain::scenery::Bare::rocky`), 0 to 1.
+    pub rock: f64,
     pub snow: f64,
     pub snow_age: f64,
     pub ice: f64,
@@ -89,14 +92,14 @@ pub struct Covered {
 impl Covered {
     /// Bare all over.
     pub fn bare(bare: Baked) -> Covered {
-        Covered { bare, snow: 0., snow_age: 0., ice: 0., blue: 0., water: 0. }
+        Covered { bare, rock: 0., snow: 0., snow_age: 0., ice: 0., blue: 0., water: 0. }
     }
 
     /// `t` of `other` blended into this.
     pub fn mix(&self, other: &Covered, t: f64) -> Covered {
         let t = t.clamp(0., 1.);
         let f = |a: f64, b: f64| a * (1. - t) + b * t;
-        Covered { bare: self.bare.mix(&other.bare, t), snow: f(self.snow, other.snow), snow_age: f(self.snow_age, other.snow_age),
+        Covered { bare: self.bare.mix(&other.bare, t), rock: f(self.rock, other.rock), snow: f(self.snow, other.snow), snow_age: f(self.snow_age, other.snow_age),
                   ice: f(self.ice, other.ice), blue: f(self.blue, other.blue), water: f(self.water, other.water) }
     }
 

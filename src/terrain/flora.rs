@@ -298,6 +298,20 @@ pub fn woods(c: &Community) -> (f64, f64) {
     (total.min(1.), if total > 0. { needles / total } else { 0. })
 }
 
+/// How much of the ground a community's shrubs cover from afar, 0 to 1: their abundances, each
+/// crown small and the ground between showing (`SHRUB_COVER` of it), beyond the shrubs planted
+/// about the camera (`Regions::scrub`).
+pub fn scrub(c: &Community) -> f64 {
+    let total: f64 = c.plants.iter()
+        .filter_map(|(s, a)| plant_named(s).map(|p| (p, *a)))
+        .filter(|(p, _)| p.stratum == Shrub && !p.wet)
+        .map(|(_, a)| a).sum();
+    (SHRUB_COVER * total).min(1.)
+}
+
+/// The share of the ground a shrub of full abundance covers, seen from afar.
+const SHRUB_COVER: f64 = 0.45;
+
 /// The communities' region noises (`region_noise`), parsed once, for their weights at many
 /// points: as `weight` without its biome, each noise evaluated once rather than in every
 /// community's graph.
@@ -341,6 +355,11 @@ impl Regions {
         }
         (cover, if cover > 0. { needles / cover } else { 0. })
     }
+
+    /// The shrubs' cover of `biome` at `c`'s point (`scrub`), the communities weighted.
+    pub fn scrub(&self, biome: Biome, c: &crate::graph::Context) -> f64 {
+        self.weights(biome, c).into_iter().map(|(x, w)| w * scrub(x)).sum()
+    }
 }
 
 /// The share of each community among the weights found at points about the camera (each
@@ -355,19 +374,19 @@ pub fn shares(samples: &[Vec<(&'static Community, f64)>]) -> Vec<(&'static Commu
     out
 }
 
-/// Off what nothing roots in (glacier ice, drifting sand, playas, rivers' channels, lakes, the
-/// sea),
-/// and sparse on bare rock: 40% as thick where the soil is thin on a steep slope, where rock
-/// shows and plants hold on only in its cracks. (Not on every thin soil: forests cover
-/// thin-soiled slopes.)
-fn rooted() -> [Value; 7] {
+/// Off what nothing roots in (glacier ice, drifting sand, playas, water: lakes, rivers and
+/// their bars, the sea, and a few metres beyond a river's channel), and sparse on bare rock:
+/// 40% as thick where the soil is thin on a steep slope, where rock shows and plants hold on
+/// only in its cracks. (Not on every thin soil: forests cover thin-soiled slopes.)
+fn rooted() -> [Value; 6] {
     let none_on = |field: &str, from: f64, to: f64| json!({"node": "field", "field": field, "from": from, "to": to});
     let bare = json!({"node": "multiply", "inputs": [-0.6, none_on("sediment", 0.5, 0.05), {"node": "slope", "from": 25, "to": 40}]});
     let soil = json!({"node": "add", "inputs": [1, bare]});
-    // A channel's floods scour its bed bare (`Carve::channel`): trees from a few metres beyond
-    // it. (Away from a landscape's rivers, as far from them as any.)
+    // (Trees stood in the lakes the drawn ground holds, `terrain::basins`.) A channel's floods
+    // scour its bed bare (`Carve::channel`): trees from a few metres beyond it. (Away from a
+    // landscape's rivers, as far from them as any.)
     let banks = json!({"node": "field", "field": "channel", "from": 0, "to": 4, "default": 1000});
-    [none_on("ice", 2., 0.5), none_on("sand", 2., 0.5), none_on("playa", 0.5, 0.1), banks, none_on("lake", 0.3, 0.), none_on("sea", 0.5, 0.1), soil]
+    [none_on("ice", 2., 0.5), none_on("sand", 2., 0.5), none_on("playa", 0.5, 0.1), none_on("water", 0.5, 0.1), banks, soil]
 }
 
 /// `terms` added, as a graph.

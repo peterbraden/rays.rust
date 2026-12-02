@@ -174,27 +174,31 @@ impl Clusters {
     /// The constituent of card `c` a ray along `d` sees, given `u` uniform in [0, 1): chosen in
     /// proportion to the area each shows the ray.
     pub fn choose(&self, c: u32, d: &Vector3<f64>, u: f64) -> &Constituent {
-        let items = self.of(c);
-        let shown = |k: &Constituent| k.area as f64 * k.normal().dot(d).abs();
-        let total: f64 = items.iter().map(shown).sum();
-        if total <= 0. {
-            return &items[((u * items.len() as f64) as usize).min(items.len() - 1)];
-        }
-        let mut left = u * total;
-        for k in items {
-            left -= shown(k);
-            if left < 0. {
-                return k;
-            }
-        }
-        &items[items.len() - 1]
+        choose_among(self.of(c), d, u)
     }
+}
+
+/// `Clusters::choose`, among a cluster's constituents `items`.
+pub fn choose_among<'a>(items: &'a [Constituent], d: &Vector3<f64>, u: f64) -> &'a Constituent {
+    let shown = |k: &Constituent| k.area as f64 * k.normal().dot(d).abs();
+    let total: f64 = items.iter().map(shown).sum();
+    if total <= 0. {
+        return &items[((u * items.len() as f64) as usize).min(items.len() - 1)];
+    }
+    let mut left = u * total;
+    for k in items {
+        left -= shown(k);
+        if left < 0. {
+            return k;
+        }
+    }
+    &items[items.len() - 1]
 }
 
 /// A uniform number in [0, 1) from the bits of a ray and where it hit: each sample's rays
 /// differ, so each chooses afresh, but it's a function of the ray, so the choice doesn't depend
 /// on the order the scene's objects are searched in, and doesn't use up the sampler's dimensions.
-fn hash01(r: &Ray, a: f64, b: f64) -> f64 {
+pub fn hash01(r: &Ray, a: f64, b: f64) -> f64 {
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
     for x in [r.ro.x, r.ro.y, r.ro.z, r.rd.x, r.rd.y, r.rd.z, a, b] {
         h ^= x.to_bits();
@@ -478,6 +482,29 @@ impl Geometry for CardSet {
 
     fn bounds(&self) -> BBox {
         self.bvh.bounds()
+    }
+
+    // Each card as triangles, a rectangle's two (u × v their normal, as the card's), standing
+    // for its cluster; a kept piece as itself, with its face.
+    fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> {
+        use crate::wavefront::flat::{FlatCards, FlatCluster, Prim, NOT_CARD};
+        let mut out = FlatCards::default();
+        for card in &self.cards {
+            let (o, u, v) = (card.corner(), card.u(), card.v());
+            if card.is_triangle() {
+                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: None }, card.data & !TRIANGLE));
+                out.cluster.push(NOT_CARD);
+            } else {
+                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: None }, 0));
+                out.prims.push((Prim::Triangle { v: [o + u + v, o + v, o + u], n: None }, 0));
+                out.cluster.extend([card.data, card.data]);
+            }
+        }
+        out.clusters = (0..self.clusters.len() as u32).map(|c| {
+            let lit = self.clusters.lit(c);
+            FlatCluster { lit, own: self.owned && (self.crossed || lit < 1.), items: self.clusters.of(c).to_vec() }
+        }).collect();
+        Some(out)
     }
 
     fn transformed_bounds(&self, t: &crate::na::Affine3<f64>) -> BBox {

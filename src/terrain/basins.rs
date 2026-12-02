@@ -71,8 +71,7 @@ impl Basins {
     /// The ground `ground` (patch point → height, metres) over the square of half side `half`
     /// about the patch's centre, every `step` metres, filled; water drains off the edge, and
     /// into the sea, wherever the ground is below sea level and `sea` says the sea is there
-    /// (ground below sea level the sea doesn't reach fills as a lake, to the lowest point of
-    /// its rim).
+    /// (ground below sea level that the sea doesn't reach fills as any other hollow does).
     ///
     /// `channels` (points and heights) breach the ground: each lowers the sample nearest it to
     /// at most that height. Rivers' beds, so that water drains along them through the dams the
@@ -85,7 +84,7 @@ impl Basins {
     /// Water leaves wherever it reaches within `margin` metres of the square's edge: a patch's
     /// outer cells are its simulation's outlets, and there the drawn ground blends into the
     /// coarser patch about it, which would otherwise wall the patch in.
-    pub fn build(half: f64, step: f64, margin: f64, ground: impl Fn(Point) -> f64 + Sync, sea: impl Fn(Point) -> bool, channels: &[(Point, f64)]) -> Basins {
+    pub fn build(half: f64, step: f64, margin: f64, ground: impl Fn(Point) -> f64 + Sync, sea: impl Fn(Point) -> bool + Sync, channels: &[(Point, f64)]) -> Basins {
         use rayon::prelude::*;
         let n = ((2. * half / step).ceil() as usize + 1).max(2);
         let origin = [-half, -half];
@@ -97,7 +96,8 @@ impl Basins {
             let k = v as usize * n + u as usize;
             ground[k] = ground[k].min(h as f32);
         }
-        let sea: Vec<bool> = (0..n * n).map(|k| ground[k] <= 0. && sea([origin[0] + (k % n) as f64 * step, origin[1] + (k / n) as f64 * step])).collect();
+        let point = |k: usize| [origin[0] + (k % n) as f64 * step, origin[1] + (k / n) as f64 * step];
+        let sea: Vec<bool> = (0..n * n).into_par_iter().map(|k| ground[k] <= 0. && sea(point(k))).collect();
         let filled = Basins::fill(n, &ground, &sea, (margin / step).ceil() as usize);
         let (lake, lakes) = Basins::large(n, &ground, &filled);
         Basins { origin, step, n, ground, filled, lake, lakes }
@@ -159,6 +159,19 @@ impl Basins {
             }
         }
         filled.into_iter().map(|f| f as f32).collect()
+    }
+
+    /// Drop the lakes any of whose samples `dry` says can hold no lake (a closed basin's,
+    /// whose water evaporates: `rivers::Rivers::terminal`), leaving their ground dry.
+    pub fn drop_lakes(&mut self, dry: impl Fn(Point) -> bool) {
+        let n = self.n;
+        let point = |k: u32| [self.origin[0] + (k as usize % n) as f64 * self.step, self.origin[1] + (k as usize / n) as f64 * self.step];
+        let kept: Vec<Vec<u32>> = std::mem::take(&mut self.lakes).into_iter().filter(|l| !l.iter().any(|&k| dry(point(k)))).collect();
+        self.lake = vec![NONE; n * n];
+        for (i, l) in kept.iter().enumerate() {
+            for &k in l { self.lake[k as usize] = i as u32; }
+        }
+        self.lakes = kept;
     }
 
     /// The grid position of `q`, in cells (fractional).
@@ -298,24 +311,26 @@ mod tests {
     }
 
     #[test]
-    fn test_ground_below_sea_level_the_sea_cant_reach_holds_a_lake() {
-        // A coastal plain at 5 m, sea beyond x = 600, and inland a hollow 30 m below sea level
-        // behind a rim at 5 m.
-        let ground = |q: Point| {
-            if q[0] > 600. { return -20.; }
-            let r = (q[0] + 300.).hypot(q[1]);
-            if r < 200. { -30. + 30. * r / 200. } else { 5. }
-        };
-        let sea = |q: Point| q[0] > 600.;
-        let b = Basins::build(1000., 20., 0., ground, sea, &[]);
-        // The hollow fills to its rim: a lake standing at the plain's height, not the sea's.
-        let level = b.lake([-300., 0.]).expect("a lake in the hollow");
+    fn test_lakes_where_water_cannot_stand_are_dropped() {
+        // Two bowls; the one on the right a closed basin's, whose water evaporates.
+        let ground = |q: Point| 10. - 8. * (-((q[0] + 400.).powi(2) + q[1] * q[1]) / 40000.).exp() - 8. * (-((q[0] - 400.).powi(2) + q[1] * q[1]) / 40000.).exp();
+        let mut b = Basins::build(1000., 20., 0., ground, |_| true, &[]);
+        assert!(b.lake([-400., 0.]).is_some() && b.lake([400., 0.]).is_some());
+        b.drop_lakes(|q| q[0] > 200.);
+        assert!(b.lake([-400., 0.]).is_some(), "the other lake stays");
+        assert!(b.lake([400., 0.]).is_none() && b.count() == 1);
+    }
+
+    #[test]
+    fn test_a_hollow_below_sea_level_fills_unless_the_sea_reaches_it() {
+        // A plain at 5 m with a hollow 20 m below sea level in it, and the sea beyond x = 600.
+        let ground = |q: Point| if q[0] > 600. { -30. } else { 5. - 25. * (-(q[0] * q[0] + q[1] * q[1]) / 40000.).exp() };
+        let b = Basins::build(1000., 20., 0., ground, |q| q[0] > 600., &[]);
+        let level = b.lake([0., 0.]).expect("a lake in the hollow");
         assert!((level - 5.).abs() < 0.1, "{}", level);
-        // The sea is no lake (it drains), and the plain is dry.
-        assert_eq!(b.lake([800., 0.]), None);
-        assert_eq!(b.lake([300., 0.]), None);
-        // Were the sea everywhere below sea level, the hollow would be sea, and dry here.
-        let flooded = Basins::build(1000., 20., 0., ground, |_| true, &[]);
-        assert_eq!(flooded.lake([-300., 0.]), None);
+        assert_eq!(b.lake([800., 0.]), None, "the sea isn't a lake");
+        // Where the sea is everywhere below its level, the hollow is the sea's.
+        let open = Basins::build(1000., 20., 0., ground, |_| true, &[]);
+        assert_eq!(open.lake([0., 0.]), None);
     }
 }

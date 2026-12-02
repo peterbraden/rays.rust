@@ -66,6 +66,9 @@ thread_local! {
     /// approximation (`ScatteringApproximation::diffusion`), which stands for all its later
     /// scatterings' sunlight.
     static DIFFUSED: Cell<bool> = const { Cell::new(false) };
+    /// Whether vertices send no sun or glitter probes (`without_probes`): for the wavefront's
+    /// host, whose next vertex may be the kernels', which wouldn't take the probe's share.
+    static NO_PROBES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Start a new path: no volume scatterings yet, and densities as given.
@@ -82,9 +85,68 @@ pub fn begin_path() {
 /// left their densities scaled by `scale` for its segments, and has or hasn't `left` a vertex
 /// that isn't a mirror's or glass's.
 pub fn resume_path(scatterings: u32, scale: f64, left: bool) {
+    // (Keeping the ray whose glow was just sampled equi-angularly, which the vertex it reaches
+    // weighs its lights against: the wavefront's host samples it, then shades the vertex.)
+    let glowing = EQUIANGULAR_RAY.with(|e| e.get());
     begin_path();
+    EQUIANGULAR_RAY.with(|e| e.set(glowing));
     PATH.with(|p| p.set((scatterings, scale)));
     VERTICES.with(|v| v.set(left as u32));
+}
+
+/// All a path's state in media on this thread, for `path::save` and `path::restore`: its
+/// scatterings and density scale (`PATH`), the vertices it has left (`VERTICES`), whether it
+/// has gathered diffused sunlight (`DIFFUSED`), and the ray last sampled equi-angularly
+/// (`EQUIANGULAR_RAY`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathMedia {
+    pub scatterings: u32,
+    pub scale: f64,
+    pub vertices: u32,
+    pub diffused: bool,
+    pub equiangular: Option<(Vector3<f64>, Vector3<f64>, f64)>,
+}
+
+/// This thread's path's state in media (`path::save`).
+pub fn save_path() -> PathMedia {
+    let (scatterings, scale) = PATH.with(|p| p.get());
+    PathMedia {
+        scatterings,
+        scale,
+        vertices: VERTICES.with(|v| v.get()),
+        diffused: DIFFUSED.with(|d| d.get()),
+        equiangular: EQUIANGULAR_RAY.with(|e| e.get()),
+    }
+}
+
+/// Put back a path's state in media as `save_path` gave it (`path::restore`).
+pub fn restore_path(m: &PathMedia) {
+    PATH.with(|p| p.set((m.scatterings, m.scale)));
+    VERTICES.with(|v| v.set(m.vertices));
+    DIFFUSED.with(|d| d.set(m.diffused));
+    EQUIANGULAR_RAY.with(|e| e.set(m.equiangular));
+}
+
+/// What the path has done in media, as `resume_path` takes it: how many times it has scattered
+/// there, and the factor on densities its last scattering left.
+pub fn path_state() -> (u32, f64) {
+    PATH.with(|p| p.get())
+}
+
+/// Whether the path has already gathered the sunlight diffused through a medium
+/// (`ScatteringApproximation::diffusion`): for a path resumed after such a vertex.
+pub fn set_diffused(on: bool) {
+    DIFFUSED.with(|d| d.set(on));
+}
+
+/// Run `f` with vertices in media sending no sun or glitter probes, which change a render's
+/// noise, not its mean: for a vertex whose next may be shaded by code that doesn't take a
+/// probe's share of its sunlight (the wavefront's kernels, after the host's vertex).
+pub fn without_probes<R>(f: impl FnOnce() -> R) -> R {
+    let was = NO_PROBES.with(|n| n.replace(true));
+    let r = f();
+    NO_PROBES.with(|n| n.set(was));
+    r
 }
 
 /// The path is at a vertex, about to scatter: its shadow rays and its continuation leave it.
@@ -642,6 +704,22 @@ impl Volume {
     /// they have the plain path tracing of a grey medium filling its box, with delta-M
     /// truncation, the similarity relations and the Oz approximation, lit by the sun, the lights and the sky, with sun probes (`pathtrace::send_probe`). Glitter probes they leave
     /// out: those change a render's noise, not its mean.
+    /// Whether the wavefront's host can walk this medium by its own code, as a shape it
+    /// intersects (`wavefront::flat::FlatScene::shapes`), or why not: what needs the path's
+    /// state beyond what the kernels' paths carry and the host keeps: the glow sampled along
+    /// every ray.
+    pub fn hostable(&self) -> Result<(), &'static str> {
+        // (Light a medium emits is gathered at its collisions, `VolumeMaterial::scatter`: the
+        // host's vertices.)
+        let unhosted = [
+            (self.equiangular, "equi-angular sampling"),
+        ];
+        match unhosted.iter().find(|(is, _)| *is) {
+            Some((_, why)) => Err(why),
+            None => Ok(()),
+        }
+    }
+
     pub fn flat(&self, material: &VolumeMaterial) -> Result<FlatMedium, String> {
         let a = &material.approximation;
         let unported = [
@@ -994,7 +1072,7 @@ impl VolumeMaterial {
 
     /// The density scale for the path's segments after `scatterings` volume scatterings:
     /// truncation's, then similarity's on what remains.
-    fn density_scale(&self, scatterings: u32) -> f64 {
+    pub fn density_scale(&self, scatterings: u32) -> f64 {
         let mut scale = 1.;
         let mut albedo = self.mean_albedo();
         if let Some(d) = self.diffraction.as_ref().filter(|_| self.truncated(scatterings)) {
@@ -1403,7 +1481,7 @@ impl MaterialModel for VolumeMaterial {
         // The next vertex's sunlight, by two techniques combined: along the continuation, and
         // by a probe towards the sun.
         let probe = s.sun.as_ref().map(|sun| sun.direction)
-            .filter(|_| self.sun_probes && self.extinction.is_none() && self.approximation.diffusion.is_none() && phase.base.mean_cosine() > 0.2);
+            .filter(|_| self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && self.approximation.diffusion.is_none() && phase.base.mean_cosine() > 0.2);
         NEXT_SUN_WEIGHT.with(|w| w.set(probe.map(|sun| {
             let p = phase.pdf(incoming.dot(&rd));
             (i.point, rd, p / (p + phase.base.eval(sun.dot(&rd))))
@@ -1413,7 +1491,7 @@ impl MaterialModel for VolumeMaterial {
         }
         // And the sea's glitter of the sun, by the continuation and a probe towards it.
         let glitter = match (&s.sea, &s.sun) {
-            (Some(sea), Some(sun)) if self.sun_probes && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
+            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
             _ => None,
         };
         NEXT_GLINT_WEIGHT.with(|w| w.set(glitter.map(|(sea, sun)| {
@@ -1587,7 +1665,7 @@ impl LightRef {
 
     /// The chance that this light is the one chosen to be sampled from `at`, for `lobe`.
     fn chosen_from(&self, s: &Scene, at: &Vector3<f64>, lobe: &Lobe) -> f64 {
-        match (*self, &s.light_bvh) {
+        match (*self, s.light_bvh()) {
             (LightRef::Point(_, true), _) => 1.,
             (LightRef::Area(i), Some(bvh)) => bvh.pmf_towards(at, Some(lobe), i),
             (LightRef::Point(j, false), Some(bvh)) => bvh.pmf_towards(at, Some(lobe), s.bvh_area_lights() + j),
@@ -1663,7 +1741,7 @@ impl Volume {
         if summed {
             lights.extend((0..s.lights.len()).map(|j| (LightRef::Point(j, true), 1.)));
         }
-        match &s.light_bvh {
+        match s.light_bvh() {
             Some(bvh) => if let Some((i, chosen)) = bvh.sample_towards(&middle, Some(&lobe), rand()) {
                 let areas = s.bvh_area_lights();
                 lights.push((if i < areas { LightRef::Area(i) } else { LightRef::Point(i - areas, false) }, chosen));
@@ -1749,7 +1827,7 @@ impl VolumeMaterial {
             }
         }
         let lobe = Lobe { d: stretch.d, phase: *phase };
-        let (light, chosen) = match &s.light_bvh {
+        let (light, chosen) = match s.light_bvh() {
             Some(bvh) => match bvh.sample_towards(point, Some(&lobe), rand()) {
                 Some((i, chosen)) => {
                     let areas = s.bvh_area_lights();

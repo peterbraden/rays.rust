@@ -71,7 +71,7 @@ impl Canopy {
 /// The crowns over a landscape, added to as ecosystems are placed on it, before the render
 /// reads them.
 #[derive(Debug, Default)]
-pub struct Slot(RwLock<Option<Arc<Canopy>>>, RwLock<Vec<Crown>>, RwLock<Vec<(f64, f64, f64)>>);
+pub struct Slot(RwLock<Option<Arc<Canopy>>>, RwLock<Vec<Crown>>, RwLock<Vec<(f64, f64, f64)>>, RwLock<Vec<(f64, f64, f64)>>);
 
 impl Slot {
     /// Add `crowns`, rebuilding the grid.
@@ -92,7 +92,21 @@ impl Slot {
     /// How fully trees were planted at (`x`, `z`), 0 to 1: 1 well within an ecosystem's
     /// reach, fading to 0 as its trees thin out towards its edge.
     pub fn planted(&self, x: f64, z: f64) -> f64 {
-        self.2.read().unwrap().iter().map(|&(cx, cz, r)| {
+        Slot::within(&self.2.read().unwrap(), x, z)
+    }
+
+    /// As `planted_about`, for shrubs (planted less far than trees: `flora`).
+    pub fn shrubs_about(&self, x: f64, z: f64, reach: f64) {
+        self.3.write().unwrap().push((x, z, reach));
+    }
+
+    /// As `planted`, for shrubs.
+    pub fn shrubs_planted(&self, x: f64, z: f64) -> f64 {
+        Slot::within(&self.3.read().unwrap(), x, z)
+    }
+
+    fn within(reaches: &[(f64, f64, f64)], x: f64, z: f64) -> f64 {
+        reaches.iter().map(|&(cx, cz, r)| {
             let t = ((r - (x - cx).hypot(z - cz)) / (0.3 * r)).clamp(0., 1.);
             t * t * (3. - 2. * t)
         }).fold(0., f64::max)

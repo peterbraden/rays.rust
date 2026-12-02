@@ -410,6 +410,11 @@ impl MaterialModel for RiverWater {
     }
 }
 
+/// How much of the light falling on a fall's aerated water it sends back, and on through it,
+/// before its streaks (a model choice: together under one, its foam's albedo for the first).
+const REFLECTED: f64 = 0.55;
+const THROUGH: f64 = 0.35;
+
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
 /// breaks up after falling `breakup` metres: whole above that; below, drops spreading apart,
 /// thinning to a fifth over a few break-up lengths (a model choice standing in for the spray
@@ -446,12 +451,23 @@ impl MaterialModel for FallingWater {
             let ro = intersection.point + r.rd.normalize() * 2. * crate::material::functions::surface_offset(intersection, s);
             return ScatteredRay { emit: Color::black(), attenuate: Color::white(), light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) };
         }
-        // Streaks down the fall: the aerated water's albedo varies across it.
-        let streak = self.noise.fbm(p.x / 0.4, p.z / 0.4, z / 6., 3, 0.5, 2.);
-        let albedo = FOAM * (0.75 + 0.4 * streak).min(1.3);
-        let normal = if r.rd.dot(&intersection.normal) < 0. { intersection.normal } else { -intersection.normal };
-        let albedo = Color::new(albedo, albedo, albedo).as_reflectance();
-        crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal }, r, &p, s)
+        // Streaks down the fall: the aerated water's albedo varies across it. Translucent, as a
+        // leaf is (`material::leaf`): a sheet of aerated water and spray sends a third of the
+        // light on through it, diffused (a model choice), so a fall glows with the sun or the
+        // bright sky behind it; it only reflected, and in the shade of its cliff was grey.
+        let streak = (0.75 + 0.4 * self.noise.fbm(p.x / 0.4, p.z / 0.4, z / 6., 3, 0.5, 2.)).min(1.1);
+        let (reflected, through) = (REFLECTED * streak, THROUGH * streak);
+        let near = intersection.facing(r);
+        let far = Intersection { point: near.point - near.normal * 2. * crate::material::functions::surface_offset(&near, s), normal: -near.normal, ..near };
+        let (cr, ct) = (Color::new(reflected, reflected, reflected).as_reflectance(), Color::new(through, through, through).as_reflectance());
+        let emit = crate::material::functions::direct_lighting(cr, &near, s) + crate::material::functions::direct_lighting(ct, &far, s);
+        let p_reflect = reflected / (reflected + through);
+        let continued = if rand() < p_reflect {
+            crate::material::functions::scatter_lambertian(cr * (1. / p_reflect), &near)
+        } else {
+            crate::material::functions::scatter_lambertian(ct * (1. / (1. - p_reflect)), &far)
+        };
+        ScatteredRay { emit, light_sampling: crate::material::model::LightSampling::Exclusive, ..continued }
     }
 }
 

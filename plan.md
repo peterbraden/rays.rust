@@ -3728,6 +3728,17 @@ Decisions:
   the CPU's shorebreak and swell scenes are unchanged.
 - The mesh is about `detail_center`, fixed by the scene: a camera moved far needs it moved.
 
+Done (sea-mesh): rings about the camera's place, not the detail centre (ocean-boat's camera is
+220 m from it, where rings about the centre were 2 m apart and grazing reflections caught the next
+facet: 19 near-black pixels against the march's 1). 367k triangles, built in 0.07 s. Measured:
+- The mesh against the marched surface, by ring: median gaps 0.1, 0.3, 1.0 and 1.6 cm at 0.25,
+  0.5, 1 and 2 m apart, 99% within 0.8 to 9 cm (waves' standard deviation 30 cm); from
+  ocean-boat's camera, within a pixel's angle.
+- ocean-boat, the path tracer at 400x400: 0.99 s against 1.35 s; 8x8-block difference 0.08 levels.
+- The GPU at 600x600: intersect 0.981 to 0.589 s, difference 0.06 levels. At full size the
+  render 24.1 to 20.4 s, intersect 13.2 to 9.1 s. What intersect is left is the boat and the
+  smooth sea's own kernel: next to look at.
+
 Steps:
 1. `ocean::SeaMesh`: rings of triangles about the centre, on the sphere or plane, faded as the
    march is, crack-free; `Ocean::intersects` by it within the detail region. Tests: no cracks

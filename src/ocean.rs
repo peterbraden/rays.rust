@@ -8,8 +8,11 @@
 //!
 //! The sea is modelled statistically: the height of the surface is a sum of a great many sine
 //! waves, with random amplitudes whose statistics follow oceanographic measurements. The sum is
-//! evaluated with an inverse FFT over a square patch, triangulated, and tiled to infinity with a
-//! `RepeatingMesh`.
+//! evaluated with an inverse FFT over square tiles of three sizes, which repeat. Near the camera
+//! the surface is displaced, as triangles (`Ocean::build_mesh`: rings finest under the camera,
+//! each vertex where the choppy map takes a grid point) or, with swell or surf, by marching
+//! rays through the tiles' heights (`Ocean::march`); beyond, it is smooth, its normals carrying
+//! the waves' slopes.
 //!
 //! ## The wavevector (4.1)
 //!

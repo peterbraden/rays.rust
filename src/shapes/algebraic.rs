@@ -94,6 +94,14 @@ impl Geometry for Torus {
         })
     }
 
+    // A ring torus (its tube narrower than its hole's radius) as the kernels' own primitive,
+    // the unit torus scaled to it (`wavefront::flat::Prim::Torus`).
+    fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
+        (self.minor < self.major).then(|| vec![crate::wavefront::flat::Prim::Torus {
+            to_world: crate::na::Affine3::from_matrix_unchecked(crate::na::Matrix4::new_scaling(self.major)), minor: self.minor / self.major,
+        }])
+    }
+
     fn bounds(&self) -> BBox {
         let (a, b) = (self.major + self.minor, self.minor);
         BBox::new(Vector3::new(-a, -b, -a), Vector3::new(a, b, a))

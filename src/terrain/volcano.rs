@@ -456,15 +456,22 @@ pub fn erupt(domain: &Domain, vents: &[Vent], p: &VolcanoParams, t: f64, dt: f64
         let in_domain: f64 = vent.cone.iter().map(|&(c, w)| w * domain.area[c]).sum();
         let weight = in_domain.max(vent.integral);
         // (A shield's growth about its summit is its intrusions and the lobes stacked within
-        // it, not fresh flows over its surface: those are its flows'. A stratovolcano's or a
-        // cinder cone's is its scoria and ash, rubbly as ʻaʻā.)
-        let fresh_cone = vent.form != Form::Shield;
+        // it, not fresh flows over its surface: those are its flows'. A cinder cone's is its
+        // scoria, rubbly as ʻaʻā, over the whole of it. A stratovolcano's is ash and scoria
+        // about its summit, but the growth of its broad flanks, kilometres out, is the slow
+        // stacking of the flows and tephra of millennia, not a sheet of fresh lava over the
+        // whole cone: there only its flows lie fresh, where they ran.)
         for &(c, w) in &vent.cone {
             let h = cone * w / weight;
             ground[c] += h;
             lava[c] += h;
             total += h * domain.area[c];
-            if fresh_cone && h > 0.05 { mark(c, 1.); }
+            let fresh = match vent.form {
+                Form::Shield => false,
+                Form::Strato { .. } => w > SUMMIT,
+                Form::Cinder { .. } => true,
+            };
+            if fresh && h > 0.05 { mark(c, 1.); }
         }
 
         // Lava flows only from vents in the domain, from the vent or one of its rift zones:
@@ -711,6 +718,30 @@ mod tests {
         let (mut when, mut aa) = (vec![crate::terrain::simulation::NO_LAVA; d.len()], vec![0.; d.len()]);
         erupt(&d, std::slice::from_ref(&s), &p, 0., 100., &mut ground, &mut lava, &fixed, Some((&mut when, &mut aa)));
         assert!((0..d.len()).filter(|&i| when[i] > 0.).all(|i| aa[i] == 1.));
+    }
+
+    #[test]
+    fn test_a_stratovolcanos_cone_is_not_one_fresh_flow() {
+        // Its cone grows, but only its summit and the flows' paths are marked fresh: once, every
+        // cell of a 6 km cone was, a disc of fresh ʻaʻā with a circular edge.
+        let (_, d) = volcanic_patch();
+        let p = VolcanoParams::default();
+        let centre = d.len() / 2 + 32;
+        let s = Vent::new(d.dirs[centre], (0., 1e9), 1e6, 4, Form::Strato { crater: 300. }, 6000., 0.5, 10., None, &d);
+        let mut ground: Vec<f64> = (0..d.len()).map(|i| 1000. - 0.02 * d.radius * d.dirs[i].angle(&d.dirs[centre])).collect();
+        let (mut lava, fixed) = (vec![0.; d.len()], vec![false; d.len()]);
+        let (mut when, mut aa) = (vec![crate::terrain::simulation::NO_LAVA; d.len()], vec![0.; d.len()]);
+        for k in 0..10 {
+            erupt(&d, std::slice::from_ref(&s), &p, k as f64 * 100., 100., &mut ground, &mut lava, &fixed, Some((&mut when, &mut aa)));
+        }
+        let cone: Vec<usize> = s.cone.iter().map(|&(c, _)| c).collect();
+        let grown = cone.iter().filter(|&&c| lava[c] > 0.).count();
+        let fresh = cone.iter().filter(|&&c| when[c] > 0.).count();
+        assert!(grown > 50, "{} cells grew", grown);
+        assert!(fresh > 0, "its summit and flows are fresh");
+        assert!((fresh as f64) < 0.5 * grown as f64, "{} of {} cells of the cone fresh", fresh, grown);
+        // The summit is.
+        assert!(s.summit.iter().all(|&c| when[c] > 0.));
     }
 
     #[test]

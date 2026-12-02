@@ -75,7 +75,8 @@ impl Baked {
 
 /// What covers a surface at a vertex, for shading it there (plan.md section 18): the shares of
 /// snow, glacier ice and water over it, the snow's age (0 settled, 1 firn) and the ice's
-/// blueness (0 white, 1 blue), and the rest bare, `bare`.
+/// blueness (0 white, 1 blue), and the rest bare, `bare`, tilted by its material's relief by
+/// `tilt`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Covered {
     pub bare: Baked,
@@ -87,12 +88,33 @@ pub struct Covered {
     pub ice: f64,
     pub blue: f64,
     pub water: f64,
+    /// How the bare ground's own relief (its material's bump, as `MaterialModel::baked_normal`
+    /// gives it at the vertex) tilts the surface's normal: the tilted normal's part along the
+    /// surface (`tilt` and `tilted`; at most 1, so blends of steep tilts stay bounded: as the
+    /// slope's tangent, a corner tilted nearly flat outweighed the others). Relief as large as
+    /// the vertices' spacing (the woods' crowns, lava's lobes) is carried from vertex to
+    /// vertex; finer relief averages out of it, as it does of a pixel.
+    pub tilt: Vector3<f64>,
+}
+
+/// The tilt (see `Covered::tilt`) of a unit normal `n` to the unit normal `tilted`: `tilted`'s
+/// part along the surface. None where `tilted` lies in or below the surface.
+pub fn tilt(n: &Vector3<f64>, tilted: &Vector3<f64>) -> Vector3<f64> {
+    if tilted.dot(n) <= 0. { return Vector3::zeros(); }
+    tilted - n * tilted.dot(n)
+}
+
+/// The unit normal `n` tilted by `tilt` (taken along the surface, for a normal interpolated
+/// across a triangle from its corners').
+pub fn tilted(n: &Vector3<f64>, tilt: &Vector3<f64>) -> Vector3<f64> {
+    let t = tilt - n * n.dot(tilt);
+    (n * (1. - t.norm_squared()).max(0.).sqrt() + t).try_normalize(1e-12).unwrap_or(*n)
 }
 
 impl Covered {
     /// Bare all over.
     pub fn bare(bare: Baked) -> Covered {
-        Covered { bare, rock: 0., snow: 0., snow_age: 0., ice: 0., blue: 0., water: 0. }
+        Covered { bare, rock: 0., snow: 0., snow_age: 0., ice: 0., blue: 0., water: 0., tilt: Vector3::zeros() }
     }
 
     /// `t` of `other` blended into this.
@@ -100,7 +122,8 @@ impl Covered {
         let t = t.clamp(0., 1.);
         let f = |a: f64, b: f64| a * (1. - t) + b * t;
         Covered { bare: self.bare.mix(&other.bare, t), rock: f(self.rock, other.rock), snow: f(self.snow, other.snow), snow_age: f(self.snow_age, other.snow_age),
-                  ice: f(self.ice, other.ice), blue: f(self.blue, other.blue), water: f(self.water, other.water) }
+                  ice: f(self.ice, other.ice), blue: f(self.blue, other.blue), water: f(self.water, other.water),
+                  tilt: self.tilt * (1. - t) + other.tilt * t }
     }
 
     /// Three blended by barycentric weights `w` (summing to 1): across a triangle from its
@@ -152,6 +175,11 @@ pub trait MaterialModel: Sync{
     /// can't be.
     fn flat(&self) -> Option<crate::wavefront::flat::FlatMaterial> { None }
 
+    // For a material of parts, each shading the hits whose faces' bits from `forest::PART_SHIFT`
+    // name it (`forest::PartsMaterial`): each part's material as data, where it is one, for
+    // flattening to give each primitive its part's (`wavefront::flat`).
+    fn face_parts(&self) -> Option<Vec<Option<crate::wavefront::flat::FlatMaterial>>> { None }
+
     /// Its parameters at the hit, as a plastic's (`Baked`), for shading at vertices; None for a
     /// material that isn't a plastic, a Lambertian surface or a blend of them.
     fn bake(&self, _i: &Intersection, _s: &Scene) -> Option<Baked> { None }
@@ -168,6 +196,11 @@ pub trait MaterialModel: Sync{
     /// (`bump::BumpedMaterial`), so its relief stays aligned with its pattern wherever it's
     /// used. None to shade with the hit's normal.
     fn shading_normal(&self, _i: &Intersection, _s: &crate::scene::Scene) -> Option<Vector3<f64>> { None }
+
+    /// The normal its relief gives a vertex at `i` shaded from its bake (`Covered::tilt`): as
+    /// `shading_normal`, or for a material that tilts the normal only as it scatters (`mix`,
+    /// choosing one of its own by the amount), their mean there. None if it has no relief.
+    fn baked_normal(&self, i: &Intersection, s: &crate::scene::Scene) -> Option<Vector3<f64>> { self.shading_normal(i, s) }
 
     /// The sea's water, if this is its material and the GPU's kernel for it does all this one
     /// does (opaque water). See `ocean::PhysicalOcean`.
@@ -225,6 +258,13 @@ pub enum LightSampling {
     /// ray's direction was sampled from the BSDF with density `bsdf_pdf` per steradian: their
     /// emission counts weighted by the power heuristic against the lights' own density.
     MIS { bsdf_pdf: f64 },
+    /// As `Exclusive`, from a vertex in a medium that also sent probes along with the ray
+    /// (`VolumeMaterial::sun_probe`, `glitter_probe`): the vertex the ray reaches takes
+    /// `sun_share` of the sunlight it gathers, and a sea it reaches `glint_share` of the sun's
+    /// glitter, the probes the rest (multiple importance sampling). The integrator carries it
+    /// with the ray, as it does the rest of this, and lends it to that vertex while shading it
+    /// (`path::arriving`).
+    Probed { sun_share: f64, glint_share: f64 },
 }
 
 /// Some material models use a direct ray to the light sources to calculate a scatter.

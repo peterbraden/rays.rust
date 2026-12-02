@@ -19,6 +19,12 @@ pub trait Medium : Sync{
     /// flattened (`wavefront::flat`).
     fn flat_material(&self) -> Option<crate::wavefront::flat::FlatMaterial> { None }
 
+    /// Its material's parts as data, if it is one material of parts by face
+    /// (`MaterialModel::face_parts`).
+    fn face_parts(&self) -> Option<Vec<Option<crate::wavefront::flat::FlatMaterial>>> {
+        self.uniform()?.face_parts()
+    }
+
     /// For a medium of several materials by place (`procedural::rock::Assorted`, the pebbles):
     /// each region's material as data, where it is (`MaterialModel::flat`), so that flattening
     /// gives each triangle its region's (`region_at`, at its centre). None for one material.

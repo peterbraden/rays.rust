@@ -169,12 +169,13 @@ mod tests {
 
     #[test]
     fn test_the_parts_that_flatten_are_given_up_and_the_rest_kept() {
-        // A sphere, which flattens, nearer than a torus about the ray's start, which doesn't
-        // (as a landscape's mesh and a shape only its own code intersects); the ray meets the
-        // torus's inside at 9.
+        // A sphere, which flattens, nearer than a quadric sphere about the ray's start, which
+        // doesn't (as a landscape's mesh and a shape only its own code intersects); the ray
+        // meets the quadric's inside at 9.
+        let quadric = crate::shapes::algebraic::Algebraic::quadric_terms(Vector3::new(1., 1., 1.), Vector3::zeros(), Vector3::zeros(), -81.);
         let g = Group::new(vec![
             Box::new(Sphere::new(Vector3::new(0., 0., 5.), 1.)),
-            Box::new(crate::shapes::algebraic::Torus::new(10., 1.)),
+            Box::new(crate::shapes::algebraic::Algebraic::new(quadric.clone(), None)),
         ]);
         let r = Ray { ro: Vector3::zeros(), rd: Vector3::z() };
         // Until flattened, the rest is all of it.
@@ -192,7 +193,7 @@ mod tests {
         let all = Group::new(vec![Box::new(Sphere::new(Vector3::new(0., 0., 5.), 1.)), Box::new(Sphere::new(Vector3::new(0., 0., 10.), 1.))]);
         assert!(all.flatten_parts().is_none());
         assert_eq!(all.flatten_faces().unwrap().iter().map(|(_, f)| f >> FACE_BITS).collect::<Vec<_>>(), vec![0, 1]);
-        let none = Group::new(vec![Box::new(crate::shapes::algebraic::Torus::new(10., 1.))]);
+        let none = Group::new(vec![Box::new(crate::shapes::algebraic::Algebraic::new(quadric.clone(), None))]);
         assert!(none.flatten_parts().is_none() && none.flatten().is_none());
     }
 }

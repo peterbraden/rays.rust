@@ -79,8 +79,9 @@ pub type SharedGeometry = Arc<dyn Geometry + Sync + Send>;
 /// the scene to read (a volume's density).
 struct ObjectFields(Arc<SceneObject>);
 
-/// Objects made by placing things, and where each stands with the radius it claims.
-pub(crate) type Placements = (Vec<Arc<SceneObject>>, Vec<(Vector3<f64>, f64)>);
+/// Objects made by placing things, and where each stands with the radius it claims and the
+/// radius of what stands there seen from above (a tree's crown; a scattered thing's claim).
+pub(crate) type Placements = (Vec<Arc<SceneObject>>, Vec<(Vector3<f64>, f64, f64)>);
 
 /// What things placed by rules stand on (a forest, a scatter, grass): geometries, and maybe the
 /// scene's landscape object, with its fields for the rules to read.
@@ -1483,8 +1484,7 @@ impl SceneFile {
             },
             None => place(),
         };
-        let claims: Vec<(Vector3<f64>, f64)> = placements.iter()
-            .map(|p| (p.position, 0.5 * layout.spacing * species[p.species].spacing * p.scale)).collect();
+        let clear = |p: &forest::Placement| 0.5 * layout.spacing * species[p.species].spacing * p.scale;
 
         let spread = SceneFile::parse_number(&o["autumn_spread"], 0.1);
         let mut rng = crate::geometry::Pcg32::new(seed, 0x7a71);
@@ -1519,9 +1519,11 @@ impl SceneFile {
         type Place = (usize, Vector3<f64>, f64, f64, bool);
         type Levels = Vec<(usize, SharedGeometry)>;
         type Grown = (Vec<(Levels, Box<dyn Medium + Sync + Send>)>, Vec<Place>);
+        // And each distinct tree's species and variant, and its crown's radius.
+        type Crowned = (Grown, ((usize, usize), f64));
         let cache = o["cache"].as_str().map(crate::procedural::tree_cache::TreeCache::new);
         let (mut read, mut made) = (0usize, 0usize);
-        let grown: Vec<Grown> = distinct.iter().map(|(k, here, p, tree_seed)| {
+        let grown: Vec<Crowned> = distinct.iter().map(|(k, here, p, tree_seed)| {
             let entry = &entries[*k];
             // On a slope, sink the trunk so its downhill side meets the ground.
             let base_radius = p.scale * p.stems[0].length * p.ratio * p.trunk_scale * (1. + 0.99 * p.flare);
@@ -1578,8 +1580,13 @@ impl SceneFile {
                 (geometries, medium)
             }).collect();
             if shape.get().is_some() { made += 1 } else { read += 1 }
-            (parts, places)
+            // Its crown's radius seen from above, unscaled: half its mean width.
+            let crown = 0.25 * ((bounds.max.x - bounds.min.x) + (bounds.max.z - bounds.min.z));
+            ((parts, places), ((*k, here[0].variant), crown))
         }).collect();
+        let (grown, crowns): (Vec<Grown>, std::collections::HashMap<(usize, usize), f64>) = grown.into_iter().unzip();
+        let claims: Vec<(Vector3<f64>, f64, f64)> = placements.iter()
+            .map(|p| (p.position, clear(p), crowns.get(&(p.species, p.variant)).copied().unwrap_or(0.) * p.scale)).collect();
         if cache.is_some() {
             println!("Forest: {read} distinct trees read from the cache, {made} grown");
         }
@@ -1704,14 +1711,17 @@ impl SceneFile {
                     if about { if shrub { shrubs = shrubs.max(reach); } else { planted = planted.max(reach); } }
                     // Conifers drop needles; whether this forest's trees are conifers, by its first species.
                     let needles = spec["species"][0]["species"].as_str().is_some_and(crate::terrain::flora::conifer);
-                    crowns.extend(placed.iter().map(|(p, r)| crate::terrain::canopy::Crown { x: p.x, z: p.z, radius: canopy * r, needles }));
-                    (made, placed.iter().map(|(p, r)| Claim { x: p.x, z: p.z, base: base * r, shade_radius: canopy * r, shade }).collect())
+                    // The ground under each crown, as far as its litter falls: a little past
+                    // its drip line. (By its share of the spacing, a shrub's stood as a disc of
+                    // litter several times as wide as it, out on bare rock.)
+                    crowns.extend(placed.iter().map(|(p, _, crown)| crate::terrain::canopy::Crown { x: p.x, z: p.z, radius: 1.15 * crown, needles, shrub }));
+                    (made, placed.iter().map(|(p, r, _)| Claim { x: p.x, z: p.z, base: base * r, shade_radius: canopy * r, shade }).collect())
                 },
                 "scatter" => {
                     spec["area"] = area;
                     let (made, placed) = SceneFile::scatter_in(&spec, materials, media, geometries, landscape, Some(&room));
                     let (base, canopy, shade) = (num("base", 0.9), num("canopy", 0.), num("shade", 0.));
-                    (made, placed.iter().map(|(p, r)| Claim { x: p.x, z: p.z, base: base * r, shade_radius: canopy * r, shade }).collect())
+                    (made, placed.iter().map(|(p, r, _)| Claim { x: p.x, z: p.z, base: base * r, shade_radius: canopy * r, shade }).collect())
                 },
                 _ => {
                     if spec.get("heightmap").is_none() { spec["heightmap"] = Value::from("surface"); }
@@ -1832,8 +1842,8 @@ impl SceneFile {
         };
         let placements = forest::place_favouring(&layout, &species, seed, &refs, &favour);
 
-        let claims: Vec<(Vector3<f64>, f64)> = placements.iter()
-            .map(|p| (p.position, 0.5 * (items[p.species].size.0 + items[p.species].size.1) * p.scale)).collect();
+        let claims: Vec<(Vector3<f64>, f64, f64)> = placements.iter()
+            .map(|p| { let r = 0.5 * (items[p.species].size.0 + items[p.species].size.1) * p.scale; (p.position, r, r) }).collect();
         let mut rng = crate::geometry::Pcg32::new(seed, 0x5ca7);
         let copies: Vec<Arc<forest::PartOf<crate::shapes::transform::Transform>>> = placements.iter().map(|p| {
             let item = &items[p.species];
@@ -4051,7 +4061,8 @@ impl SceneFile {
     /// overridden: the colours `color`, `humus`, `stone_color`, `crumb_color`, `litter_color`
     /// and `moss_color`; the fractions of the ground covered by `stones`, `crumbs`, `litter`
     /// and `moss`; the sizes (m) `mottle_size`, `stone_size`, `litter_length`, `litter_width`
-    /// and `clod_size`; and `bump`, the strength of the relief. Also `"scale"` (for a scene not
+    /// and `clod_size`; and `bump`, the strength of the relief. Also `"roughness"` (degrees: Oren and Nayar's
+    /// rough diffuse reflection; 0, Lambertian), `"scale"` (for a scene not
     /// in metres), `"seed"` and `"wetness"` (0 to 1).
     pub fn parse_soil(o: &Value) -> Soil {
         let p = SoilStyle::preset(o["preset"].as_str().unwrap_or("loam"));
@@ -4077,6 +4088,7 @@ impl SceneFile {
         };
         let mut soil = Soil::new(style, n("scale", 1.).max(1e-9), SceneFile::parse_int(&o["seed"], 0) as u64);
         soil.wetness = n("wetness", 0.).clamp(0., 1.);
+        soil.roughness = n("roughness", 0.).clamp(0., 90.).to_radians();
         soil
     }
 
@@ -4922,6 +4934,8 @@ impl SceneFile {
             l["camera"] = s.camera.clone();
             l["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
             l["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
+            // Views over the trees the scene plants, not among them (`object::Trees`).
+            if s.objects.iter().any(|o| matches!(o["type"].as_str(), Some("forest" | "ecosystem"))) { l["trees"] = true.into(); }
             match crate::terrain::object::feature_camera(&l, &choice) {
                 Ok((camera, focus, description)) => {
                     println!("Camera: looking at the {}", description);
@@ -4971,6 +4985,10 @@ impl SceneFile {
         // The camera's view plane spans tan(angle) over the image's height.
         let pixel_angle = s.camera["angle"].as_f64().map_or(0., |a| a.tan() / SceneFile::parse_int(&s.height, 480) as f64);
         // Lightning is drawn at least about half a pixel wide (`procedural::lightning`).
+        // The sea's mesh is finest under the camera (`ocean::Ocean::build_mesh`).
+        for o in s.objects.iter_mut().filter(|o| o["type"].as_str() == Some("ocean") && o.get("camera").is_none()) {
+            o["camera"] = s.camera["location"].clone();
+        }
         for o in s.objects.iter_mut().filter(|o| o["type"].as_str() == Some("lightning") && o.get("camera").is_none()) {
             o["camera"] = s.camera["location"].clone();
             o["pixel_angle"] = serde_json::json!(pixel_angle);
@@ -6139,6 +6157,19 @@ mod tests {
     fn test_volume_density_graphs_must_be_bounded() {
         let o = serde_json::json!({ "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "density": "y" });
         SceneFile::parse_volume(&o, &GeometryLibrary::empty());
+    }
+
+    /// A forest says how wide each of its plants' crowns is, its own (a shrub's a metre or so),
+    /// not its share of the spacing: the ground draws litter under them by it.
+    #[test]
+    fn test_a_forest_gives_its_plants_crowns() {
+        let o = serde_json::json!({ "type": "forest", "seed": 3, "spacing": 8, "clearings": 0,
+            "area": {"min": [-12, -12], "max": [12, 12]}, "species": [ { "species": "shrub" } ] });
+        let (_, placed) = SceneFile::forest_in(&o, &Map::new(), &Map::new(), &GeometryLibrary::empty(), None, None);
+        assert!(!placed.is_empty());
+        for (_, clear, crown) in &placed {
+            assert!(*crown > 0.2 && *crown < 0.6 * clear, "a crown {} m across for a share of {} m", crown, clear);
+        }
     }
 
     /// In an ecosystem, what comes later grows in the room what came before leaves it.

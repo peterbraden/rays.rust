@@ -118,6 +118,7 @@ pub fn owen_radical_inverse(base: u64, mut a: u64, seed: u64) -> f64 {
     (inv_m * reversed as f64).min(1. - f64::EPSILON / 2.)
 }
 
+#[derive(Clone)]
 pub struct Halton {
     seed: u64,
     index: u64,
@@ -141,6 +142,7 @@ impl Halton {
     }
 }
 
+#[derive(Clone)]
 pub struct Stratified {
     seed: u64,
     /// The sample's place in its round, the round, and the samples per round.
@@ -205,6 +207,7 @@ const PERMUTATIONS: [[u8; 4]; 24] = [
     [3, 1, 2, 0], [3, 1, 0, 2], [3, 2, 1, 0], [3, 2, 0, 1], [3, 0, 2, 1], [3, 0, 1, 2],
 ];
 
+#[derive(Clone)]
 pub struct ZSobol {
     seed: u64,
     morton: u64,
@@ -272,6 +275,7 @@ impl ZSobol {
 }
 
 /// The random numbers of the sample being traced.
+#[derive(Clone)]
 pub enum SampleState {
     Sobol(crate::sobol::SampleState),
     Halton(Halton),

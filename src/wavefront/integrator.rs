@@ -324,15 +324,34 @@ impl<'a> Kernels<'a> {
         Kernels { s, flat, layout, defer_shadows: false }
     }
 
-    /// Before the kernels trace a path's rays, where the host walks media by their own code
-    /// (`host_media`): the thread's path state there as the path left it, and its numbers
-    /// for them its own, keyed by its pixel, sample and round, so the picture is the same
-    /// whichever thread traces it. `shadows` for a vertex's shadow rays, which leave it.
-    fn host_path(&self, p: &PathState, pixel: u32, sample: u32, round: usize, shadows: bool) {
-        let left = shadows || p.state.y & pathtrace::PATH_SCATTERED != 0;
-        crate::kernels::host::resume_path(self.flat, p.state.y, left);
-        let stream = crate::sobol::hash(self.s.render.seed ^ 0x6d65_6469, ((pixel as u64) << 20) | ((sample as u64) << 1) | shadows as u64);
-        crate::geometry::seed_rand(stream, round as u64);
+    /// Lend this thread path `p`'s state (`path`) before the host's code runs on it, all of it
+    /// that the host reads, in one place: the sample's time; with `media` (where the host walks
+    /// media by their own code, `host_media`, or shades throughout), its state in media as the
+    /// kernels' record keeps it and numbers for them its own, keyed by its pixel, sample and
+    /// round, so the picture is the same whichever thread traces it; and what the host keeps
+    /// of it beside the record (`host_only`). `shadows` for a vertex's shadow rays, which
+    /// leave it.
+    #[allow(clippy::too_many_arguments)]
+    fn lend(&self, p: &PathState, pixel: u32, sample: u32, round: usize, shadows: bool, media: bool,
+            host_only: Option<&crate::path::HostOnly>) {
+        if self.s.render.motion {
+            crate::motion::begin_sample(crate::kernels::sample_time(self.s, pixel as usize, sample as usize));
+        }
+        if let Some(h) = host_only {
+            match h.wavelengths {
+                Some(w) => crate::spectrum::begin_sample(w),
+                None => { crate::spectrum::end_sample(); },
+            }
+        }
+        if media {
+            let left = shadows || p.state.y & pathtrace::PATH_SCATTERED != 0;
+            crate::kernels::host::resume_path(self.flat, p.state.y, left);
+            let stream = crate::sobol::hash(self.s.render.seed ^ 0x6d65_6469, ((pixel as u64) << 20) | ((sample as u64) << 1) | shadows as u64);
+            crate::geometry::seed_rand(stream, round as u64);
+        }
+        if let Some(h) = host_only {
+            crate::volume::chromatic::resume(h.chroma.0, h.chroma.1);
+        }
     }
 
     /// Render sample `k` of every pixel: each pixel's radiance (times its weight), the number
@@ -431,13 +450,9 @@ impl<'a> Kernels<'a> {
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
             for (((place, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
-                if s.render.motion {
-                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *k as usize));
-                }
+                let own = self.host_media.then(|| crate::path::HostOnly { wavelengths: None, chroma: chroma.get(place).copied().unwrap_or((None, [1.; 3])) });
+                self.lend(p, *pixel, *k, round, false, self.host_media, own.as_ref());
                 if self.host_media {
-                    self.host_path(p, *pixel, *k, round, false);
-                    let (hero, ratios) = chroma.get(place).copied().unwrap_or((None, [1.; 3]));
-                    crate::volume::chromatic::resume(hero, ratios);
                     finder.own.set(true);
                 }
                 *p = crate::shapes::leaving::with(*vertex, || pathtrace::find_all(&scene, p, &finder));
@@ -469,12 +484,7 @@ impl<'a> Kernels<'a> {
             }
             lap(&mut stats, Stage::Shade, paths.len());
             for (i, (((_, pixel, sample), p), (q0, q1))) in paths.iter_mut().zip(sky.iter_mut()).enumerate() {
-                if s.render.motion {
-                    crate::motion::begin_sample(crate::kernels::sample_time(s, *pixel as usize, *sample as usize));
-                }
-                if self.host_media {
-                    self.host_path(p, *pixel, *sample, round, true);
-                }
+                self.lend(p, *pixel, *sample, round, true, self.host_media, None);
                 *p = pathtrace::trace_shadows::<M>(&scene, p, &shadows, i * k, q1);
                 if q0.weight.truncate().length_squared() > 0. || q1.weight.truncate().length_squared() > 0. {
                     queries.push((i, *q0, *q1));
@@ -534,8 +544,7 @@ struct HostPath {
     pixel: u32,
     sample: u32,
     p: PathState,
-    wavelengths: Option<crate::spectrum::Wavelengths>,
-    chroma: (Option<usize>, [f64; 3]),
+    own: crate::path::HostOnly,
 }
 
 impl Kernels<'_> {
@@ -558,11 +567,6 @@ impl Kernels<'_> {
             stats.record(stage, items as u64, (now - clock).as_secs_f64());
             clock = now;
         };
-        let at = |pixel: u32, k: u32| {
-            if s.render.motion {
-                crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, k as usize));
-            }
-        };
         let mut paths: Vec<HostPath> = wanted.iter().filter_map(|&(place, pixel, k)| {
             let wavelengths = s.render.spectral.then(|| crate::kernels::sample_wavelengths(s, pixel as usize, k as usize));
             match wavelengths {
@@ -570,7 +574,7 @@ impl Kernels<'_> {
                 None => { crate::spectrum::end_sample(); },
             }
             let ray = crate::kernels::camera_ray(s, pixel as usize, k as usize, &origin);
-            (ray.d.w >= 0.5).then(|| HostPath { place, pixel, sample: k, p: PathState::start(pixel, k, self.buffers.params.seed.x, &ray), wavelengths, chroma: (None, [1.; 3]) })
+            (ray.d.w >= 0.5).then(|| HostPath { place, pixel, sample: k, p: PathState::start(pixel, k, self.buffers.params.seed.x, &ray), own: crate::path::HostOnly::new(wavelengths) })
         }).collect();
         lap(&mut stats, Stage::Generate, paths.len());
         let finder = WithHost::<pathtrace::NoMedia> { kernels: self, host_shapes: &self.buffers.host_shapes, listed, media: std::marker::PhantomData, own: std::cell::Cell::new(false) };
@@ -580,29 +584,23 @@ impl Kernels<'_> {
             stats.round(round, paths.len() as u64);
             for h in paths.iter_mut() {
                 let vertex = crate::kernels::host::leaving(&h.p, &origin);
-                at(h.pixel, h.sample);
-                match h.wavelengths {
-                    Some(w) => crate::spectrum::begin_sample(w),
-                    None => { crate::spectrum::end_sample(); },
-                }
-                self.host_path(&h.p, h.pixel, h.sample, round, false);
-                crate::volume::chromatic::resume(h.chroma.0, h.chroma.1);
+                self.lend(&h.p, h.pixel, h.sample, round, false, true, Some(&h.own));
                 finder.own.set(true);
                 let ray = host_ray(h.p.o.truncate(), h.p.d.truncate(), &origin);
                 let found = crate::shapes::leaving::with(vertex, || pathtrace::find_all(&scene, &h.p, &finder));
                 // A chromatic walk's ratios' weight, into the throughput (as `batch`).
                 let (hero, ratios) = crate::volume::chromatic::state();
                 let mut p = found;
-                if ratios != h.chroma.1 {
-                    let (w0, w1) = (crate::volume::chromatic::weight_of(h.chroma.1), crate::volume::chromatic::weight_of(ratios));
+                if ratios != h.own.chroma.1 {
+                    let (w0, w1) = (crate::volume::chromatic::weight_of(h.own.chroma.1), crate::volume::chromatic::weight_of(ratios));
                     let by = |k: usize| if w0.rgb[k] > 0. { (w1.rgb[k] / w0.rgb[k]) as f32 } else { 0. };
                     p.beta = Vec4::new(p.beta.x * by(0), p.beta.y * by(1), p.beta.z * by(2), p.beta.w);
                 }
-                h.chroma = (hero, ratios);
+                h.own.chroma = (hero, ratios);
                 h.p = self.host_step(&p, &ray, h.pixel, h.sample, vertex);
                 // (Dispersive glass may have left the hero wavelength alone.)
-                if h.wavelengths.is_some() {
-                    h.wavelengths = crate::spectrum::current();
+                if h.own.wavelengths.is_some() {
+                    h.own.wavelengths = crate::spectrum::current();
                 }
             }
             round += 1;
@@ -614,7 +612,7 @@ impl Kernels<'_> {
                 let sum = pathtrace::path_sum(&h.p);
                 let c = Color::new(sum.x as f64, sum.y as f64, sum.z as f64);
                 // A spectral sample's radiance becomes a colour (`rendercontext`'s pixels).
-                let c = match h.wavelengths {
+                let c = match h.own.wavelengths {
                     Some(w) => w.to_srgb(&c),
                     None => c,
                 };
@@ -637,7 +635,6 @@ impl Kernels<'_> {
         let f32s = |c: &Color| Vec3::new(c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32);
         let beta = Color::new(p.beta.x as f64, p.beta.y as f64, p.beta.z as f64);
         let depth = p.beta.w as u32;
-        let listed = flat.prims.len() + flat.planes.len();
         let miss = p.state.z == u32::MAX;
         let dist = if miss { f64::INFINITY } else { p.hit.x as f64 };
         let reaches_sky = dist >= crate::light::SUN_SHADOW_DISTANCE;
@@ -661,7 +658,7 @@ impl Kernels<'_> {
         // (past a collision): before the collision's vertex, which finds its stretch of the ray
         // by the walk this leaves (`volume::EQUIANGULAR_RAY`).
         if crate::volume::any_equiangular(s) {
-            let collision = !miss && (p.state.z as usize) >= listed && flat.shapes[p.state.z as usize - listed].0.geometry.is_stochastic();
+            let collision = !miss && flat.shape_of(p.state.z).is_some_and(|k| flat.shapes[k].0.geometry.is_stochastic());
             let surface = if collision { s.objects.nearest_surface(ray, dist) } else { dist };
             light = light + crate::volume::equiangular_inscattering(ray, surface, s);
         }
@@ -738,7 +735,10 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // Off the surface, on the side the ray arrived from (`trace::trace_intersection`).
     let bias = s.render.shadow_bias.max(found.spawn_offset());
     let hit = Intersection { point: found.point + found.facing_normal(&p.ray) * bias, ..found };
-    let shaded = crate::trace::shading(&p.ray, &*o.medium, &hit, s);
+    // (A part of a combined shape may have its own medium, `csg::Tagged`, as in
+    // `trace::trace_sample`.)
+    let medium = o.medium.part(h.part).unwrap_or(&*o.medium);
+    let shaded = crate::trace::shading(&p.ray, medium, &hit, s);
     // A moon is sampled as a light (`Scene::moonlight`): a ray that finds it counts it as one
     // that finds the sun's disc (`trace::trace_sample`).
     if let Some(moon) = s.moonlight.as_ref().filter(|m| m.is_on(&hit.point)) {
@@ -768,7 +768,7 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     let interaction = match from_covers {
         Some(x) => x,
         None => {
-            let material = o.medium.material_at(hit.point);
+            let material = medium.material_at(hit.point);
             if defer && material.direct_emit() {
                 crate::material::functions::defer();
             }
@@ -842,8 +842,8 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     // A shape the host intersects is the host's to shade whatever its material; else a
     // material that isn't data.
     let listed = flat.prims.len() + flat.planes.len();
-    let o = if hit.prim as usize >= listed {
-        &flat.shapes[hit.prim as usize - listed].0
+    let o = if let Some(k) = flat.shape_of(hit.prim) {
+        &flat.shapes[k].0
     } else if let FlatMaterial::Host { object } = flat.hit_material(hit.prim) {
         &flat.hosts[*object as usize]
     } else {
@@ -1156,12 +1156,17 @@ pub mod tests {
 
     /// The recursive tracer's mean image over `n` samples a pixel.
     pub fn path_image(s: &Scene, n: usize) -> Vec<Color> {
+        path_image_seeded(s, n, 9)
+    }
+
+    /// `path_image`, its samples' numbers from `seed`'s streams.
+    pub fn path_image_seeded(s: &Scene, n: usize, seed: u64) -> Vec<Color> {
         let (w, h) = (s.image.width, s.image.height);
         let mut path = vec![Color::black(); w * h];
         for (index, p) in path.iter_mut().enumerate() {
             let (x, y) = (index % w, index / w);
             for k in 0..n {
-                crate::geometry::seed_rand(9, (k * w * h + index) as u64);
+                crate::geometry::seed_rand(seed, (k * w * h + index) as u64);
                 let (u, v) = (crate::geometry::rand(), crate::geometry::rand());
                 // (A time and wavelengths for each sample, as `rendercontext` draws them.)
                 if s.render.motion {
@@ -1575,6 +1580,216 @@ pub mod tests {
                     // (The crop's rows from the top, the renderer's from the bottom.)
                     let (fx, fy, _) = cropped.image.in_frame(x, y);
                     assert_eq!(b[y * 5 + x].rgb, a[fy * 12 + fx].rgb, "spectral {}: pixel ({}, {})", spectral, x, y);
+                }
+            }
+        }
+    }
+
+    /// Combined shapes whose parts have materials of their own: a transformed box in its own
+    /// material, flattened with each primitive's part (`Geometry::flatten_tagged`,
+    /// `FlatScene::prim_part`), and a union of spheres in two materials, a shape the host
+    /// intersects and shades by the part it hits; one of each part's materials the kernels',
+    /// the other the host's. The picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_parts_in_materials_of_their_own_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 1.4, -4], "lookat": [0, 0.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "R": { "type": "lambertian", "albedo": [0.8, 0.2, 0.1] },
+                "C": { "type": "checker", "colors": [[0.9, 0.9, 0.2], [0.1, 0.2, 0.8]], "scale": [6, 6] }
+            },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "transform", "item": { "type": "box", "min": [-0.4, 0, -0.4], "max": [0.4, 0.6, 0.4], "material": "C" },
+                  "rotate": { "yaw": 30 }, "translate": [-0.8, 0, 0.3] },
+                { "type": "union", "items": [
+                    { "type": "sphere", "location": [0.8, 0.45, 0], "radius": 0.45, "material": "R" },
+                    { "type": "sphere", "location": [1.2, 0.75, 0.2], "radius": 0.3, "material": "C" }
+                ] }
+            ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(!flat.prim_part.is_empty(), "the box flattened by part");
+        assert_eq!(flat.shapes.len(), 1, "the union is the host's");
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// Instances (`FlatScene::instances`): a scatter's copies of a few boulders are kept as
+    /// each boulder once and each copy an instance of it, which the kernels' traversal goes
+    /// into (`pathtrace::PRIM_INSTANCE`); the picture is the path tracer's, tile by tile, with
+    /// the boulders' material the kernels' and the host's.
+    #[test]
+    fn test_instances_agree_with_the_path_tracer() {
+        for material in [r#""material": "B""#, r#""material": "C""#] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+                "sun": {{ "direction": [-1, 2, -1], "intensity": 2 }},
+                "camera": {{ "location": [0, 2.5, -7], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.8 }},
+                "materials": {{
+                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }},
+                    "B": {{ "type": "lambertian", "albedo": [0.7, 0.4, 0.3] }},
+                    "C": {{ "type": "checker", "colors": [[0.9, 0.9, 0.2], [0.1, 0.2, 0.8]], "scale": [8, 8] }}
+                }},
+                "objects": [
+                    {{ "type": "plane", "y": 0, "material": "F" }},
+                    {{ "type": "scatter", "seed": 4, "area": {{"min": [-5, -4], "max": [5, 6]}}, "spacing": 1.2,
+                      "items": [ {{ "boulder": {{ "angularity": 0.6, "detail": 2 }}, "variants": 2, "size": [0.3, 0.7], {material} }} ] }}
+                ]
+            }}"#, material = material));
+            let flat = FlatScene::build(&s).unwrap();
+            assert!(flat.prototypes.len() == 2 && flat.instances.len() > 10, "{} prototypes, {} instances", flat.prototypes.len(), flat.instances.len());
+            let n = 256;
+            let (w, h) = (s.image.width, s.image.height);
+            let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+            for t in 0..6 {
+                for ch in 0..3 {
+                    assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", material, t, ch, a[t][ch], b[t][ch]);
+                }
+            }
+        }
+    }
+
+    /// A forest's trees (`forest::Stand`) at full detail are instances of their models: the
+    /// picture is the path tracer's, tile by tile.
+    #[test]
+    fn test_a_forests_trees_as_instances_agree_with_the_path_tracer() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [-1, 2, -1], "intensity": 2 },
+            "camera": { "location": [0, 3, -12], "lookat": [0, 1, 0], "up": [0, 1, 0], "angle": 0.8 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.1, 0.3, 0.05], "transmittance": [0.1, 0.2, 0.05] } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 2.5, "variants": 2, "lod": false,
+                "area": { "min": [-8, -4], "max": [8, 8] },
+                "species": [ { "species": "shrub", "bark": "B", "leaves": "L", "params": { "leaves": 6 } } ] } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(!flat.prototypes.is_empty() && flat.instances.len() > flat.prototypes.len(), "{} prototypes, {} instances, {} shapes", flat.prototypes.len(), flat.instances.len(), flat.shapes.len());
+        let n = 256;
+        let (w, h) = (s.image.width, s.image.height);
+        let (a, b) = (tiles(&mean_image(&s, n), w, h, 3, 2), tiles(&path_image(&s, n), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.04 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// `image` without its fireflies: each pixel over four times the median of its eight
+    /// neighbours (in a channel) replaced by that median, so that a rare path's light doesn't
+    /// decide a comparison of tiles. Light that is spread, as a bias is, it leaves alone.
+    pub fn despeckled(image: &[Color], w: usize, h: usize) -> Vec<Color> {
+        (0..w * h).map(|i| {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            Color { rgb: Vector3::from_fn(|ch, _| {
+                let mut around: Vec<f64> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+                    .filter(|&(u, v)| (u, v) != (x, y) && u >= 0 && v >= 0 && u < w as i64 && v < h as i64)
+                    .map(|(u, v)| image[v as usize * w + u as usize].rgb[ch]).collect();
+                around.sort_by(f64::total_cmp);
+                let median = around[around.len() / 2];
+                let own = image[i].rgb[ch];
+                if own > 4. * median { median } else { own }
+            }) }
+        }).collect()
+    }
+
+    /// A forest of bright leaves lit from behind at coarse levels of detail, for the tests of
+    /// cards (`test_a_forest_of_cards_agrees_with_the_path_tracer`).
+    fn cards_scene() -> Scene {
+        SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 8, "background": [0.4, 0.5, 0.7],
+            "sun": { "direction": [0.3, 1, 1.5], "intensity": 2 },
+            "camera": { "location": [0, 2, -7], "lookat": [0, 1.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.5, 0.5, 0.4] },
+                           "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "reflectance": [0.45, 0.5, 0.4], "transmittance": [0.45, 0.45, 0.4] } },
+            "geometries": { "ground": { "type": "plane", "y": 0 } },
+            "objects": [ { "type": "plane", "y": 0, "material": "F" },
+                { "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": { "pixels": 16 },
+                "area": { "min": [-8, -4], "max": [8, 8] },
+                "species": [ { "species": "hazel", "bark": "B", "leaves": "L" } ] } ]
+        }"#.to_string())
+    }
+
+    /// A forest seen at coarse levels of detail (`"lod"`): its trees' leaves are cards
+    /// (`lod::CardSet`), which flatten as triangles of prototypes tagged by their clusters
+    /// (`FlatScene::clusters`); the host shades a hit as a constituent of the card's cluster,
+    /// and a ray leaving a card passes its cluster's other cards in the kernels
+    /// (`PathState::leave`) unless its leaves stop it. Bright leaves lit from behind, so light
+    /// through the clusters counts: without passing the cards a tile is 10% dark, without the
+    /// stop another 9% bright. The picture is the path tracer's, tile by tile, to 1.5%: a
+    /// render's tiles vary by 0.2-0.6% with its random numbers, and the two differ by at most
+    /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`).
+    #[test]
+    fn test_a_forest_of_cards_agrees_with_the_path_tracer() {
+        let s = cards_scene();
+        let flat = FlatScene::build(&s).unwrap();
+        let own = flat.clusters.iter().filter(|c| c.own).count();
+        assert!(!flat.prototypes.is_empty() && own > 0, "{} prototypes, {} clusters, {} of them own, {} shapes", flat.prototypes.len(), flat.clusters.len(), own, flat.shapes.len());
+        let n = 512;
+        let (w, h) = (s.image.width, s.image.height);
+        // (Without fireflies, `despeckled`: the path tracer's render has a pixel 130 times its
+        // neighbours, the sun through a gap, which alone would move its tile by 3%.)
+        let (a, b) = (tiles(&despeckled(&mean_image(&s, n), w, h), w, h, 3, 2), tiles(&despeckled(&path_image(&s, n), w, h), w, h, 3, 2));
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.015 * b[t][ch], "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    /// How far the kernels' forest of cards is from the path tracer's, against how far two
+    /// renders of either differ by their random numbers alone: `replicates` independent renders
+    /// of each (the kernels by their render seed, the path tracer by its streams), and each
+    /// tile's difference of means over its standard error, raw and without fireflies, as the
+    /// test compares them (`despeckled`).
+    /// Run with `--ignored --nocapture` (`RAYS_REPLICATES`, `RAYS_SAMPLES`).
+    #[test]
+    #[ignore]
+    fn measure_cards_against_the_path_tracer() {
+        let replicates: usize = std::env::var("RAYS_REPLICATES").map_or(8, |v| v.parse().unwrap());
+        let n: usize = std::env::var("RAYS_SAMPLES").map_or(512, |v| v.parse().unwrap());
+        let mut s = cards_scene();
+        let (w, h) = (s.image.width, s.image.height);
+        // Each replicate's tiles, raw and clamped, for each renderer.
+        let mut runs: [[Vec<Vec<Vector3<f64>>>; 2]; 2] = Default::default();
+        for r in 0..replicates {
+            s.render.seed = 1000 + r as u64;
+            let a = mean_image(&s, n);
+            let b = path_image_seeded(&s, n, 1000 + r as u64);
+            for (k, image) in [a, b].iter().enumerate() {
+                runs[k][0].push(tiles(image, w, h, 3, 2));
+                runs[k][1].push(tiles(&despeckled(image, w, h), w, h, 3, 2));
+            }
+        }
+        let stats = |xs: &[Vec<Vector3<f64>>], t: usize, ch: usize| {
+            let m = xs.iter().map(|x| x[t][ch]).sum::<f64>() / xs.len() as f64;
+            let var = xs.iter().map(|x| (x[t][ch] - m).powi(2)).sum::<f64>() / (xs.len() - 1) as f64;
+            (m, (var / xs.len() as f64).sqrt())
+        };
+        for (c, name) in ["raw", "despeckled"].iter().enumerate() {
+            eprintln!("{} ({} renders of {} samples each):", name, replicates, n);
+            eprintln!("  tile ch   kernels  ±se      path     ±se      diff     z     one render's sd/mean");
+            for t in 0..6 {
+                for ch in 0..3 {
+                    let (ma, sa) = stats(&runs[0][c], t, ch);
+                    let (mb, sb) = stats(&runs[1][c], t, ch);
+                    let se = (sa * sa + sb * sb).sqrt();
+                    eprintln!("  {}    {}   {:.5} {:.5}  {:.5} {:.5}  {:+.2}%  {:+.1}   {:.1}% / {:.1}%", t, ch, ma, sa, mb, sb,
+                              100. * (ma - mb) / mb, (ma - mb) / se, 100. * sa * (replicates as f64).sqrt() / ma, 100. * sb * (replicates as f64).sqrt() / mb);
                 }
             }
         }

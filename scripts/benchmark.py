@@ -1,274 +1,125 @@
 #!/usr/bin/env python3
-"""Render speed over history: build master commits and time a fixed scene on each.
+"""Benchmarks of the renderer: speed by commit and machine, integrators, noise.
 
-Each commit is checked out into a scratch worktree (target/bench/src), built with
-its own Cargo.lock into a shared target directory (target/bench/target), and renders
-the benchmark scene from *this* checkout (demo/benchmarks/teapot-sky.json: the Utah
-teapot as a mesh, a checkered plane and a Rayleigh/Mie skysphere; written in the
-oldest scene format so every commit reads it) `--runs` times. A row is appended to
-the CSV per commit, oldest first, with:
+  # The key scenes (demo/benchmarks/suite.json), each rendered 3 times, on the working tree
+  scripts/benchmark.py suite [--runs N] [--scene NAME ...]
+  # ... at commits, built in a scratch worktree; or backfill master's history, oldest first
+  scripts/benchmark.py suite <commit>...
+  scripts/benchmark.py suite --history 20 --every 5
+  # Every demo scene at full settings, refreshing their images (hours: run it with nohup)
+  scripts/benchmark.py all [--samples N] [--commit] [--resume] [--cpu] [--missing] [scene...]
+  # Summarise the latest measurement against the previous one of its kind on this machine
+  scripts/benchmark.py report [--kind suite|all]
+  # How fast each machine is against the reference, from work both measured
+  scripts/benchmark.py machines
+  # Every scene's time by commit, a colour a scene and a marker a machine, with error bars
+  uv run --with matplotlib scripts/benchmark.py plot [--kind suite|all|any] [--normalise] [scene...]
+  # The path tracer, the wavefront integrator and the GPU: time and FLIP against a reference
+  scripts/benchmark.py compare 640 360 8 64 256 [--modes trace,wavefront,gpu] [scene...]
+  # Noise efficiency of sampling techniques (rays --variance)
+  scripts/benchmark.py variance [--renders 4] [scene...]
 
-  wall time      the whole process (scene load, sky tables, BVH build and render)
-  render time    the renderer's own "Elapsed Time"
-  rays           the renderer's "Rays Cast" (mean over runs)
-  diff           mean absolute and RMS difference, in 8-bit levels, between this
-                 commit's image and the previous row's (path-tracing noise alone
-                 gives a few levels; larger changes mean the picture changed)
-
-Commits already in the CSV are skipped, so it can be rerun as master moves on:
-
-  scripts/benchmark.py                        # master's head, if not measured yet
-  scripts/benchmark.py --history 12 --every 5 # backfill: 12 commits, every 5th merge
-  scripts/benchmark.py abc123 def456          # these commits
-
-Images are kept in target/bench/images/<sha>.png; when the previous row's image is
-missing (a fresh clone), its commit is rebuilt and rendered once to compare against.
-Times only compare between rows measured on the same machine (`cpu`, `threads`).
+Speed goes to demo/benchmarks/results.csv (see scripts/benchmarking/results.py for its
+columns), comparisons to integrators.csv and noise to variance.csv beside it, each row saying
+who measured: the commit, whether its sources were dirty, and the machine (known by its CPU,
+or by RAYS_BENCH_MACHINE). Machines compare through work both measured: the same scene,
+rendered by the same renderer (the trees of src/, shaders/, Cargo.toml and build.rs) with the
+same integrator. On a Mac the machine is kept awake while a benchmark runs.
 """
 import argparse
-import csv
-import datetime
-import math
 import os
-import platform
-import re
-import shutil
-import statistics
-import subprocess
 import sys
-import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCENE = os.path.join(ROOT, "demo/benchmarks/teapot-sky.json")
-CSV = os.path.join(ROOT, "demo/benchmarks/history.csv")
-WORK = os.path.join(ROOT, "target/bench")
-FIELDS = [
-    "commit", "commit_date", "subject", "measured_at", "cpu", "threads", "runs",
-    "wall_mean_s", "wall_std_s", "render_mean_s", "render_std_s", "rays",
-    "mrays_per_s", "diff_to", "diff_mean", "diff_rmse", "status",
-]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from benchmarking import allscenes, analysis, common, integrators, plot, suite, variance  # noqa: E402
 
 
-def git(*args, cwd=ROOT):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
-                          text=True).stdout.strip()
-
-
-def cpu_name():
-    try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-    except OSError:
-        pass
-    return platform.processor() or platform.machine()
-
-
-def duration(text):
-    """Rust's Debug format for a Duration: 1.5s, 759.29ms, 12.3µs."""
-    m = re.match(r"([0-9.]+)\s*(s|ms|µs|us|ns)$", text.strip())
-    if not m:
-        return float("nan")
-    scale = {"s": 1, "ms": 1e-3, "µs": 1e-6, "us": 1e-6, "ns": 1e-9}[m.group(2)]
-    return float(m.group(1)) * scale
-
-
-def read_rows(path):
-    if not os.path.exists(path):
-        return []
-    with open(path, newline="") as f:
-        return list(csv.DictReader(f))
-
-
-def append_row(path, row):
-    new = not os.path.exists(path)
-    with open(path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        if new:
-            w.writeheader()
-        w.writerow(row)
-
-
-def master_ref():
-    for ref in ("origin/master", "master"):
-        try:
-            git("rev-parse", "--verify", "--quiet", ref)
-            return ref
-        except subprocess.CalledProcessError:
-            continue
-    sys.exit("no master branch")
-
-
-def worktree():
-    src = os.path.join(WORK, "src")
-    if not os.path.exists(os.path.join(src, ".git")):
-        os.makedirs(WORK, exist_ok=True)
-        git("worktree", "add", "--detach", "--force", src, "HEAD")
-    return src
-
-
-def build(sha, log):
-    src = worktree()
-    git("checkout", "--detach", "--force", sha, cwd=src)
-    git("clean", "-fdq", cwd=src)
-    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(WORK, "target"))
-    with open(log, "w") as f:
-        r = subprocess.run(["cargo", "build", "--release"], cwd=src, env=env,
-                           stdout=f, stderr=subprocess.STDOUT)
-    return r.returncode == 0
-
-
-def render_once(log):
-    """One render of the scene from the worktree's root (old commits resolve the
-    mesh path from the working directory, and write the image beside the scene)."""
-    src = os.path.join(WORK, "src")
-    scene = os.path.join(src, "bench-scene.json")
-    shutil.copy(SCENE, scene)
-    os.makedirs(os.path.join(src, "demo"), exist_ok=True)
-    shutil.copy(os.path.join(ROOT, "demo/teapot.obj"), os.path.join(src, "demo/teapot.obj"))
-    image = os.path.join(src, "bench-scene.png")
-    for stale in (image, image + ".accum"):
-        if os.path.exists(stale):
-            os.remove(stale)
-    binary = os.path.join(WORK, "target/release/rays")
-    start = time.perf_counter()
-    with open(log, "w") as f:
-        r = subprocess.run([binary, "bench-scene.json"], cwd=src, stdout=f,
-                           stderr=subprocess.STDOUT)
-    wall = time.perf_counter() - start
-    with open(log, errors="replace") as f:
-        out = f.read()
-    rays = re.search(r"Rays Cast: (\d+)", out)
-    elapsed = re.search(r"Elapsed Time: (\S+)", out)
-    if r.returncode != 0 or not os.path.exists(image):
-        return None
-    return {
-        "wall": wall,
-        "render": duration(elapsed.group(1)) if elapsed else float("nan"),
-        "rays": int(rays.group(1)) if rays else 0,
-        "image": image,
-    }
-
-
-def image_diff(a, b):
-    from PIL import Image
-    import numpy as np
-    x = np.asarray(Image.open(a).convert("RGB"), dtype=np.float64)
-    y = np.asarray(Image.open(b).convert("RGB"), dtype=np.float64)
-    if x.shape != y.shape:
-        return float("nan"), float("nan")
-    d = x - y
-    return float(np.abs(d).mean()), float(np.sqrt((d * d).mean()))
-
-
-def image_path(sha):
-    return os.path.join(WORK, "images", sha + ".png")
-
-
-def ensure_image(sha):
-    """The image of an already measured commit, rendering it again if need be."""
-    path = image_path(sha)
-    if os.path.exists(path):
-        return path
-    print(f"  re-rendering {sha[:9]} to compare against", flush=True)
-    logs = os.path.join(WORK, "logs")
-    if not build(sha, os.path.join(logs, f"{sha}.build.log")):
-        return None
-    r = render_once(os.path.join(logs, f"{sha}.render.log"))
-    if r is None:
-        return None
-    shutil.copy(r["image"], path)
-    return path
-
-
-def measure(sha, runs, previous):
-    info = git("show", "-s", "--format=%cI%x00%s", sha).split("\x00")
-    row = {
-        "commit": sha, "commit_date": info[0], "subject": info[1],
-        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "cpu": cpu_name(), "threads": os.cpu_count(), "runs": 0, "status": "ok",
-    }
-    logs = os.path.join(WORK, "logs")
-    os.makedirs(logs, exist_ok=True)
-    os.makedirs(os.path.join(WORK, "images"), exist_ok=True)
-    print(f"{sha[:9]} {info[0][:10]} {info[1][:60]}", flush=True)
-    if not build(sha, os.path.join(logs, f"{sha}.build.log")):
-        print("  build failed", flush=True)
-        row["status"] = "build_failed"
-        return row
-    results = []
-    for i in range(runs):
-        r = render_once(os.path.join(logs, f"{sha}.render{i}.log"))
-        if r is None:
-            print("  render failed", flush=True)
-            row["status"] = "render_failed"
-            return row
-        print(f"  run {i + 1}: {r['wall']:.2f} s wall, {r['render']:.2f} s render, "
-              f"{r['rays']} rays", flush=True)
-        results.append(r)
-    shutil.copy(results[-1]["image"], image_path(sha))
-
-    def stats(key):
-        v = [r[key] for r in results]
-        return statistics.mean(v), (statistics.stdev(v) if len(v) > 1 else 0.0)
-
-    wall, wall_sd = stats("wall")
-    render, render_sd = stats("render")
-    rays = round(statistics.mean(r["rays"] for r in results))
-    row.update({
-        "runs": runs, "wall_mean_s": f"{wall:.3f}", "wall_std_s": f"{wall_sd:.3f}",
-        "render_mean_s": f"{render:.3f}", "render_std_s": f"{render_sd:.3f}",
-        "rays": rays, "mrays_per_s": f"{rays / render / 1e6:.3f}" if render > 0 else "",
-    })
-    if previous:
-        prev_image = ensure_image(previous)
-        if prev_image:
-            mean, rmse = image_diff(image_path(sha), prev_image)
-            row.update({"diff_to": previous, "diff_mean": f"{mean:.3f}",
-                        "diff_rmse": f"{rmse:.3f}"})
-    return row
+def comparison_options(p):
+    p.add_argument("--preview", action="store_true", help="previews (all --samples)")
+    p.add_argument("--metric", default="trace_s",
+                   choices=["trace_s", "render_s", "device_s", "setup_s", "shader_s", "wall_s", "build_s"],
+                   help="trace_s: the render less the GPU's set-up (default); device_s: the GPU's "
+                        "stages; setup_s and shader_s: setting up the GPU and compiling its shader")
+    p.add_argument("--reference", help="the machine others are scaled to (default: the one with the most rows)")
+    p.add_argument("--min-seconds", type=float, default=1.0,
+                   help="times shorter than this don't count towards machines' factors (timer noise)")
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("revs", nargs="*", help="commits to measure (default: master's head)")
-    p.add_argument("--history", type=int, metavar="N",
-                   help="measure N commits of master's first-parent history")
-    p.add_argument("--every", type=int, default=1, metavar="K",
-                   help="with --history, take every Kth commit (default 1)")
-    p.add_argument("--runs", type=int, default=5, help="renders per commit (default 5)")
-    p.add_argument("--csv", default=CSV, help=f"results file (default {os.path.relpath(CSV, ROOT)})")
-    a = p.parse_args()
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog=__doc__.split("\n", 2)[2],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
 
-    master = master_ref()
-    if a.history:
-        line = git("rev-list", "--first-parent", master).split()
-        revs = line[::a.every][:a.history]
-    else:
-        revs = a.revs or [master]
-    shas = [git("rev-parse", "--verify", r + "^{commit}") for r in revs]
+    p = sub.add_parser("suite", help="render the key scenes several times, at the working tree or at commits")
+    p.add_argument("revs", nargs="*", help="commits to build and measure (default: the working tree)")
+    p.add_argument("--history", type=int, metavar="N", help="N commits of master's first-parent history")
+    p.add_argument("--every", type=int, default=1, metavar="K", help="with --history, every Kth commit")
+    p.add_argument("--runs", type=int, help="renders a scene (default: the suite's)")
+    p.add_argument("--scene", action="append", help="only this scene of the suite (repeatable)")
+    p.add_argument("--suite", default=suite.SUITE, help="the suite file")
+    p.add_argument("--force", action="store_true", help="measure commits this machine has measured")
+    p.add_argument("--cpu", action="store_true", help="build without the GPU (the working tree or the commits)")
+    p.add_argument("--timeout", type=float, default=1800, help="seconds a render may take")
 
-    # Oldest first, so each row compares with the one measured before it.
-    order = {s: i for i, s in enumerate(git("rev-list", "--first-parent", "--topo-order",
-                                            "--reverse", master).split())}
-    shas = sorted(dict.fromkeys(shas), key=lambda s: (order.get(s, math.inf),
-                                                      git("show", "-s", "--format=%ct", s)))
-    rows = read_rows(a.csv)
-    done = {r["commit"] for r in rows}
-    todo = [s for s in shas if s not in done]
-    if not todo:
-        print("nothing new to measure")
-        return
-    previous = next((r["commit"] for r in reversed(rows) if r["status"] == "ok"), None)
-    for sha in todo:
-        row = measure(sha, a.runs, previous)
-        append_row(a.csv, row)
-        if row["status"] == "ok":
-            previous = sha
-            print(f"  mean {row['wall_mean_s']} s wall, {row['render_mean_s']} s render, "
-                  f"{row['rays']} rays, diff {row.get('diff_mean', '-')}", flush=True)
+    p = sub.add_parser("all", help="render every demo scene at full settings")
+    p.add_argument("scene", nargs="*", help="only these scenes")
+    p.add_argument("--missing", action="store_true", help="only scenes that have no image yet")
+    p.add_argument("--samples", type=int, help="a preview at N samples, to target/benchmark/all/")
+    p.add_argument("--commit", action="store_true", help="commit each image, and the results at the end")
+    p.add_argument("--resume", action="store_true", help="carry on from each scene's saved render state")
+    p.add_argument("--cpu", action="store_true", help="build without the GPU")
+    p.add_argument("--runs", type=int, default=1, help="renders a scene")
+    p.add_argument("--list", action="store_true", help="list the scenes and stop")
+
+    p = sub.add_parser("report", help="summarise a measurement against the previous one")
+    p.add_argument("--run", help="the measurement (default: the latest)")
+    p.add_argument("--against", help="the measurement to compare with")
+    p.add_argument("--kind", choices=["suite", "all"], help="only measurements of this kind")
+    p.add_argument("--preview", action="store_true", help="previews")
+    p.add_argument("--top", type=int, default=10)
+    p.add_argument("--threshold", type=float, default=0.1, help="the change in render time worth listing")
+    p.add_argument("--min-seconds", type=float,
+                   help="ignore scenes quicker than this (default: 0.5 for suite, 5 for all)")
+    p.add_argument("--diff", type=float, default=2, help="RMS difference of block averages, in levels, worth listing")
+
+    p = sub.add_parser("machines", help="each machine's speed against the reference")
+    comparison_options(p)
+
+    p = sub.add_parser("plot", help="chart every scene's time by commit")
+    comparison_options(p)
+    p.add_argument("scene", nargs="*", help="only these scenes")
+    p.add_argument("--kind", default="any", choices=["suite", "all", "any"])
+    p.add_argument("--normalise", action="store_true", help="each machine's times on the reference's scale")
+    p.add_argument("--relative", action="store_true",
+                   help="each line's times as fractions of its first measurement's, rather than seconds")
+    p.add_argument("--scale", default="log", choices=["log", "sqrt", "cbrt", "linear"],
+                   help="the time axis: log (default), a square or cube root (between log and linear), or linear")
+    p.add_argument("-o", "--output", help="the image (.png, .svg, .pdf; default target/benchmark/history.png)")
+
+    p = sub.add_parser("compare", help="the integrators' time and FLIP against a reference")
+    for name in ["width", "height", "low", "high", "ref"]:
+        p.add_argument(name, type=int)
+    p.add_argument("scene", nargs="*", help="scenes (default: those the GPU renders)")
+    p.add_argument("--modes", default="trace,wavefront,gpu")
+    p.add_argument("--no-build", action="store_true")
+
+    p = sub.add_parser("variance", help="noise efficiency of fixed scenes")
+    p.add_argument("scene", nargs="*", help="only these scenes")
+    p.add_argument("--renders", type=int, default=4, help="renders a scene, differing in seed")
+    p.add_argument("--no-build", action="store_true")
+
+    args = ap.parse_args()
+    if args.command in ["suite", "all"] and not getattr(args, "list", False):
+        missing = common.can_diff_images()
+        if missing:
+            raise SystemExit(f"Can't compare images: {missing}")
+    if args.command in ["suite", "all", "compare", "variance"] and not getattr(args, "list", False):
+        common.keep_awake()
+        common.stop_with_children()
+    {"suite": suite.suite, "all": allscenes.run_all, "report": analysis.report,
+     "machines": analysis.machines, "plot": plot.plot, "compare": integrators.compare,
+     "variance": variance.variance}[args.command](args)
 
 
 if __name__ == "__main__":

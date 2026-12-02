@@ -388,10 +388,17 @@ impl MaterialModel for RiverWater {
         let flow = self.flow(&intersection.point);
         let waved = self.on_waves(r, intersection, flow.as_ref());
         let intersection = &waved;
+        // Where a fall plunges, its pool churned white (`Relief::plunge`).
+        let plunge = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
         let Some((node, along, _)) = flow else {
-            return self.water(&Node::still(), 0., &intersection.point).scatter(r, intersection, s);
+            if plunge > 0. && r.rd.dot(&intersection.normal) < 0. && self.foamy(&intersection.point, &Vector3::x(), plunge) && rand() < 0.95 {
+                let up = (intersection.point - self.frame.centre()).normalize();
+                let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
+                return crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, &intersection.point, s);
+            }
+            return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
-        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4));
+        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
         // From above, foam scatters diffusely about the mean surface.
         if r.rd.dot(&intersection.normal) < 0. && self.foamy(&intersection.point, &along, cover) && rand() < 0.95 {
             let up = (intersection.point - self.frame.centre()).normalize();
@@ -433,10 +440,26 @@ pub struct FallingWater {
     pub top: f64,
     pub breakup: f64,
     pub noise: crate::noise::PerlinNoise,
+    /// The lip's middle (scene), the way across the fall (scene, unit) and the jet's half
+    /// width at the lip, metres: its edges fray (`edge`).
+    pub lip: Vector3<f64>,
+    pub across: Vector3<f64>,
+    pub half: f64,
 }
 
 impl FallingWater {
     fn fallen(&self, p: &Vector3<f64>) -> f64 { self.top - self.frame.on_planet(p).1 }
+
+    /// How much of the curtain at `p`, `z` below the lip, is water for being near its edges: all
+    /// of it in the middle half of its width, thinning to none at its edge, the line between
+    /// wandering with noise down the fall (a model choice: a fall's edges fray into strands and
+    /// drops; cut straight, it was a band like a spillway's).
+    fn edge(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        let half = self.half + crate::terrain::rivers::SPREAD * z;
+        let y = (p - self.lip).dot(&self.across);
+        let wander = self.noise.fbm(y.signum() * 2.3 + 0.7, z / 5., 0.41, 3, 0.5, 2.) - 0.5;
+        1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
+    }
 }
 
 impl MaterialModel for FallingWater {
@@ -447,7 +470,7 @@ impl MaterialModel for FallingWater {
         // sample, the drops were a speckle like gravel.)
         let p = intersection.point;
         let gaps = self.noise.fbm(p.x / 0.25 + 3.7, p.z / 0.25 + 1.3, z / 4., 3, 0.5, 2.);
-        if gaps < 1. - curtain(z, self.breakup) {
+        if gaps < 1. - curtain(z, self.breakup) * self.edge(&p, z) {
             // Between the drops: on, unchanged.
             let ro = intersection.point + r.rd.normalize() * 2. * crate::material::functions::surface_offset(intersection, s);
             return ScatteredRay { emit: Color::black(), attenuate: Color::white(), light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) };

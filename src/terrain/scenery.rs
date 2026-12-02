@@ -801,6 +801,17 @@ impl Relief {
         crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
     }
 
+    /// How white the water is at `d` from a fall plunging into it, 0 to 1: churned to foam about
+    /// where its jet lands, out to a few of its widths and a tenth of its height (a model
+    /// choice), fading over the outer two thirds of that.
+    pub fn plunge(&self, d: &Vector3<f64>) -> f64 {
+        let Some((q, carve)) = self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) else { return 0. };
+        carve.falls.iter().map(|f| {
+            let reach = 1.5 * f.jet.width + 3. + 0.1 * (f.top - f.foot);
+            1. - smoothstep(0.3 * reach, reach, crate::terrain::rivers::dist(q, f.landing))
+        }).fold(0., f64::max)
+    }
+
     /// What a thing stands on at `d`: the ground (`height`), or over the sea (`Layer::near_sea`,
     /// where an `ocean` after the landscape is drawn) its surface at sea level where that is
     /// higher. (A camera put a height above the ground over the sea was under the water.)

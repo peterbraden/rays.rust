@@ -1284,8 +1284,11 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             let out_dir = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - frame.to_scene(&d, f.top);
             let normals = vec![out_dir.normalize(); positions.len()];
             let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+            let lip = frame.to_scene(&d, f.top);
+            let across = (frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip).normalize();
             let material = crate::terrain::river_water::FallingWater {
                 frame: frame.clone(), top: f.top, breakup: f.jet.breakup, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
+                lip, across, half: f.jet.width / 2.,
             };
             let geometry = crate::terrain::river_water::Curtain { mesh, frame: frame.clone(), top: f.top, breakup: f.jet.breakup };
             out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
@@ -1370,6 +1373,19 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 tris.push([k, k + 1, k + 2]);
                 tris.push([k, k + 2, k + 3]);
             }
+        }
+        // The falls' pools: water at the foot over the alcove each is cut into (`Fall::alcove`;
+        // where it is cut no lower than under the jet, the ground hides it). Without it the
+        // alcove was a pit, black in its shadow, under each fall.
+        for f in &carve.falls {
+            let d = patch_dir(&l.domain, f.node.p);
+            if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
+            let reach = crate::terrain::rivers::dist(f.node.p, f.landing) + 5.;
+            let half = 1.5 * f.node.half + 5. + 0.3 * reach;
+            let k = vertices.len();
+            for (x, y) in [(0., -half), (reach, -half), (reach, half), (0., half)] { vertices.push((f.point(x, y), f.foot)); }
+            tris.push([k, k + 1, k + 2]);
+            tris.push([k, k + 2, k + 3]);
         }
         let base = positions.len();
         for (q, level) in vertices {

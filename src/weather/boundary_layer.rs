@@ -246,10 +246,18 @@ impl BoundaryLayer {
         thermo::relative_humidity(self.vapour_at(z - self.ground), t, BoundaryLayer::pressure(z))
     }
 
-    /// Liquid water (kg/kg) at altitude `z`, `above` the floor, warmed by `warmth` K.
+    /// Fog's liquid water (kg/kg) at altitude `z`, `above` the floor, warmed by `warmth` K: what
+    /// the surface layer's chill condenses, beyond anything the mixed layer would hold there
+    /// without it (which is the low cloud's: stratus, not fog).
     pub fn liquid_at(&self, z: f64, above: f64, pool: f64, warmth: f64) -> f64 {
-        let t = self.temperature_at(z, above, pool) + warmth + 273.15;
-        thermo::condensed(self.vapour_at(z - self.ground), t, BoundaryLayer::pressure(z))
+        let chill = self.surface_chill(above, pool);
+        if chill <= 0. {
+            return 0.;
+        }
+        let t = self.background(z - self.ground) + warmth + 273.15;
+        let q = self.vapour_at(z - self.ground);
+        let p = BoundaryLayer::pressure(z);
+        (thermo::condensed(q, t - chill, p) - thermo::condensed(q, t, p)).max(0.)
     }
 
     /// The extinction (per metre) of fog holding `liquid` kg/kg at altitude `z`: its water
@@ -311,24 +319,15 @@ impl BoundaryLayer {
     }
 
     /// How deep fog is over a floor at altitude `floor` (m): the height above it up to which
-    /// the air, chilled `pool` times as much as over open ground and warmed by `warmth` K, is
-    /// saturated; 0 if it isn't at the floor. Scans up to the cap's top.
+    /// the surface layer, chilled `pool` times as much as over open ground and warmed by
+    /// `warmth` K, condenses fog (`liquid_at`); 0 if it doesn't at the floor.
     pub fn fog_depth(&self, floor: f64, pool: f64, warmth: f64) -> f64 {
-        let step = 2.;
-        let limit = (self.cap_top() + self.ground - floor).max(self.surface_depth * pool.sqrt());
-        let mut top = 0.;
+        let step = 1.;
         let mut h = 0.;
-        while h <= limit {
-            if self.humidity_at(floor + h, h, pool, warmth) >= 1. {
-                top = h + step;
-            } else if h > self.surface_depth * pool.sqrt() + step {
-                // Past the surface layer the air only dries out upwards unless the mixed layer
-                // is itself saturated, which `top` would already show.
-                if top < h - 50. { break; }
-            }
+        while self.liquid_at(floor + h, h, pool, warmth) > 0. {
             h += step;
         }
-        top
+        h
     }
 
     /// A thermal's ascent from the ground: `excess` K warmer than the air there, mixing
@@ -339,7 +338,7 @@ impl BoundaryLayer {
     /// for shallow cumulus convection", Journal of the Atmospheric Sciences 52, 1995), deep
     /// towers' wide cores less.
     pub fn parcel(&self, excess: f64, entrainment: f64, limit: f64) -> Parcel {
-        let step = 25.;
+        let step = 50.;
         // Liquid water temperature and total water, which mixing conserves.
         let mut tl = self.temperature + excess + 273.15;
         let mut qt = self.vapour();

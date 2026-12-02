@@ -155,21 +155,19 @@ impl Fog {
     }
 
     /// Up a column over a floor at altitude `floor`, pooling `pool`, chilled `turbulence` more:
-    /// how deep the saturated air reaches above the floor, and the most water it holds.
+    /// how deep the fog reaches above the floor, and the most water it holds. Fog is only in
+    /// the surface layer (`BoundaryLayer::liquid_at`).
     fn saturated(&self, floor: f64, pool: f64) -> (f64, f64) {
         let a = &self.air;
         let step = 2.;
         let surface = a.surface_depth * pool.sqrt();
-        let limit = (a.cap_top() + a.ground - floor).max(surface);
         let (mut top, mut most) = (0f64, 0f64);
         let mut h = 0.;
-        while h <= limit {
+        while h <= surface + step {
             let l = a.liquid_at(floor + h, h, pool, -self.turbulence);
             if l > 0. {
                 top = h + step;
                 most = most.max(l);
-            } else if h > surface + step && top < h - 50. {
-                break;
             }
             h += step;
         }
@@ -252,7 +250,7 @@ impl Fog {
         let t = a.temperature_at(z, above, pool) + warmth + 273.15;
         let pressure = BoundaryLayer::pressure(z);
         let q = a.vapour_at(z - a.ground);
-        let (fog, radius) = if foggy { a.fog_extinction(thermo::condensed(q, t, pressure), z) } else { (0., 0.) };
+        let (fog, radius) = if foggy { a.fog_extinction(a.liquid_at(z, above, pool, warmth), z) } else { (0., 0.) };
         let rh = thermo::relative_humidity(q, t, pressure);
         let haze = a.haze_extinction(z, above, pool, rh);
         (fog * edge, haze * edge, radius)

@@ -219,12 +219,23 @@ pub struct Column {
     pub rain_fall: f64,
     /// The wind aloft, geographic (m/s).
     pub wind: Vector3<f64>,
-    /// Surface temperature (°C), relative humidity of the boundary layer (0 to 1), ground
+    /// The air's temperature at the ground (°C, by the time of day), relative humidity of the
+    /// boundary layer (0 to 1, at the day's mean temperature), ground
     /// height (m), and the tropopause (m).
     pub temperature: f64,
     pub humidity: f64,
     pub ground: f64,
     pub tropopause: f64,
+    /// The boundary layer's sounding: its inversions, moisture and aerosol, from which come
+    /// fog, haze, the cloud's base and whether cumulus form.
+    pub air: crate::weather::boundary_layer::BoundaryLayer,
+}
+
+impl Column {
+    /// How deep fog lies over open ground (m).
+    pub fn fog(&self) -> f64 {
+        self.air.fog_depth(self.air.ground, 1., 0.)
+    }
 }
 
 /// What the weather knows of the ground, from the landscape.
@@ -539,6 +550,63 @@ impl Weather {
         stretched(0.5 + a * w.cos() + b * w.sin())
     }
 
+    /// The boundary layer's sounding at `g` (`boundary_layer`), by the time of day.
+    ///
+    /// Over land the air at the ground warms by day and cools by night about the day's mean
+    /// `temperature`, by more in dry air (3 to 10 K either way), following the sun hours behind
+    /// it (`convection_lag`), as the heating does. On a clear (`overcast` 0), calm night the
+    /// cooling is held in a surface inversion over the ground, a few hundred metres deep by
+    /// dawn, and lasts into the morning until the sun's heating mixes it away. Snow on the
+    /// ground (a mean below freezing) reflects most of the sun and radiates well, so in a snowy
+    /// winter the low sun hardly warms it and the inversion lasts all day, colder and deeper.
+    /// Over the sea, warm moist air over cooler water makes a shallow inversion of its own
+    /// (advection fog). The mixed layer above is capped at `inversion` m by an inversion as
+    /// strong as the subsidence makes it, dry above, with an aerosol of the sea, the land or
+    /// the desert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn boundary_layer(&self, g: &Vector3<f64>, temperature: f64, ground: f64, humidity: f64, land: f64, sea: f64, rainfall: f64,
+                          instability: f64, subsidence: f64, inversion: f64, overcast: f64, wind: f64) -> crate::weather::boundary_layer::BoundaryLayer {
+        use crate::weather::boundary_layer::{Aerosol, BoundaryLayer};
+        use crate::weather::thermo::{dew_point, saturation_mixing_ratio, DRY_LAPSE};
+        // The sun's height (sine), as the heating follows it, hours behind.
+        let sun = self.heating_sun.map_or(0.25, |s| g.dot(&s));
+        let snow = land * (1. - smoothstep(-4., 2., temperature));
+        let shape = 2. * smoothstep(-0.25, 0.55, sun * (1. - 0.6 * snow)) - 1.;
+        let range = land * (3. + 7. * (1. - humidity).clamp(0., 1.));
+        let calm = 1. - smoothstep(2.5, 7., wind);
+        let still = calm * (1. - 0.9 * overcast);
+        let night = (-shape).max(0.);
+        // Snow's chill: radiating through a still night and a short day, the inversion deepest
+        // in the dark of a high winter.
+        let snow_chill = 6. * snow * still * (1. - 0.6 * shape.max(0.));
+        let land_chill = range * night * still + snow_chill;
+        let sea_chill = sea * 3. * remap(humidity, 0.85, 1.) * (1. - instability) * (1. - 0.5 * smoothstep(5., 12., wind));
+        let warming = range * shape.max(0.) - range * night * (0.3 + 0.7 * still);
+        let surface_inversion = land_chill + sea_chill;
+        let t = temperature + warming - snow_chill - sea_chill;
+        let surface_depth = 60. + 140. * night + 250. * snow * still;
+        // The mixed layer holds the vapour of air at the day's mean temperature and humidity,
+        // short of saturating at the ground itself (that is the low cloud's, as stratus).
+        let p = BoundaryLayer::pressure(ground);
+        let q = humidity * saturation_mixing_ratio(temperature + 273.15, p);
+        let td = dew_point(q, p) - 273.15;
+        let mut air = BoundaryLayer {
+            ground, temperature: t, dew_point: td, surface_inversion, surface_depth: surface_depth.max(1.),
+            lapse_rate: DRY_LAPSE, inversion_base: inversion, inversion_strength: (0.8 + 5. * subsidence) * (1. - 0.7 * instability),
+            inversion_depth: 200., free_lapse: 0.006 + 0.0025 * instability, dryness: (0.6 - 0.4 * subsidence).clamp(0.1, 1.),
+            aerosol: Aerosol::preset("maritime").unwrap(), trapping: 1.,
+        };
+        let residual = air.background(0.);
+        air.dew_point = td.min(residual - 1.2);
+        // The aerosol: the sea's, the land's, or dust where it is dry.
+        let (m, c, d) = (Aerosol::preset("maritime").unwrap(), Aerosol::preset("continental").unwrap(), Aerosol::preset("desert").unwrap());
+        let dust = land * (1. - smoothstep(150., 400., rainfall));
+        let w = [sea, land - dust, dust];
+        let mix = |f: fn(&Aerosol) -> f64| w[0] * f(&m) + w[1] * f(&c) + w[2] * f(&d);
+        air.aerosol = Aerosol { extinction: mix(|a| a.extinction), nuclei: mix(|a| a.nuclei), growth: mix(|a| a.growth) };
+        air
+    }
+
     /// The weather at `g`, a geographic unit vector.
     pub fn column(&self, g: &Vector3<f64>) -> Column {
         let p = &self.params;
@@ -581,40 +649,67 @@ impl Weather {
         ascent += e.ascent;
         let subsidence = (-ascent).max(0.);
         instability = ((instability + e.instability + 0.3 * itcz * sea) * p.instability - 0.6 * subsidence).clamp(0., 1.);
-        inversion = (inversion + e.inversion - 700. * subsidence).max(300.);
+        // Over the sea, the boundary layer deepens over warmer water: the inversion is low over
+        // cool water on the subtropical highs' eastern flanks, under their stratocumulus, and
+        // rises over warmer water downstream, the trade-wind cumulus beneath it (B. Albrecht et
+        // al., "The Atlantic Stratocumulus Transition Experiment", Bulletin of the American
+        // Meteorological Society 76, 1995).
+        let warm_sea = sea * smoothstep(18., 27., sea_level);
+        inversion = (inversion + e.inversion - 700. * subsidence * (1. - 0.6 * warm_sea)).max(300.) + 1400. * warm_sea;
         let clear = e.clear.clamp(0., 1.);
 
-        // The condensation level: 25 m per percent short of saturation; higher over land by
-        // day, as thermals rise further before their water condenses.
-        let lcl = (25. * (100. - 100. * humidity) + 500. * land * heating).max(150.);
-        let base = ground + lcl;
+        // Sheets of cloud above the boundary layer, which keep the ground from cooling at night.
+        let stratiform = remap(ascent, 0.3, 0.9) * remap(humidity, 0.6, 0.9) * (1. - 0.85 * instability);
+        let alto = remap(meso2, 0.55, 0.8) * remap(humidity, 0.4, 0.75) * (1. - remap(ascent.abs(), 0.2, 0.6));
+        let stratus = remap(humidity, 0.8, 0.98) * (1. - 0.7 * instability);
+        let overcast = e.mid.max(e.low).max(stratiform).max(0.8 * alto).max(stratus).clamp(0., 1.) * (1. - 0.8 * clear);
 
-        // Deep convection, where the air is unstable, rising and moist; never in an eye.
-        let deep = ((instability * remap(ascent, -0.05, 0.6) * remap(humidity, 0.5, 0.85) * remap(meso, 0.3, 0.75)).max(e.deep)
+        // The boundary layer's sounding (`boundary_layer`), from which come the cloud's base,
+        // whether thermals make cumulus, and fog.
+        let wind = self.surface_wind(g).norm();
+        let air = self.boundary_layer(g, temperature, ground, humidity, land, sea, rainfall, instability, subsidence, inversion, overcast, wind);
+        // The condensation level of the mixed layer's air, for the sheets of cloud in it.
+        let lcl = crate::weather::thermo::lifting_condensation_level(air.background(0.), air.dew_point).max(150.);
+        let base = ground + lcl;
+        // A thermal from the ground: its base and how high it rises. A surface inversion stops
+        // it at the ground; a cap below its condensation level stops it before it condenses.
+        let parcel = air.parcel(0.3 + 1.5 * instability, 2e-3, air.cap_top() + 3000.);
+        let condenses = smoothstep(0., 300., parcel.cloud_depth());
+        let thermals = smoothstep(100., 400., parcel.top);
+        // Through the cap: deep convection can only grow where thermals break through it.
+        let breaks_through = smoothstep(0., 2000., parcel.top - air.cap_top());
+
+        // Deep convection, where the air is unstable, rising and moist and thermals break
+        // through the cap; never in an eye.
+        let deep = ((instability * remap(ascent, -0.05, 0.6) * remap(humidity, 0.5, 0.85) * remap(meso, 0.3, 0.75) * breaks_through).max(e.deep)
             * (1. - e.eye) * p.deep).clamp(0., 1.);
         let deep_top = tropopause * (0.8 + 0.2 * instability);
 
         // Low cloud: stratus where near saturation and stable, stratocumulus under subsiding
-        // air over the sea, cumulus over heated ground; held under the inversion.
-        let stratus = remap(humidity, 0.8, 0.98) * (1. - 0.7 * instability);
+        // air over the sea, cumulus where thermals reach their condensation level, held under
+        // the inversion; where a cap stops them short of it in humid air, they spread out under
+        // it as stratocumulus.
         let marine = sea * remap(subsidence, 0., 0.5) * remap(humidity, 0.5, 0.8) * smoothstep(12., 25., latd.abs()) * (1. - smoothstep(40., 55., latd.abs()));
         // Shallow cumulus over warm seas, capped by the inversion rather than stopped by the
         // subsidence above it: the trade-wind cumulus.
         let shallow = 0.6 * sea * smoothstep(14., 26., sea_level) * (1. - 0.5 * clear);
-        let cumulus = 0.65 * instability.max(shallow) * remap(humidity, 0.4, 0.8) * (1. - 0.6 * deep);
-        let background = [(stratus, 0.05), (marine, 0.4), (cumulus, 0.95)];
+        let convective = 0.65 * instability.max(shallow) * remap(humidity, 0.4, 0.8) * (1. - 0.6 * deep);
+        let cumulus = convective * condenses;
+        let spread = convective * (1. - condenses) * thermals * remap(humidity, 0.6, 0.85) * 0.8;
+        let background = [(stratus, 0.05), (marine, 0.4), (cumulus, 0.95), (spread, 0.45)];
         let weight: f64 = background.iter().map(|c| c.0).sum::<f64>() + e.low_weight;
         let low_form = (background.iter().map(|c| c.0 * c.1).sum::<f64>() + e.low_form + 0.01 * 0.5) / (weight + 0.01);
-        let low_cover = (stratus.max(marine).max(cumulus) * (0.3 + 0.9 * synoptic) * (0.5 + 0.9 * (meso - 0.5)).max(0.)).max(e.low * (0.7 + 0.9 * (meso - 0.5)).clamp(0.2, 1.)).clamp(0., 1.) * p.low;
+        let low_cover = (stratus.max(marine).max(cumulus).max(spread) * (0.3 + 0.9 * synoptic) * (0.5 + 0.9 * (meso - 0.5)).max(0.)).max(e.low * (0.7 + 0.9 * (meso - 0.5)).clamp(0.2, 1.)).clamp(0., 1.) * p.low;
         let low_depth = lerp(lerp(250., 600., meso), 400. + 1800. * instability.max(0.6 * shallow), low_form);
-        let low = Cloud { cover: low_cover.clamp(0., 1.), base, top: base + low_depth.min((inversion - lcl).max(250.) + 1500. * low_form), form: low_form };
+        // Sheets lie under the cap; cumulus rise as far as their thermals.
+        let under_cap = (air.inversion_base - lcl).max(250.);
+        let thermal_top = (parcel.top - lcl).max(250.);
+        let low = Cloud { cover: low_cover.clamp(0., 1.), base, top: base + low_depth.min(lerp(under_cap, thermal_top, smoothstep(0.3, 0.9, low_form))), form: low_form };
 
         // Mid cloud: frontal (from the systems), altostratus where rising on a large scale,
         // altocumulus in moist layers aloft.
         // Where the air is unstable its ascent goes into convection, not sheets of cloud (the
         // anvils' shields are the stratiform part of the storms).
-        let stratiform = remap(ascent, 0.3, 0.9) * remap(humidity, 0.6, 0.9) * (1. - 0.85 * instability);
-        let alto = remap(meso2, 0.55, 0.8) * remap(humidity, 0.4, 0.75) * (1. - remap(ascent.abs(), 0.2, 0.6));
         let alto_base = ground.max(0.) + 2800. + 2500. * meso;
         let eps = 0.01;
         let w_mid = e.mid_weight + stratiform + alto + eps;
@@ -634,7 +729,7 @@ impl Weather {
         // fall shows several times the extinction.
         let mut rain_rate = e.rain + 1.5 * stratiform * (1. - smoothstep(2000., 3500., mid.base)) * mid.cover;
         rain_rate *= p.humidity.min(1.5);
-        let snow = if temperature < 1. { 3. } else { 1. };
+        let snow = if air.temperature < 1. { 3. } else { 1. };
         let rain = crate::procedural::precipitation::rain_extinction(rain_rate) * snow;
         let rain_base = if mid.cover > low.cover { mid.base } else { low.base.min(mid.base) };
         // Falling through dry air it evaporates within a few hundred metres: virga.
@@ -645,7 +740,7 @@ impl Weather {
             deep: Cloud { cover: deep, base, top: deep_top.max(base + 2000.), form: 1. },
             rain, rain_base, rain_fall,
             wind: self.wind_aloft(g, latd),
-            temperature, humidity, ground, tropopause,
+            temperature: air.temperature, humidity, ground, tropopause, air,
         }
     }
 
@@ -701,9 +796,24 @@ impl Weather {
         let mid = if c.mid.base < 2000. && c.mid.top - c.mid.base > 3000. { "nimbostratus" } else { "altostratus" };
         // Visibility in rain, by Koschmieder's 3.9 / extinction.
         let rain = if c.rain > 1e-6 { format!("{} ({:.1} km visibility)", if c.temperature < 1. { "snow" } else { "rain" }, 3.9 / c.rain / 1000.) } else { "dry".into() };
-        format!("low {}, mid {}, cirrus {:.0}%, cumulonimbus {:.0}% (to {:.0} m), {}; {:.0} °C, humidity {:.0}%",
+        let a = &c.air;
+        let parcel = a.parcel(0.3, 2e-3, a.cap_top() + 3000.);
+        let thermals = match parcel.base {
+            Some(b) if parcel.top > b => format!("thermals condense at {:.0} m and rise to {:.0} m", a.ground + b, a.ground + parcel.top),
+            _ => format!("thermals stop at {:.0} m, short of condensing", a.ground + parcel.top),
+        };
+        let fog = c.fog();
+        let surface = if a.surface_inversion > 0.1 {
+            format!("a surface inversion of {:.1} K over {:.0} m{}", a.surface_inversion, a.surface_depth,
+                if fog > 0. { format!(" holding fog {:.0} m deep", fog) } else { String::new() })
+        } else {
+            "no surface inversion".into()
+        };
+        format!("low {}, mid {}, cirrus {:.0}%, cumulonimbus {:.0}% (to {:.0} m), {}; {:.0} °C, dew point {:.0} °C, humidity {:.0}%; \
+            {}; a cap of {:.1} K at {:.0} m; {}",
             name(&c.low, "stratus", "stratocumulus", "cumulus"), name(&c.mid, mid, "altocumulus", "altocumulus"),
-            100. * c.high, 100. * c.deep.cover, c.deep.top, rain, c.temperature, 100. * c.humidity)
+            100. * c.high, 100. * c.deep.cover, c.deep.top, rain, c.temperature, a.dew_point, 100. * c.humidity,
+            surface, a.inversion_strength, a.ground + a.inversion_base, thermals)
     }
 
     /// The maps, built on first use.
@@ -886,6 +996,56 @@ mod tests {
         let mut p = WeatherParams::new(seed);
         p.map_size = 32;
         Weather::new(p, None)
+    }
+
+    /// Weather at 50°N with the sun at `elevation` degrees over the origin (the heating lags it
+    /// by `convection_lag`, here none).
+    fn with_sun(elevation: f64) -> Weather {
+        let mut p = WeatherParams::new(1);
+        p.map_size = 32;
+        p.site = (50., 10.);
+        p.convection_lag = 0.;
+        let e = elevation.to_radians();
+        p.sun = Some(Vector3::new(0., e.sin(), -e.cos()));
+        Weather::new(p, None)
+    }
+
+    #[test]
+    fn test_clear_calm_winter_nights_make_ground_fog() {
+        let w = with_sun(-30.);
+        let g = w.frame.up;
+        // Inland, near freezing, humid: (temperature, ground, humidity, land, sea, rainfall,
+        // instability, subsidence, inversion, overcast, wind).
+        let night = |overcast: f64, wind: f64| w.boundary_layer(&g, 1., 100., 0.85, 1., 0., 800., 0.1, 0.2, 900., overcast, wind);
+        let still = night(0., 1.);
+        assert!(still.surface_inversion > 4. && still.temperature < -2., "{:?}", still);
+        let depth = still.fog_depth(still.ground, 1., 0.);
+        assert!(depth > 10. && depth < 300., "{} {:?}", depth, still);
+        // A windy or overcast night mixes or blankets the air: no fog.
+        assert_eq!(night(0., 9.).fog_depth(100., 1., 0.), 0.);
+        assert_eq!(night(1., 1.).fog_depth(100., 1., 0.), 0.);
+        // By day it has gone.
+        let day = with_sun(15.).boundary_layer(&g, 1., 100., 0.85, 1., 0., 800., 0.1, 0.2, 900., 0., 1.);
+        assert_eq!(day.fog_depth(100., 1., 0.), 0.);
+        // Unless the ground is snowy: the low winter sun doesn't break the inversion.
+        let snowy = with_sun(15.).boundary_layer(&g, -6., 100., 0.85, 1., 0., 800., 0.1, 0.2, 900., 0., 1.);
+        assert!(snowy.surface_inversion > 3., "{:?}", snowy);
+        assert!(day.surface_inversion < 0.5, "{:?}", day);
+    }
+
+    #[test]
+    fn test_inversions_prevent_cumulus() {
+        let w = with_sun(55.);
+        let g = w.frame.up;
+        // A summer afternoon inland, under a high cap: thermals condense into cumulus.
+        let open = w.boundary_layer(&g, 20., 100., 0.6, 1., 0., 800., 0.6, 0., 1800., 0., 3.);
+        assert!(open.surface_inversion == 0. && open.parcel(1.2, 2e-3, 5000.).cloud_depth() > 200., "{:?} {:?}", open, open.parcel(1.2, 2e-3, 5000.));
+        // A high's subsiding air brings a strong cap down below their condensation level.
+        let capped = w.boundary_layer(&g, 20., 100., 0.6, 1., 0., 800., 0.6, 0.8, 700., 0., 3.);
+        assert_eq!(capped.parcel(1.2, 2e-3, 5000.).cloud_depth(), 0., "{:?}", capped);
+        // At night thermals don't rise at all.
+        let night = with_sun(-20.).boundary_layer(&g, 20., 100., 0.6, 1., 0., 800., 0.6, 0., 1800., 0., 1.);
+        assert!(night.parcel(1.2, 2e-3, 5000.).top < 200.);
     }
 
     #[test]

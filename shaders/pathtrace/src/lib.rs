@@ -3767,7 +3767,8 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
             // Tilted by the bare ground's relief, as the renderer's `Covered::tilt` (not past
             // the ray's side of the surface).
             // (Not `normalize_or_zero`, whose infinite constant naga refuses.)
-            let n = hit_ns + (tilt - hit_ns * hit_ns.dot(tilt));
+            let t = tilt - hit_ns * hit_ns.dot(tilt);
+            let n = hit_ns * (1.0 - t.dot(t)).max(0.0).sqrt() + t;
             let length = n.length();
             if length > 0.0 && n.dot(rd) * hit_ns.dot(rd) > 0.0 {
                 hit_ns = n / length;

@@ -90,25 +90,25 @@ pub struct Covered {
     pub water: f64,
     /// How the bare ground's own relief (its material's bump, as `MaterialModel::baked_normal`
     /// gives it at the vertex) tilts the surface's normal: the tilted normal's part along the
-    /// surface, per unit of the normal (`tilt` and `tilted`). Relief as large as the vertices'
-    /// spacing (the woods' crowns, lava's lobes) is carried from vertex to vertex; finer relief
-    /// averages out of it, as it does of a pixel.
+    /// surface (`tilt` and `tilted`; at most 1, so blends of steep tilts stay bounded: as the
+    /// slope's tangent, a corner tilted nearly flat outweighed the others). Relief as large as
+    /// the vertices' spacing (the woods' crowns, lava's lobes) is carried from vertex to
+    /// vertex; finer relief averages out of it, as it does of a pixel.
     pub tilt: Vector3<f64>,
 }
 
-/// The tilt (see `Covered::tilt`) of a normal `n` to `tilted`: `tilted`'s part along the
-/// surface over its part along `n`. None where it isn't tilted, or lies in the surface.
+/// The tilt (see `Covered::tilt`) of a unit normal `n` to the unit normal `tilted`: `tilted`'s
+/// part along the surface. None where `tilted` lies in or below the surface.
 pub fn tilt(n: &Vector3<f64>, tilted: &Vector3<f64>) -> Vector3<f64> {
-    let along = tilted.dot(n);
-    if along <= 1e-6 { return Vector3::zeros(); }
-    tilted / along - n
+    if tilted.dot(n) <= 0. { return Vector3::zeros(); }
+    tilted - n * tilted.dot(n)
 }
 
-/// The normal `n` tilted by `tilt` (taken along the surface, for a normal interpolated across
-/// a triangle from its corners').
+/// The unit normal `n` tilted by `tilt` (taken along the surface, for a normal interpolated
+/// across a triangle from its corners').
 pub fn tilted(n: &Vector3<f64>, tilt: &Vector3<f64>) -> Vector3<f64> {
     let t = tilt - n * n.dot(tilt);
-    (n + t).try_normalize(1e-12).unwrap_or(*n)
+    (n * (1. - t.norm_squared()).max(0.).sqrt() + t).try_normalize(1e-12).unwrap_or(*n)
 }
 
 impl Covered {

@@ -3211,10 +3211,11 @@ mod tests {
             println!("{:?}: hits {:.3} ± {:.3}, baked {:.3} ± {:.3}, flat {:.3}, mean difference {:.3}", kind, mh, sh, mb, sb, lit(&Vector3::y()), diff / 3000.);
             assert!((mb / mh - 1.).abs() < 0.05, "{:?}: baked {} hits {}", kind, mb, mh);
             assert!(sh > 0.1 * mh, "{:?} has no relief to bake: {} ± {}", kind, mh, sh);
-            assert!((sb / sh - 1.).abs() < 0.25, "{:?}: baked contrast {} hits {}", kind, sb, sh);
-            // (Crown by crown; pāhoehoe's ropes, a decimetre apart, are finer than the
+            // (Crown by crown. Pāhoehoe's ropes, a decimetre apart, are finer than the
             // vertices, and the hits here, unlike those on a displaced surface, aren't filtered
-            // to their spacing.)
+            // to their spacing: the baked keep its lobes' contrast, most of it.)
+            let kept = if kind == Bare::Woods { 0.75 } else { 0.6 };
+            assert!(sb > kept * sh && sb < 1.25 * sh, "{:?}: baked contrast {} hits {}", kind, sb, sh);
             if kind == Bare::Woods {
                 assert!(diff / 3000. < 0.3 * sh, "{:?}: baked {} from the hits on average", kind, diff / 3000.);
             }

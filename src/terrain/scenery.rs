@@ -2466,19 +2466,24 @@ impl Ground {
     /// What covers the ground at the hit `i` (`Covered`), for shading at vertices: the cover
     /// averaged over `BAKE_SAMPLES` evaluations, each on a Sobol' point of its own seeded by the
     /// point, so that a vertex bakes alike whatever thread and order it is baked in; the bare
-    /// ground as its library material bakes there, or its colour.
+    /// ground as its library material bakes there, or its colour, and tilted by its relief
+    /// there (`Covered::tilt`: the woods' crowns and lava's lobes are metres across, as far
+    /// apart as the vertices or more; baked flat, the woods lost half their contrast).
     pub fn bake(&self, i: &Intersection, s: &Scene) -> crate::material::model::Covered {
         use crate::material::model::{Baked, Covered};
         let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let mut out = Covered::bare(Baked::diffuse(Color::black()));
-        // Each kind's material baked once a vertex: it is the point's, whichever evaluation
-        // of the cover chose it.
-        let mut materials: [Option<Option<Baked>>; Bare::COUNT] = [None; Bare::COUNT];
+        // Each kind's material baked once a vertex, with its tilt: it is the point's,
+        // whichever evaluation of the cover chose it.
+        let mut materials: [Option<(Option<Baked>, Vector3<f64>)>; Bare::COUNT] = [None; Bare::COUNT];
         for k in 0..BAKE_SAMPLES {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
             let kind = c.surface.index();
-            let material = *materials[kind].get_or_insert_with(|| self.materials.get(kind).and_then(|m| m.as_deref()).and_then(|m| m.bake(i, s)));
+            let (material, tilt) = *materials[kind].get_or_insert_with(|| match self.materials.get(kind).and_then(|m| m.as_deref()) {
+                Some(m) => (m.bake(i, s), m.baked_normal(i, s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&i.normal, &n))),
+                None => (None, Vector3::zeros()),
+            });
             let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
             // Rock greyed, and rock and loose ground given the cover's hue, as a hit's are
             // (`palest_rock`, `Bare::hue`, `fresh_scree`); rock's faceting and weathering are
@@ -2497,6 +2502,7 @@ impl Ground {
                 ice: out.ice + (c.ice - out.ice) * w,
                 blue: out.blue + (c.blue - out.blue) * w,
                 water: 0.,
+                tilt: out.tilt + (tilt - out.tilt) * w,
             };
         }
         out
@@ -2852,17 +2858,25 @@ impl Medium for LandscapeMedium {
         }
         let facing = &i.facing(r);
         let g = &self.ground;
+        // The bare ground's relief (`Covered::tilt`), on the ray's side of the surface (and not
+        // tilted past it, as `Land::scatter` keeps it).
+        let relief = || {
+            let side = if facing.normal.dot(&i.normal) < 0. { -1. } else { 1. };
+            let n = crate::material::model::tilted(&facing.normal, &(c.tilt * side));
+            if n.dot(&r.rd) < 0. { Intersection { normal: n, ..*facing } } else { *facing }
+        };
         Some(match crate::material::snow::pick(&[(1. - c.snow - c.ice).max(0.), c.snow, c.ice]) {
             1 => scatter_bsdf(&g.snow[(rand() < c.snow_age) as usize].bsdf(&facing.point, &facing.normal, Some(s)), r, &facing.point, s),
             2 => scatter_bsdf(&g.ice[(rand() < c.blue) as usize].bsdf(&facing.normal, Some(s)), r, &facing.point, s),
             _ => {
                 let b = &c.bare;
+                let bumped = relief();
                 if b.coat > 0. && rand() < b.coat {
-                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, i, s)
+                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, &bumped, s)
                 } else {
                     // Rough and matte, as `Land::scatter` draws it: rock broken into facets and
                     // weathered at the scale of its faces.
-                    let mut normal = facing.normal;
+                    let mut normal = bumped.normal;
                     if c.rock > 0. {
                         let n = g.rough_rock(&facing.point, &facing.normal, ROUGH_ROCK_AMOUNT * c.rock);
                         if n.dot(&r.rd) < 0. { normal = n; }
@@ -3155,6 +3169,55 @@ mod tests {
             let h: Vec<f64> = (0..5000).map(|k| relief.dunes(&frame.dir(-3500. + k as f64, z), 5.)).collect();
             let steepest = h.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
             assert!(steepest < 0.3, "row {}: a step of {} m", row, steepest);
+        }
+    }
+
+    #[test]
+    fn test_relief_larger_than_the_vertices_bakes() {
+        // The woods' crowns and lava's lobes, metres across, baked at vertices a metre apart
+        // and their tilts interpolated between them, light the ground under a low sun as their
+        // own normals at each hit do: as bright, with as much contrast, and crown by crown.
+        // (Baked flat, they were the surface's normal: no contrast at all.)
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 30, -60], "lookat": [20, 0, 20], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, -1000, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        let sun = Vector3::new(0.7, 0.35, 0.3).normalize();
+        let lit = |n: &Vector3<f64>| n.dot(&sun).max(0.);
+        let at = |x: f64, z: f64| Intersection { dist: 1., point: Vector3::new(x, 0., z), normal: Vector3::y(), face: 0, object, part: 0 };
+        for kind in [Bare::Woods, Bare::Pahoehoe] {
+            let m = ground.materials[kind.index()].as_deref().expect("a material");
+            let tilt = |x: f64, z: f64| m.baked_normal(&at(x, z), &s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&Vector3::y(), &n));
+            let mut rng = crate::geometry::Pcg32::new(9, 1);
+            let (mut hits, mut baked, mut diff) = (vec![], vec![], 0.);
+            for _ in 0..3000 {
+                let (x, z) = (rng.next_f64() * 40., rng.next_f64() * 40.);
+                let (x0, z0) = (x.floor(), z.floor());
+                let (fx, fz) = (x - x0, z - z0);
+                let t = tilt(x0, z0) * ((1. - fx) * (1. - fz)) + tilt(x0 + 1., z0) * (fx * (1. - fz))
+                    + tilt(x0, z0 + 1.) * ((1. - fx) * fz) + tilt(x0 + 1., z0 + 1.) * (fx * fz);
+                let b = lit(&crate::material::model::tilted(&Vector3::y(), &t));
+                let h = lit(&m.shading_normal(&at(x, z), &s).unwrap_or(Vector3::y()));
+                diff += (b - h).abs();
+                hits.push(h);
+                baked.push(b);
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let spread = |v: &[f64]| { let m = mean(v); (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt() };
+            let (mh, mb, sh, sb) = (mean(&hits), mean(&baked), spread(&hits), spread(&baked));
+            println!("{:?}: hits {:.3} ± {:.3}, baked {:.3} ± {:.3}, flat {:.3}, mean difference {:.3}", kind, mh, sh, mb, sb, lit(&Vector3::y()), diff / 3000.);
+            assert!((mb / mh - 1.).abs() < 0.05, "{:?}: baked {} hits {}", kind, mb, mh);
+            assert!(sh > 0.1 * mh, "{:?} has no relief to bake: {} ± {}", kind, mh, sh);
+            assert!((sb / sh - 1.).abs() < 0.25, "{:?}: baked contrast {} hits {}", kind, sb, sh);
+            // (Crown by crown; pāhoehoe's ropes, a decimetre apart, are finer than the
+            // vertices, and the hits here, unlike those on a displaced surface, aren't filtered
+            // to their spacing.)
+            if kind == Bare::Woods {
+                assert!(diff / 3000. < 0.3 * sh, "{:?}: baked {} from the hits on average", kind, diff / 3000.);
+            }
         }
     }
 

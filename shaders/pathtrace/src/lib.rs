@@ -358,8 +358,10 @@ pub const GROUND_ICE_INDEX: u32 = 12;
 pub const GROUND_ICE_ROUGHNESS: u32 = 13;
 pub const GROUND_COVERS: u32 = 15;
 /// A vertex's cover: the bare ground's albedo (3), refractive index, roughness and coated share;
-/// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and a pad.
-pub const COVER_SIZE: u32 = 12;
+/// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and how the
+/// bare ground's relief tilts the normal (3, `COVER_TILT`: the renderer's `Covered::tilt`).
+pub const COVER_SIZE: u32 = 14;
+pub const COVER_TILT: u32 = 11;
 /// Water's refractive index.
 pub const WATER_INDEX: f32 = 1.333;
 /// Hits nearer than this are not hazed (as the renderer's `AERIAL_PERSPECTIVE_FROM`).
@@ -2522,8 +2524,9 @@ fn coated_field(s: &Scene, covers: u32, c: UVec4, w: Vec3, k: u32) -> f32 {
 /// triangle's corners' covers by the hit's barycentric weights (`h.y`, `h.z`), and one of water,
 /// snow (Lambertian of its spherical albedo, settled or firn by its age), ice (white or blue, a
 /// rough dielectric over its body: a plastic) or bare ground (a plastic for its coated share,
-/// else Lambertian) chosen by their shares.
-pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u32) -> Material {
+/// else Lambertian) chosen by their shares. And for bare ground, how its relief tilts the
+/// shading normal (`COVER_TILT`; zero for the rest).
+pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u32) -> (Material, Vec3) {
     let block = g.a;
     let covers = at(s.tables, block + GROUND_COVERS).to_bits();
     let pr = whole_prim(s, prim);
@@ -2532,8 +2535,9 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
     let mut m = Material { kind: MAT_DIFFUSE, a: 0, b: 0, pad: 0, c0: Vec4::ZERO, c1: Vec4::ZERO, p: Vec4::ZERO };
     let water = cover_field(s, covers, c, w, 10);
     if g.b != NO_MATERIAL && water > 0.0 && rand(rng) < water {
-        return at(s.materials, g.b);
+        return (at(s.materials, g.b), Vec3::ZERO);
     }
+    let mut tilt = Vec3::ZERO;
     let (snow, ice) = (cover_field(s, covers, c, w, 6), cover_field(s, covers, c, w, 8));
     let u = rand(rng) * (snow + ice).max(1.0);
     if u < snow {
@@ -2550,8 +2554,9 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
             m.kind = MAT_PLASTIC;
             m.p = Vec4::new(coated_field(s, covers, c, w, 3), coated_field(s, covers, c, w, 4), 0.0, 0.0);
         }
+        tilt = Vec3::new(cover_field(s, covers, c, w, COVER_TILT), cover_field(s, covers, c, w, COVER_TILT + 1), cover_field(s, covers, c, w, COVER_TILT + 2));
     }
-    m
+    (m, tilt)
 }
 
 fn resolve_material(s: &Scene, m_in: u32, at_point: Vec3) -> u32 {
@@ -3757,7 +3762,16 @@ pub fn shade<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadows: 
         let m = resolve_material(s, prim.info.y, point);
         mat = at(s.materials, m);
         if C::ROCK && mat.kind == MAT_GROUND {
-            mat = ground_material(s, &mat, hit.prim, p.hit, &mut rng);
+            let (m, tilt) = ground_material(s, &mat, hit.prim, p.hit, &mut rng);
+            mat = m;
+            // Tilted by the bare ground's relief, as the renderer's `Covered::tilt` (not past
+            // the ray's side of the surface).
+            // (Not `normalize_or_zero`, whose infinite constant naga refuses.)
+            let n = hit_ns + (tilt - hit_ns * hit_ns.dot(tilt));
+            let length = n.length();
+            if length > 0.0 && n.dot(rd) * hit_ns.dot(rd) > 0.0 {
+                hit_ns = n / length;
+            }
         }
         if C::ROCK && mat.kind == MAT_ROCK {
             let (albedo, n, wet) = rock_at(s, mat.a, point, rd, hit_ns);

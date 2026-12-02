@@ -198,6 +198,10 @@ pub enum Field {
     /// How much of that lava is ʻaʻā, rubble of clinker, rather than pāhoehoe, its smooth,
     /// ropy skin unbroken, 0 to 1.
     Aa,
+    /// How much of a glacier's surface below the snowline rock debris covers, 0 to 1, as a
+    /// full-scale landscape's ground cover draws it (`scenery::Ground::glacier_surface`;
+    /// wherever there is ice, read with `ice`); 0 elsewhere.
+    Debris,
 }
 
 /// The `lava_age` field where no lava has flowed, years.
@@ -234,7 +238,8 @@ impl Field {
             "canopy" => Field::Canopy,
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            "debris" => Field::Debris,
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, debris, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, rock, bedrock, hardness, playa, till, sand or canopy", s)),
         })
     }
 }

@@ -2016,6 +2016,26 @@ impl Ground {
         Some(local)
     }
 
+    /// On a glacier at `d`, `h` metres up under a snowline at `snowline`: how much of it snow
+    /// lies on (over its accumulation zone, above the snowline), and how much of the ice below
+    /// is covered by the rock debris it carries, 0 to 1. Debris lies in moraines carried along
+    /// the flow (streaks down the glacier, along the simulated surface's fall line) and
+    /// spreads towards the snout, but most of the ice is bare. (It grew with the depth below
+    /// the snowline until a tongue far below it was all rubble, beige from afar.)
+    fn glacier_surface(&self, d: &Vector3<f64>, h: f64, snowline: f64) -> (f64, f64) {
+        let q = d * self.frame.radius;
+        let n = |s: f64, o: f64| self.noise.fbm(q.x / s + o * 17., q.y / s, q.z / s, 4, 0.5, 2.);
+        let snow = smoothstep(snowline - 300., snowline + 100., h + (n(700., 0.2) - 0.5) * 300.);
+        let low = smoothstep(snowline - 300., snowline - 1500., h);
+        let uphill = exposure(&self.layers, self.frame.radius, d, None).map_or(Vector3::zeros(), |e| e.uphill);
+        let medial = if uphill.norm() > 1e-6 {
+            let across = q.dot(&d.cross(&uphill));
+            1. - smoothstep(0.03, 0.09, (self.noise.fbm(across / 250. + 3.1, 0.7, 1.9, 2, 0.5, 2.) - 0.5).abs())
+        } else { 0. };
+        let debris = (1. - snow) * (0.8 * medial * smoothstep(0.3, 0.6, n(500., 0.13)) + smoothstep(0.62, 0.8, n(350., 0.6) + 0.12 * low)).min(1.);
+        (snow, debris)
+    }
+
     /// The mean albedo at scene point `p`, whose surface normal is `normal`.
     pub fn albedo(&self, p: &Vector3<f64>, normal: &Vector3<f64>) -> Color {
         let c = self.cover(p, normal);
@@ -2082,24 +2102,14 @@ impl Ground {
         // over in its turn (at the end).
         let lava = self.lava(&d, h, &n);
         if class == ICE {
-            // Snow over the glacier's accumulation zone, bare ice below the snowline.
-            let snow = smoothstep(snowline - 300., snowline + 100., h + (n(700., 0.2) - 0.5) * 300.);
+            // Snow over the glacier's accumulation zone, bare ice below the snowline, and
+            // debris on it (`glacier_surface`).
+            let (snow, debris) = self.glacier_surface(&d, h, snowline);
             // Ice doesn't hold to cliffs: the rock walls above and beside a glacier show.
             let held = smoothstep(0.6, 0.8, flat);
             // Bare ice: the weathered surface's white ice, bluer ice where it is fresh (in
-            // bands, as the ice's layers and the summer's melt expose it), and rock debris
-            // carried on the ice, more of it towards the snout.
+            // bands, as the ice's layers and the summer's melt expose it).
             let blue = smoothstep(0.45, 0.7, n(80., 0.4) + 0.3 * (n(15., 0.45) - 0.5));
-            let low = smoothstep(snowline - 300., snowline - 1500., h);
-            // Debris: in moraines carried along the flow (streaks down the glacier), and
-            // spreading towards the snout, but most of the ice bare. (It grew with the depth
-            // below the snowline until a tongue far below it was all rubble, beige from afar.)
-            let downhill = normal - up * flat;
-            let medial = if downhill.norm() > 1e-6 {
-                let across = q.dot(&up.cross(&downhill.normalize()));
-                1. - smoothstep(0.03, 0.09, (self.noise.fbm(across / 250. + 3.1, 0.7, 1.9, 2, 0.5, 2.) - 0.5).abs())
-            } else { 0. };
-            let debris = (1. - snow) * (0.8 * medial * smoothstep(0.3, 0.6, n(500., 0.13)) + smoothstep(0.62, 0.8, n(350., 0.6) + 0.12 * low)).min(1.);
             let stone = self.stone(&d, h) * (0.7 + 0.6 * n(250., 0.7)) * grain;
             let ground = mix(stone, colour(GRAVEL) * (0.8 + 0.4 * n(40., 0.65)), held);
             // Crevasses: where the ice steepens it speeds up and stretches, and opens in
@@ -2114,13 +2124,19 @@ impl Ground {
             } else { 0. };
             let bare_ice = held * (1. - snow) * (1. - debris);
             let ice = bare_ice + crevasse * (1. - bare_ice);
+            let snow = held * snow * (1. - crevasse);
+            // What shows bare: the rock walls about the ice, and its debris, a rubble of
+            // stones (as the ground's relief draws it, `terrain::detail`), by their shares of it.
+            let rubble = held * debris * (1. - crevasse);
+            let mut surface = Shares::of(Bare::Plain);
+            surface.mix(Shares::of(Bare::Rubble), rubble / (1. - snow - ice).max(1e-9));
             return Cover {
                 ground,
-                snow: held * snow * (1. - crevasse),
+                snow,
                 snow_age: age(h),
                 ice,
                 blue: if ice > 0. { (bare_ice * (1. - crevasse) * blue + crevasse) / ice } else { 0. },
-                surface: Bare::Plain,
+                surface: surface.pick(),
             };
         }
         let tree = treeline + (n(1500., 0.3) - 0.5) * 400.;
@@ -2578,6 +2594,7 @@ impl crate::graph::Fields for Ground {
                 .map(|l| l.fields.bedrock(&l.domain, &d, h).index() as f64),
             Field::Hardness => return self.rock(&d, h).map(|r| -r.scores().0),
             Field::Canopy => return Some(self.canopy.under(p.x, p.z).0),
+            Field::Debris => return Some(self.glacier_surface(&d, h, self.snowline(&d)).1),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);

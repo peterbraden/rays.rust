@@ -24,7 +24,8 @@
 //! - **Alluvium** on gentle ground: low swales and bars, fine gravel.
 //! - **Sand**: smooth, drifted over the ground beneath (dunes are drawn larger, `scenery`).
 //! - **Playas**: flat lake beds, cracked into polygons.
-//! - **Glacier ice**: smooth, gently undulating.
+//! - **Glacier ice**: smooth, gently undulating; where it carries rock debris (`debris`),
+//!   hummocky and strewn with stones.
 //! - **Lava** flowed in the landscape's time (`lava_age`): pāhoehoe in lobes a few metres
 //!   across, swollen into tumuli here and there; ʻaʻā (`aa`) a rubble of clinker heaped in
 //!   pressure ridges. Over whatever lay there, lasting long after plants take it over.
@@ -42,13 +43,15 @@ use crate::terrain::geology::Rock;
 pub const REACH: f64 = 4.;
 
 /// How much of each kind of ground there is at a point.
-struct Kinds { ice: f64, bare: f64, scree: f64, glacial: f64, alluvium: f64, blown: f64, pan: f64, lava: f64, aa: f64 }
+struct Kinds { ice: f64, debris: f64, bare: f64, scree: f64, glacial: f64, alluvium: f64, blown: f64, pan: f64, lava: f64, aa: f64 }
 
 impl Kinds {
     fn at(c: &Context, f: &dyn crate::graph::Fields, slope: f64) -> Kinds {
         let field = |x: Field| f.field(x, &c.p).unwrap_or(0.);
         let steep = |from: f64, to: f64| smoothstep(from, to, slope);
         let ice = smoothstep(1., 5., field(Field::Ice));
+        // Of the ice, how much rock debris covers.
+        let debris = if ice > 0. { field(Field::Debris).clamp(0., 1.) } else { 0. };
         let sediment = field(Field::Sediment);
         // Rock shows through thin sediment where nothing grows over it, as the ground cover
         // draws it (`scenery::Ground::cover`): on slopes too steep for soil to stay (about
@@ -75,7 +78,7 @@ impl Kinds {
         let age = f.field(Field::LavaAge, &c.p).unwrap_or(crate::graph::LAVA_NEVER);
         let lava = (1. - smoothstep(2e4, 1e5, age)) * smoothstep(0.5, 2., field(Field::Lava)) * (1. - ice);
         let aa = field(Field::Aa).clamp(0., 1.);
-        Kinds { ice, bare, scree, glacial, alluvium, blown, pan, lava, aa }
+        Kinds { ice, debris, bare, scree, glacial, alluvium, blown, pan, lava, aa }
     }
 }
 
@@ -91,7 +94,7 @@ pub fn bound(c: &Context, slope: f64, amplitude: f64) -> f64 {
     let rock = 0.7 * 1.5 + 1.2 + 1.0 * 0.6 + 0.25;
     let loose = k.scree * 0.5 + k.glacial * (1.5 + 0.9) + k.alluvium * 0.34 + k.blown * 0.15 + k.pan * 0.05 + 0.03;
     let h = (k.bare * rock + (1. - k.bare) * loose + k.lava * 5.).min(REACH);
-    amplitude.abs() * ((1. - k.ice) * h + k.ice * 0.4) * 1.25 + 0.02
+    amplitude.abs() * ((1. - k.ice) * h + k.ice * (0.4 + DEBRIS_HUMMOCKS + DEBRIS_STONES)) * 1.25 + 0.02
 }
 
 /// The steepest a `fractal` of these parameters can be, metres of its value per metre: each
@@ -133,7 +136,11 @@ pub fn local_bound(c: &Context, slope: f64, half: f64, heights: (f64, f64), nois
     use FractalStyle::*;
     // Glaciers.
     let ice = most(k0.ice, k1.ice);
-    let mut change = ice * 0.4 * lip(Perlin, 30., 2., 0.5);
+    // (And its debris: as its hummocks and stones change, and as the debris's share does
+    // across the cell: the streaks' and patches' edges are a few metres wide, so it may come
+    // and go within a cell.)
+    let mut change = ice * (0.4 * lip(Perlin, 30., 2., 0.5) + k0.debris * (DEBRIS_HUMMOCKS * lip(Perlin, 12., 1., 0.5) + DEBRIS_STONES)
+        + DEBRIS_HUMMOCKS + DEBRIS_STONES);
     // Bare rock: does the rock change within the cell's heights?
     let bare = most(k0.bare, k1.bare);
     if bare > 0. {
@@ -215,8 +222,15 @@ pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f6
         if k <= 0. { 0. } else { k * cells(seed ^ salt, CellStyle::Stones, scale, false, Metric::Manhattan, 1., c) }
     };
 
-    let Kinds { ice, bare, scree, glacial, alluvium, blown, pan, lava, aa } = Kinds::at(c, f, slope);
-    let glacier = 0.4 * fbm(FractalStyle::Perlin, 30., 2., 0.5);
+    let Kinds { ice, debris, bare, scree, glacial, alluvium, blown, pan, lava, aa } = Kinds::at(c, f, slope);
+    // The ice gently undulating, and where it carries rock debris, the debris in hummocks
+    // (ice-cored, the debris insulating the ice beneath it from the melt about it) strewn
+    // with stones.
+    let mut glacier = 0.4 * fbm(FractalStyle::Perlin, 30., 2., 0.5);
+    if ice > 0. && debris > 0. {
+        glacier += debris * (DEBRIS_HUMMOCKS * fbm(FractalStyle::Perlin, 12., 1., 0.5)
+            + DEBRIS_STONES * (2. / 3. * blocks(0.5, 0xe1) + 1. / 3. * blocks(0.2, 0xe3)));
+    }
     if ice >= 1. {
         return amplitude * glacier;
     }
@@ -318,6 +332,11 @@ pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f6
     amplitude * ((1. - ice) * soften * h.clamp(-REACH, REACH) + ice * glacier)
 }
 
+/// How high a glacier's debris stands in hummocks (times a fractal's -1 to 1), and its stones
+/// (at most), metres, where debris covers all of it (`Field::Debris`).
+const DEBRIS_HUMMOCKS: f64 = 1.2;
+const DEBRIS_STONES: f64 = 0.18;
+
 /// How wide a joint's groove is each side of it, metres, and how far each side of it the
 /// blocks meet (`joints`).
 const JOINT_WIDTH: f64 = 0.15;
@@ -379,7 +398,7 @@ mod tests {
 
     /// Fields the same everywhere.
     #[derive(Debug)]
-    struct Uniform { sediment: f64, rock: Rock, ice: f64, till: f64, sand: f64, playa: f64, lava: f64, lava_age: f64, aa: f64 }
+    struct Uniform { sediment: f64, rock: Rock, ice: f64, debris: f64, till: f64, sand: f64, playa: f64, lava: f64, lava_age: f64, aa: f64 }
 
     impl crate::graph::Fields for Uniform {
         fn field(&self, f: Field, _p: &Vector3<f64>) -> Option<f64> {
@@ -392,6 +411,7 @@ mod tests {
                 Field::Lava => self.lava,
                 Field::LavaAge => self.lava_age,
                 Field::Aa => self.aa,
+                Field::Debris => self.debris,
                 Field::Rock => self.rock.index() as f64,
                 Field::Hardness => -self.rock.scores().0,
                 _ => 0.,
@@ -399,7 +419,7 @@ mod tests {
         }
     }
 
-    fn bare(rock: Rock) -> Uniform { Uniform { sediment: 0., rock, ice: 0., till: 0., sand: 0., playa: 0., lava: 0., lava_age: crate::graph::LAVA_NEVER, aa: 0. } }
+    fn bare(rock: Rock) -> Uniform { Uniform { sediment: 0., rock, ice: 0., debris: 0., till: 0., sand: 0., playa: 0., lava: 0., lava_age: crate::graph::LAVA_NEVER, aa: 0. } }
 
     /// Lava flowed `age` years ago, `aa` of it ʻaʻā.
     fn flow(age: f64, aa: f64) -> Uniform { Uniform { lava: 10., lava_age: age, aa, ..bare(Rock::Basalt) } }
@@ -428,6 +448,8 @@ mod tests {
         grounds.push(Uniform { sediment: 5., playa: 1., ..bare(Rock::Sediment) });
         grounds.push(Uniform { sediment: 5., ..bare(Rock::Sediment) });
         grounds.push(Uniform { ice: 3., ..bare(Rock::Granite) });
+        grounds.push(Uniform { ice: 30., debris: 1., ..bare(Rock::Granite) });
+        grounds.push(Uniform { ice: 3., debris: 0.5, ..bare(Rock::Granite) });
         grounds.push(flow(10., 0.));
         grounds.push(flow(10., 1.));
         let mut rng = crate::geometry::Pcg32::new(5, 1);
@@ -491,8 +513,11 @@ mod tests {
         let _ = at(&bare(Rock::Basalt));
         // Seen coarsely (a 5 m filter), shale's crumbs are gone.
         assert!(spread(&bare(Rock::Shale), steep, 5.) < 0.2 * spread(&bare(Rock::Shale), steep, 0.));
-        // Glaciers are smooth; nothing is beyond the bound.
-        assert!(spread(&Uniform { ice: 50., ..bare(Rock::Granite) }, level, 0.) < 0.2);
+        // Glaciers are smooth, but where debris covers them, hummocky and stony; nothing is
+        // beyond the bound.
+        let (ice, debris) = (spread(&Uniform { ice: 50., ..bare(Rock::Granite) }, level, 0.), spread(&Uniform { ice: 50., debris: 1., ..bare(Rock::Granite) }, level, 0.));
+        assert!(ice < 0.2, "{}", ice);
+        assert!(debris > 2. * ice, "debris {} bare ice {}", debris, ice);
         for f in [bare(Rock::Granite), Uniform { till: 10., sediment: 10., ..bare(Rock::Sediment) }, Uniform { playa: 1., sediment: 5., ..bare(Rock::Sediment) }, flow(10., 0.), flow(10., 1.)] {
             assert!(spread(&f, steep, 0.) <= REACH);
         }

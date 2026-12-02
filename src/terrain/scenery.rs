@@ -689,6 +689,37 @@ const CRAG_GULLIES: f64 = 3.;
 const CRAG_HEIGHT: f64 = 0.25;
 const CRAG_LONGEST: f64 = 600.;
 
+/// How far apart each lattice point's gullies run, relative to their octave's wavelength (from
+/// the first to the second), and how far off the fall line they may turn, degrees
+/// (`Relief::gullies`).
+const GULLY_SPACING: (f64, f64) = (0.6, 1.6);
+const GULLY_TURN: f64 = 25.;
+
+/// The phase of gullies' waves `wavelength` apart whose sum is `v` (-1 to 1, as
+/// `Relief::gullies` gives it), 0 on their ribs to π in their beds, rounded near each over
+/// about two of the mesh's spacings `local` (a parabola there, joined to the straight sides
+/// with their slope), so the couloirs' V is as sharp as the mesh can carry and no sharper:
+/// below about eight spacings a wave, wholly rounded. Smooth in `v` at both ends too, where
+/// the phase alone (`acos`) rises from them as a square root.
+fn rounded(v: f64, local: f64, wavelength: f64) -> f64 {
+    use std::f64::consts::PI;
+    let a = v.clamp(-1., 1.).acos();
+    let w = (4. * PI * local / wavelength).clamp(1e-9, PI / 2.);
+    if a < w {
+        a * a / (2. * w) + w / 2.
+    } else if a > PI - w {
+        PI - ((PI - a) * (PI - a) / (2. * w) + w / 2.)
+    } else {
+        a
+    }
+}
+
+/// Lava erupted in the landscape's time from which ground counts as a volcano's young cone
+/// (`Relief::constructional`), to where it wholly does, metres; and how much shallower its
+/// gullies are there.
+const CONSTRUCTED: (f64, f64) = (10., 60.);
+const YOUNG_GULLIES: f64 = 0.7;
+
 /// The longest wavelength of bare rock's shading relief (`Ground::rough_rock`), metres, and how
 /// much of it tilts the normal.
 const ROUGH_ROCK: f64 = 32.;
@@ -868,6 +899,9 @@ impl Relief {
         // How much of it is bare, steep rock (`rocky`): there the gullies are cut deeper into
         // couloirs between sharp ribs, and the faces between are broken into crags.
         let rocky = self.rocky(d, slope);
+        // A volcano's cone built in the landscape's time is a constructional surface, of flows
+        // and tephra laid over it, not dissected rock: smooth, its gullies shallow.
+        let built = self.constructional(d);
         // The slope as the gullies so far leave it: each octave's run down the sides of the
         // coarser ones, so they branch.
         let mut gradient = slope.gradient;
@@ -882,12 +916,19 @@ impl Relief {
             let w = (1. - resolved) * carried * cleared;
             if w > 0. {
                 let amplitude = w * self.roughness * wavelength;
-                let (g, dg) = self.gullies(&p, d, &gradient, wavelength, octave);
+                let (g, dg, v) = self.gullies(&p, d, &gradient, wavelength, octave);
                 // As deep as their slope allows: on a slope s, gullies a wavelength apart are
                 // about a tenth of it deep per unit of slope; none on the flat.
-                let depth = 0.1 * amplitude * slope.steepness * (1. + CRAG_GULLIES * rocky);
-                // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded spurs.
-                let g = if rocky > 0. { g + rocky * (g.signum() * g.abs().sqrt() - g) } else { g };
+                let depth = 0.1 * amplitude * slope.steepness * (1. + CRAG_GULLIES * rocky) * (1. - YOUNG_GULLIES * built);
+                // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded
+                // spurs: straight sides, by the waves' phase (a triangle wave where they are
+                // one wave), sharp only at the beds and the ribs. (Raised to a power, the
+                // profile stood as a step half way up every side: square flutes.) The beds and
+                // ribs rounded over a couple of the mesh's spacings (`rounded`): sharp to the
+                // last centimetre, a rib sampled on the ground's fine grid stood as a fin one
+                // vertex wide, which the ground's detail, reading its slope, cut into a slot
+                // (straight dark seams across bare rock).
+                let g = if rocky > 0. { g + rocky * (1. - 2. * rounded(v, local, wavelength) / std::f64::consts::PI - g) } else { g };
                 sum += depth * g;
                 gradient += dg * depth;
                 // Noise everywhere, a little more on slopes, to break the gullies' lines.
@@ -912,49 +953,90 @@ impl Relief {
         // (Crags rise from slopes: on a gentle ridge, bare or not, the rock lies in slabs.)
         let steep = smoothstep(0.1, 0.4, slope.steepness);
         if steep <= 0. { return 0.; }
-        steep * exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare)
+        steep * exposure(&self.layers, self.radius, d, self.treeline(d)).map_or(0., |e| e.bare) * (1. - self.constructional(d))
+    }
+
+    /// How much the ground at `d` is a volcano's cone built in the landscape's time, 0 to 1:
+    /// by the thickness of the lava and tephra erupted there (`graph::Field::Lava`), blended
+    /// between the layers as their surfaces are. A young cone's slopes are its flows' and its
+    /// ash's, smooth and barely gullied (Fuji's, Mayon's), not the crags and couloirs frost and
+    /// ice cut into old rock above the trees.
+    fn constructional(&self, d: &Vector3<f64>) -> f64 {
+        let (mut rest, mut lava) = (1., 0.);
+        for l in self.layers.iter() {
+            let w = l.weight(d) * rest;
+            if w > 0. {
+                lava += w * l.fields.at(&l.domain, crate::graph::Field::Lava, d, 0.).unwrap_or(0.);
+                rest -= w;
+            }
+            if rest <= 1e-12 { break; }
+        }
+        smoothstep(CONSTRUCTED.0, CONSTRUCTED.1, lava)
     }
 
     /// Gullies `wavelength` apart running down a surface of slope `gradient` (uphill, metres per
     /// metre) at `p` (`d` from the planet's centre), from -1 in their beds to 1 on the spurs
-    /// between, and their gradient (per metre). Erosion's pattern (as in Fewes's "erosion
+    /// between, their gradient (per metre), and the sum of the waves before it was shaped into
+    /// that profile, -1 to 1. Erosion's pattern (as in Fewes's "erosion
     /// noise", after Clay John's): waves across the slope from points scattered on a lattice of
     /// the wavelength, each fading with distance, so they run straight down the slope and are
     /// broken where one point's waves give way to another's. The beds are narrow and the spurs
     /// broad and rounded, as creep leaves them.
-    fn gullies(&self, p: &Vector3<f64>, d: &Vector3<f64>, gradient: &Vector3<f64>, wavelength: f64, octave: f64) -> (f64, Vector3<f64>) {
+    fn gullies(&self, p: &Vector3<f64>, d: &Vector3<f64>, gradient: &Vector3<f64>, wavelength: f64, octave: f64) -> (f64, Vector3<f64>, f64) {
         let g = gradient - d * d.dot(gradient);
         let steep = g.norm();
-        if steep < 1e-6 { return (0., Vector3::zeros()); }
-        let across = d.cross(&(g / steep));
+        if steep < 1e-6 { return (0., Vector3::zeros(), 0.); }
+        let down = g / steep;
+        let across = d.cross(&down);
         let q = p / wavelength;
-        let cell = q.map(f64::floor);
+        // The cells of every lattice point within `REACH` of q (each holds one).
+        const REACH: f64 = 1.5;
+        let cell = q.map(|x| (x - REACH).floor());
         let (mut v, mut dv, mut total) = (0., Vector3::zeros(), 0.);
         let seed = (octave as u64).wrapping_mul(0x632b_e59b_d9b4_e019) ^ 0x9e37_79b9;
-        for i in -1..=1 {
-            for j in -1..=1 {
-                for k in -1..=1 {
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
                     let c = cell + Vector3::new(i as f64, j as f64, k as f64);
+                    // (None of a cell wholly beyond reach.)
+                    let gap = (c - q).zip_map(&(q - c), |a, b| a.max(b - 1.).max(0.));
+                    if gap.norm_squared() >= REACH * REACH { continue; }
                     let mut h = seed;
                     for x in [c.x, c.y, c.z] { h = (h ^ (x as i64 as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9); h ^= h >> 29; }
                     let r = |s: u32| ((h >> s) & 0xffff) as f64 / 65535.;
                     let at = c + Vector3::new(r(0), r(16), r(32));
                     let o = q - at;
-                    let weight = (-2. * o.norm_squared()).exp();
-                    if weight < 1e-4 { continue; }
-                    let phase = std::f64::consts::TAU * (o.dot(&across) + r(48));
+                    // A Gaussian falling to nothing at `REACH`, so that no point counts that
+                    // isn't among these cells: points come in and out of them as q crosses a
+                    // cell's face, and taken from the 3 x 3 x 3 cells about q, a Gaussian's tail
+                    // still weighed up to 0.13 there, so the ground stepped, by up to metres,
+                    // along the lattice's planes (on rock, where the couloirs' profile sharpens
+                    // the sum near its ribs and beds, straight seams crossing in Xs).
+                    let weight = (-2. * o.norm_squared()).exp() - (-2. * REACH * REACH).exp();
+                    if weight <= 0. { continue; }
+                    // Each point's waves at a spacing and a heading of their own (a share of
+                    // a wavelength either way, and up to `GULLY_TURN` off the fall line): with
+                    // one spacing and heading for all, their sum was one wave at exactly the
+                    // wavelength everywhere, straight parallel flutes, corduroy.
+                    let h2 = (h ^ (h >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    let (u, t) = (((h2 >> 16) & 0xffff) as f64 / 65535., ((h2 >> 40) & 0xffff) as f64 / 65535.);
+                    let spacing = GULLY_SPACING.0 * (GULLY_SPACING.1 / GULLY_SPACING.0).powf(u);
+                    let turn = GULLY_TURN.to_radians() * (2. * t - 1.);
+                    let heading = (across * turn.cos() + down * turn.sin()) / spacing;
+                    let phase = std::f64::consts::TAU * (o.dot(&heading) + r(48));
                     v += weight * phase.cos();
-                    dv -= across * (weight * phase.sin() * std::f64::consts::TAU / wavelength);
+                    dv -= heading * (weight * phase.sin() * std::f64::consts::TAU / wavelength);
                     total += weight;
                 }
             }
         }
-        if total <= 0. { return (0., Vector3::zeros()); }
+        // (Fading to none where no point is near, rather than switching off there.)
+        let total = total.max(0.1);
         let (v, dv) = (v / total, dv / total);
         // Narrow beds, broad spurs: a profile rising steeply out of each bed.
         let shaped = 1. - 2. * (1. - (0.5 + 0.5 * v).clamp(0., 1.)).powf(1.5);
         let slope = 1.5 * (1. - (0.5 + 0.5 * v).clamp(0., 1.)).sqrt();
-        (shaped, dv * slope)
+        (shaped, dv * slope, v)
     }
 
     /// How much of the ground at `d` is a closed basin's floor (`graph::Field::Playa`), 0 to 1,
@@ -1415,15 +1497,18 @@ pub enum Bare {
     /// glassy skin, in lobes with ropy folds; fresh ʻaʻā, rubble of clinker, rusty where it
     /// oxidised; and old lava of either, its skin weathered off, browner, spotted with lichen.
     Pahoehoe, Aa, OldLava,
+    /// A desert's open ground between its plants: a hot desert's stones packed in an ochre
+    /// crust of fine soil, and a cold desert's dry gravelly soil, pale lime crust showing.
+    Pavement, Caliche,
     Rock(Rock),
 }
 
 impl Bare {
     /// The kinds that aren't a rock of their own, in the order of their indices.
-    const LOOSE: [Bare; 20] = [
+    const LOOSE: [Bare; 22] = [
         Bare::Plain, Bare::Scree, Bare::Sand, Bare::Gravel, Bare::Pebbles, Bare::Shingle, Bare::Rubble,
         Bare::Laterite, Bare::Dirt, Bare::Crust, Bare::Bedded, Bare::Foliated, Bare::Mossy, Bare::Lichened,
-        Bare::Floor, Bare::Woods, Bare::Conifers, Bare::Pahoehoe, Bare::Aa, Bare::OldLava,
+        Bare::Floor, Bare::Woods, Bare::Conifers, Bare::Pahoehoe, Bare::Aa, Bare::OldLava, Bare::Pavement, Bare::Caliche,
     ];
     const COUNT: usize = Bare::LOOSE.len() + 9;
 
@@ -1448,6 +1533,18 @@ impl Bare {
         }
     }
 
+    /// How much of its library material's hue gives way to the cover's (`rock_hue`): rock's
+    /// mostly its lithology's (`ROCK_HUE`), and loose stony ground's and soil's half the
+    /// biome's, as the presets are each a scan's own colour. Not moss, woods or lava, whose
+    /// colours are their own.
+    fn hue(self) -> f64 {
+        match self {
+            Bare::Sand | Bare::Gravel | Bare::Pebbles | Bare::Shingle | Bare::Laterite | Bare::Dirt
+                | Bare::Pavement | Bare::Caliche => LOOSE_HUE,
+            s => ROCK_HUE * s.rocky(),
+        }
+    }
+
     /// The library's material for it: rocks by their lithology (slate for shale), the rest by
     /// what they are, many of them presets fitted to photographs (`scripts/fit-material.py`).
     fn library(self) -> Option<&'static str> {
@@ -1466,6 +1563,8 @@ impl Bare {
             Bare::Foliated => "foliated_rock",
             Bare::Mossy => "mossy_slab",
             Bare::Lichened => "lichened_ironstone",
+            Bare::Pavement => "desert_pavement",
+            Bare::Caliche => "caliche_ground",
             Bare::Floor | Bare::Woods | Bare::Conifers | Bare::Pahoehoe | Bare::Aa | Bare::OldLava => return None,
             Bare::Rock(r) => match r {
                 Rock::Sediment => "scree",
@@ -1608,12 +1707,27 @@ fn weathered(m: &mut serde_json::Value) {
                 o.remove("roughness");
                 o.remove("refractive_index");
             }
-            if o.get("type").and_then(|t| t.as_str()) == Some("lambertian") && o.get("roughness").is_none() {
-                o.insert("roughness".into(), serde_json::json!(GROUND_ROUGHNESS));
-            }
             for v in o.values_mut() { weathered(v); }
         }
         serde_json::Value::Array(a) => for v in a.iter_mut() { weathered(v); },
+        _ => {}
+    }
+    rough(m);
+}
+
+/// A material's diffuse layers (`lambertian`, `soil`) made rough (`GROUND_ROUGHNESS`), as the
+/// ground's are wherever it is shaded at its vertices (`LandscapeMedium::scatter_covered`): a
+/// Lambertian layer reflected a fifth more than its vertices' Oren and Nayar's from above, and
+/// drew rings about the camera where the mesh changed between the two.
+fn rough(m: &mut serde_json::Value) {
+    match m {
+        serde_json::Value::Object(o) => {
+            if matches!(o.get("type").and_then(|t| t.as_str()), Some("lambertian") | Some("soil")) && o.get("roughness").is_none() {
+                o.insert("roughness".into(), serde_json::json!(GROUND_ROUGHNESS));
+            }
+            for v in o.values_mut() { rough(v); }
+        }
+        serde_json::Value::Array(a) => for v in a.iter_mut() { rough(v); },
         _ => {}
     }
 }
@@ -1669,7 +1783,7 @@ impl Ground {
                 if !p.ground_materials { return None; }
                 let salt = seed.wrapping_mul(31).wrapping_add(k as u64);
                 // Forest floor is the soil material's (`material::soil`); the rest the library's.
-                let (definition, name) = match s {
+                let (mut definition, name) = match s {
                     Bare::Floor => (serde_json::json!({"type": "soil", "preset": "forest_floor", "seed": salt}), "forest_floor"),
                     Bare::Woods => (canopy_material(8., [0.017, 0.028, 0.011], [0.042, 0.07, 0.028], [0.105, 0.17, 0.056], salt), "woods"),
                     Bare::Conifers => (canopy_material(5., [0.011, 0.017, 0.01], [0.028, 0.045, 0.022], [0.063, 0.1, 0.05], salt), "conifers"),
@@ -1682,6 +1796,7 @@ impl Ground {
                         (m, name)
                     }
                 };
+                rough(&mut definition);
                 Some(crate::scenefile::SceneFile::parse_material_definition(&definition, name, &serde_json::Map::new()))
             }).collect(),
             canopy: Default::default(),
@@ -1979,6 +2094,26 @@ impl Ground {
         Some(local)
     }
 
+    /// On a glacier at `d`, `h` metres up under a snowline at `snowline`: how much of it snow
+    /// lies on (over its accumulation zone, above the snowline), and how much of the ice below
+    /// is covered by the rock debris it carries, 0 to 1. Debris lies in moraines carried along
+    /// the flow (streaks down the glacier, along the simulated surface's fall line) and
+    /// spreads towards the snout, but most of the ice is bare. (It grew with the depth below
+    /// the snowline until a tongue far below it was all rubble, beige from afar.)
+    fn glacier_surface(&self, d: &Vector3<f64>, h: f64, snowline: f64) -> (f64, f64) {
+        let q = d * self.frame.radius;
+        let n = |s: f64, o: f64| self.noise.fbm(q.x / s + o * 17., q.y / s, q.z / s, 4, 0.5, 2.);
+        let snow = smoothstep(snowline - 300., snowline + 100., h + (n(700., 0.2) - 0.5) * 300.);
+        let low = smoothstep(snowline - 300., snowline - 1500., h);
+        let uphill = exposure(&self.layers, self.frame.radius, d, None).map_or(Vector3::zeros(), |e| e.uphill);
+        let medial = if uphill.norm() > 1e-6 {
+            let across = q.dot(&d.cross(&uphill));
+            1. - smoothstep(0.03, 0.09, (self.noise.fbm(across / 250. + 3.1, 0.7, 1.9, 2, 0.5, 2.) - 0.5).abs())
+        } else { 0. };
+        let debris = (1. - snow) * (0.8 * medial * smoothstep(0.3, 0.6, n(500., 0.13)) + smoothstep(0.62, 0.8, n(350., 0.6) + 0.12 * low)).min(1.);
+        (snow, debris)
+    }
+
     /// The mean albedo at scene point `p`, whose surface normal is `normal`.
     pub fn albedo(&self, p: &Vector3<f64>, normal: &Vector3<f64>) -> Color {
         let c = self.cover(p, normal);
@@ -2045,24 +2180,14 @@ impl Ground {
         // over in its turn (at the end).
         let lava = self.lava(&d, h, &n);
         if class == ICE {
-            // Snow over the glacier's accumulation zone, bare ice below the snowline.
-            let snow = smoothstep(snowline - 300., snowline + 100., h + (n(700., 0.2) - 0.5) * 300.);
+            // Snow over the glacier's accumulation zone, bare ice below the snowline, and
+            // debris on it (`glacier_surface`).
+            let (snow, debris) = self.glacier_surface(&d, h, snowline);
             // Ice doesn't hold to cliffs: the rock walls above and beside a glacier show.
             let held = smoothstep(0.6, 0.8, flat);
             // Bare ice: the weathered surface's white ice, bluer ice where it is fresh (in
-            // bands, as the ice's layers and the summer's melt expose it), and rock debris
-            // carried on the ice, more of it towards the snout.
+            // bands, as the ice's layers and the summer's melt expose it).
             let blue = smoothstep(0.45, 0.7, n(80., 0.4) + 0.3 * (n(15., 0.45) - 0.5));
-            let low = smoothstep(snowline - 300., snowline - 1500., h);
-            // Debris: in moraines carried along the flow (streaks down the glacier), and
-            // spreading towards the snout, but most of the ice bare. (It grew with the depth
-            // below the snowline until a tongue far below it was all rubble, beige from afar.)
-            let downhill = normal - up * flat;
-            let medial = if downhill.norm() > 1e-6 {
-                let across = q.dot(&up.cross(&downhill.normalize()));
-                1. - smoothstep(0.03, 0.09, (self.noise.fbm(across / 250. + 3.1, 0.7, 1.9, 2, 0.5, 2.) - 0.5).abs())
-            } else { 0. };
-            let debris = (1. - snow) * (0.8 * medial * smoothstep(0.3, 0.6, n(500., 0.13)) + smoothstep(0.62, 0.8, n(350., 0.6) + 0.12 * low)).min(1.);
             let stone = self.stone(&d, h) * (0.7 + 0.6 * n(250., 0.7)) * grain;
             let ground = mix(stone, colour(GRAVEL) * (0.8 + 0.4 * n(40., 0.65)), held);
             // Crevasses: where the ice steepens it speeds up and stretches, and opens in
@@ -2077,13 +2202,19 @@ impl Ground {
             } else { 0. };
             let bare_ice = held * (1. - snow) * (1. - debris);
             let ice = bare_ice + crevasse * (1. - bare_ice);
+            let snow = held * snow * (1. - crevasse);
+            // What shows bare: the rock walls about the ice, and its debris, a rubble of
+            // stones (as the ground's relief draws it, `terrain::detail`), by their shares of it.
+            let rubble = held * debris * (1. - crevasse);
+            let mut surface = Shares::of(Bare::Plain);
+            surface.mix(Shares::of(Bare::Rubble), rubble / (1. - snow - ice).max(1e-9));
             return Cover {
                 ground,
-                snow: held * snow * (1. - crevasse),
+                snow,
                 snow_age: age(h),
                 ice,
                 blue: if ice > 0. { (bare_ice * (1. - crevasse) * blue + crevasse) / ice } else { 0. },
-                surface: Bare::Plain,
+                surface: surface.pick(),
             };
         }
         let tree = treeline + (n(1500., 0.3) - 0.5) * 400.;
@@ -2098,18 +2229,23 @@ impl Ground {
         // a lawn.
         let planted = self.canopy.planted(p.x, p.z);
         let below = (1. - smoothstep(tree - 150., tree + 50., h)) * smoothstep(0.7, 0.8, flat);
-        let (mut ground, dry, tropical, wooded, trees, needles, shaded) = match &self.climate {
+        let (mut ground, dry, tropical, wooded, trees, needles, shaded, desert) = match &self.climate {
             Some(_) => {
                 let local = self.wandering_climate(&d, h, 2. * rand() - 1.).expect("a climate");
                 let biome = Biome::of(&local);
                 // The open ground: grass in clearings of the forests, the biome's own else.
                 let mut g = colour(match biome {
                     Biome::Ice => SCREE,
-                    Biome::Rainforest => Biome::Savanna.albedo(),
                     b if b.forest() => GRASS,
                     b => b.albedo(),
                 });
-                if matches!(biome, Biome::HotDesert | Biome::ColdDesert) {
+                if biome == Biome::Rainforest {
+                    // A rainforest's ground between its trees: no grass, but dark leaf litter
+                    // and the green of seedlings, ferns and moss in the gloom, in patches.
+                    // (Drawn as a savanna's open grass, it stood as a tan lawn.)
+                    let green = smoothstep(0.35, 0.65, n(40., 0.37) + 0.3 * (n(6., 0.71) - 0.5));
+                    g = mix(colour(LEAF_LITTER) * 0.7, colour(MOSS), green) * (0.85 + 0.3 * n(150., 0.52));
+                } else if matches!(biome, Biome::HotDesert | Biome::ColdDesert) {
                     // Dunes, pans and darker stony desert.
                     g = g * (0.75 + 0.5 * n(3000., 0.8) + 0.15 * n(150., 0.3));
                 } else {
@@ -2130,20 +2266,25 @@ impl Ground {
                 let scrub = (self.regions.scrub(biome, &at) * (0.5 + 1.0 * n(150., 0.23))).clamp(0., 1.)
                     * (1. - self.canopy.shrubs_planted(p.x, p.z)) * (1. - smoothstep(snowline - 300., snowline, h)) * (1. - trees);
                 g = mix(g, colour(SCRUB), scrub);
-                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted)
+                (g, local.precipitation < local.dry_threshold(), matches!(biome, Biome::Rainforest | Biome::Savanna), biome.forest(), trees, needles, closed * planted,
+                    match biome { Biome::HotDesert => Some(Bare::Pavement), Biome::ColdDesert => Some(Bare::Caliche), Biome::Rainforest => Some(Bare::Floor), _ => None })
             }
             None => {
                 let closed = smoothstep(0.38, 0.55, n(2500., 0.5) + 0.12 * n(60., 0.55) + 0.25 * (1. - flat)) * below;
                 let forest = closed * (1. - planted);
-                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3, closed * planted)
+                (mix(colour(GRASS), colour(FOREST), forest), false, false, forest > 0.5, forest, 0.3, closed * planted, None)
             }
         };
         // Alpine meadow from the treeline up, patchy as the open ground below, and broken by
         // stony ground where the soil thins.
         let meadow = mix(open_ground(colour(MEADOW), flat, &n), colour(SCREE) * (0.8 + 0.4 * n(45., 0.13)), 0.6 * smoothstep(0.5, 0.75, n(180., 0.91) + 0.3 * (1. - flat)));
         ground = mix(ground, meadow, smoothstep(tree - 100., tree + 200., h));
-        // The kinds of bare ground, blended as their colours are: the woods' canopy first.
-        let mut shares = Shares::of(Bare::Plain);
+        // The kinds of bare ground, blended as their colours are: the woods' canopy first. (A
+        // desert's open ground is stony soil, and a rainforest's its floor, drawn by their
+        // materials; elsewhere it is grass, its colour. Drawn as its colour in a desert too,
+        // it was a smooth putty.)
+        let open = desert.unwrap_or(Bare::Plain);
+        let mut shares = Shares::of(open);
         let mut canopy = Shares::of(Bare::Woods);
         canopy.mix(Shares::of(Bare::Conifers), needles);
         shares.mix(canopy, trees);
@@ -2156,7 +2297,7 @@ impl Ground {
             let g = grown * smoothstep(0.3, 0.6, n(200., 0.45));
             ground = mix(rubble, ground, g);
             shares = Shares::of(Bare::Rubble);
-            shares.mix(Shares::of(Bare::Plain), g);
+            shares.mix(Shares::of(open), g);
         }
         if class == ALLUVIUM {
             // Valley floors: fields and meadows where it is wet enough, gravel where it is too
@@ -2316,15 +2457,16 @@ impl Ground {
         // red-brown needles under conifers, browner leaves under broadleaves, and moss where it
         // isn't dry; soil holds under trees on all but cliffs, which stay bare. (And between
         // them, as far as the woods would shade it, `shaded`.)
-        let (under, needles) = match self.canopy.under(p.x, p.z) {
-            (under, _) if shaded > under => (shaded, needles),
+        let (under, needles, shrub) = match self.canopy.under(p.x, p.z) {
+            (under, _, _) if shaded > under => (shaded, needles, 0.),
             crowns => crowns,
         };
         if under > 0. {
             let litter = mix(colour(LEAF_LITTER), colour(NEEDLE_LITTER), needles) * (0.8 + 0.4 * n(2., 0.6));
             let moss = if dry { 0. } else { 0.6 * smoothstep(0.5, 0.7, n(5., 0.8)) };
-            // (Where it is dry, little: a desert's shrubs drop few leaves, and they blow away.)
-            let hold = under * smoothstep(0.3, 0.5, flat) * if dry { 0.25 } else { 1. };
+            // (Where it is dry, little: a desert's shrubs drop few leaves, and they blow away.
+            // Nor do a shrub's few leaves bury rock: on a bare summit it stands on the rock.)
+            let hold = under * smoothstep(0.3, 0.5, flat) * if dry { 0.25 } else { 1. } * (1. - shrub * rock);
             ground = mix(ground, mix(litter, colour(MOSS), moss) * grain, hold);
             shares.mix(Shares::of(Bare::Floor), hold);
         }
@@ -2419,22 +2561,32 @@ impl Ground {
     /// What covers the ground at the hit `i` (`Covered`), for shading at vertices: the cover
     /// averaged over `BAKE_SAMPLES` evaluations, each on a Sobol' point of its own seeded by the
     /// point, so that a vertex bakes alike whatever thread and order it is baked in; the bare
-    /// ground as its library material bakes there, or its colour.
+    /// ground as its library material bakes there, or its colour, and tilted by its relief
+    /// there (`Covered::tilt`: the woods' crowns and lava's lobes are metres across, as far
+    /// apart as the vertices or more; baked flat, the woods lost half their contrast).
     pub fn bake(&self, i: &Intersection, s: &Scene) -> crate::material::model::Covered {
         use crate::material::model::{Baked, Covered};
         let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let mut out = Covered::bare(Baked::diffuse(Color::black()));
+        // Each kind's material baked once a vertex, with its tilt: it is the point's,
+        // whichever evaluation of the cover chose it.
+        let mut materials: [Option<(Option<Baked>, Vector3<f64>)>; Bare::COUNT] = [None; Bare::COUNT];
         for k in 0..BAKE_SAMPLES {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
-            let mut bare = self.materials.get(c.surface.index()).and_then(|m| m.as_deref())
-                .and_then(|m| m.bake(i, s)).unwrap_or_else(|| Baked::diffuse(c.ground));
-            // Rock greyed and given its lithology's hue as a hit's is (`palest_rock`,
-            // `rock_hue`); its faceting and weathering are drawn where it is shaded
-            // (`LandscapeMedium::scatter_covered`).
+            let kind = c.surface.index();
+            let (material, tilt) = *materials[kind].get_or_insert_with(|| match self.materials.get(kind).and_then(|m| m.as_deref()) {
+                Some(m) => (m.bake(i, s), m.baked_normal(i, s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&i.normal, &n))),
+                None => (None, Vector3::zeros()),
+            });
+            let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
+            // Rock greyed, and rock and loose ground given the cover's hue, as a hit's are
+            // (`palest_rock`, `Bare::hue`, `fresh_scree`); rock's faceting and weathering are
+            // drawn where it is shaded (`LandscapeMedium::scatter_covered`).
             let rock = c.surface.rocky();
-            let hue = rock_hue(c.ground, bare.albedo, ROCK_HUE * rock);
-            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface);
+            let hue = rock_hue(c.ground, bare.albedo, c.surface.hue());
+            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface)
+                * if rock > 0. { fresh_scree(c.surface) } else { 1. };
             crate::geometry::end_sample();
             let w = 1. / (k + 1) as f64;
             out = Covered {
@@ -2445,6 +2597,7 @@ impl Ground {
                 ice: out.ice + (c.ice - out.ice) * w,
                 blue: out.blue + (c.blue - out.blue) * w,
                 water: 0.,
+                tilt: out.tilt + (tilt - out.tilt) * w,
             };
         }
         out
@@ -2521,6 +2674,7 @@ impl crate::graph::Fields for Ground {
             Field::Canopy => return Some(self.canopy.under(p.x, p.z).0),
             // In the sea or beside it (`near_sea`), on the finest layer here.
             Field::Sea => return Some(self.layer_at(&d).map_or(0., |l| if l.near_sea(&d) { 1. } else { 0. })),
+            Field::Debris => return Some(self.glacier_surface(&d, h, self.snowline(&d)).1),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);
@@ -2609,14 +2763,18 @@ impl MaterialModel for Land {
             sr.attenuate = sr.attenuate * tone;
             sr.emit = sr.emit * tone;
         }
-        if weathered > 0. {
-            // Rock's hue mostly the cover's for its lithology (`Ground::stone`), its
-            // preset's pattern of light and dark kept: the presets are fitted to close-up
-            // scans each with its own colour, and a sandstone cliff's stood orange
-            // against the grey of the same rock about it.
-            let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, ROCK_HUE * weathered);
-            let f = (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
-                * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface);
+        // Rock's hue mostly the cover's for its lithology (`Ground::stone`), and loose
+        // ground's partly its biome's (`Bare::hue`), the preset's pattern of light and dark
+        // kept: the presets are fitted to close-up scans each with its own colour, and a
+        // sandstone cliff's stood orange against the grey of the same rock about it, a cold
+        // desert's caliche salmon on its grey slopes.
+        let pull = c.surface.hue();
+        if weathered > 0. || pull > 0. {
+            let hue = rock_hue(c.ground.as_reflectance(), sr.attenuate, pull);
+            let f = if weathered > 0. {
+                (1. + weathered * (g.weathering(&i.point) - 1.)) * palest_rock(sr.attenuate, weathered)
+                    * g.lichen(&i.point, sr.attenuate, weathered) * fresh_scree(c.surface)
+            } else { 1. };
             sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
             sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
         }
@@ -2627,6 +2785,8 @@ impl MaterialModel for Land {
 /// How much of bare rock's hue is the cover's rather than its library material's
 /// (`rock_hue`).
 const ROCK_HUE: f64 = 0.7;
+/// And loose ground's (`Bare::hue`).
+const LOOSE_HUE: f64 = 0.5;
 
 /// Factors on each channel of `albedo` taking `amount` of the way to the hue (the colour over
 /// its luminance) of `cover`, its luminance kept; each within a factor of two.
@@ -2796,17 +2956,25 @@ impl Medium for LandscapeMedium {
         }
         let facing = &i.facing(r);
         let g = &self.ground;
+        // The bare ground's relief (`Covered::tilt`), on the ray's side of the surface (and not
+        // tilted past it, as `Land::scatter` keeps it).
+        let relief = || {
+            let side = if facing.normal.dot(&i.normal) < 0. { -1. } else { 1. };
+            let n = crate::material::model::tilted(&facing.normal, &(c.tilt * side));
+            if n.dot(&r.rd) < 0. { Intersection { normal: n, ..*facing } } else { *facing }
+        };
         Some(match crate::material::snow::pick(&[(1. - c.snow - c.ice).max(0.), c.snow, c.ice]) {
             1 => scatter_bsdf(&g.snow[(rand() < c.snow_age) as usize].bsdf(&facing.point, &facing.normal, Some(s)), r, &facing.point, s),
             2 => scatter_bsdf(&g.ice[(rand() < c.blue) as usize].bsdf(&facing.normal, Some(s)), r, &facing.point, s),
             _ => {
                 let b = &c.bare;
+                let bumped = relief();
                 if b.coat > 0. && rand() < b.coat {
-                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, i, s)
+                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, &bumped, s)
                 } else {
                     // Rough and matte, as `Land::scatter` draws it: rock broken into facets and
                     // weathered at the scale of its faces.
-                    let mut normal = facing.normal;
+                    let mut normal = bumped.normal;
                     if c.rock > 0. {
                         let n = g.rough_rock(&facing.point, &facing.normal, ROUGH_ROCK_AMOUNT * c.rock);
                         if n.dot(&r.rd) < 0. { normal = n; }
@@ -2859,6 +3027,43 @@ mod tests {
         assert!(ours[8 * n] && ours[8 * n + 5], "the channel joined to the sea isn't sea");
         assert!(!ours[11 * n + 11], "the pocket inland is sea");
         assert!(!ours[3 * n + 3], "land is sea");
+    }
+
+    #[test]
+    fn test_rock_gullies_are_continuous() {
+        // Bare steep rock far above the trees, couloired and cragged: its relief, sampled every
+        // 2 cm across and down the slope, never steps (a change many times the last), as it did
+        // by metres where the gullies' lattice points came in and out of their neighbourhood.
+        let mut params = TerrainParams::default();
+        params.planet.radius = 6.36e6;
+        let planet = Planet::new(params.planet.clone());
+        let (lat, lon) = (20., 10.);
+        let mut t = Terrain::new(Domain::patch(lat, lon, 16, 1000., params.planet.radius), params.clone());
+        let n = t.domain.len();
+        t.bed = (0..n).map(|k| 3000. + 600. * (k % 16) as f64).collect();
+        let r = Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, params.planet.radius, 0.3, 100.)
+            .with_climate(None, Some(0.));
+        let frame = Frame::new(lat, lon, params.planet.radius, 1.);
+        let d = frame.dir(0., 1000.);
+        assert!(r.rocky(&d, &r.slope(&d)) > 0.5);
+        for (dx, dz) in [(1., 0.), (0., 1.), (0.6, 0.8)] {
+            let step = 0.02;
+            let (mut steps, mut last) = (vec![], None);
+            for k in 0..30000 {
+                let s = -300. + step * k as f64;
+                let d = frame.dir(s * dx, 1000. + s * dz);
+                let h = r.detail(&d, &r.slope(&d), 1.);
+                if let Some((before, change)) = last {
+                    let now: f64 = h - before;
+                    let change: f64 = change;
+                    if now.abs() > 0.02 && now.abs() > 4. * change.abs() { steps.push((s, now)); }
+                    last = Some((h, now));
+                } else {
+                    last = Some((h, 0.));
+                }
+            }
+            assert!(steps.is_empty(), "along ({}, {}) the relief steps at {:?}", dx, dz, &steps[..steps.len().min(5)]);
+        }
     }
 
     #[test]
@@ -2998,6 +3203,49 @@ mod tests {
     }
 
     #[test]
+    fn test_every_ground_material_bakes_to_what_its_hits_average() {
+        // Each kind of bare ground's library material bakes (one that didn't was drawn in the
+        // cover's plain colour wherever the ground was shaded at its vertices, in rings about
+        // the camera), to about the mean of what its hits reflect over the same ground.
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 1, -5], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, 0, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        let lum = |c: Color| 0.2126 * c.rgb.x + 0.7152 * c.rgb.y + 0.0722 * c.rgb.z;
+        let mut rng = crate::geometry::Pcg32::new(5, 1);
+        crate::geometry::seed_rand(2, 3);
+        let mut far = Vec::new();
+        for (k, m) in ground.materials.iter().enumerate() {
+            let Some(m) = m.as_deref() else { continue };
+            let (mut baked, mut hits) = (0., 0.);
+            let n = 2000;
+            for _ in 0..n {
+                let point = Vector3::new(rng.next_f64() * 8. - 4., 0., rng.next_f64() * 8. - 4.);
+                let i = Intersection { dist: 1., point, normal: Vector3::y(), face: 0, object, part: 0 };
+                let b = m.bake(&i, &s).unwrap_or_else(|| panic!("{:?} doesn't bake", Bare::from_index(k)));
+                let r = Ray { ro: point + Vector3::new(0.3, 2., 0.), rd: Vector3::new(-0.3, -2., 0.).normalize() };
+                // Shaded at a vertex as `scatter_covered` shades bare ground.
+                baked += lum(if rand() < b.coat {
+                    crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(&r, &i, &s).attenuate
+                } else {
+                    let at_vertex = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: i.normal, sigma: GROUND_ROUGHNESS.to_radians() };
+                    scatter_bsdf(&at_vertex, &r, &point, &s).attenuate
+                });
+                let i = Intersection { dist: 2., ..i };
+                // (Unbumped: a vertex stands for its relief as the surface, `BumpedMaterial::bake`,
+                // and scree's stones tilted towards the view reflect a sixth more from above.)
+                hits += lum(m.scatter(&r, &i, &s).attenuate);
+            }
+            let (baked, hits) = (baked / n as f64, hits / n as f64);
+            if (baked / hits - 1.).abs() >= 0.15 { far.push(format!("{:?}: baked {:.3}, hits {:.3}", Bare::from_index(k), baked, hits)); }
+        }
+        assert!(far.is_empty(), "{:?}", far);
+    }
+
+    #[test]
     fn test_dunes_fade_in_with_the_sand() {
         // Sand thickening from nothing across a patch: the dunes' relief changes by no more
         // than their slopes allow from one metre to the next, even where the sand begins.
@@ -3019,6 +3267,56 @@ mod tests {
             let h: Vec<f64> = (0..5000).map(|k| relief.dunes(&frame.dir(-3500. + k as f64, z), 5.)).collect();
             let steepest = h.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
             assert!(steepest < 0.3, "row {}: a step of {} m", row, steepest);
+        }
+    }
+
+    #[test]
+    fn test_relief_larger_than_the_vertices_bakes() {
+        // The woods' crowns and lava's lobes, metres across, baked at vertices a metre apart
+        // and their tilts interpolated between them, light the ground under a low sun as their
+        // own normals at each hit do: as bright, with as much contrast, and crown by crown.
+        // (Baked flat, they were the surface's normal: no contrast at all.)
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 30, -60], "lookat": [20, 0, 20], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, -1000, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        let sun = Vector3::new(0.7, 0.35, 0.3).normalize();
+        let lit = |n: &Vector3<f64>| n.dot(&sun).max(0.);
+        let at = |x: f64, z: f64| Intersection { dist: 1., point: Vector3::new(x, 0., z), normal: Vector3::y(), face: 0, object, part: 0 };
+        for kind in [Bare::Woods, Bare::Pahoehoe] {
+            let m = ground.materials[kind.index()].as_deref().expect("a material");
+            let tilt = |x: f64, z: f64| m.baked_normal(&at(x, z), &s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&Vector3::y(), &n));
+            let mut rng = crate::geometry::Pcg32::new(9, 1);
+            let (mut hits, mut baked, mut diff) = (vec![], vec![], 0.);
+            for _ in 0..3000 {
+                let (x, z) = (rng.next_f64() * 40., rng.next_f64() * 40.);
+                let (x0, z0) = (x.floor(), z.floor());
+                let (fx, fz) = (x - x0, z - z0);
+                let t = tilt(x0, z0) * ((1. - fx) * (1. - fz)) + tilt(x0 + 1., z0) * (fx * (1. - fz))
+                    + tilt(x0, z0 + 1.) * ((1. - fx) * fz) + tilt(x0 + 1., z0 + 1.) * (fx * fz);
+                let b = lit(&crate::material::model::tilted(&Vector3::y(), &t));
+                let h = lit(&m.shading_normal(&at(x, z), &s).unwrap_or(Vector3::y()));
+                diff += (b - h).abs();
+                hits.push(h);
+                baked.push(b);
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let spread = |v: &[f64]| { let m = mean(v); (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt() };
+            let (mh, mb, sh, sb) = (mean(&hits), mean(&baked), spread(&hits), spread(&baked));
+            println!("{:?}: hits {:.3} ± {:.3}, baked {:.3} ± {:.3}, flat {:.3}, mean difference {:.3}", kind, mh, sh, mb, sb, lit(&Vector3::y()), diff / 3000.);
+            assert!((mb / mh - 1.).abs() < 0.05, "{:?}: baked {} hits {}", kind, mb, mh);
+            assert!(sh > 0.1 * mh, "{:?} has no relief to bake: {} ± {}", kind, mh, sh);
+            // (Crown by crown. Pāhoehoe's ropes, a decimetre apart, are finer than the
+            // vertices, and the hits here, unlike those on a displaced surface, aren't filtered
+            // to their spacing: the baked keep its lobes' contrast, most of it.)
+            let kept = if kind == Bare::Woods { 0.75 } else { 0.6 };
+            assert!(sb > kept * sh && sb < 1.25 * sh, "{:?}: baked contrast {} hits {}", kind, sb, sh);
+            if kind == Bare::Woods {
+                assert!(diff / 3000. < 0.3 * sh, "{:?}: baked {} from the hits on average", kind, diff / 3000.);
+            }
         }
     }
 
@@ -3058,6 +3356,69 @@ mod tests {
         assert!(lines >= 6, "dunes on {} lines of 12", lines);
         // Too coarse a mesh carries none.
         assert_eq!(relief.dunes(&frame.dir(0., 0.), 500.), 0.);
+    }
+
+    #[test]
+    fn test_gullies_are_not_one_wave() {
+        // Across a uniform slope, gullies wander: not one wave at the octave's wavelength and
+        // heading everywhere, straight parallel flutes, corduroy (`GULLY_SPACING`, `GULLY_TURN`).
+        // Measured by how much their slopes share one direction (the coherence of the
+        // structure tensor of their gradient, 1 for parallel lines).
+        let params = TerrainParams::default();
+        let planet = Planet::new(params.planet.clone());
+        let t = Terrain::new(Domain::patch(20., 10., 16, 1000., 6.36e6), params.clone());
+        let relief = Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, 6.36e6, 1., 1000.);
+        let frame = Frame::new(20., 10., 6.36e6, 1.);
+        let wavelength = 64.;
+        let uphill = (frame.dir(0., 1.) - frame.dir(0., 0.)).normalize() * 0.5;
+        let at = |x: f64, z: f64| {
+            let d = frame.dir(x, z);
+            relief.gullies(&(d * 6.36e6), &d, &uphill, wavelength, 3.).2
+        };
+        let (n, step) = (200, 4.);
+        let v: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| at(i as f64 * step, j as f64 * step)).collect()).collect();
+        let (mut xx, mut xz, mut zz) = (0., 0., 0.);
+        for i in 1..n - 1 {
+            for j in 1..n - 1 {
+                let (gx, gz) = (v[i + 1][j] - v[i - 1][j], v[i][j + 1] - v[i][j - 1]);
+                xx += gx * gx;
+                xz += gx * gz;
+                zz += gz * gz;
+            }
+        }
+        let coherence = ((xx - zz) * (xx - zz) + 4. * xz * xz).sqrt() / (xx + zz);
+        println!("gullies' coherence {}", coherence);
+        assert!(coherence < 0.85, "the gullies are parallel lines: coherence {}", coherence);
+    }
+
+    #[test]
+    fn test_a_young_volcanic_cone_is_smooth_not_craggy() {
+        // A steep slope far above the treeline: bare rock, cragged and gullied as couloirs;
+        // the same slope built of lava in the landscape's time is a young cone's, smooth.
+        let mut params = TerrainParams::default();
+        params.planet.radius = 6.36e6;
+        let planet = Planet::new(params.planet.clone());
+        let (lat, lon) = (20., 10.);
+        let relief = |lava: f64| {
+            let mut t = Terrain::new(Domain::patch(lat, lon, 16, 1000., params.planet.radius), params.clone());
+            let n = t.domain.len();
+            t.bed = (0..n).map(|k| 3000. + 600. * (k % 16) as f64).collect();
+            t.lava = vec![lava; n];
+            Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, params.planet.radius, 0.3, 100.)
+                .with_climate(None, Some(0.))
+        };
+        let frame = Frame::new(lat, lon, params.planet.radius, 1.);
+        let (old, young) = (relief(0.), relief(200.));
+        let spread = |r: &Relief| {
+            let h: Vec<f64> = (0..400).map(|k| { let d = frame.dir(-2000. + 10. * k as f64, 1000.); r.detail(&d, &r.slope(&d), 10.) }).collect();
+            let mean = h.iter().sum::<f64>() / h.len() as f64;
+            (h.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / h.len() as f64).sqrt()
+        };
+        let d = frame.dir(0., 1000.);
+        assert!(old.rocky(&d, &old.slope(&d)) > 0.5, "old rock is bare: {}", old.rocky(&d, &old.slope(&d)));
+        assert_eq!(young.rocky(&d, &young.slope(&d)), 0.);
+        let (a, b) = (spread(&old), spread(&young));
+        assert!(b < 0.5 * a, "young cone's relief {} m, old rock's {} m", b, a);
     }
 
     #[test]

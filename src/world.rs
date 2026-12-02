@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 24;
+pub const FORMAT: u32 = 25;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -413,10 +413,16 @@ impl Focus {
     pub fn centre(&self, frame: &Frame, ahead: f64) -> Vector3<f64> {
         match self {
             Focus::Point(p) => frame.on_planet(p).0,
-            Focus::Camera { location, lookat, .. } => {
-                let (foot, _) = frame.on_planet(location);
+            Focus::Camera { location, lookat, above_ground } => {
+                // A camera above the ground has heights above it, not scene heights: its feet
+                // are where `object::above_ground` puts it, under (x, 0, z). (From the scene
+                // point at that height the foot is off by the planet's curvature, 14 cm for
+                // a lookat 250 m up 3.6 km away, enough to snap the patches differently from
+                // the scene built about the camera once it is placed.)
+                let foot_of = |p: &Vector3<f64>| frame.on_planet(&if *above_ground { Vector3::new(p.x, 0., p.z) } else { *p }).0;
+                let foot = foot_of(location);
                 let (x, z) = frame.tangent(&foot);
-                let (lx, lz) = frame.tangent(&frame.on_planet(lookat).0);
+                let (lx, lz) = frame.tangent(&foot_of(lookat));
                 let (dx, dz) = (lx - x, lz - z);
                 let len = dx.hypot(dz);
                 if len < 1e-9 { return foot; }
@@ -584,7 +590,7 @@ impl Builder<'_> {
         let (fx, fz) = frame.tangent(centre);
         let begun = Instant::now();
         let width = l.cells as f64 * l.spacing;
-        let snap = |c: f64| (c / (width / 8.)).round() * (width / 8.);
+        let snap = |c: f64| snap(c, width);
         // To a billionth of a degree (0.1 mm): trigonometry got them, which differs in the last
         // bit between platforms (a browser's libm and the system's), and the key below, and so
         // whether a world built on one is found on another, depends on every digit.
@@ -599,7 +605,7 @@ impl Builder<'_> {
         let (key, reads) = self.chain(&["patch", &own], &around);
         let mut t = Terrain::new(Domain::patch(lat, lon, l.cells, l.spacing, radius), lp);
         let initial = scenery::corner_heights(&t);
-        // A patch nested in a simulation refines it (plan.md section 27): it starts from that
+        // A patch nested in a simulation refines it (plan.md section 28): it starts from that
         // simulation's evolved ground, with its own relief at the scales that one's cells don't
         // resolve, takes in the water crossing its edge, and ends with that one's shape at its
         // scale; its edges stay at that one's ground (no `boundary_rate`). Simulated on their
@@ -1043,6 +1049,16 @@ fn inflow(t: &Terrain, around: &Terrain) -> Vec<(u32, u32, f64)> {
     found
 }
 
+/// A patch's centre, `c` metres along a tangent axis, snapped to an eighth of its `width`, so
+/// nearby foci share it (and its cache). Quantised to a millimetre first: a focus at a round
+/// number of metres, as scenes give them, can lie on a boundary between two snaps, and the
+/// camera put above the ground (`object::above_ground`) and the scene then built about it reach
+/// it by different arithmetic, which nested them about different patches (and stood the camera
+/// tens of metres off the ground it was put on).
+fn snap(c: f64, width: f64) -> f64 {
+    ((c * 1e3).round() / 1e3 / (width / 8.)).round() * (width / 8.)
+}
+
 /// The close level `d` adds (`Description::close_level`), if its focus is a camera within
 /// `CLOSE_HEIGHT` of the ground of `finest`, the finest patch built: as many cells as the finest
 /// level, `CLOSE_FINER` times finer.
@@ -1221,6 +1237,18 @@ mod tests {
         assert!(again.manifest.stages.iter().all(|s| s.reused), "{:?}", again.manifest.stages);
         assert!(again.manifest_path.is_none_or(|p| !p.exists()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_focus_on_a_snaps_boundary_snaps_the_same_way_however_it_was_reached() {
+        // 3600 m is half way between snaps of 2400 m (a patch 19.2 km wide).
+        let at = snap(3600., 19200.);
+        for c in [3600. - 1e-9, 3600. + 1e-9, 3600. - 1e-6, 3600. + 1e-6, 3600.0001] {
+            assert_eq!(snap(c, 19200.), at, "{}", c);
+        }
+        assert_eq!(snap(-3600. + 1e-9, 19200.), snap(-3600., 19200.));
+        assert_eq!(snap(1000., 19200.), 0.);
+        assert_eq!(snap(1300., 19200.), 2400.);
     }
 
     #[test]

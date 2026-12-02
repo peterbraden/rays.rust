@@ -189,11 +189,11 @@ pub const COMMUNITIES: &[Community] = &[
     community("tall-grass prairie", Grassland, &[("california-black-oak", 0.03), ("weeping-willow", 0.4)],
         &["tall", "wild_oat", "bent"], 300., "summer"),
     // Steppe.
-    community("sagebrush steppe", Steppe, &[("sagebrush", 0.6), ("rabbitbrush", 0.2), ("juniper", 0.05), ("weeping-willow", 0.3)],
+    community("sagebrush steppe", Steppe, &[("sagebrush", 0.6), ("rabbitbrush", 0.2), ("juniper", 0.05)],
         &["fescue", "tussock"], 180., "drought"),
     community("pinyon-juniper woodland", Steppe, &[("pinyon-pine", 0.25), ("utah-juniper", 0.25), ("sagebrush", 0.2)],
         &["tussock", "fescue"], 120., "drought"),
-    community("ponderosa parkland", Steppe, &[("ponderosa-pine", 0.25), ("rabbitbrush", 0.1), ("weeping-willow", 0.3)],
+    community("ponderosa parkland", Steppe, &[("ponderosa-pine", 0.25), ("rabbitbrush", 0.1)],
         &["fescue", "wild_oat"], 200., "drought"),
     community("Mediterranean scrub", Steppe, &[("olive", 0.15), ("stone-pine", 0.06), ("shrub", 0.3), ("prickly-pear", 0.05)],
         &["wild_oat", "poppy", "fescue"], 200., "drought"),

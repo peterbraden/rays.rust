@@ -725,14 +725,13 @@ pub fn world_manifest(o: &Value, above_ground: bool) -> Option<String> {
 pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f64>>> {
     let params = full_scale_params(o)?;
     let p = scenery_params(o);
-    let radius = params.planet.radius;
     let description = world_description(o, &params, true);
     let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
     let frame = world.frame.clone();
     let World { planet, climate, globe, patches, close: close_level, .. } = world;
     let finest = finest_spacing(o, &patches);
     let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
-    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest);
+    let (relief, _) = drawn_relief(o, &params, &p, layers.clone(), &planet, climate.clone(), &frame, finest);
     let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
         (d, relief.surface(&d))
@@ -762,6 +761,26 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
         };
         frame.to_scene(&d, top + q.y)
     }).collect())
+}
+
+/// The relief a full-scale landscape `o` is drawn with, over its world's `layers`: with the
+/// climate and treeline its bare rock is found by (`Relief::with_climate`: crags above the
+/// trees), and an eruption's lava lakes in their pits (`"eruption"`), returned too. One
+/// constructor for the landscape and for the ground a camera `"above_ground"` is put above
+/// (`above_ground`), so the two are the same ground.
+#[allow(clippy::too_many_arguments)]
+fn drawn_relief(o: &Value, params: &TerrainParams, p: &SceneryParams, layers: Arc<Vec<Layer>>, planet: &Planet,
+    climate: Option<Arc<crate::terrain::climate::Climate>>, frame: &Frame, finest: f64)
+    -> (Relief, Option<(crate::terrain::eruption::Eruption, Vec<crate::terrain::scenery::Pit>)>)
+{
+    let relief = Relief::new(layers, planet, params.planet.radius, p.roughness, finest).with_climate(climate, p.treeline);
+    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
+    let erupting = o["eruption"].as_bool().unwrap_or(false)
+        .then(|| eruption(planet, &relief, frame, &params.climate.clone().unwrap_or_default()));
+    match erupting {
+        Some((e, pits)) => (relief.with_pits(pits.clone()), Some((e, pits))),
+        None => (relief, None),
+    }
 }
 
 /// The height (metres above sea level) of the landscape's displaced ground (`displacement`,
@@ -836,22 +855,56 @@ fn lens(o: &Value) -> features::Lens {
 }
 
 /// The features of a full-scale landscape's patches (finest first, without a close level),
-/// each searched where it is the finest.
-fn features_of(patches: &[Terrain]) -> Vec<features::Feature> {
+/// each searched where it is the finest; `globe`, the whole planet's simulation around them.
+fn features_of(patches: &[Terrain], globe: Option<&Terrain>) -> Vec<features::Feature> {
     let radius = patches.first().map_or(1., |t| t.domain.radius);
+    // Each patch's sea joined to the sea of the one around it, as drawn (`Layer::of_world`):
+    // the coarsest's to the globe's.
+    let globe = globe.map(|g| (g, scenery::sea(g, None)));
+    let mut seas: Vec<Vec<bool>> = vec![vec![]; patches.len()];
+    for k in (0..patches.len()).rev() {
+        let around = if k + 1 < patches.len() { Some((&patches[k + 1].domain, &seas[k + 1][..])) }
+            else { globe.as_ref().map(|(g, sea)| (&g.domain, &sea[..])) };
+        seas[k] = scenery::sea(&patches[k], around);
+    }
     let lists = (0..patches.len()).map(|k| {
         let finer: Vec<&Terrain> = patches[..k].iter().collect();
-        features::find(&patches[k], &features::Mask::of(&patches[k], &finer))
+        features::find_by_the_sea(&patches[k], &features::Mask::of(&patches[k], &finer), &seas[k])
     }).collect();
     features::merge(lists, radius)
 }
 
+/// Trees a scene plants on a landscape (a `forest` or an `ecosystem`: the scene's parser sets
+/// the landscape's `"trees"` for its survey), as views of its features see them: a canopy
+/// `CANOPY` high over the land below the treeline (the climate's, or the landscape's fixed
+/// `treeline`), which hides what is behind it and which a camera stands above. (Where exactly
+/// they stand is decided later, by the ecosystem about the camera; this is where they may.)
+struct Trees { climate: Option<Arc<crate::terrain::climate::Climate>>, treeline: Option<f64> }
+
+/// How tall the canopy views are measured over is, metres (`Trees`).
+const CANOPY: f64 = 25.;
+
+impl Trees {
+    /// For the landscape `o` with its world's `climate`, if its scene plants trees.
+    fn of(o: &Value, climate: Option<Arc<crate::terrain::climate::Climate>>) -> Option<Trees> {
+        o["trees"].as_bool().unwrap_or(false).then(|| Trees { climate, treeline: scenery_params(o).treeline })
+    }
+
+    /// The canopy's height above the ground at `d`, where the ground is `h` above the sea.
+    fn height(&self, d: &Vector3<f64>, h: f64) -> f64 {
+        let treeline = self.treeline.or_else(|| self.climate.as_ref().map(|c| c.local(d, 0.).treeline(0.)));
+        let below = treeline.map_or(1., |t| 1. - crate::procedural::nubis_clouds::smoothstep(t - 150., t, h));
+        CANOPY * below * crate::procedural::nubis_clouds::smoothstep(1., 5., h)
+    }
+}
+
 /// Views of `found` over a full-scale landscape's `relief`, marched in steps of half its
-/// `finest` spacing.
-fn view_features(found: &[features::Feature], relief: &Relief, radius: f64, finest: f64, lens: features::Lens) -> Vec<features::Found> {
+/// `finest` spacing, over the `trees` its scene plants.
+fn view_features(found: &[features::Feature], relief: &Relief, radius: f64, finest: f64, lens: features::Lens, trees: Option<&Trees>) -> Vec<features::Found> {
     let height = |d: &Vector3<f64>| relief.base(d);
+    let cover = |d: &Vector3<f64>| trees.map_or(0., |t| t.height(d, relief.base(d)));
     let viewer = features::Viewer {
-        surface: features::Surface { height: &height, radius, step: (finest / 2.).max(5.) },
+        surface: features::Surface { height: &height, radius, step: (finest / 2.).max(5.), cover: trees.is_some().then_some(&cover) },
         lens, judge: &features::Heuristic,
     };
     features::survey(&viewer, found, SURVEYED_PER_KIND)
@@ -863,7 +916,7 @@ fn scaled_survey(t: &Terrain, place: &Placement, lens: features::Lens) -> Survey
     let corners = scenery::corner_heights(t);
     let height = |d: &Vector3<f64>| scenery::sample(&t.domain, &corners, d);
     let viewer = features::Viewer {
-        surface: features::Surface { height: &height, radius: t.domain.radius, step: t.domain.min_spacing() / 2. },
+        surface: features::Surface { height: &height, radius: t.domain.radius, step: t.domain.min_spacing() / 2., cover: None },
         lens, judge: &features::Heuristic,
     };
     let found = features::survey(&viewer, &found, SURVEYED_PER_KIND);
@@ -907,11 +960,11 @@ pub fn survey(o: &Value) -> Survey {
     let finest_half = description.levels.first().map_or(0., |l| l.cells as f64 * l.spacing / 2.);
     let focus = o.get("focus").is_none().then(|| frame.to_scene(&description.focus.centre(&frame, 0.5 * finest_half), 0.));
     let finest = finest_spacing(o, &world.patches);
-    let found = features_of(&world.patches);
-    let World { planet, globe, patches, .. } = world;
+    let found = features_of(&world.patches, world.globe.as_ref());
+    let World { planet, climate, globe, patches, .. } = world;
     let layers = Layer::of_world(patches, globe, false, p.min_river_width, &p.hydraulics);
     let relief = Relief::new(Arc::new(layers), &planet, radius, p.roughness, finest);
-    let found = view_features(&found, &relief, radius, finest, lens(o));
+    let found = view_features(&found, &relief, radius, finest, lens(o), Trees::of(o, climate).as_ref());
     Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus }
 }
 
@@ -1037,23 +1090,17 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     }
     // Its features, found before the simulations are drawn (`terrain::features`).
     let features = o.get("features").filter(|v| !matches!(v, Value::Bool(false)))
-        .map(|_| features_of(&world.patches[world.patches.len() - description.levels.len()..]));
+        .map(|_| features_of(&world.patches[world.patches.len() - description.levels.len()..], world.globe.as_ref()));
     let World { planet, climate, globe, patches, close: close_level, .. } = world;
     let built = Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics);
 
     let start = web_time::Instant::now();
     if let Some(path) = o["planet_map"].as_str() { crate::terrain::map::write_planet_map(&planet, path, 2048); }
     let layers = Arc::new(built);
-    let relief = Relief::new(layers.clone(), &planet, radius, p.roughness, finest).with_climate(climate.clone(), p.treeline);
-    // An eruption's lava lakes, each ponded level in a pit crater cut into the ground.
-    let erupting = o["eruption"].as_bool().unwrap_or(false)
-        .then(|| eruption(&planet, &relief, &frame, &params.climate.clone().unwrap_or_default()));
-    let relief = Arc::new(match &erupting {
-        Some((_, pits)) => relief.with_pits(pits.clone()),
-        None => relief,
-    });
+    let (relief, erupting) = drawn_relief(o, &params, &p, layers.clone(), &planet, climate.clone(), &frame, finest);
+    let relief = Arc::new(relief);
     if let Some(features) = features {
-        let found = view_features(&features, &relief, radius, finest, lens(o));
+        let found = view_features(&features, &relief, radius, finest, lens(o), Trees::of(o, climate.clone()).as_ref());
         let frame = frame.clone();
         report_features(o, &Survey { found, to_scene: Box::new(move |d, h| frame.to_scene(d, h)), above_ground: true, focus: None });
     }

@@ -398,7 +398,9 @@ impl Biome {
         if c.summer < 10. { return Biome::Tundra; }
         let dry = c.dry_threshold();
         if c.precipitation < dry / 2. { return if c.mean > 18. { Biome::HotDesert } else { Biome::ColdDesert }; }
-        if c.precipitation < dry { return if c.mean > 20. { Biome::Savanna } else { Biome::Steppe }; }
+        // (Hot and cold steppe parted at 18 °C, as Köppen parts BSh and BSk, and as the
+        // deserts are: at 20 °C, hot semi-arid country at 17°S grew pine and sagebrush.)
+        if c.precipitation < dry { return if c.mean > 18. { Biome::Savanna } else { Biome::Steppe }; }
         if c.winter > 18. { return if c.precipitation > 1400. { Biome::Rainforest } else { Biome::Savanna }; }
         if c.winter < -3. && c.mean < 4. { return Biome::Taiga; }
         if c.precipitation > 1.6 * dry { Biome::TemperateForest } else { Biome::Grassland }
@@ -472,6 +474,9 @@ mod tests {
         assert_eq!(Biome::of(&c(26., 2., 2500.)), Biome::Rainforest);
         assert_eq!(Biome::of(&c(26., 4., 1000.)), Biome::Savanna);
         assert_eq!(Biome::of(&c(25., 5., 100.)), Biome::HotDesert);
+        // Hot semi-arid country is savanna, cold is steppe (Köppen's BSh and BSk).
+        assert_eq!(Biome::of(&c(19., 6., c(19., 6., 0.).dry_threshold() * 0.8)), Biome::Savanna);
+        assert_eq!(Biome::of(&c(12., 6., c(12., 6., 0.).dry_threshold() * 0.8)), Biome::Steppe);
         assert_eq!(Biome::of(&c(-2., 18., 500.)), Biome::Taiga);
         assert_eq!(Biome::of(&c(-6., 10., 300.)), Biome::Tundra);
         assert_eq!(Biome::of(&c(10., 10., 900.)), Biome::TemperateForest);

@@ -1537,6 +1537,17 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     }
     if triangles.is_empty() { return None; }
     say(format!("Landscape: rivers' water in {} triangles", triangles.len()));
+    // Each vertex's normal from the faces about it, each turned away from the planet's centre
+    // whichever way it winds, so a cascade's water slopes as it is drawn (with normals all
+    // straight up, rays climbing into a steep cascade from below its level met it from
+    // underneath, as light leaving the water: black). Away from them, straight up.
+    let mut sums = vec![Vector3::zeros(); positions.len()];
+    for &[a, b, c] in &triangles {
+        let n: Vector3<f64> = (positions[b] - positions[a]).cross(&(positions[c] - positions[a]));
+        let n = if n.dot(&normals[a]) < 0. { -n } else { n };
+        for i in [a, b, c] { sums[i] += n; }
+    }
+    let normals: Vec<Vector3<f64>> = sums.into_iter().zip(normals).map(|(n, up)| n.try_normalize(1e-12).unwrap_or(up)).collect();
     let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
     // Clear water, a little more absorbing than the sea's (its colour from suspended sediment
     // is for step 3).

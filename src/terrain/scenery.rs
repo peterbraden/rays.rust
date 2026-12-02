@@ -1001,10 +1001,15 @@ impl Relief {
     /// The surface's height at `d` with detail down to spacing `local`, given its large-scale
     /// slope there.
     pub fn height(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
-        let g = self.uncarved(d, slope, local);
-        let g = shoreface(g, slope.steepness);
+        let (smooth, detail) = self.uncarved_parts(d, slope, local);
+        let g = shoreface(smooth + detail, slope.steepness);
+        // The rivers carve the ground under its synthetic detail, which goes back on after:
+        // carved with it, the carving's surface replaced the ground where it lay below, and
+        // every valley side it cut was a plane at its slope, the gullies and noise gone (a
+        // trough of planes below a waterfall, like earthworks). The detail is cleared from
+        // rivers' channels and floodplains anyway (`detail`), so they stay as carved.
         let g = match self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) {
-            Some((q, carve)) => carve.carved(q, g, local),
+            Some((q, carve)) => carve.carved(q, g - detail, local) + detail,
             None => g,
         };
         self.pits.iter().fold(g, |g, pit| pit.cut(self.radius * (d - pit.centre).norm(), g))
@@ -1032,6 +1037,15 @@ impl Relief {
         let buried = (1. - 0.8 * smoothstep(0.5, 4., sand)) * floor;
         // (Nor do dunes cross it: its damp crust holds the sand, which heaps at its margins.)
         self.base(d) + buried * self.detail(d, slope, local) + floor * self.dunes_on(d, local, sand, wind)
+    }
+
+    /// `uncarved` in two parts: the ground without the synthetic relief (`detail`), dunes
+    /// included, and that relief.
+    fn uncarved_parts(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> (f64, f64) {
+        let (sand, wind) = self.sand(d);
+        let floor = 1. - smoothstep(0.02, 0.2, self.playa(d));
+        let buried = (1. - 0.8 * smoothstep(0.5, 4., sand)) * floor;
+        (self.base(d) + floor * self.dunes_on(d, local, sand, wind), buried * self.detail(d, slope, local))
     }
 
     /// The surface's normal at `d` (outwards, in planet coordinates), by finite differences

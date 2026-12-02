@@ -225,6 +225,13 @@ pub enum LightSampling {
     /// ray's direction was sampled from the BSDF with density `bsdf_pdf` per steradian: their
     /// emission counts weighted by the power heuristic against the lights' own density.
     MIS { bsdf_pdf: f64 },
+    /// As `Exclusive`, from a vertex in a medium that also sent probes along with the ray
+    /// (`VolumeMaterial::sun_probe`, `glitter_probe`): the vertex the ray reaches takes
+    /// `sun_share` of the sunlight it gathers, and a sea it reaches `glint_share` of the sun's
+    /// glitter, the probes the rest (multiple importance sampling). The integrator carries it
+    /// with the ray, as it does the rest of this, and lends it to that vertex while shading it
+    /// (`path::arriving`).
+    Probed { sun_share: f64, glint_share: f64 },
 }
 
 /// Some material models use a direct ray to the light sources to calculate a scatter.

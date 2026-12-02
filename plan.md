@@ -3560,8 +3560,119 @@ Bibliographic details checked by search, from abstracts or secondary sources unl
   Lekner and Dorf, Applied Optics 27(7), 1988, doi:10.1364/AO.27.001278; Frouin, Schwindling,
   Deschamps, JGR 101(C6), 1996, doi:10.1029/96JC00629 (sea foam's reflectance).
 
+## 25. One benchmarking tool
 
-## 25. Nested patches refine the coarser simulation, not re-simulate it (December 2026)
+Five scripts measured performance, each with its own output and idea of a machine:
+`render-all.sh` and `render-all-stats.py` (every demo scene, a row each in
+`demo/benchmarks/render-all.csv`), `benchmark.py` and `plot-benchmark.py` (old master commits
+built in a worktree, timing `teapot-sky`; `demo/benchmarks/history.csv`), `benchmark-gpu.sh`
+(the path tracer, the wavefront integrator and the GPU against a reference, CSV to stdout) and
+`variance.sh` (noise efficiency, a table to stdout). They become `scripts/benchmark.py`, with
+subcommands, and a package `scripts/benchmarking/` behind it.
+
+Known:
+- Speed rows from `run` and `history` share a schema: run, commit, machine, scene, scene hash,
+  integrator, times, rays, memory. `history.csv`'s 12 rows (an Intel Xeon, 4 threads) map onto
+  it; teapot-sky.json has not changed since it was added, so its hash today is theirs.
+- Machines compare through work both measured (same scene file, renderer trees, integrator);
+  `history` builds old commits, so it is how a new machine catches up on old renderers.
+- Integrator comparisons and variance have other shapes (spp, FLIP; relMSE, efficiency).
+
+Decisions:
+- Routine measurement is a suite of key scenes (`demo/benchmarks/suite.json`: nine, a few of
+  each kind of work, quickened by size and sample overrides), each rendered several times (3 by
+  default) for a mean and standard deviation; the plot draws ±1 s.d. as error bars. Rendering
+  every scene (`all`) is for refreshing the demo images, not for each commit.
+- Old renderers are backfilled by building commits in a worktree and rendering the same suite
+  files from this checkout; a commit renders only the scenes this machine hasn't measured its
+  renderer on (failures count), so gaps fill without re-rendering.
+- Each suite picture is diffed against the nearest earlier commit's kept picture of the same
+  scene file, so commits measured out of order still compare with their predecessor.
+- The plot draws a line per scene file as rendered (superseded files faded), fills each marker
+  by its integrator, and marks with a dotted line each version where scenes moved between
+  integrators.
+- The history starts at c636f27e (September 2022): from there teapot-sky and demo render the
+  pictures they do now. Before it they don't: 3e8f94e7 (November 2019) panics on
+  `checkeredplane`, 1de7f42a (January 2019) draws the teapot black in teapot-sky and leaves it
+  out of demo, 0d274c48 (December 2018) writes noise. Their times would measure other work.
+- One results file for speed, `demo/benchmarks/results.csv`, with a `kind` column (`suite` or
+  `all`). `history.csv`'s rows become suite rows of teapot-sky. Logs of `all` runs move to
+  `demo/benchmarks/logs/<run>/`.
+- `compare` and `variance` append to their own CSVs (`demo/benchmarks/integrators.csv`,
+  `variance.csv`) with the same who-measured columns, and print their tables.
+- Subcommands: `suite`, `all` (was render-all.sh), `compare` (benchmark-gpu.sh), `variance`
+  (variance.sh), `report`, `machines`, `plot`. The old scripts are removed.
+
+Assumed:
+- Nothing outside the scripts reads the old CSVs' names (checked: only CLAUDE.md, plan.md and
+  the scripts mention them).
+- Python's subprocess can stand in for the shell's process handling: a render in its own
+  session, killed with its group when the run is stopped.
+- The suite's scenes parse far enough back to be useful; those that don't are recorded as
+  failed for those commits. Checked: teapot-sky and demo to 2022, the clouds, terrain and
+  forest only from November 2026.
+- Build times of old commits (the shader crate on its nightly) are minutes each, so a backfill
+  of 20 commits with the suite at 3 runs is several hours.
+
+## 26. The GPU's time on ocean-boat: 16 s at 104c401, 24 s now
+
+Measured (Apple M1 Pro, ocean-boat at 1200x1200, 128 samples; the device's stage timers):
+
+| | intersect | shade | sky | device |
+|---|---|---|---|---|
+| 104c401 (2026-11-22) | | | | 16.2 s |
+| a636f59, 2b75647 (BVH) | 10.5 s | 7.2 s | 1.7 s | 20.4 s |
+| 956779d, ray queries | 15.7 s | 2.9 s | 1.7 s | 23.6 s |
+| 956779d, `RAYS_GPU_BVH=1` | 16.7 s | 2.9 s | 1.7 s | 25.6 s |
+
+Known: the same rays and paths alive by round throughout (321 M intersections, 100/57/13/4%);
+#188 is where the device time rose; shade fell by 4.3 s and intersect rose by 5.2-6.2 s, so work
+moved between kernels as well as grew; ray queries save 1 s of intersect, not more.
+
+Assumed, to check: the move is #188's shadow rays traced by the next round's `intersect`
+(ba060a5a) rather than in `shade`; intersect's extra second beyond the move is the four-wide BVH
+(4b81a0ba) or a larger kernel's register pressure; 104c401 to a636f59 (16.2 to 20.4 s) is the
+media and probes' code in the kernels (b1eb4a9's merge, less 9bdc7d9's fix).
+
+Bisected (600x600, 32 samples, `RAYS_GPU_BVH=1` for one traversal throughout; seconds on the
+device):
+
+| commit | intersect | shade | device |
+|---|---|---|---|
+| 785d08b, before #188 | 0.70 | 0.47 | 1.35 |
+| 4b81a0b, four-wide BVH | 0.69 | 0.46 | 1.32 |
+| ba060a5, host vertices' shadow rays deferred | 0.85 | 0.47 | 1.49 |
+| 53fb484, a round for shadow rays alone | 1.07 | 0.50 | 1.75 |
+| 1740785, #188 merged | 1.06 | 0.53 | 1.76 |
+| 956779d, after #190 | 1.21 | 0.20 | 1.86 |
+
+Known: #188's cost is two commits that add nothing ocean-boat executes (it has no host
+vertices): ba060a5 adds the deferred rays' state to `find_all`'s loop, live across every
+traversal, and 53fb484 wraps the traversal in a branch for shadows-only paths. So the kernel's
+shape, not its work: register pressure or the translators' handling of a branch about an inlined
+traversal. #190 moved 0.33 s out of shade and added 0.16 s to intersect.
+
+Done (gpu-intersect-shape): the traversal outside any branch, and the deferred rays' state read
+from the path where used. The suite against its base (3ecaaa4, master with #193), pictures the
+same to the bit:
+
+| scene | before | after |
+|---|---|---|
+| ocean-boat, 1200x1200 at 128 | 29.5 s | 24.0 s |
+| lamps | 1.53 s | 1.14 s |
+| demo | 1.50 s | 1.20 s |
+| teapot-sky, glossy-sun | 0.27, 0.35 s | 0.21, 0.27 s |
+| block-terrain (the kernels on the CPU) | 3.88 s | 3.61 s |
+| cirrocumulus, cumulus, forest-aerial | | within 2% |
+
+Left: #193 (instancing, forests' cards) made every GPU scene 7 to 20% slower than 956779d without
+changing what they execute, as #188 had; and 104c401's 16 s for ocean-boat against 24 s now.
+
+Steps: bisect #188's branch by the stage table at a reduced size (600x600, 32 samples), then
+104c401..a636f59; for each step found, read what the kernel does that it didn't, and recover it
+for scenes that don't need it (as `5e6be966` left probe code out of scenes without media).
+
+## 27. Nested patches refine the coarser simulation, not re-simulate it (December 2026)
 
 Status: built (`world::start_from`, `inlets`, `inflow`, `take_shape`; `Terrain::sea_cells`, the
 `sea` field, `Ocean::sea`). The problem it answers, the design, and how it measured.

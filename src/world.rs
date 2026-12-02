@@ -599,7 +599,7 @@ impl Builder<'_> {
         let (key, reads) = self.chain(&["patch", &own], &around);
         let mut t = Terrain::new(Domain::patch(lat, lon, l.cells, l.spacing, radius), lp);
         let initial = scenery::corner_heights(&t);
-        // A patch nested in a simulation refines it (plan.md section 25): it starts from that
+        // A patch nested in a simulation refines it (plan.md section 27): it starts from that
         // simulation's evolved ground, with its own relief at the scales that one's cells don't
         // resolve, takes in the water crossing its edge, and ends with that one's shape at its
         // scale; its edges stay at that one's ground (no `boundary_rate`). Simulated on their

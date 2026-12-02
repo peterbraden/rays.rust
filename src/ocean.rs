@@ -2404,7 +2404,7 @@ impl MaterialModel for PhysicalOcean {
         // might have found it from the medium the ray left (`VolumeMaterial::glitter_probe`).
         let mut glitter = Color::black();
         for (k, light) in s.directional_lights().enumerate() {
-            let weight = if k == 0 && s.sun.is_some() { crate::volume::glint_weight_for(r) } else { 1. };
+            let weight = if k == 0 && s.sun.is_some() { crate::path::glint_share() } else { 1. };
             glitter = glitter + self.glint(&r.rd, intersection, s, light, scattered) * weight;
         }
         // Everything else reflected from a sampled ripple, weighted by Fresnel's equations.

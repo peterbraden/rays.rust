@@ -16,10 +16,12 @@
 //!
 //! Where this is going (plan.md section 15, step 3): the hand-offs between one vertex and the
 //! next (`HANDOFFS`) become values the integrator carries, as the kernels' record already
-//! carries them, and what the host lends a thread is decoded from that record in one function
-//! and encoded back after, tested by the round trip.
+//! carries them. The probes' shares have: a medium's vertex returns them with its ray
+//! (`LightSampling::Probed`), and the integrator lends them to the vertex the ray reaches while
+//! it shades it (`arriving`), where they were found by matching the ray exactly before.
 
 use crate::geometry::Pcg32;
+use std::cell::Cell;
 use crate::sampler::SampleState;
 use crate::spectrum::Wavelengths;
 
@@ -105,6 +107,39 @@ impl HostOnly {
     }
 }
 
+thread_local! {
+    /// What the vertex being shaded was sent by the one its ray left (`arriving`): its share
+    /// of the sunlight it gathers, and a sea's of the sun's glitter.
+    static ARRIVING: Cell<(f64, f64)> = const { Cell::new((1., 1.)) };
+}
+
+/// Run `f`, the shading of a vertex reached by a ray that left a vertex which sampled the
+/// lights as `prior` (the integrator's, carried with the ray): with that vertex's probes'
+/// shares (`LightSampling::Probed`) lent to it. Elsewhere, and for any other `prior`, a
+/// vertex takes all of its sunlight and glitter.
+pub fn arriving<R>(prior: crate::material::model::LightSampling, f: impl FnOnce() -> R) -> R {
+    let shares = match prior {
+        crate::material::model::LightSampling::Probed { sun_share, glint_share } => (sun_share, glint_share),
+        _ => (1., 1.),
+    };
+    let was = ARRIVING.with(|a| a.replace(shares));
+    let r = f();
+    ARRIVING.with(|a| a.set(was));
+    r
+}
+
+/// The share of the sunlight a vertex in a medium gathers, against the probe the vertex its
+/// ray left sent (`VolumeMaterial::sun_probe`).
+pub fn sun_share() -> f64 {
+    ARRIVING.with(|a| a.get().0)
+}
+
+/// The share of the sun's glitter a sea counts, against the glitter probe the vertex its ray
+/// left sent (`VolumeMaterial::glitter_probe`).
+pub fn glint_share() -> f64 {
+    ARRIVING.with(|a| a.get().1)
+}
+
 /// The thread-locals that are a path's state, all in `State`: (file, name).
 pub const PATH_STATE: &[(&str, &str)] = &[
     ("src/geometry.rs", "RNG"),
@@ -124,11 +159,15 @@ pub const PATH_STATE: &[(&str, &str)] = &[
 /// Thread-locals that hand something from one vertex to the next, or from the integrator to
 /// the vertex it is shading, not yet in `State`: to become values the integrator carries.
 pub const HANDOFFS: &[(&str, &str)] = &[
-    ("src/volume.rs", "NEXT_SUN_WEIGHT"),
-    ("src/volume.rs", "NEXT_GLINT_WEIGHT"),
     ("src/shapes/leaving.rs", "FROM"),
     ("src/material/functions.rs", "DEFERRED"),
     ("src/terrain/eruption.rs", "LIGHTS_SAMPLED"),
+];
+
+/// Thread-locals that the integrator sets for the vertex it is shading from what it carries
+/// with the path, and clears after: to become arguments of the shading.
+pub const LENT_TO_A_VERTEX: &[(&str, &str)] = &[
+    ("src/path.rs", "ARRIVING"),
 ];
 
 /// Thread-locals that aren't a path's: settings scoped to a call (`with`-style), caches and
@@ -190,13 +229,13 @@ mod tests {
 
     #[test]
     fn test_every_thread_local_is_accounted_for() {
-        let listed: Vec<(String, String)> = PATH_STATE.iter().chain(HANDOFFS).chain(NOT_PATH_STATE)
+        let listed: Vec<(String, String)> = PATH_STATE.iter().chain(HANDOFFS).chain(LENT_TO_A_VERTEX).chain(NOT_PATH_STATE)
             .map(|(f, n)| (f.to_string(), n.to_string())).collect();
         let found = thread_locals();
         let unlisted: Vec<_> = found.iter().filter(|t| !listed.contains(t)).collect();
         assert!(unlisted.is_empty(),
                 "thread-locals not accounted for in src/path.rs: {:?}. A path's state belongs in \
-                 `path::State` (and `PATH_STATE`); anything else in `HANDOFFS` or `NOT_PATH_STATE`, \
+                 `path::State` (and `PATH_STATE`); anything else in `HANDOFFS`, `LENT_TO_A_VERTEX` or `NOT_PATH_STATE`, \
                  with a reason", unlisted);
         let gone: Vec<_> = listed.iter().filter(|t| !found.contains(t)).collect();
         assert!(gone.is_empty(), "listed in src/path.rs but no longer thread-locals: {:?}", gone);

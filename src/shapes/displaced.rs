@@ -328,6 +328,15 @@ pub struct Nest {
     pub offset: (i64, i64),
 }
 
+/// A nested grid's smooth base (`HeightGrid::smooth`) at (x, z), reading the outer grid's
+/// surface at its vertices beyond its edges rather than its own clamped there.
+fn nested_base(g: &HeightGrid, outer: &HeightGrid, x: f64, z: f64) -> (f64, f64, f64) {
+    g.smooth_by(x, z, |i, j| {
+        if i >= 0 && j >= 0 && i <= g.nx as isize && j <= g.nz as isize { g.corner_clamped(i, j) }
+        else { outer.smooth(g.min.0 + i as f64 * g.cell, g.min.1 + j as f64 * g.cell).0 }
+    })
+}
+
 /// Where the ray enters and leaves the box, in multiples of its direction, within [t0, t1].
 #[inline]
 fn slab(b: &BBox, ro: &Vector3<f64>, inv: &Vector3<f64>, t0: f64, t1: f64) -> Option<f64> {
@@ -482,7 +491,8 @@ impl DisplacedTerrain {
             let o = &n.outer;
             let across = |ix: i64, iz: i64| o.level((ix + n.offset.0).div_euclid(2) as isize, (iz + n.offset.1).div_euclid(2) as isize)
                 .map_or(0, |l| l.saturating_sub(1)) as u8;
-            // How far the two bases part along the edge, sampled at quarter cells.
+            // How far the two bases part along the edge, and the edge cells' base (`nested_base`)
+            // from their own grid's, sampled at quarter cells.
             let mut parted: f64 = 0.;
             let (x1, z1) = (grid.min.0 + nx as f64 * cell, grid.min.1 + nz as f64 * cell);
             for k in 0 ..= 4 * nx.max(nz) {
@@ -490,6 +500,14 @@ impl DisplacedTerrain {
                 for (x, z) in [(grid.min.0 + t, grid.min.1), (grid.min.0 + t, z1), (grid.min.0, grid.min.1 + t), (x1, grid.min.1 + t)] {
                     if x <= x1 + 1e-9 && z <= z1 + 1e-9 {
                         parted = parted.max((o.grid.smooth(x, z).0 - grid.smooth(x, z).0).abs());
+                    }
+                }
+                for d in 1 ..= 8 {
+                    let a = d as f64 * cell / 4.;
+                    for (x, z) in [(grid.min.0 + t, grid.min.1 + a), (grid.min.0 + t, z1 - a), (grid.min.0 + a, grid.min.1 + t), (x1 - a, grid.min.1 + t)] {
+                        if x <= x1 + 1e-9 && z <= z1 + 1e-9 {
+                            parted = parted.max((nested_base(&grid, &o.grid, x, z).0 - grid.smooth(x, z).0).abs());
+                        }
                     }
                 }
             }
@@ -607,14 +625,21 @@ impl DisplacedTerrain {
     fn point(&self, gx: i64, gz: i64, level: u32) -> Vector3<f64> {
         let g = &self.grid;
         // On a nested terrain's edge, the outer's point, as the outer computes it: half as many
-        // of its cells, so the same spacing at one level finer.
+        // of its cells, so the same spacing at one level finer; and beyond it too (the ring a
+        // cell's normals are taken from), where its own grid's heights are clamped to the edge's.
+        let (ex, ez) = ((g.nx as i64) << level, (g.nz as i64) << level);
         if let Some(n) = &self.outer
-            && (gx == 0 || gz == 0 || gx == (g.nx as i64) << level || gz == (g.nz as i64) << level) {
+            && (gx <= 0 || gz <= 0 || gx >= ex || gz >= ez) {
             return n.outer.point(gx + (n.offset.0 << level), gz + (n.offset.1 << level), level + 1);
         }
         let scale = 0.5f64.powi(level as i32);
         let (x, z) = (g.min.0 + (gx as f64 * g.cell) * scale, g.min.1 + (gz as f64 * g.cell) * scale);
-        let (y, hx, hz) = g.smooth(x, z);
+        // In a nested terrain's edge cells, its spline reads the outer's surface beyond the
+        // edge, not its own grid's heights clamped there, which halved the slope across it.
+        let (y, hx, hz) = match &self.outer {
+            Some(n) if gx.min(gz).min(ex - gx).min(ez - gz) < 2 << level => nested_base(g, &n.outer.grid, x, z),
+            _ => g.smooth(x, z),
+        };
         let base = Vector3::new(x, y, z);
         let normal = Vector3::new(-hx, 1., -hz).normalize();
         let c = match &self.place {
@@ -1408,6 +1433,40 @@ mod tests {
         // The hole is left to the inner: straight down its middle, only the inner is hit.
         assert!(outer.intersects(&Ray { ro: Vector3::new(0.3, 20., 0.2), rd: -Vector3::y() }).is_none());
         assert!(both.intersects(&Ray { ro: Vector3::new(0.3, 20., 0.2), rd: -Vector3::y() }).is_some());
+    }
+
+    /// A terrain nested in another is shaded as the surface they share right up to its edges:
+    /// its points beyond them, which its normals there are taken from, are the outer's, and its
+    /// base in its edge cells reads the outer's heights beyond the edge rather than its own
+    /// grid's clamped there (on a slope, its normals there were tilted towards the level, and its edges
+    /// drew lines across a landscape's foreground).
+    #[test]
+    fn test_nested_terrains_are_shaded_alike_across_the_join() {
+        struct Slope;
+        impl crate::procedural::heightmap::HeightSource for Slope {
+            fn height(&self, x: f64, z: f64) -> f64 { 0.5 * x + 0.2 * z }
+        }
+        let g = || Graph::parse(&json!(0)).unwrap();
+        let detail = Detail { eye: Some((Vector3::new(-3., 1., 0.5), 0.004)), max_level: 4, ..Default::default() };
+        let outer = Arc::new(DisplacedTerrain::nested(Arc::new(HeightGrid::sample(&Slope, (-16., -16.), (16., 16.), 2.)), g(), false,
+            None, 0., &detail, Some((4, 12, 4, 12)), None).unwrap());
+        let inner = DisplacedTerrain::nested(Arc::new(HeightGrid::sample(&Slope, (-8., -8.), (8., 8.), 1.)), g(), false, None, 0., &detail, None,
+            Some(Nest { outer: outer.clone(), offset: (8, 8) })).unwrap();
+        let truth = Vector3::new(-0.5, 1., -0.2).normalize();
+        let mut rng = crate::geometry::Pcg32::new(3, 1);
+        let mut worst: f64 = 0.;
+        for _ in 0 .. 4000 {
+            // Within two cells of the inner's edges, inside.
+            let along = rng.next_f64() * 16. - 8.;
+            let depth = rng.next_f64() * 2.;
+            let side = rng.next_f64() < 0.5;
+            let at = if side { -8. + depth } else { 8. - depth };
+            let (x, z) = if rng.next_f64() < 0.5 { (at, along) } else { (along, at) };
+            let r = Ray { ro: Vector3::new(x, 50., z), rd: -Vector3::y() };
+            let i = inner.intersects(&r).expect("the inner terrain");
+            worst = worst.max(i.normal.angle(&truth).to_degrees());
+        }
+        assert!(worst < 0.5, "normals up to {:.2} degrees off the slope's", worst);
     }
 
     #[test]

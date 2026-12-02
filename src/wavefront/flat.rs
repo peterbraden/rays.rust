@@ -620,6 +620,10 @@ pub struct FlatScene {
     /// Objects that aren't primitives, intersected by their own code, and their materials. A
     /// hit's `prim` counts them after the primitives and the planes.
     pub shapes: Vec<(std::sync::Arc<crate::sceneobject::SceneObject>, u32)>,
+    /// The sea's displaced part as triangles (`Ocean::flatten_parts`): its place in `shapes`,
+    /// and its material, which those triangles have, and which they take their normal from
+    /// the waves by (`pathtrace::normals`, `info.w` 2; `refine`).
+    pub sea: Option<(usize, u32)>,
     /// The objects whose materials are `FlatMaterial::Host`.
     pub hosts: Vec<std::sync::Arc<crate::sceneobject::SceneObject>>,
     /// Where there are hosts: each primitive's place among its object's (its face, for
@@ -728,6 +732,7 @@ impl FlatScene {
         // ground is shaded at vertices: indices into `covers`, `NO_COVER` otherwise.)
         // (And its part, of a medium of several: `prim_part`.)
         let mut bounded: Vec<(Prim, u32, u32, [u32; 3], u32)> = Vec::new();
+        let mut sea: Option<(usize, u32)> = None;
         let mut covers: Vec<crate::material::model::Covered> = Vec::new();
         let mut hosts = Vec::new();
         let mut shapes = Vec::new();
@@ -975,6 +980,9 @@ impl FlatScene {
                 // the rest its own code's (`Geometry::flatten_parts`, `intersects_rest`): unless
                 // its medium has parts, which a primitive doesn't record.
                 if o.medium.part(1).is_none() && let Some(parts) = o.geometry.flatten_parts() {
+                    if o.geometry.ocean().is_some() {
+                        sea = Some((shapes.len(), index));
+                    }
                     for (p, face) in parts {
                         match p {
                             Prim::Plane { .. } => planes.push((p, index)),
@@ -1093,7 +1101,7 @@ impl FlatScene {
             prototype_start.push(at);
             at += p.prims.len() as u32;
         }
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -1151,7 +1159,12 @@ impl FlatScene {
         }
         let listed = self.prims.len() + self.planes.len();
         if (prim as usize) < listed {
-            let (dist, geometric, shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            let (dist, geometric, mut shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            // The sea's triangles: the waves' normal there, as its own code gives.
+            if let Some((k, m)) = self.sea && self.prim_material.get(prim as usize) == Some(&m)
+                && let Some(ocean) = self.shapes[k].0.geometry.ocean() {
+                shading = ocean.normal_at(&(r.ro + r.rd * dist));
+            }
             let part = self.prim_part.get(prim as usize).copied().unwrap_or(0);
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric, shading, prim, face: self.face(prim), part });
         }

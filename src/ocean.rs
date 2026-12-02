@@ -1033,6 +1033,9 @@ pub struct Ocean {
     /// The displaced surface as triangles (`Ocean::build_mesh`), which rays meet in place of the
     /// march; none for a sea with swell or surf, which is marched.
     pub mesh: Option<Mesh>,
+    /// Set once the mesh has been taken as primitives (`flatten_parts`): its own code then
+    /// meets only the smooth sea beyond (`intersects_rest`), as `group::Group`'s does.
+    pub flattened: std::sync::OnceLock<()>,
 }
 
 /// The sea mesh's finest spacing, about the detail centre: half the finest displaced tile's
@@ -1312,13 +1315,15 @@ impl Ocean {
         let tiles = &self.waves.tiles;
         // (The kernel wraps a tile's indices by a mask.)
         assert!(tiles.iter().all(|t| t.n.is_power_of_two()), "a wave tile's size must be a power of two");
-        let header = 14 + 4 * tiles.len();
+        let header = 15 + 4 * tiles.len();
         let mut out = vec![
             self.planet_radius.unwrap_or(0.) as f32, self.detail_center.x as f32, self.detail_center.y as f32, self.detail_distance as f32,
             self.waves.max_height as f32, self.waves.max_slope as f32, tiles.len() as f32, DISPLACED.min(tiles.len()) as f32,
             self.waves.lambda as f32, 0.,
             // (The planet's centre in the render's frame, and its `excess`: laid out with it.)
             0., 0., 0., 0.,
+            // (Its displaced part the primitives' or the march's: `pathtrace::OCEAN_MESHED`.)
+            if self.flattened.get().is_some() { 1. } else { 0. },
         ];
         let mut at = header;
         for t in tiles {
@@ -1344,6 +1349,34 @@ impl Geometry for Ocean {
     fn ocean(&self) -> Option<&Ocean> {
         // (The kernels' sea has no swell or surf yet: one with either is the CPU's.)
         (self.waves.swell.is_empty() && self.surf.is_none()).then_some(self)
+    }
+
+    fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
+        // (Not transparent water, whose light through it is the host's to find, sea and all.)
+        let mesh = self.mesh.as_ref().filter(|_| !self.transmits())?;
+        let _ = self.flattened.set(());
+        Some(mesh.flatten()?.into_iter().map(|p| (p, 0)).collect())
+    }
+
+    fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> {
+        if self.flattened.get().is_none() {
+            return self.intersects_range(r, min, max);
+        }
+        // The smooth sea beyond the displaced region alone.
+        let rd = r.rd.normalize();
+        let scale = r.rd.norm();
+        let unit = Ray { ro: r.ro, rd };
+        let detail = self.detail_span(&unit);
+        let outside = |t: f64| detail.is_none_or(|(a, b)| t < a || t > b);
+        let t = self.below(&unit, 0.)
+            .map(|(a, b)| [a, b])
+            .and_then(|ts| ts.into_iter().find(|t| t.is_finite() && *t > min * scale && *t < max * scale && outside(*t)))?;
+        let point = unit.ro + rd * t;
+        Some(RawIntersection { face: 0, part: 0, dist: t / scale, point, normal: self.normal_at(&point) })
+    }
+
+    fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool {
+        self.intersects_rest(r, min, max).is_some()
     }
 
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
@@ -2653,7 +2686,7 @@ pub fn create_ocean_over(opts: &Value, ground: Option<std::sync::Arc<crate::scen
         m.surf = surf.clone();
         Box::new(m)
     };
-    let mut ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf, mesh: None };
+    let mut ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf, mesh: None, flattened: Default::default() };
     // The displaced sea as triangles, unless `"mesh": false` asks for the march.
     if opts["mesh"].as_bool() != Some(false) {
         let started = web_time::Instant::now();
@@ -2689,6 +2722,7 @@ pub fn surface(opts: &Value) -> std::sync::Arc<Ocean> {
         surf: None,
         // (Floating things read its heights, `above`, not its triangles.)
         mesh: None,
+        flattened: Default::default(),
     });
     cache.lock().unwrap().insert(key, ocean.clone());
     ocean
@@ -2711,7 +2745,7 @@ mod mesh_tests {
     /// the same sea marched.
     fn seas(planet_radius: Option<f64>, centre: Vector2<f64>) -> (Ocean, Ocean) {
         let make = || Ocean { planet_radius, waves: WaveField::sea(Vector2::new(7., 2.), 0., 3, SeaState::default()),
-            detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None };
+            detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
         let mut meshed = make();
         meshed.mesh = meshed.build_mesh(centre);
         assert!(meshed.mesh.is_some() && meshed.waves.lambda != 0.);
@@ -2825,6 +2859,7 @@ mod curved_tests {
             absorption: None,
             surf: None,
             mesh: None,
+            flattened: Default::default(),
         }
     }
 
@@ -3085,7 +3120,7 @@ mod curved_tests {
         assert!(surf.through(&Vector3::new(trough.0, trough.1 - 0.05, 3.), &-Vector3::y(), &level).is_none());
         // An ocean with it has the surf's relief, and is the CPU's.
         let ocean = Ocean { planet_radius: None, waves: WaveField::sea(Vector2::new(1., 0.), 0., 1, SeaState::default()),
-            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf), mesh: None };
+            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf), mesh: None, flattened: Default::default() };
         assert!(ocean.ocean().is_none());
         let hit = |x: f64| ocean.intersects(&Ray { ro: Vector3::new(x, 20., 3.), rd: -Vector3::y() }).map(|h| 20. - h.dist);
         let crest = heights.iter().filter(|h| h.0 > 20. && h.0 < 150.).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -3119,7 +3154,7 @@ mod curved_tests {
         }
         assert!(along > 3. * across, "{} {}", along, across);
         // And such a sea is the CPU's (the kernels have no swell).
-        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None };
+        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
         assert!(ocean.ocean().is_none());
     }
 
@@ -3362,7 +3397,7 @@ mod mesh_measure {
     fn measure_the_mesh_against_the_march() {
         for spacing_scale in [1.0, 0.5] {
             let make = || Ocean { planet_radius: None, waves: WaveField::sea(Vector2::new(7., 2.), 0., 3, SeaState::default()),
-                detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None };
+                detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
             let marched = make();
             let (h, _) = marched.waves.height_exceeded(0.5);
             let _ = h;

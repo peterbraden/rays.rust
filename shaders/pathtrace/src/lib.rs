@@ -248,7 +248,10 @@ pub const OCEAN_FOAM: u32 = 9;
 /// (`excess`): filled in by whoever lays the record out (the renderer's `kernels`).
 pub const OCEAN_PLANET: u32 = 10;
 pub const OCEAN_EXCESS: u32 = 13;
-pub const OCEAN_HEADER: u32 = 14;
+/// Nonzero where the displaced sea is triangles among the primitives (`ocean::Ocean::build_mesh`,
+/// marked `info.w` 2 for their normal): the kernel then meets only the smooth sea beyond.
+pub const OCEAN_MESHED: u32 = 14;
+pub const OCEAN_HEADER: u32 = 15;
 pub const OCEAN_TILE: u32 = 4;
 /// The least Jacobian of the choppy map the slopes are sharpened by (the renderer's
 /// `ocean::MIN_JACOBIAN`).
@@ -774,6 +777,8 @@ struct Ocean {
     k: f32,
     /// The render's origin in the world, along x and z: where the waves' tiles are laid.
     shift: Vec2,
+    /// The displaced sea is triangles (`OCEAN_MESHED`): no march.
+    meshed: bool,
 }
 
 fn load_ocean(s: &Scene) -> Ocean {
@@ -791,6 +796,7 @@ fn load_ocean(s: &Scene) -> Ocean {
         planet: tv3(s, base + OCEAN_PLANET),
         k: at(s.tables, base + OCEAN_EXCESS),
         shift: Vec2::new(s.params.origin.x, s.params.origin.z),
+        meshed: at(s.tables, base + OCEAN_MESHED) != 0.0,
     }
 }
 
@@ -1064,7 +1070,7 @@ fn ocean_hit(s: &Scene, ro: Vec3, rd: Vec3) -> f32 {
     // The displaced region: below the crests and above the troughs, near the centre.
     let mut displaced = -1.0;
     let crests = ocean_below(&o, ro, rd, h);
-    if detail.z > 0.0 && crests.z > 0.0 {
+    if !o.meshed && detail.z > 0.0 && crests.z > 0.0 {
         let troughs = ocean_below(&o, ro, rd, -h);
         let inner = if troughs.z > 0.0 && troughs.x > 0.0 && troughs.x < INF { troughs.x } else { INF };
         let start = detail.x.max(crests.x).max(0.0);
@@ -1153,6 +1159,9 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
             if i.dot(i) > 0.0 {
                 n = i.normalize();
             }
+        } else if p.info.w == 2 {
+            // The sea's triangles: the waves' normal where it is hit, as the march's.
+            n = ocean_normal(s, ro + rd * h.x);
         }
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);

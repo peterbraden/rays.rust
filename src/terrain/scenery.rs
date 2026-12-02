@@ -673,6 +673,25 @@ const CRAG_LONGEST: f64 = 600.;
 const GULLY_SPACING: (f64, f64) = (0.6, 1.6);
 const GULLY_TURN: f64 = 25.;
 
+/// The phase of gullies' waves `wavelength` apart whose sum is `v` (-1 to 1, as
+/// `Relief::gullies` gives it), 0 on their ribs to π in their beds, rounded near each over
+/// about two of the mesh's spacings `local` (a parabola there, joined to the straight sides
+/// with their slope), so the couloirs' V is as sharp as the mesh can carry and no sharper:
+/// below about eight spacings a wave, wholly rounded. Smooth in `v` at both ends too, where
+/// the phase alone (`acos`) rises from them as a square root.
+fn rounded(v: f64, local: f64, wavelength: f64) -> f64 {
+    use std::f64::consts::PI;
+    let a = v.clamp(-1., 1.).acos();
+    let w = (4. * PI * local / wavelength).clamp(1e-9, PI / 2.);
+    if a < w {
+        a * a / (2. * w) + w / 2.
+    } else if a > PI - w {
+        PI - ((PI - a) * (PI - a) / (2. * w) + w / 2.)
+    } else {
+        a
+    }
+}
+
 /// Lava erupted in the landscape's time from which ground counts as a volcano's young cone
 /// (`Relief::constructional`), to where it wholly does, metres; and how much shallower its
 /// gullies are there.
@@ -840,8 +859,12 @@ impl Relief {
                 // On rock, V-shaped couloirs and knife-edged ribs rather than creep's rounded
                 // spurs: straight sides, by the waves' phase (a triangle wave where they are
                 // one wave), sharp only at the beds and the ribs. (Raised to a power, the
-                // profile stood as a step half way up every side: square flutes.)
-                let g = if rocky > 0. { g + rocky * (1. - 2. * v.clamp(-1., 1.).acos() / std::f64::consts::PI - g) } else { g };
+                // profile stood as a step half way up every side: square flutes.) The beds and
+                // ribs rounded over a couple of the mesh's spacings (`rounded`): sharp to the
+                // last centimetre, a rib sampled on the ground's fine grid stood as a fin one
+                // vertex wide, which the ground's detail, reading its slope, cut into a slot
+                // (straight dark seams across bare rock).
+                let g = if rocky > 0. { g + rocky * (1. - 2. * rounded(v, local, wavelength) / std::f64::consts::PI - g) } else { g };
                 sum += depth * g;
                 gradient += dg * depth;
                 // Noise everywhere, a little more on slopes, to break the gullies' lines.
@@ -902,20 +925,31 @@ impl Relief {
         let down = g / steep;
         let across = d.cross(&down);
         let q = p / wavelength;
-        let cell = q.map(f64::floor);
+        // The cells of every lattice point within `REACH` of q (each holds one).
+        const REACH: f64 = 1.5;
+        let cell = q.map(|x| (x - REACH).floor());
         let (mut v, mut dv, mut total) = (0., Vector3::zeros(), 0.);
         let seed = (octave as u64).wrapping_mul(0x632b_e59b_d9b4_e019) ^ 0x9e37_79b9;
-        for i in -1..=1 {
-            for j in -1..=1 {
-                for k in -1..=1 {
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
                     let c = cell + Vector3::new(i as f64, j as f64, k as f64);
+                    // (None of a cell wholly beyond reach.)
+                    let gap = (c - q).zip_map(&(q - c), |a, b| a.max(b - 1.).max(0.));
+                    if gap.norm_squared() >= REACH * REACH { continue; }
                     let mut h = seed;
                     for x in [c.x, c.y, c.z] { h = (h ^ (x as i64 as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9); h ^= h >> 29; }
                     let r = |s: u32| ((h >> s) & 0xffff) as f64 / 65535.;
                     let at = c + Vector3::new(r(0), r(16), r(32));
                     let o = q - at;
-                    let weight = (-2. * o.norm_squared()).exp();
-                    if weight < 1e-4 { continue; }
+                    // A Gaussian falling to nothing at `REACH`, so that no point counts that
+                    // isn't among these cells: points come in and out of them as q crosses a
+                    // cell's face, and taken from the 3 x 3 x 3 cells about q, a Gaussian's tail
+                    // still weighed up to 0.13 there, so the ground stepped, by up to metres,
+                    // along the lattice's planes (on rock, where the couloirs' profile sharpens
+                    // the sum near its ribs and beds, straight seams crossing in Xs).
+                    let weight = (-2. * o.norm_squared()).exp() - (-2. * REACH * REACH).exp();
+                    if weight <= 0. { continue; }
                     // Each point's waves at a spacing and a heading of their own (a share of
                     // a wavelength either way, and up to `GULLY_TURN` off the fall line): with
                     // one spacing and heading for all, their sum was one wave at exactly the
@@ -932,7 +966,8 @@ impl Relief {
                 }
             }
         }
-        if total <= 0. { return (0., Vector3::zeros(), 0.); }
+        // (Fading to none where no point is near, rather than switching off there.)
+        let total = total.max(0.1);
         let (v, dv) = (v / total, dv / total);
         // Narrow beds, broad spurs: a profile rising steeply out of each bed.
         let shaped = 1. - 2. * (1. - (0.5 + 0.5 * v).clamp(0., 1.)).powf(1.5);
@@ -2880,6 +2915,43 @@ mod tests {
         assert!(ours[8 * n] && ours[8 * n + 5], "the channel joined to the sea isn't sea");
         assert!(!ours[11 * n + 11], "the pocket inland is sea");
         assert!(!ours[3 * n + 3], "land is sea");
+    }
+
+    #[test]
+    fn test_rock_gullies_are_continuous() {
+        // Bare steep rock far above the trees, couloired and cragged: its relief, sampled every
+        // 2 cm across and down the slope, never steps (a change many times the last), as it did
+        // by metres where the gullies' lattice points came in and out of their neighbourhood.
+        let mut params = TerrainParams::default();
+        params.planet.radius = 6.36e6;
+        let planet = Planet::new(params.planet.clone());
+        let (lat, lon) = (20., 10.);
+        let mut t = Terrain::new(Domain::patch(lat, lon, 16, 1000., params.planet.radius), params.clone());
+        let n = t.domain.len();
+        t.bed = (0..n).map(|k| 3000. + 600. * (k % 16) as f64).collect();
+        let r = Relief::new(Arc::new(vec![Layer::new(t, 0., &Default::default())]), &planet, params.planet.radius, 0.3, 100.)
+            .with_climate(None, Some(0.));
+        let frame = Frame::new(lat, lon, params.planet.radius, 1.);
+        let d = frame.dir(0., 1000.);
+        assert!(r.rocky(&d, &r.slope(&d)) > 0.5);
+        for (dx, dz) in [(1., 0.), (0., 1.), (0.6, 0.8)] {
+            let step = 0.02;
+            let (mut steps, mut last) = (vec![], None);
+            for k in 0..30000 {
+                let s = -300. + step * k as f64;
+                let d = frame.dir(s * dx, 1000. + s * dz);
+                let h = r.detail(&d, &r.slope(&d), 1.);
+                if let Some((before, change)) = last {
+                    let now: f64 = h - before;
+                    let change: f64 = change;
+                    if now.abs() > 0.02 && now.abs() > 4. * change.abs() { steps.push((s, now)); }
+                    last = Some((h, now));
+                } else {
+                    last = Some((h, 0.));
+                }
+            }
+            assert!(steps.is_empty(), "along ({}, {}) the relief steps at {:?}", dx, dz, &steps[..steps.len().min(5)]);
+        }
     }
 
     #[test]

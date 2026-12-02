@@ -273,16 +273,20 @@ pub struct Context<'a> {
     /// normal in the scene, which `slope`, `aspect`, `altitude` and `occlusion` read, so that
     /// dust settles on what faces up in the scene, whichever way its object is turned.
     pub scene_frame: Option<(Vector3<f64>, Vector3<f64>)>,
+    /// The surface's normal in the scene over several of its cells, where it is known (a
+    /// displaced terrain's base, `DisplacedTerrain`), for what follows the lie of the ground
+    /// rather than each vertex's own tilt (`broad_slope`); None to take `normal`'s.
+    pub broad: Option<Vector3<f64>>,
 }
 
 impl<'a> Context<'a> {
     pub fn new(p: Vector3<f64>, normal: Vector3<f64>, filter: f64) -> Context<'a> {
-        Context { p, normal, filter, lifted: false, fields: None, scene: None, scene_frame: None }
+        Context { p, normal, filter, lifted: false, fields: None, scene: None, scene_frame: None, broad: None }
     }
 
     /// At a shading point on the displaced surface, unfiltered (see `lifted`).
     pub fn lifted(p: Vector3<f64>, normal: Vector3<f64>) -> Context<'a> {
-        Context { p, normal, filter: 0., lifted: true, fields: None, scene: None, scene_frame: None }
+        Context { p, normal, filter: 0., lifted: true, fields: None, scene: None, scene_frame: None, broad: None }
     }
 
     /// At a shading point: where a displaced surface's point was displaced from, with the
@@ -357,7 +361,24 @@ impl<'a> Context<'a> {
 
     /// The surface's slope, degrees from level.
     pub fn slope(&self) -> f64 {
-        let normal = self.in_scene().1;
+        self.slope_of(&self.in_scene().1)
+    }
+
+    /// The slope of the ground about the point, degrees from level: over several of the
+    /// surface's cells where that is known (`broad`), else `slope`.
+    pub fn broad_slope(&self) -> f64 {
+        match &self.broad {
+            Some(n) => self.slope_of(n),
+            None => self.slope(),
+        }
+    }
+
+    /// With `broad` the normal in the scene over several cells.
+    pub fn with_broad(self, broad: Option<Vector3<f64>>) -> Context<'a> {
+        Context { broad, ..self }
+    }
+
+    fn slope_of(&self, normal: &Vector3<f64>) -> f64 {
         let up = self.vertical().map_or(normal.y, |(up, _)| normal.dot(&up));
         up.clamp(-1., 1.).acos().to_degrees()
     }

@@ -189,7 +189,11 @@ pub fn local_bound(c: &Context, slope: f64, half: f64, heights: (f64, f64), nois
 /// `noise` and `seed` vary it. Without fields (not on a landscape), nothing.
 pub fn ground(c: &Context, noise: &SeededNoise, seed: u32, amplitude: f64) -> f64 {
     let Some(f) = c.fields else { return 0. };
-    let slope = c.slope();
+    // The lie of the ground over a few of the surface's cells, not each vertex's own tilt:
+    // what grows and lies on it, and how its beds weather, go with the slope at that scale,
+    // and read at each vertex, a single steep one (on the crease of a rib) took a ledge's
+    // recess, a slot one vertex wide, a dark seam across the rock.
+    let slope = c.broad_slope();
     let steep = |from: f64, to: f64| smoothstep(from, to, slope);
     // How much of each detail survives the filter: all of it for features four times the
     // filter, none below twice.

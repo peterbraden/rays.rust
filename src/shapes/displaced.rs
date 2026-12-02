@@ -230,6 +230,10 @@ fn rounding_margin(b: &BBox) -> BBox {
 /// 2^16 a side would be 4 billion vertices.
 const MAX_TILE_LEVEL: usize = 16;
 
+/// How many of its cells either way a terrain's base is taken over for its broad normal
+/// (`DisplacedTerrain::broad_normal`).
+const BROAD_CELLS: f64 = 4.;
+
 /// A cell's edge: its first vertex (i, j), the step along it, and the offset to the cell across it.
 type Edge = ((usize, usize), (usize, usize), (isize, isize));
 
@@ -580,9 +584,11 @@ impl DisplacedTerrain {
             let c = match &self.place {
                 Some((origin, axes)) => Context::new(origin + axes * base, axes * normal, g.cell),
                 None => Context::new(base, normal, g.cell),
-            }.with_fields(self.fields.as_deref());
+            }.with_fields(self.fields.as_deref()).with_broad(Some(self.broad_normal(x, z)));
+            // As steep as the base anywhere in the cell, and its broad slope (the graph may read
+            // either) anywhere there (`broad_slope_bound`).
             let (sx, sz) = g.smooth_slope_bounds(ix, iz);
-            let steepest = sx.hypot(sz).atan().to_degrees() + 5.;
+            let steepest = sx.hypot(sz).atan().to_degrees().max(self.broad_slope_bound(ix, iz, x, z)) + 5.;
             let (lo, hi) = g.smooth_range(ix, iz);
             let r = self.graph.range_near(&c, steepest, 0.5 * g.cell, (lo - y, hi - y));
             let r = (r.0.max(self.range.0), r.1.min(self.range.1));
@@ -645,7 +651,7 @@ impl DisplacedTerrain {
         let c = match &self.place {
             Some((origin, axes)) => Context::new(origin + axes * base, axes * normal, g.cell * scale),
             None => Context::new(base, normal, g.cell * scale),
-        }.with_fields(self.fields.as_deref());
+        }.with_fields(self.fields.as_deref()).with_broad(Some(self.broad_normal(x, z)));
         let fade = self.fade(x, z);
         if fade <= 0. {
             return base;
@@ -654,6 +660,67 @@ impl DisplacedTerrain {
         let up = fade * self.lift.as_ref().map_or(0., |l| l.eval(&c));
         let aside = self.sideways.at(&c, &normal, fade);
         base + if self.vertical { Vector3::y() } else { normal } * d + Vector3::y() * up + aside
+    }
+
+    /// The base's normal at (x, z) over `BROAD_CELLS` of its cells either way (central
+    /// differences of its height that far apart), in the scene: what the graphs read for the lie
+    /// of the ground (`graph::Context::broad_slope`). A nested terrain's base beyond its edge is
+    /// the outer's, as its spline's is there.
+    fn broad_normal(&self, x: f64, z: f64) -> Vector3<f64> {
+        let g = &self.grid;
+        let reach = BROAD_CELLS * g.cell;
+        let at = |x: f64, z: f64| match &self.outer {
+            Some(n) => nested_base(g, &n.outer.grid, x, z).0,
+            None => g.smooth(x, z).0,
+        };
+        let hx = (at(x + reach, z) - at(x - reach, z)) / (2. * reach);
+        let hz = (at(x, z + reach) - at(x, z - reach)) / (2. * reach);
+        let n = Vector3::new(-hx, 1., -hz).normalize();
+        match &self.place {
+            Some((_, axes)) => axes * n,
+            None => n,
+        }
+    }
+
+    /// The steepest the broad slope (`broad_normal`) can be anywhere in cell (`ix`, `iz`),
+    /// centred at (x, z), degrees: its slope at the centre, plus how far that can change
+    /// within half a cell. Each of its differences moves by at most the base's own slope
+    /// along and across where its ends are (`smooth_slope_bounds` of the cells there) times
+    /// the half cell, over the differences' span.
+    fn broad_slope_bound(&self, ix: usize, iz: usize, x: f64, z: f64) -> f64 {
+        let g = &self.grid;
+        let n = self.broad_normal(x, z);
+        let n = match &self.place { Some((_, axes)) => axes.transpose() * n, None => n };
+        let (hx, hz) = (-n.x / n.y, -n.z / n.y);
+        let k = BROAD_CELLS as isize;
+        let near = |a: isize, b: isize| {
+            let (i, j) = ((ix as isize + a).clamp(0, g.nx as isize - 1) as usize, (iz as isize + b).clamp(0, g.nz as isize - 1) as usize);
+            let (sx, sz) = g.smooth_slope_bounds(i, j);
+            sx + sz
+        };
+        let most = [(k, 0), (-k, 0), (0, k), (0, -k)].iter().map(|&(a, b)| near(a, b)).fold(0., f64::max);
+        // (Beyond a nested terrain's edge the outer's base, which is no steeper than its
+        // grid's bounds there; its own clamped heights are level, so allow the outer's too.)
+        let edge = ix.min(iz).min(g.nx - 1 - ix).min(g.nz - 1 - iz) as isize;
+        let most = match &self.outer {
+            Some(o) if edge <= k + 2 => {
+                let og = &o.outer.grid;
+                let (ox, oz) = (((x - og.min.0) / og.cell).floor().clamp(0., og.nx as f64 - 1.) as usize, ((z - og.min.1) / og.cell).floor().clamp(0., og.nz as f64 - 1.) as usize);
+                let kk = (BROAD_CELLS * g.cell / og.cell).ceil() as isize + 1;
+                let mut m = most;
+                for a in -kk..=kk {
+                    for b in -kk..=kk {
+                        let (i, j) = ((ox as isize + a).clamp(0, og.nx as isize - 1) as usize, (oz as isize + b).clamp(0, og.nz as isize - 1) as usize);
+                        let (sx, sz) = og.smooth_slope_bounds(i, j);
+                        m = m.max(sx + sz);
+                    }
+                }
+                m
+            }
+            _ => most,
+        };
+        let change = most * 0.5 * g.cell / BROAD_CELLS / g.cell;
+        (hx.abs() + change).hypot(hz.abs() + change).atan().to_degrees()
     }
 
     /// How much of the displacement is kept at (x, z): 1, falling smoothly to 0 within
@@ -1324,8 +1391,9 @@ mod tests {
         let t = DisplacedTerrain::new(grid, g, false, &Detail { level: 5, ..Default::default() }).unwrap()
             .with_fields(Arc::new(SandAndGranite)).tighten();
         let height = |k: usize| t.cell_bounds[k].max.y - t.cell_bounds[k].min.y;
-        // A sand cell's bounds are a fraction of the ±4 m reach; a granite cell's aren't.
-        assert!(height(2 * n + 1) < 1.5, "sand {}", height(2 * n + 1));
+        // A sand cell's bounds are a fraction of the ±4 m reach; a granite cell's aren't. (This
+        // sand cell is within the base's broad slope of the cliff, which the ground reads.)
+        assert!(height(2 * n + 1) < 2., "sand {}", height(2 * n + 1));
         assert!(height(2 * n + 6) > 3., "granite {}", height(2 * n + 6));
         for k in 0 .. n * n {
             let b = t.cell_bounds[k];
@@ -1334,6 +1402,52 @@ mod tests {
                 assert!((0 .. 3).all(|a| p[a] >= b.min[a] && p[a] <= b.max[a]), "cell {}: {:?} outside {:?}", k, p, b);
             }
         }
+    }
+
+    /// Bare shale everywhere, in a desert (so bare however gentle the slope).
+    struct BareShale;
+
+    impl crate::graph::Fields for BareShale {
+        fn field(&self, f: crate::graph::Field, _p: &Vector3<f64>) -> Option<f64> {
+            use crate::graph::Field;
+            use crate::terrain::geology::Rock;
+            Some(match f {
+                Field::Rock => Rock::Shale.index() as f64,
+                Field::Hardness => -Rock::Shale.scores().0,
+                Field::Precipitation => 100.,
+                Field::Temperature => 10.,
+                _ => 0.,
+            })
+        }
+    }
+
+    /// The ground's detail on bare rock follows the lie of the ground, not each vertex's tilt:
+    /// a slope of 27° crossed by a rib one sample wide and 0.3 m high (as a couloir's crease
+    /// sampled finely stands), whose sides' vertices tilt past 50°, takes no ledge's recess
+    /// at them alone, a slot one vertex wide (a dark seam from afar).
+    #[test]
+    fn test_the_ground_detail_has_no_one_vertex_slots_on_a_creased_slope() {
+        let (n, cell) = (64, 0.25);
+        let heights = (0 .. (n + 1) * (n + 1)).map(|k| {
+            let (i, j) = (k % (n + 1), k / (n + 1));
+            -0.5 * j as f64 * cell + if i == n / 2 { 0.3 } else { 0. }
+        }).collect();
+        let grid = Arc::new(HeightGrid::from_heights((0., 0.), cell, n, n, heights));
+        let g = Graph::parse(&json!({"node": "ground", "seed": 2})).unwrap();
+        let t = DisplacedTerrain::new(grid.clone(), g, true, &Detail { level: 1, ..Default::default() }).unwrap()
+            .with_fields(Arc::new(BareShale));
+        // Along rows across the rib, at the vertices' spacing (level 1: half a cell).
+        let mut worst: f64 = 0.;
+        for gz in [40, 64, 80] {
+            let d: Vec<f64> = (40 .. 90).map(|gx| {
+                let p = t.point(gx, gz, 1);
+                p.y - grid.smooth(p.x, p.z).0
+            }).collect();
+            for k in 1 .. d.len() - 1 {
+                worst = worst.max((d[k] - 0.5 * (d[k - 1] + d[k + 1])).abs());
+            }
+        }
+        assert!(worst < 0.06, "a vertex stands {} m from its neighbours' mean", worst);
     }
 
     /// Cells outside the camera's view are diced coarser than those in it, at the same distance.

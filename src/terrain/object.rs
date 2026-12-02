@@ -1066,6 +1066,7 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     if let (Some(path), Some(c)) = (o["climate_map"].as_str(), &climate) { crate::terrain::map::write_climate_map(&planet, c, path, 2048); }
     // Built first, so the displacement's graphs can read its fields.
     let ground = Arc::new(Ground::new(layers, climate, params.glacier.clone().unwrap_or_default(), time, params.planet.seed, frame.clone(), &p));
+
     if let Some(path) = o["cover_map"].as_str() {
         let half = description.levels.first().map_or(32e3, |l| l.cells as f64 * l.spacing / 2.);
         write_cover_map(&ground, &relief, &frame, half, path, 1024);
@@ -1243,6 +1244,18 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
     out
 }
 
+/// Where the planet's radius through direction `d` crosses the scene's plane y = 0: the
+/// scene point whose x and z `above_ground` takes back to `d` (it reads a point's place from
+/// (x, 0, z)). (The point at sea level there is not: far from the scene's origin sea level is
+/// kilometres below y = 0, and a viewpoint printed by its x and z came back a hundred metres
+/// and more away, behind the hill it had been chosen to see over.)
+pub fn level_crossing(frame: &Frame, d: &Vector3<f64>) -> Vector3<f64> {
+    let (a, b) = (frame.to_scene(d, 0.), frame.to_scene(d, 1.));
+    let up = b.y - a.y;
+    if up.abs() < 1e-12 { return a; }
+    frame.to_scene(d, -a.y / up)
+}
+
 /// A camera at scene point `eye` looking at `at`, as a scene gives it: heights above the
 /// ground (`"above_ground": true`), which stay right however the patches are drawn about the
 /// camera (in absolute heights a viewpoint found on a coarse patch was hundreds of metres
@@ -1251,7 +1264,7 @@ fn viewpoint(relief: &Relief, frame: &Frame, eye: &Vector3<f64>, at: &Vector3<f6
     let above = |p: &Vector3<f64>| {
         let (d, h) = frame.on_planet(p);
         let ground = relief.height(&d, &relief.slope(&d), 1.);
-        let q = frame.to_scene(&d, 0.);
+        let q = level_crossing(frame, &d);
         format!("[{:.0}, {:.1}, {:.0}]", q.x, h - ground, q.z)
     };
     format!("\"location\": {}, \"lookat\": {}, \"above_ground\": true", above(eye), above(at))
@@ -1762,6 +1775,25 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
 
 #[cfg(test)]
 mod tests {
+    /// A place printed by `level_crossing`'s x and z comes back to itself the way
+    /// `above_ground` reads it, from (x, 0, z): even hundreds of kilometres from the scene's
+    /// origin, where sea level is kilometres below y = 0.
+    #[test]
+    fn test_a_printed_place_comes_back_to_itself() {
+        let frame = crate::terrain::scenery::Frame::new(-0.8, 4.07, crate::planet::EARTH_RADIUS, 1.);
+        for (x, z) in [(0., 0.), (-160e3, -230e3), (300e3, 50e3)] {
+            let (d, _) = frame.on_planet(&Vector3::new(x, -4000., z));
+            let q = level_crossing(&frame, &d);
+            assert!(q.y.abs() < 1e-3, "{}", q.y);
+            let (back, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
+            assert!((back - d).norm() * frame.radius < 0.01, "{} m off", (back - d).norm() * frame.radius);
+            // (Its sea-level point's x and z, read so, were well off this far out.)
+            let sea = frame.to_scene(&d, 0.);
+            let (wrong, _) = frame.on_planet(&Vector3::new(sea.x, 0., sea.z));
+            if x != 0. { assert!((wrong - d).norm() * frame.radius > 10.); }
+        }
+    }
+
     use super::*;
 
     #[test]

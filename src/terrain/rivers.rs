@@ -70,7 +70,8 @@
 //! greatest), meeting the water's edge at the level and rising on to its rim at the bankfull
 //! level, the freeboard above: as wide as the river in flood, its bed bare beside the water at
 //! the mean flow. Beyond the rim the floodplain is flat at that level for `FLOODPLAIN` widths,
-//! and the valley's side rises at `VALLEY_SIDE` to meet the drawn ground. The ground is the
+//! and the valley's side rises at `VALLEY_SIDE` to meet the drawn ground; on steep rivers
+//! (`Segment::gorge`), a gorge: no floodplain, its walls rising at `GORGE_SIDE`. The ground is the
 //! lower of itself and that surface (`Carve::surface`). The carving is drawn only where the
 //! mesh is fine enough to show it: fully where its spacing is under a quarter of the river's
 //! width, fading out by half (`Carve::weight`), so far away the mask draws the river as before.
@@ -605,6 +606,8 @@ const FLOODPLAIN: f64 = 3.;
 /// Beyond the floodplain, the ground rises back to the drawn ground at this slope (rise over
 /// run): the valley's side, or a terrace's scarp.
 const VALLEY_SIDE: f64 = 0.5;
+/// A gorge's walls' slope (rise over run; `Segment::gorge`).
+const GORGE_SIDE: f64 = 2.;
 /// The water's surface reaches this much beyond its edge, as a fraction of the half width and
 /// in metres, to tuck under the banks: enough that its straight edges between nodes stay under
 /// the banks round a bend (the channel's bed rises beyond the edge, so it is hidden there).
@@ -623,6 +626,23 @@ impl Segment {
     fn at(&self, t: f64) -> (f64, f64, f64) {
         let l = |x: f64, y: f64| x + (y - x) * t;
         (l(self.a.node.half, self.b.node.half), l(self.a.level, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+    }
+
+    /// How much of a gorge the segment's valley is, 0 to 1, by its slope: none on a gentle
+    /// river, whole on a cascade (a model choice: from 2% to 10%). A steep river cuts down
+    /// through rock, between steep walls, with no floodplain (flat at bankfull either side of
+    /// a cascade below a fall, its edge where the fall's drop was nearest stood across the
+    /// valley as a straight cliff).
+    fn gorge(&self) -> f64 {
+        let run = dist(self.a.node.p, self.b.node.p).max(1e-6);
+        smoothstep(0.02, 0.1, (self.a.level - self.b.level) / run)
+    }
+
+    /// The floodplain's width either side of the channel's rim, and the slope of the valley's
+    /// side beyond it (rise over run), for a gorge as much as `gorge`.
+    fn valley(&self, t: f64, gorge: f64) -> (f64, f64) {
+        let half = self.a.node.half + (self.b.node.half - self.a.node.half) * t;
+        ((1. - gorge) * FLOODPLAIN * 2. * half, VALLEY_SIDE + gorge * (GORGE_SIDE - VALLEY_SIDE))
     }
 
     /// How high the banks stand over the water at fraction `t` along: to the bankfull level.
@@ -785,7 +805,7 @@ impl Carve {
             let (half, level, deepest) = s.at(t);
             if s.drop {
                 // A fall's drop: the valley's slope from the stream's width, no channel.
-                nearest.insert(s.course, (r, level + s.freeboard(t) + (r - half).max(0.) * VALLEY_SIDE, half));
+                nearest.insert(s.course, (r, level + s.freeboard(t) + (r - half).max(0.) * s.valley(t, s.gorge()).1, half));
                 continue;
             }
             let deepest = deepest.max(least);
@@ -796,9 +816,10 @@ impl Carve {
             // its rim, flat at the bankfull level; and the valley's side rising beyond it.
             let freeboard = s.freeboard(t);
             let rim = s.rim(t, wide, deepest);
-            let plain = rim + FLOODPLAIN * 2. * half;
+            let (floodplain, side) = s.valley(t, s.gorge());
+            let plain = rim + floodplain;
             let h = if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
-                else { level + freeboard + (r - plain).max(0.) * VALLEY_SIDE };
+                else { level + freeboard + (r - plain).max(0.) * side };
             nearest.insert(s.course, (r, h, half));
         }
         let mut best: Option<(f64, f64)> = None;

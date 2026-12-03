@@ -338,8 +338,10 @@ pub(crate) fn air_record(tables: &mut Vec<f32>, air: &crate::skysphere::AirExpor
     put(tables, AIR_HEIGHTS + 1, air.mie_thickness);
     put(tables, AIR_BRIGHTNESS, air.brightness);
     put3(tables, AIR_RAYLEIGH, &air.rayleigh);
-    put(tables, AIR_MIE, air.mie);
+    put(tables, AIR_MIE, air.mie.y);
     put(tables, AIR_MIE + 1, air.mie_anisotropy);
+    put3(tables, AIR_MIE_RGB, &air.mie);
+    put3(tables, AIR_MIE_EXTINCTION, &air.mie_extinction);
     put3(tables, AIR_OZONE, &air.ozone);
     for (i, h) in crate::skysphere::LUT_ALTITUDES.iter().enumerate() {
         put(tables, AIR_LUT_ALTITUDES + i as u32, *h);
@@ -1820,6 +1822,30 @@ mod analytic_tests {
             { "points": [[-1, -1, -0.5], [-0.3, -0.6, -0.4], [0.3, -1.2, -0.6], [1, -0.8, -0.5]], "width": 0.12, "normals": [[0, 1, 0], [0, 0.5, 1]] } ] }"#;
         let fur = r#"{ "type": "fur", "center": [0, 1.2, -1], "radius": 0.1, "count": 30, "length": 0.15, "width": [0.01, 0.004], "droop": 0.15, "curl": 0.35, "kind": "flat", "seed": 0, "material": "M" }"#;
         agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
+    }
+}
+
+#[cfg(test)]
+mod noise_tests {
+    /// The eight corners' gradients at once (`Real::corner_grads`, AVX2's lanes for f32) are
+    /// `noise::grad`'s, to the bit, for every hash a permutation table gives and points
+    /// anywhere in a cell, its faces and corners too.
+    #[test]
+    fn test_corner_grads_are_each_corners_grad() {
+        use shared::Real;
+        let mut rng = crate::geometry::Pcg32::new(11, 3);
+        let edges = [0.0f32, 1.0, -0.0, 0.5, 1e-7, 0.999_999_9];
+        for k in 0..200_000u32 {
+            let hashes: [u32; 8] = core::array::from_fn(|i| (rng.next_u32() >> 23) ^ (k.wrapping_add(i as u32) % 512));
+            let pick = |r: u32, f: f64| if r % 8 < 6 { edges[(r % 8) as usize] } else { f as f32 };
+            let (x, y, z) = (pick(rng.next_u32(), rng.next_f64()), pick(rng.next_u32(), rng.next_f64()), pick(rng.next_u32(), rng.next_f64()));
+            let got = <f32 as Real>::corner_grads(hashes, x, y, z);
+            let corners = [(x, y, z), (x - 1., y, z), (x, y - 1., z), (x - 1., y - 1., z), (x, y, z - 1.), (x - 1., y, z - 1.), (x, y - 1., z - 1.), (x - 1., y - 1., z - 1.)];
+            for (i, (cx, cy, cz)) in corners.into_iter().enumerate() {
+                let want = shared::noise::grad(hashes[i], cx, cy, cz);
+                assert_eq!(got[i].to_bits(), want.to_bits(), "corner {i}, hash {}, at ({x}, {y}, {z})", hashes[i]);
+            }
+        }
     }
 }
 

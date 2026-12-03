@@ -566,7 +566,10 @@ pub const AIR_OZONE: u32 = 18;
 pub const AIR_LUT_ALTITUDES: u32 = 21;
 /// The sun's depth table, multiple scattering's, the sky-view tables, the moon's record.
 pub const AIR_TABLES: u32 = 29;
-pub const AIR_HEADER: u32 = 33;
+/// The aerosol's scattering and extinction per channel (`skysphere::AirExport::mie`).
+pub const AIR_MIE_RGB: u32 = 33;
+pub const AIR_MIE_EXTINCTION: u32 = 36;
+pub const AIR_HEADER: u32 = 39;
 /// As `skysphere`'s: the steps of a view ray, the tables' sizes, and the sky's calibration.
 pub const SKY_STEPS: u32 = 32;
 pub const SUN_TABLE_ALTITUDES: u32 = 64;
@@ -2072,7 +2075,8 @@ struct Air {
     mie_height: f32,
     brightness: f32,
     rayleigh: Vec3,
-    mie: f32,
+    mie: Vec3,
+    mie_extinction: Vec3,
     g: f32,
     ozone: Vec3,
     base: u32,
@@ -2099,7 +2103,8 @@ fn load_air(s: &Scene, base: u32) -> Air {
         earth_k: at(s.tables, base + AIR_EXCESS), top_k: at(s.tables, base + AIR_EXCESS + 1), sun: tv3(s, base + AIR_SUN),
         rayleigh_height: at(s.tables, base + AIR_HEIGHTS), mie_height: at(s.tables, base + AIR_HEIGHTS + 1),
         brightness: at(s.tables, base + AIR_BRIGHTNESS),
-        rayleigh: tv3(s, base + AIR_RAYLEIGH), mie: at(s.tables, base + AIR_MIE), g: at(s.tables, base + AIR_MIE + 1),
+        rayleigh: tv3(s, base + AIR_RAYLEIGH), mie: tv3(s, base + AIR_MIE_RGB), mie_extinction: tv3(s, base + AIR_MIE_EXTINCTION),
+        g: at(s.tables, base + AIR_MIE + 1),
         ozone: tv3(s, base + AIR_OZONE),
         base,
         sun_table: at(s.tables, base + AIR_TABLES).to_bits(), multiple: at(s.tables, base + AIR_TABLES + 1).to_bits(),
@@ -2192,12 +2197,12 @@ fn depths(a: &Air, height: f32, step: f32) -> Vec3 {
 }
 
 fn transmittance(a: &Air, d: Vec3) -> Vec3 {
-    let tau = a.rayleigh * d.x + Vec3::splat(a.mie * 1.1 * d.y) + a.ozone * d.z;
+    let tau = a.rayleigh * d.x + a.mie_extinction * d.y + a.ozone * d.z;
     Vec3::new((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp())
 }
 
 fn scattered(a: &Air, d: Vec3) -> Vec3 {
-    a.rayleigh * d.x + Vec3::splat(a.mie * d.y)
+    a.rayleigh * d.x + a.mie * d.y
 }
 
 /// Bilinear in a table of `cols`-wide rows of 3 at `off`, at fractional row u and column v.
@@ -3670,7 +3675,7 @@ pub fn crepuscular_samples(s: &Scene, found: &PathState, rng: &mut u32) -> (Vec4
             let here = depths(&a, altitude(&a, p), step);
             depth += here * 0.5;
             let lit = transmittance(&a, depth + sun_depths_at(s, &a, p));
-            let c = lit * (a.rayleigh * (here.x * rayleigh) + Vec3::splat(a.mie * here.y * mie)) * scale;
+            let c = lit * (a.rayleigh * (here.x * rayleigh) + a.mie * here.y * mie) * scale;
             depth += here * 0.5;
             let w = c.x + c.y + c.z;
             if pass == 0 {

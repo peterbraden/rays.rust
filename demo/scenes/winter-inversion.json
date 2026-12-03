@@ -1,0 +1,122 @@
+{
+  "width": 960,
+  "height": 540,
+  "supersamples": 128,
+  "chunk_size": 64,
+  "samples_per_chunk": 8,
+  "shadow_bias": 0.01,
+  "max_depth": 32,
+  "path_termination": "russian_roulette",
+  "output": {
+    "tonemap": "filmic",
+    "exposure": 1.4
+  },
+  "camera": {
+    "location": [
+      -1500,
+      1250,
+      3500
+    ],
+    "lookat": [
+      12000,
+      -500,
+      6000
+    ],
+    "up": [
+      0,
+      1,
+      0
+    ],
+    "angle": 0.85
+  },
+  "sun": {
+    "intensity": 4.9
+  },
+  "materials": {
+    "GROUND": {
+      "type": "lambertian",
+      "albedo": [
+        0.7,
+        0.72,
+        0.75
+      ]
+    }
+  },
+  "objects": [
+    {
+      "type": "planet",
+      "material": "GROUND"
+    },
+    {
+      "type": "mountains",
+      "mapping": "flat",
+      "center": [
+        0,
+        0
+      ],
+      "extent": 16000,
+      "resolution": 1024,
+      "peak": [
+        0,
+        4000
+      ],
+      "peak_height": 800,
+      "peak_radius": 12000,
+      "relief": 500,
+      "feature_size": 5000,
+      "plains": 40,
+      "snowline": 2600,
+      "treeline": 1500,
+      "seed": 3
+    },
+    {
+      "type": "skysphere",
+      "sun_direction": [
+        0.6021,
+        0.2419,
+        0.7609
+      ]
+    },
+    {
+      "type": "weather",
+      "seed": 1,
+      "site": {
+        "lat": 47,
+        "lon": 8
+      },
+      "land": 1,
+      "systems": [
+        {
+          "type": "anticyclone",
+          "offset": [
+            0,
+            0
+          ],
+          "intensity": 0.9
+        }
+      ],
+      "fog": {
+        "extent": 16000,
+        "resolution": 512,
+        "albedo": [
+          0.99,
+          0.99,
+          0.99
+        ],
+        "similarity_after": 2
+      },
+      "low": {
+        "similarity_after": 3
+      },
+      "mid": {
+        "similarity_after": 3
+      },
+      "convective": {
+        "similarity_after": 3
+      },
+      "cyclones": 2,
+      "tropical_cyclones": 0,
+      "humidity": 1.3
+    }
+  ]
+}

@@ -101,13 +101,14 @@ impl<F: Real> Benard<F> {
                 let hy: F = cell_hash::<F>(i as u32, j as u32, 0, self.seed.wrapping_add(1)) - half;
                 let (cx, cy) = (F::of(i) + shift + two * jitter * hx, F::of(j) * row + two * jitter * hy);
                 let d = (cx - u) * (cx - u) + (cy - v) * (cy - v);
-                if d < f1 {
-                    f2 = f1;
-                    f1 = d;
-                    nearest = (i, j);
-                } else if d < f2 {
-                    f2 = d;
-                }
+                // The nearest two by selects, not branches on distances as good as random:
+                // nearer than the nearest, it becomes that and the nearest the second; else
+                // nearer than the second, it becomes that.
+                let closer = d < f1;
+                let second = if d < f2 { d } else { f2 };
+                f2 = if closer { f1 } else { second };
+                f1 = if closer { d } else { f1 };
+                nearest = (if closer { i } else { nearest.0 }, if closer { j } else { nearest.1 });
                 i += 1;
             }
             j += 1;

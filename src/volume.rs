@@ -285,6 +285,18 @@ pub trait DensityField: Sync + Send {
     fn particle_radius(&self, _p: &Vector3<f64>) -> Option<f64> {
         None
     }
+
+    /// The phase function of the particles at `p`, for media of several kinds of particle
+    /// whose shares vary (fog's droplets among haze); None to use the material's. A mixture is
+    /// sampled by choosing one kind with the probability of its share of the scattering:
+    /// that one phase function, used for both the vertex's light samples and its next
+    /// direction, is unbiased for the mixture. The choice must be the same for every call at
+    /// a point (a hash of it), so that the vertex's sampling and its MIS weights agree. Only a
+    /// vertex scattering in full takes it (`VolumeMaterial::phase_at`): truncated ones keep the
+    /// material's, whose forward peak the extinction was reduced by.
+    fn phase_at(&self, _p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> {
+        None
+    }
 }
 
 /// The same density throughout.
@@ -373,6 +385,9 @@ impl DensityField for Sum {
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> {
         self.fields.iter().find_map(|f| f.particle_radius(p))
     }
+    fn phase_at(&self, p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> {
+        self.fields.iter().find_map(|f| f.phase_at(p))
+    }
 }
 
 /// A density field times a constant.
@@ -395,6 +410,7 @@ impl DensityField for Scaled {
         (self.by * below, self.by * above)
     }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> { self.field.particle_radius(p) }
+    fn phase_at(&self, p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> { self.field.phase_at(p) }
 }
 
 /// A participating medium filling a box, or a closed shape within it.
@@ -1004,13 +1020,16 @@ impl VolumeMaterial {
     }
 
     /// How a vertex at `point`, after `scatterings` volume scatterings, scatters: isotropically
-    /// when reduced, without diffraction when truncated, and otherwise in full.
+    /// when reduced, without diffraction when truncated, and otherwise in full, by the
+    /// particles there when the field says (`DensityField::phase_at`).
     fn phase_at(&self, point: &Vector3<f64>, scatterings: u32) -> VertexPhase<'_> {
         if self.reduced(scatterings) {
             return VertexPhase { base: PhaseFunction::isotropic(), diffraction: None };
         }
+        // The particles here, for a field of several kinds, where the vertex scatters in full.
+        let own = self.field.phase_at(point).filter(|_| self.forward_peak(scatterings) == 0. && !self.truncated(scatterings));
         VertexPhase {
-            base: self.base_phase(scatterings),
+            base: own.unwrap_or_else(|| self.base_phase(scatterings)),
             diffraction: self.diffraction.as_ref().filter(|_| !self.truncated(scatterings))
                 .map(|d| (d, self.field.particle_radius(point).unwrap_or(d.radius))),
         }

@@ -745,15 +745,16 @@ impl Carve {
     pub fn edge(&self, q: Point) -> Option<f64> { self.nearest_bed(q).map(|b| b.0) }
 
     /// The river channel `q` is in or nearest: its level, half width (the water's), its bed's
-    /// median grain, and how far `q` is beyond its rim (negative inside the channel: its bed,
-    /// under the water or bare beside it), metres. None beyond the carving's reach.
-    pub fn channel(&self, q: Point) -> Option<(f64, f64, f64, f64)> {
+    /// median grain, how far `q` is beyond its rim (negative inside the channel: its bed,
+    /// under the water or bare beside it) and its bankfull level (the rim's), metres. None
+    /// beyond the carving's reach.
+    pub fn channel(&self, q: Point) -> Option<(f64, f64, f64, f64, f64)> {
         self.near(q).filter_map(|s| {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             if r > s.reach() { return None; }
             let (half, level, deepest) = s.at(t);
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
-            Some((level, half, grain, r - s.rim(t, half, deepest)))
+            Some((level, half, grain, r - s.rim(t, half, deepest), level + s.freeboard(t)))
         }).min_by(|a, b| a.3.total_cmp(&b.3))
     }
 

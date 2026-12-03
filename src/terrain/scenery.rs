@@ -427,10 +427,12 @@ impl Layer {
                     Some(level) if h < level + 0.05 => RiverAt::Bed(0.0005),
                     // In a river's channel above its water, where the mesh draws the channel:
                     // a bare bar, its edge ragged where plants take hold (up to 0.6 m either
-                    // way over a few metres, a model choice; the rim is a smooth curve).
+                    // way over a few metres, a model choice; the rim is a smooth curve). Not
+                    // above the bankfull level: a fall's cliffs and its pool's walls stand
+                    // within the channel's rim, and were drawn as gravel all the way up.
                     _ => match carve.channel(q) {
                         // Wet up to where water wicks from the river (`capillary_rise`).
-                        Some((level, half, grain, out)) if out < ragged(q) && surfaced(half) =>
+                        Some((level, half, grain, out, bankfull)) if out < ragged(q) && surfaced(half) && h < bankfull + 0.5 =>
                             if h < level + capillary_rise(grain) { RiverAt::Bed(grain) } else { RiverAt::Bar(grain) },
                         _ => wet(water.wet_oxbow(point_cell(&self.domain, q), q)),
                     },

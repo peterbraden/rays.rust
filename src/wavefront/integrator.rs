@@ -1403,37 +1403,6 @@ pub mod tests {
         }
     }
 
-    #[test]
-    #[ignore]
-    fn probe_glow() {
-        let scene = |light: bool, sun: bool, bg: f64, rr: bool, alb: f64, density: f64| SceneFile::from_string(format!(r#"{{
-                "width": 24, "height": 16, "background": [{bg}, {bg}, {bg}], {depth}
-                {sun}
-                "camera": {{ "location": [0, 1.5, -5], "lookat": [0, 0.6, 0], "up": [0, 1, 0], "angle": 0.6 }},
-                "materials": {{
-                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }},
-                    "M": {{ "type": "lambertian", "albedo": [0.7, 0.5, 0.3] }}
-                }},
-                "objects": [
-                    {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
-                    {{ "type": "volume", "min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": {density}, "albedo": [{alb}, {alb}, {alb}], "emission": [1, 0.4, 0.1], "g": 0, "light": {light} }}
-                ]
-            }}"#, sun = if sun { r#""sun": { "direction": [-1, 2, -1], "intensity": 2 },"# } else { "" },
-               depth = if rr { r#""max_depth": 24, "path_termination": "russian_roulette","# } else { r#""max_depth": 4,"# }));
-        for (alb, density) in [(0.0, 2.0), (0.5, 0.3), (0.0, 0.3), (0.9, 2.0)] {
-            let (sun, bg, rr) = (false, 0.0, false);
-            let (lit, unlit) = (scene(true, sun, bg, rr, alb, density), scene(false, sun, bg, rr, alb, density));
-            let (w, h) = (lit.image.width, lit.image.height);
-            let a = tiles(&mean_image(&lit, 1024), w, h, 3, 2);
-            let b = tiles(&path_image(&lit, 1024), w, h, 3, 2);
-            let c = tiles(&mean_image(&unlit, 2048), w, h, 3, 2);
-            let d = tiles(&path_image(&unlit, 2048), w, h, 3, 2);
-            for t in [1, 4] {
-                println!("alb {} density {} sun {} bg {} rr {} tile{} r: wf-lit {:.4} path-lit {:.4} wf-unlit {:.4} path-unlit {:.4}", alb, density, sun, bg, rr, t, a[t][0], b[t][0], c[t][0], d[t][0]);
-            }
-        }
-    }
-
     /// A glowing medium (`volume::light`) lights the floor under it as its collisions alone
     /// do, more smoothly: the wavefront, the path tracer and the medium unsampled agree, tile
     /// by tile, the glow seen and the floor it lights.

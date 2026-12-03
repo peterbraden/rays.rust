@@ -501,9 +501,6 @@ mod tests {
             let u = [crate::geometry::rand(), crate::geometry::rand(), crate::geometry::rand()];
             if let Some((y, _, pdf)) = l.sample_from(&from, u) {
                 let w = crate::color::luminance(&glow(&l.volume, &y)) / pdf;
-                if w > 200. {
-                    println!("w {:.1} d {:.4}", w, (y - from).norm());
-                }
                 sum += w;
                 most = most.max(w);
             }
@@ -523,7 +520,7 @@ mod inside {
     /// (σ_a / σ_t) L_e (1 - exp(-σ_t t)), t the distance out of the box.
     #[test]
     fn test_light_from_inside_a_uniform_medium() {
-        let mut bad = vec![];
+        let mut bad: Vec<String> = vec![];
         for (albedo, density) in [(0.9, 2.), (0.0, 2.), (0.5, 0.3), (0.9, 8.)] {
             let s = SceneFile::from_string(format!(r#"{{
                 "width": 4, "height": 4, "background": [0, 0, 0],
@@ -532,8 +529,8 @@ mod inside {
                     "emission": [1, 1, 1] }} ]
             }}"#, density, a = albedo));
             let x = Vector3::new(0.2, 0.1, -0.1);
-            crate::geometry::seed_rand(std::env::var("SEED").map_or(4, |v| v.parse().unwrap()), 1);
-            let n: usize = std::env::var("N").map_or(200_000, |v| v.parse().unwrap());
+            crate::geometry::seed_rand(4, 1);
+            let n = 400_000;
             let mut sum = 0.;
             for _ in 0..n {
                 crate::path::begin();
@@ -551,36 +548,10 @@ mod inside {
                 reference += (1. - albedo) * (1. - (-density * t).exp());
             }
             let reference = reference / m as f64;
-            println!("albedo {} density {}: sampled {} reference {}", albedo, density, estimate, reference);
-            bad.push((estimate - reference).abs() > 0.02 * reference);
-        }
-        assert!(!bad.iter().any(|b| *b));
-    }
-}
-
-#[cfg(test)]
-mod transmit_probe {
-    use super::*;
-    use crate::scenefile::SceneFile;
-
-    #[test]
-    #[ignore]
-    fn probe_transmittance_inside() {
-        let s = SceneFile::from_string(r#"{
-            "width": 4, "height": 4, "background": [0, 0, 0],
-            "camera": { "location": [0, 0, -5], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
-            "objects": [ { "type": "volume", "min": [-1, -0.5, -0.8], "max": [1, 0.6, 0.8], "density": 2, "albedo": [0.9, 0.9, 0.9], "emission": [1, 1, 1] } ]
-        }"#.to_string());
-        let x = Vector3::new(0.2, 0.1, -0.1);
-        for d in [0.01, 0.1, 0.5] {
-            let r = Ray { ro: x, rd: Vector3::new(1., 0.2, 0.1).normalize() };
-            let n = 200_000;
-            let mut sum = 0.;
-            for _ in 0..n {
-                crate::path::begin();
-                sum += s.objects.transmittance(&r, d, f64::MIN_POSITIVE).rgb.x;
+            if (estimate - reference).abs() > 0.02 * reference {
+                bad.push(format!("albedo {} density {}: sampled {} against {}", albedo, density, estimate, reference));
             }
-            println!("d {}: {} vs {}", d, sum / n as f64, (-2. * d).exp());
         }
+        assert!(bad.is_empty(), "{:?}", bad);
     }
 }

@@ -1613,6 +1613,16 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
     let here = Vec2::new(x, z);
     let mut p = here;
     let mut jacobian = Vec3::ZERO;
+    // (On the CPU, a sea's hit inverts the map for its normal and then for its foam at the same
+    // point: the foam's takes the normal's, `last_source`.)
+    #[cfg(not(target_arch = "spirv"))]
+    let key = (s.tables.as_ptr() as usize, o.base, x.to_bits(), z.to_bits());
+    #[cfg(not(target_arch = "spirv"))]
+    if !gradient && o.lambda != 0.0 {
+        if let Some(p) = last_source::take(key) {
+            return (p, jacobian);
+        }
+    }
     if o.lambda != 0.0 {
         let rounds = if gradient { 4 } else { 3 };
         let mut round = 0;
@@ -1632,8 +1642,33 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
             }
             round += 1;
         }
+        #[cfg(not(target_arch = "spirv"))]
+        if gradient {
+            last_source::put(key, p);
+        }
     }
     (p, jacobian)
+}
+
+/// The last source `wave_source` found with its gradient on this thread, by the scene's tables,
+/// the sea and the point (bits), taken by the next call at the same point without it.
+#[cfg(not(target_arch = "spirv"))]
+mod last_source {
+    use glam::Vec2;
+    use std::cell::Cell;
+    type Key = (usize, u32, u32, u32);
+    thread_local! {
+        static LAST: Cell<Option<(Key, Vec2)>> = const { Cell::new(None) };
+    }
+    pub fn put(key: Key, p: Vec2) {
+        LAST.with(|c| c.set(Some((key, p))));
+    }
+    pub fn take(key: Key) -> Option<Vec2> {
+        LAST.with(|c| match c.take() {
+            Some((k, p)) if k == key => Some(p),
+            _ => None,
+        })
+    }
 }
 
 /// `WaveField::at`: the height of the tiles that displace, and the slopes of all; the choppy

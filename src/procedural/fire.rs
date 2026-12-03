@@ -9,26 +9,32 @@
 //! frame follows from its time alone: an animation renders its frames in any order, on any
 //! machine, and they agree where they meet. Here:
 //!
-//! * **Tongues.** A fire is several tongues on its fuel bed (a disc of `radius`), each a spine
-//!   from a seeded point on it, of its own height, the central ones taller.
+//! * **Tongues.** A fire is many tongues rising from its fuel bed (a disc of `radius`), each
+//!   from a seeded point on it, of its own height, the central ones taller. Air drawn in at the
+//!   base pushes them together as they rise, so a turbulent fire's spines lean in and its
+//!   tongues merge into a spire. A turbulent tongue is widest at its roots and drawn to a point;
+//!   a still flame (a candle's) is a teardrop, widest a third of the way up.
 //! * **Flicker.** Buoyant diffusion flames puff: the flame's neck pinches and its top breaks off
 //!   and rises, at a frequency that depends only on the fire's size, f ≈ 1.5 D^-½ Hz for a fuel
 //!   bed D metres across (B. M. Cetegen and T. A. Ahmed, "Experiments on the Periodic
 //!   Instability of Buoyant Plumes and Pool Fires", Combustion and Flame 93, 1993). Each
-//!   tongue's height pulses at f with its own phase, and a wave of bulges and necks travels up
-//!   it at the gas's speed, so blobs rise off its tip.
-//! * **Rising turbulence.** The spine wanders sideways and the flame's edge is broken by noise
-//!   (fractal, its finest eddies a fraction of the tongue) whose coordinates rise with the gas,
-//!   at about √(g H), so the wrinkles climb the flame as they do in a real one (the advected
-//!   noise of K. Perlin and F. Neyret, "Flow Noise", SIGGRAPH 2001 sketches, in its simplest
-//!   form: a uniform upward flow, so it never stretches).
+//!   tongue's height pulses at f with its own phase, and a wave of necks travels up the upper
+//!   flame at the gas's speed, so pieces break off its tips and rise.
+//! * **Rising turbulence.** Large eddies, the bed's size and stretched upwards as the rising gas
+//!   stretches them, sway the flame and lick it sideways; each tongue's spine wanders on its
+//!   own; small eddies break the edge, more higher up, so the upper flame shreds into licks
+//!   while the base stays whole. The noise's coordinates rise with the gas, at about √(g H), so
+//!   the wrinkles climb the flame as they do in a real one (the advected noise of K. Perlin and
+//!   F. Neyret, "Flow Noise", SIGGRAPH 2001 sketches, in its simplest form: a uniform upward
+//!   flow). The edge is sharp: the flame sheet is thin beside the flame.
 //! * **Wind** carries the gas sideways as it rises: the spine leans by the wind's speed times
 //!   the time to rise to each height.
 //! * **Soot and temperature.** The flame's luminosity is its soot's, glowing as a blackbody
 //!   (D. Q. Nguyen, R. Fedkiw and H. W. Jensen, "Physically Based Modeling and Animation of
-//!   Fire", SIGGRAPH 2002). Soot forms a little above the fuel (the base is soot-free), fills the
-//!   flame, and is hottest in its core low down, cooler at its edges and its tip, which
-//!   reddens. Its absorption follows Rayleigh's small-particle limit, σ_a = 36π n κ /
+//!   Fire", SIGGRAPH 2002). Soot forms a little above the fuel (the base is soot-free), grows
+//!   as the gas rises and burns out above the flames; it is hottest deep in the flames low down,
+//!   cooler at their edges and up to the tips, which redden: yellow-white low in the core,
+//!   orange above. Its absorption follows Rayleigh's small-particle limit, σ_a = 36π n κ /
 //!   ((n² - κ² + 2)² + 4 n² κ²) f_v / λ, about 4.9 f_v / λ for soot's index 1.57 - 0.56i (W. H.
 //!   Dalzell and A. F. Sarofim, "Optical Constants of Soot", Journal of Heat Transfer 91, 1969),
 //!   at 550 nm; by Kirchhoff's law it emits σ_a B(λ, T), as bright as Planck's law makes it on
@@ -95,8 +101,8 @@ impl Fire {
     /// A campfire: a fuel bed half a metre across, flames about 0.6 m high.
     pub fn campfire() -> Fire {
         Fire {
-            base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 7, time: 0., seed: 1,
-            wind: Vector3::zeros(), temperature: 1450., soot: 4e-7, turbulence: 1., resolution: 96,
+            base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
+            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 128,
         }
     }
 
@@ -116,14 +122,17 @@ impl Fire {
 
     fn tongues(&self) -> Vec<Tongue> {
         let mut rng = StdRng::seed_from_u64(self.seed);
+        let many = self.tongues > 1;
         (0..self.tongues.max(1)).map(|k| {
-            let (r, a) = if k == 0 { (0., 0.) } else { (0.7 * self.radius * rng.random_range(0.0..1.0f64).sqrt(), rng.random_range(0.0..2. * PI)) };
+            // The first in the middle, the rest over the bed, the outer ones shorter.
+            let (r, a) = if k == 0 { (0., 0.) } else { (0.85 * self.radius * rng.random_range(0.0..1.0f64).sqrt(), rng.random_range(0.0..2. * PI)) };
             let off = r / self.radius.max(1e-9);
-            let width = if self.tongues <= 1 { self.radius } else { self.radius * rng.random_range(0.35..0.6) };
+            let width = if many { self.radius * rng.random_range(0.2..0.38) } else { self.radius };
+            let tall = if k == 0 { 1.1 } else { rng.random_range(0.6..1.05) };
             Tongue {
                 at: Vector3::new(r * a.cos(), 0., r * a.sin()),
                 width,
-                height: self.height * rng.random_range(0.75..1.15) * (1. - 0.35 * off),
+                height: self.height * tall * (1. - 0.45 * off * off),
                 phase: rng.random_range(0.0..1.0),
                 noise: k as f64 * 17.31,
             }
@@ -134,67 +143,83 @@ impl Fire {
     pub fn bounds(&self) -> BBox {
         let top = 1.7 * self.height;
         let lean = self.wind.xz().norm() * top / self.rise() * 0.8;
-        let reach = self.radius * 1.3 + 0.25 * self.height * self.turbulence + lean;
+        let reach = self.radius * 1.4 + 0.3 * self.height * self.turbulence + lean;
         BBox::new(
             self.base + Vector3::new(-reach, 0., -reach),
             self.base + Vector3::new(reach, top, reach),
         )
     }
 
-    /// The flames' presence (0 to 1) and how far up the fire (as a share of its height) at `p`,
-    /// relative to the base.
-    fn flame(&self, p: &Vector3<f64>, tongues: &[Tongue], noise: &PerlinNoise) -> f64 {
-        if p.y < 0. {
-            return 0.;
+    /// The flames' presence (0 to 1) at `p`, relative to the base, and how deep in them (1 on a
+    /// spine, 0 at the edge).
+    fn flame(&self, p: &Vector3<f64>, tongues: &[Tongue], noise: &PerlinNoise) -> (f64, f64) {
+        let top = 1.7 * self.height;
+        if p.y < 0. || p.y > top {
+            return (0., 0.);
         }
         let (t, f, v) = (self.time, self.frequency(), self.rise());
-        let wind = Vector3::new(self.wind.x, 0., self.wind.z);
-        let mut absent = 1.;
+        let turbulence = self.turbulence;
+        let wild = turbulence.min(1.);
+        let u = p.y / self.height;
+        // The gas here left the base (y / v) seconds ago: the noise it carries is the noise
+        // there then, so the eddies climb the flame.
+        let rising = p.y - v * t;
+        // The large eddies, about the bed's size, stretched upwards as the rising gas stretches
+        // them, sway the flame and lick it sideways, more higher up.
+        let eddy = self.radius.max(0.2 * self.height);
+        let sway = turbulence * eddy * (0.1 + 0.8 * u.min(1.5));
+        let (ex, ey, ez) = (p.x / eddy, rising / (2.5 * eddy), p.z / eddy);
+        let drift = t * f * 0.25;
+        let warp = Vector3::new(
+            noise.fbm(ex + 31.7, ey, ez + drift, 3, 0.5, 2.0),
+            0.,
+            noise.fbm(ex - 12.9, ey + 57.3, ez - drift, 3, 0.5, 2.0),
+        ) * sway;
+        let wind = Vector3::new(self.wind.x, 0., self.wind.z) * (p.y / v * 0.8);
+        let q = p - wind - warp;
+        // The nearest spine, as a share of its tongue's width there.
+        let mut nearest = f64::INFINITY;
         for k in tongues {
             // The tongue's height now: pulsing at the puffing frequency, and wandering.
-            let h = k.height * (1. + 0.18 * self.turbulence.min(1.) * (2. * PI * (f * t + k.phase)).sin()
-                + 0.12 * self.turbulence.min(1.) * noise.noise(t * f * 0.6, k.noise, 0.5));
-            let s = p.y / h;
-            if s > 1.6 {
+            let h = k.height * (1. + 0.15 * wild * (2. * PI * (f * t + k.phase)).sin()
+                + 0.12 * wild * noise.noise(t * f * 0.6, k.noise, 0.5));
+            let s = q.y / h;
+            if s >= 1. {
                 continue;
             }
-            // The gas here left the base (y / v) seconds ago: the noise it carries is the
-            // noise there then.
-            let rising = p.y - v * t;
-            let eddy = k.width.max(0.15 * h);
-            // The spine: leaning with the wind, wandering more higher up.
-            let sway = self.turbulence * 0.3 * h * s.powf(1.5);
+            // Air drawn in at the base pushes the flames together as they rise: the spines
+            // lean in towards the fire's axis, and a turbulent fire's tongues merge.
+            // Each tongue's spine wanders on its own besides, more higher up.
+            let lick = 1.1 * turbulence * k.width * s.powf(1.1);
             let wander = Vector3::new(
-                noise.noise(k.noise + 3.1, rising / (2. * eddy), t * f * 0.3),
+                noise.noise(k.noise + 3.1, rising / (3. * k.width), drift),
                 0.,
-                noise.noise(k.noise + 7.7, rising / (2. * eddy), t * f * 0.3 + 4.2),
-            ) * sway;
-            let centre = k.at + wind * (p.y / v * 0.8) + wander;
-            // The profile: a teardrop, widest a third of the way up, the tip drawn out and
-            // broken into blobs (by the noise below) past its height.
-            let radius = k.width * if s < 1. {
-                (0.55 + 1.4 * s).min(1.) * (1. - s).powf(0.45).max(0.25)
-            } else {
-                0.25 * (1. - (s - 1.) / 0.6).max(0.)
-            };
-            if radius <= 0. {
-                continue;
-            }
-            let d = Vector3::new(p.x - centre.x, 0., p.z - centre.z).norm();
-            let rho = d / radius;
-            if rho > 2.5 {
-                continue;
-            }
-            // Necks and bulges rising at the gas's speed, a wavelength v / f apart.
-            let neck = 1. + 0.25 * self.turbulence.min(1.) * s.min(1.) * (2. * PI * (f * t + k.phase - p.y * f / v)).cos();
-            // The edge broken by rising eddies, more higher up.
-            let q = Vector3::new(p.x - k.at.x, rising, p.z - k.at.z) / (0.6 * eddy);
-            let ragged = (0.25 + 0.75 * s.min(1.2)) * self.turbulence * 0.55 * noise.fbm(q.x, q.y, q.z + k.noise, 3, 0.5, 2.0);
-            let x = rho / neck + ragged;
-            let present = 1. - smoothstep(0.55, 1.0, x);
-            absent *= 1. - present;
+                noise.noise(k.noise + 7.7, rising / (3. * k.width), drift + 4.2),
+            ) * lick;
+            let centre = k.at * (1. - 0.45 * wild * s.powf(0.8)) + wander;
+            // The profile: a turbulent tongue widest at its roots and drawn to a point; a still
+            // flame (a candle's) a teardrop, widest a third of the way up.
+            let pointed = (1. - s).powf(0.55) * (0.65 + 0.35 * smoothstep(0., 0.15, s));
+            let teardrop = (0.55 + 1.4 * s).min(1.) * (1. - s).powf(0.45);
+            let radius = k.width * (pointed * wild + teardrop * (1. - wild));
+            let d = Vector3::new(q.x - centre.x, 0., q.z - centre.z).norm();
+            nearest = nearest.min(d / radius.max(1e-9));
         }
-        1. - absent
+        if nearest > 3. {
+            return (0., 0.);
+        }
+        // Necks travelling up at the gas's speed, a wavelength v / f apart, pinching the upper
+        // flame so pieces break off and rise.
+        let neck = 1. + 0.45 * wild * smoothstep(0.3, 1., u)
+            * (2. * PI * (f * t - p.y * f / v)).cos();
+        // Small eddies break the edge, stretched upwards and rising, more higher up.
+        let small = 0.3 * eddy;
+        let ragged = turbulence * (0.2 + 1.1 * u.min(1.2))
+            * noise.fbm(q.x / small, rising / (2.5 * small), q.z / small + 7.1, 4, 0.55, 2.1);
+        let x = nearest / neck.max(0.2) + ragged;
+        // A sharp edge: the flame sheet is thin beside the flame.
+        let present = 1. - smoothstep(0.85, 1.0, x);
+        (present, (1. - x).clamp(0., 1.))
     }
 
     /// The soot's volume fraction (relative to its peak) and its temperature (K) on a grid over
@@ -212,15 +237,18 @@ impl Fire {
             let at = |k: usize, m: usize| (k as f64 + 0.5) / m as f64;
             let p = Vector3::new(bounds.min.x + at(x, n[0]) * size.x, at(y, n[1]) * size.y, bounds.min.z + at(z, n[2]) * size.z)
                 - Vector3::new(self.base.x, 0., self.base.z);
-            let f = self.flame(&p, &tongues, &noise);
+            let (f, depth) = self.flame(&p, &tongues, &noise);
             if f <= 0. {
                 return (0., 0.);
             }
             let up = p.y / self.height;
-            // No soot at the very base, where the fuel's vapour meets the air and burns blue.
-            let soot = f * smoothstep(0.0, 0.12, up);
-            // Hottest in the core low down, cooler at the edges and the tip.
-            let heat = f.powf(0.4) * (1. - 0.22 * up.min(1.6));
+            // No soot at the very base, where the fuel's vapour meets the air and burns blue;
+            // more as it rises and grows, until above the flames it burns out or leaves as smoke.
+            let soot = f * smoothstep(0.0, 0.1, up) * (0.55 + 0.45 * smoothstep(0., 0.8, up))
+                * (1. - 0.6 * smoothstep(1.0, 1.6, up));
+            // Hottest deep in the flames low down; cooler at their edges, and up to the tips,
+            // which redden.
+            let heat = (0.7 + 0.3 * depth.sqrt()) * (1. - 0.32 * smoothstep(0.1, 1.4, up));
             let kelvin = 600. + (self.temperature - 600.) * heat;
             (soot as f32, kelvin as f32)
         }).collect();
@@ -331,5 +359,59 @@ mod tests {
         let near = Fire { time: 0.005, ..fire.clone() }.bake().2;
         let step: f32 = near.iter().zip(&soot).map(|(a, b)| (a - b).abs()).sum::<f32>() / soot.iter().sum::<f32>();
         assert!(step < moved / 3., "{} {}", step, moved);
+    }
+}
+
+#[cfg(test)]
+mod look {
+    use super::*;
+
+    /// The baked flames seen from the front, emission summed along z, at several times: a
+    /// quick look at their shape without the renderer's noise, for tuning it.
+    /// `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_flames -- --ignored`.
+    #[test]
+    #[ignore]
+    fn look_at_the_flames() {
+        let out = std::env::var("RAYS_FIRE_LOOK").unwrap();
+        let times = [0., 0.1, 0.2, 0.3, 0.45, 0.6];
+        use crate::spectrum::{planck, spectrum_to_xyz, xyz_to_srgb};
+        let unit = spectrum_to_xyz(|l| planck(l, 1600.)).y;
+        let table: Vec<crate::color::Color> = (0..=150).map(|k| {
+            let kelvin = 600. + 10. * k as f64;
+            xyz_to_srgb(&(spectrum_to_xyz(|l| planck(l, kelvin) * 550. / l) / unit))
+        }).collect();
+        let mut panels = vec![];
+        for &t in &times {
+            let fire = Fire { time: t, ..Fire::campfire() };
+            let (_, n, soot, kelvin) = fire.bake();
+            let mut img = vec![[0f64; 3]; n[0] * n[1]];
+            for z in 0..n[2] {
+                for y in 0..n[1] {
+                    for x in 0..n[0] {
+                        let i = x + n[0] * (y + n[1] * z);
+                        let (s, k) = (soot[i] as f64, kelvin[i] as f64);
+                        if s > 0. && k > CUTOFF {
+                            let c = table[(((k - 600.) / 10.).round() as usize).min(150)];
+                            let b = s;
+                            let o = &mut img[x + n[0] * (n[1] - 1 - y)];
+                            o[0] += b * c.rgb.x; o[1] += b * c.rgb.y; o[2] += b * c.rgb.z;
+                        }
+                    }
+                }
+            }
+            panels.push((n, img));
+        }
+        let (w, h) = (panels[0].0[0], panels[0].0[1]);
+        let mut buf = image::RgbImage::new((w * panels.len()) as u32, h as u32);
+        for (k, (n, img)) in panels.iter().enumerate() {
+            for y in 0..n[1].min(h) {
+                for x in 0..n[0].min(w) {
+                    let c = img[x + n[0] * y];
+                    let px = c.map(|v| (255. * (1. - (-v * 0.15).exp()).powf(1. / 2.2)) as u8);
+                    buf.put_pixel((k * w + x) as u32, y as u32, image::Rgb(px));
+                }
+            }
+        }
+        buf.save(out).unwrap();
     }
 }

@@ -8854,14 +8854,14 @@
         {"name": "style", "kind": "string", "default": "campfire", "doc": "\"campfire\" or \"candle\": the rest's defaults."},
         {"name": "radius", "kind": "number", "default": 0.25, "doc": "The fuel bed's radius, m.", "min": 0.0001},
         {"name": "height", "kind": "number", "default": 0.6, "doc": "The flames' mean height, m.", "min": 0.001},
-        {"name": "tongues", "kind": "integer", "default": 7, "doc": "How many tongues of flame.", "min": 1},
+        {"name": "tongues", "kind": "integer", "default": 12, "doc": "How many tongues of flame.", "min": 1},
         {"name": "time", "kind": "number", "default": 0, "doc": "The time, s: animate by this."},
         {"name": "seed", "kind": "integer", "default": 1, "doc": "The flames' seed."},
         {"name": "wind", "kind": "vec3", "default": [0, 0, 0], "doc": "The wind, m/s: leans the flames."},
-        {"name": "temperature", "kind": "number", "default": 1450, "doc": "The soot's hottest temperature, K.", "min": 801},
+        {"name": "temperature", "kind": "number", "default": 1600, "doc": "The soot's hottest temperature, K.", "min": 801},
         {"name": "soot", "kind": "number", "default": 4e-07, "doc": "The soot's peak volume fraction.", "min": 0},
         {"name": "turbulence", "kind": "number", "default": 1, "doc": "How turbulent: 0 for a still flame, 1 for a wood fire.", "min": 0},
-        {"name": "resolution", "kind": "integer", "default": 96, "doc": "Voxels up the flames' box.", "min": 8, "max": 512},
+        {"name": "resolution", "kind": "integer", "default": 128, "doc": "Voxels up the flames' box.", "min": 8, "max": 512},
         {"name": "light", "kind": "boolean", "default": true, "doc": "Whether to sample it as a light."}
       ]
     },

@@ -15,18 +15,28 @@ After Lamorlette and Foster ("Structural Modeling of Flames for a Production Env
 SIGGRAPH 2002): nothing is simulated, so a frame follows from its `time` alone. Animate by
 stepping `time` (`scripts/animate.py` does), render frames in any order, on any machine.
 
-- **Tongues** rise from seeded points on the fuel bed (`radius`), each a teardrop about a spine
-  that leans with the `wind` (by the time the gas takes to rise) and wanders more higher up.
+- **Tongues** (a dozen for a campfire) rise from seeded points on the fuel bed (`radius`), each
+  about a spine that leans with the `wind` (by the time the gas takes to rise) and wanders more
+  higher up. Air drawn in at the base pushes them together, so they merge into a spire. A
+  turbulent tongue is widest at its roots and drawn to a point; a candle's is a teardrop.
 - **Flicker** is the puffing of buoyant flames, at Cetegen and Ahmed's f ≈ 1.5 / √D Hz for a bed
   D metres across: each tongue's height pulses at f, and necks and bulges travel up it at the
   gas's speed √(g H), so blobs break off its tip.
-- **Turbulence** breaks the edges with fractal noise whose coordinates rise with the gas, so the
-  wrinkles climb the flame (flow noise in its simplest form: a uniform flow, never stretching).
-- **Soot and temperature**: no soot at the very base, hottest low in the core, cooler at the
-  edges and tip, which redden.
+- **Turbulence**: large eddies, stretched upwards, sway and lick the flame sideways; small ones
+  break its edge, more higher up, so the upper flame shreds into licks while the base stays
+  whole. The noise rises with the gas, so the wrinkles climb the flame. Edges are sharp.
+- **Soot and temperature**: no soot at the very base; more as the gas rises, burning out above.
+  Hottest deep in the flames low down (yellow-white), cooler at the edges and up to the tips
+  (orange to red).
+
+To tune the shape without rendering, `RAYS_FIRE_LOOK=out.png cargo test --release
+look_at_the_flames -- --ignored` draws the baked flames at several times.
+
+The renderer's default camera has a wide aperture (0.2 m); for a fire a metre or two away set
+`"aperture"` to a few millimetres, or the flames are blurred.
 
 The field is baked onto two grids over the fire's box (`resolution` voxels up it): soot volume
-fraction and temperature, so the noise is paid for once a frame (a campfire at 96 voxels: a
+fraction and temperature, so the noise is paid for once a frame (a campfire at 128 voxels: a
 fraction of a second on all cores).
 
 ## How bright

@@ -677,6 +677,9 @@ pub struct Carve {
     pub falls: Vec<Fall>,
     /// Each fall's course and the index of its lip.
     lips: std::collections::HashSet<(usize, usize)>,
+    /// For each fall, the segment its river runs on in below it, if on its own course (a
+    /// knickpoint's gorge).
+    heads: Vec<Option<u32>>,
 }
 
 impl Carve {
@@ -721,7 +724,9 @@ impl Carve {
                 }
             }
         }
-        let mut carve = Carve { courses, segments, grid, cell, falls, lips };
+        let heads = falls.iter().map(|f| segments.iter().position(|s| s.course as usize == f.course && !s.drop
+            && courses[f.course].get(f.lip + 1).is_some_and(|v| v.kind != Kind::Falling && v.node.p == s.a.node.p)).map(|k| k as u32)).collect();
+        let mut carve = Carve { courses, segments, grid, cell, falls, lips, heads };
         carve.land_falls();
         carve
     }
@@ -808,28 +813,48 @@ impl Carve {
                 nearest.insert(s.course, (r, level + s.freeboard(t) + (r - half).max(0.) * s.valley(t, s.gorge()).1, half));
                 continue;
             }
-            let deepest = deepest.max(least);
-            let wide = half + widen.min(TUCK.0 * half + 0.5 * TUCK.1);
-            // The channel the hydraulics have (`hydraulics::parabola`): a parabola as deep as
-            // the water at its centre plus the freeboard, through the water's edge, so as wide
-            // as the river in flood, its bed above the water bare beside it; the floodplain at
-            // its rim, flat at the bankfull level; and the valley's side rising beyond it.
-            let freeboard = s.freeboard(t);
-            let rim = s.rim(t, wide, deepest);
-            let (floodplain, side) = s.valley(t, s.gorge());
-            let plain = rim + floodplain;
-            let h = if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
-                else { level + freeboard + (r - plain).max(0.) * side };
-            nearest.insert(s.course, (r, h, half));
+            nearest.insert(s.course, (r, Carve::profile(s, t, r, (half, level, deepest), least, widen), half));
         }
         let mut best: Option<(f64, f64)> = None;
         for &(_, h, half) in nearest.values() {
             if best.is_none_or(|(b, _)| h < b) { best = Some((h, half)); }
         }
-        for f in &self.falls {
+        for (f, head) in self.falls.iter().zip(&self.heads) {
             if let Some((h, half)) = f.alcove(q) && best.is_none_or(|(b, _)| h < b) { best = Some((h, half)); }
+            // In front of a knickpoint's lip, the gorge below it too, rounded about its first
+            // node: its walls close round the pool. (Where the fall's drop was nearest, the
+            // ground beside the alcove stood uncut to where the gorge began, a block either side
+            // of the fall faced across its head.) Never behind the lip, which holds the level.
+            let ahead = (q[0] - f.node.p[0]) * f.along[0] + (q[1] - f.node.p[1]) * f.along[1];
+            if let Some(&k) = head.as_ref() && ahead > 0. {
+                let s = &self.segments[k as usize];
+                let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+                if r <= s.reach() {
+                    let (half, level, deepest) = s.at(t);
+                    let h = Carve::profile(s, t, r, (half, level, deepest), least, widen);
+                    if best.is_none_or(|(b, _)| h < b) { best = Some((h, half)); }
+                }
+            }
         }
         best
+    }
+
+    /// The surface of segment `s`'s channel `r` from its centreline at fraction `t` along (where
+    /// its half width, level and deepest are `at`), at least `least` deep and `widen` wider
+    /// (`surface_deeper`): the channel the hydraulics have (`hydraulics::parabola`), a parabola
+    /// as deep as the water at its centre plus the freeboard, through the water's edge, so as
+    /// wide as the river in flood, its bed above the water bare beside it; the floodplain at its
+    /// rim, flat at the bankfull level (none in a gorge); and the valley's side rising beyond.
+    fn profile(s: &Segment, t: f64, r: f64, at: (f64, f64, f64), least: f64, widen: f64) -> f64 {
+        let (half, level, deepest) = at;
+        let deepest = deepest.max(least);
+        let wide = half + widen.min(TUCK.0 * half + 0.5 * TUCK.1);
+        let freeboard = s.freeboard(t);
+        let rim = s.rim(t, wide, deepest);
+        let (floodplain, side) = s.valley(t, s.gorge());
+        let plain = rim + floodplain;
+        if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
+            else { level + freeboard + (r - plain).max(0.) * side }
     }
 
     /// How much of the carving a mesh of spacing `local` draws, for a river of half width

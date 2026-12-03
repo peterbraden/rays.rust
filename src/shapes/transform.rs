@@ -217,7 +217,9 @@ impl Geometry for Transform {
     }
 
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
-        if let Some(prims) = self.flatten_faces() {
+        // (Primitives a light can be sampled by: not a shape the kernels intersect by its own
+        // formula.)
+        if let Some(prims) = self.flatten_faces().filter(|p| !p.iter().any(|(q, _)| q.is_analytic())) {
             return Some(prims);
         }
         // Stretched, a sphere's triangles are its ellipsoid's to as small a part (and their

@@ -383,6 +383,15 @@ Goal: render sequences of frames at times t, eg. ocean waves evolving.
 
 ### Known
 
+- Fog and haze now come from the boundary layer's sounding (`weather::boundary_layer`,
+  `procedural::fog`, `"boundary_layer"`; docs/weather.md): surface and capping inversions,
+  moisture and aerosol, with fog where the air is chilled below its dew point, pooling in
+  valleys and maturing into a saturated layer, and the weather's cumulus decided by a thermal's
+  ascent through the same sounding. `"fog"` (`HomogenousFog`) and `"valley_fog"` remain as
+  shapes given by hand. Open: fog's own radiative cooling and its burning off through a
+  morning in time (done: `Weather::surface_budget`); advection fog carried by the wind; the
+  skysphere's aerosol (done: it takes the boundary layer's, `share_haze_with_sky`).
+
 - The earlier `volumetrics` branch is fully merged. The only unmerged volumetric work is
   `feature-sky-clouds` (see 7).
 - `HomogenousFog` is an infinite medium, now sampled with Beer-Lambert (#43). It is implemented
@@ -3738,6 +3747,19 @@ facet: 19 near-black pixels against the march's 1). 367k triangles, built in 0.0
 - The GPU at 600x600: intersect 0.981 to 0.589 s, difference 0.06 levels. At full size the
   render 24.1 to 20.4 s, intersect 13.2 to 9.1 s. What intersect is left is the boat and the
   smooth sea's own kernel: next to look at.
+
+The boat wasn't the rest of intersect: with nothing in the scene but the sky the kernel took
+0.366 s at 600x600, the boat alone 0.351 s; the trivial `start_paths`, which also reads and
+writes each path and appends it to a queue, takes a sixth of that. Halving the traversal's stack
+saved 3%. Leaving code out of the kernel did it: without the march, boat alone 0.300 s; without
+crepuscular rays' sampling as well, 0.101 s, though neither ran. Now the kernels take only a
+meshed sea and have no march, and crepuscular sampling is in its own intersection kernels
+(`pathtrace::Crepuscular`) for scenes that have it. ocean-boat at full size: 20.4 to 15.0 s,
+intersect 9.1 to 3.4 s.
+
+Known: on Metal, a kernel's code costs every path through it whether it runs or not (registers
+or occupancy, by the pattern; no profiler here to say which). Assumed: the same holds of the
+shading kernels and of each primitive's intersection code in `intersect_prim`.
 
 Steps:
 1. `ocean::SeaMesh`: rings of triangles about the centre, on the sphere or plane, faded as the

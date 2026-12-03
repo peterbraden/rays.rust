@@ -1332,15 +1332,13 @@ impl Ocean {
         let tiles = &self.waves.tiles;
         // (The kernel wraps a tile's indices by a mask.)
         assert!(tiles.iter().all(|t| t.n.is_power_of_two()), "a wave tile's size must be a power of two");
-        let header = 15 + 4 * tiles.len();
+        let header = 14 + 4 * tiles.len();
         let mut out = vec![
             self.planet_radius.unwrap_or(0.) as f32, self.detail_center.x as f32, self.detail_center.y as f32, self.detail_distance as f32,
             self.waves.max_height as f32, self.waves.max_slope as f32, tiles.len() as f32, DISPLACED.min(tiles.len()) as f32,
             self.waves.lambda as f32, 0.,
             // (The planet's centre in the render's frame, and its `excess`: laid out with it.)
             0., 0., 0., 0.,
-            // (Its displaced part the primitives' or the march's: `pathtrace::OCEAN_MESHED`.)
-            if self.flattened.get().is_some() { 1. } else { 0. },
         ];
         let mut at = header;
         for t in tiles {

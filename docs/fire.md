@@ -50,8 +50,11 @@ sample, as production renderers do (Huang, Kutz, Li and Chiang, "Unbiased Emissi
 Scattering Importance Sampling For Heterogeneous Volumes", SIGGRAPH 2021 talks):
 
 - At build, its box is divided into about 32,000 cells and σ_a L_e integrated over each on a
-  lattice: how much each emits, and how often it is chosen. 2% of samples are uniform over the
-  box, so a cell the lattice missed is still sampled.
+  lattice: how much each emits. The cells that emit are lights in a light BVH (pbrt's,
+  `src/light_bvh.rs`), so a point chooses among them by power over distance: from inside a
+  thick glowing medium the bright cells beside it, not only the brightest far off. 2% of
+  samples are uniform over the box, so a cell the lattice missed is still sampled. A point
+  near a cell samples it by direction, then along the chord, so 1/d² has no spike.
 - A sample is a point y in the volume with density p(y); its light at x is
   T σ_a L_e f / (p d²). That is an area light's estimate with σ_a L_e as the emission and p d² as
   the density per steradian, so the volume is a shape that samples itself

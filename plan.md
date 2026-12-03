@@ -3925,7 +3925,10 @@ right; until then a fire scene is the host's, or uses the point-light fallback.
   collisions weighted by the power heuristic against it. Tested: the wavefront, the path tracer
   and the medium unsampled agree tile by tile, and doubling the collisions' emission fails the
   test. On a campfire scene at 16 samples, the ground and stones are lit smoothly where the
-  collisions alone gave fireflies (1.6 s against 1.1 s at 480×320).
+  collisions alone gave fireflies (1.6 s against 1.1 s at 480×320). Cells are chosen by a
+  light BVH over them (power over distance): chosen by power alone, a point inside a thick
+  scattering glow rarely took the bright cells beside it and weighed them heavily when it did,
+  so estimates there were heavy-tailed (±4% between seeds at 2M samples, now within 2%).
 - Step 4: `"fire"`, styles campfire and candle; a campfire in `stress-test.json` beside the
   grid plume, which is now a light too. A 24-frame second at 320×214, 24 samples: 1.4 s a frame,
   the bake included.

@@ -417,11 +417,6 @@ impl MaterialModel for RiverWater {
     }
 }
 
-/// How much of the light falling on a fall's aerated water it sends back, and on through it,
-/// before its streaks (a model choice: together under one, its foam's albedo for the first).
-const REFLECTED: f64 = 0.55;
-const THROUGH: f64 = 0.35;
-
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
 /// breaks up after falling `breakup` metres: whole above that; below, drops spreading apart,
 /// thinning to three fifths over some break-up lengths (a model choice: the drops of a broken
@@ -431,14 +426,30 @@ pub fn curtain(z: f64, breakup: f64) -> f64 {
     if z <= breakup { 1. } else { (-(z - breakup) / (4. * breakup + 20.)).exp().max(0.6) }
 }
 
-/// A waterfall's falling water: aerated, so white, streaked down its fall, and once broken up
-/// into drops, partly see-through (`curtain`), in streaks. A ray that misses the drops passes
-/// on.
-pub struct FallingWater {
+/// Bubbles' and drops' asymmetry parameter: they scatter mostly forwards, refracting light
+/// through and about them (about 0.85 for bubbles in water, and for drops in air).
+const BUBBLE_G: f64 = 0.85;
+/// Pure water's absorption coefficients in the red, green and blue, per metre (Pope and Fry).
+const WATER_ABSORPTION: [f64; 3] = [0.35, 0.06, 0.015];
+/// Light diffused by aerated water travels about this many transport mean free paths in it
+/// (a model choice: tens, as in snow's and foam's diffuse reflection), at most a few of its
+/// thicknesses.
+const DIFFUSED_PATHS: f64 = 20.;
+
+/// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
+/// much of its water is aerated, so how many bubbles (or, broken up, drops) a ray crosses, and
+/// so how much light its surface reflects, how much it diffuses back and on through it, and how
+/// much passes straight through. Glassy at the lip, where only the approach flow's own
+/// whitewater is aerated; whitening as the disturbance of its surfaces grows into it, the
+/// faster the more turbulent the flow it left (`Jet::aerated`), in streaks down the fall where
+/// the turbulence is more or less, and soonest at its edges, torn by the air; broken into drops
+/// below its break-up length, with gaps between them.
+#[derive(Clone)]
+pub struct FallOptics {
     pub frame: Frame,
-    /// The lip's level and the jet's break-up length, metres.
+    /// The lip's level, metres.
     pub top: f64,
-    pub breakup: f64,
+    pub jet: crate::terrain::hydraulics::Jet,
     pub noise: crate::noise::PerlinNoise,
     /// The lip's middle (scene), the way across the fall (scene, unit) and the jet's half
     /// width at the lip, metres: its edges fray (`edge`).
@@ -447,8 +458,24 @@ pub struct FallingWater {
     pub half: f64,
 }
 
-impl FallingWater {
+/// The light a ray meeting a fall's water at a point meets: what its surface reflects as a
+/// mirror (`specular`), what passes straight through (`direct`), and of the rest, what is
+/// diffused back (`back`) and on (`on`); the colour water's absorption leaves on light diffused
+/// in it (`tint`) and on light crossing it (`clear`).
+#[derive(Clone, Copy, Debug)]
+pub struct FallLight {
+    pub specular: f64,
+    pub direct: f64,
+    pub back: f64,
+    pub on: f64,
+    pub tint: [f64; 3],
+    pub clear: [f64; 3],
+}
+
+impl FallOptics {
     fn fallen(&self, p: &Vector3<f64>) -> f64 { self.top - self.frame.on_planet(p).1 }
+
+    fn sideways(&self, p: &Vector3<f64>) -> f64 { (p - self.lip).dot(&self.across) }
 
     /// How much of the curtain at `p`, `z` below the lip, is water for being near its edges: all
     /// of it in the middle half of its width, thinning to none at its edge, the line between
@@ -456,52 +483,120 @@ impl FallingWater {
     /// drops; cut straight, it was a band like a spillway's).
     fn edge(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let half = self.half + crate::terrain::rivers::SPREAD * z;
-        let y = (p - self.lip).dot(&self.across);
+        let y = self.sideways(p);
         let wander = self.noise.fbm(y.signum() * 2.3 + 0.7, z / 5., 0.41, 3, 0.5, 2.) - 0.5;
         1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
     }
+
+    /// Whether there is water at `p`: in a broken-up jet, the drops fall in streaks, noise
+    /// stretched down the fall, open where it is below the share of the curtain that isn't
+    /// water (`curtain`, `edge`). (Chosen at random for each sample, the drops were a speckle
+    /// like gravel.)
+    pub fn water(&self, p: &Vector3<f64>) -> bool {
+        let z = self.fallen(p);
+        let gaps = self.noise.fbm(p.x / 0.25 + 3.7, p.z / 0.25 + 1.3, z / 4., 3, 0.5, 2.);
+        gaps >= 1. - curtain(z, self.jet.breakup) * self.edge(p, z)
+    }
+
+    /// The turbulence at `p`, `z` below the lip: the fall's own, more or less in streaks down
+    /// it (noise long down the fall and narrow across it: the approach flow's eddies, drawn out
+    /// as the jet accelerates), and up to twice and a half at its edges, where the air tears at
+    /// it and its side walls' boundary layers left it.
+    fn turbulence(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        let y = self.sideways(p);
+        let half = (self.half + crate::terrain::rivers::SPREAD * z).max(0.1);
+        let streak = 2. * self.noise.fbm(y / 0.35 + 11.3, z / 4. + 0.3, 5.1, 3, 0.5, 2.) - 1.;
+        self.jet.turbulence * (1. + 0.6 * streak).max(0.2) * (1. + 1.5 * smoothstep(0.6, 1., y.abs() / half))
+    }
+
+    /// The light at a point `p` of the water, met at `cos` to the curtain's normal.
+    pub fn light(&self, p: &Vector3<f64>, cos: f64) -> FallLight {
+        let z = self.fallen(p).max(0.);
+        let cos = cos.abs().max(0.05);
+        let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
+        // Broken up, all of it is drops in air.
+        let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
+        use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
+        // The disturbed layer takes in air as it deepens: at first the disturbance only
+        // ruffles the surfaces, so its air grows with it, to a self-aerated layer's half once
+        // it reaches through the jet (with a whole air layer from the first millimetres, a
+        // jet was white at its lip). It swells by the air in it; the bubbles in it scatter.
+        let air = AIR * aerated;
+        let bulked = aerated * thickness / (1. - air);
+        let tau = bubbles_optical_depth(bulked, air, BUBBLE) / cos;
+        // Two streams through the slab (Kubelka and Munk's for a conservative scatterer, its
+        // optical depth reduced by the forward peak): back R = τ' / (2 + τ'), through in all
+        // 2 / (2 + τ'), of which e^-τ unscattered.
+        let reduced = (1. - BUBBLE_G) * tau;
+        let back = reduced / (2. + reduced);
+        let direct = (-tau).exp();
+        let on = (2. / (2. + reduced) - direct).max(0.);
+        // The surface: Fresnel's reflection off the glassy water (Schlick's, water's 2%); where
+        // it is aerated the surface is broken, its reflection part of the diffusion.
+        let fresnel = 0.02 + 0.98 * (1. - cos).powi(5);
+        let specular = fresnel * (1. - aerated);
+        // Water's absorption along the paths: across it unscattered; diffused, some tens of
+        // transport mean free paths, at most a few thicknesses.
+        let transport = BUBBLE / (1.5 * air.max(1e-3) * (1. - BUBBLE_G));
+        let diffused = (DIFFUSED_PATHS * transport).min(3. * (bulked + (1. - aerated) * thickness));
+        let across = thickness / cos;
+        let (tint, clear) = (WATER_ABSORPTION.map(|a| (-a * diffused).exp()), WATER_ABSORPTION.map(|a| (-a * across).exp()));
+        FallLight { specular, direct, back, on, tint, clear }
+    }
+}
+
+/// A waterfall's falling water, as its hydraulics make it (`FallOptics`): a ray that misses
+/// its drops passes on; one that meets its water is reflected by its surface, or passes
+/// straight through, or is diffused back or on through it by its bubbles, translucent as a
+/// leaf is (`material::leaf`), so a fall glows with the sun or the bright sky behind it.
+pub struct FallingWater {
+    pub optics: FallOptics,
 }
 
 impl MaterialModel for FallingWater {
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
-        let z = self.fallen(&intersection.point);
-        // Between the drops, which fall in streaks: noise stretched down the fall, open where it
-        // is below the share of the curtain that isn't water. (Chosen at random for each
-        // sample, the drops were a speckle like gravel.)
         let p = intersection.point;
-        let gaps = self.noise.fbm(p.x / 0.25 + 3.7, p.z / 0.25 + 1.3, z / 4., 3, 0.5, 2.);
-        if gaps < 1. - curtain(z, self.breakup) * self.edge(&p, z) {
-            // Between the drops: on, unchanged.
-            let ro = intersection.point + r.rd.normalize() * 2. * crate::material::functions::surface_offset(intersection, s);
-            return ScatteredRay { emit: Color::black(), attenuate: Color::white(), light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) };
-        }
-        // Streaks down the fall: the aerated water's albedo varies across it. Translucent, as a
-        // leaf is (`material::leaf`): a sheet of aerated water and spray sends a third of the
-        // light on through it, diffused (a model choice), so a fall glows with the sun or the
-        // bright sky behind it; it only reflected, and in the shade of its cliff was grey.
-        let streak = (0.75 + 0.4 * self.noise.fbm(p.x / 0.4, p.z / 0.4, z / 6., 3, 0.5, 2.)).min(1.1);
-        let (reflected, through) = (REFLECTED * streak, THROUGH * streak);
+        let on = |attenuate: Color| {
+            let ro = p + r.rd.normalize() * 2. * crate::material::functions::surface_offset(intersection, s);
+            ScatteredRay { emit: Color::black(), attenuate, light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) }
+        };
+        if !self.optics.water(&p) { return on(Color::white()); }
         let near = intersection.facing(r);
+        let cos = r.rd.normalize().dot(&near.normal).abs();
+        let l = self.optics.light(&p, cos);
+        let u = rand();
+        if u < l.specular {
+            // Reflected by the glassy surface, as a mirror.
+            let d = r.rd.normalize();
+            let rd = d - 2. * d.dot(&near.normal) * near.normal;
+            let ro = p + near.normal * 2. * crate::material::functions::surface_offset(&near, s);
+            return ScatteredRay { emit: Color::black(), attenuate: Color::white(), light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd }) };
+        }
+        // (The rest, 1 - specular, shared as the slab shares it.)
+        if u < l.specular + (1. - l.specular) * l.direct {
+            return on(Color::new(l.clear[0], l.clear[1], l.clear[2]).as_reflectance());
+        }
+        // Diffused: back from its near side or on from its far side, by the shares of the
+        // light the slab scatters.
+        let back = l.back / (l.back + l.on).max(1e-12);
+        let tint = Color::new(l.tint[0], l.tint[1], l.tint[2]);
+        let (cr, ct) = ((tint * back).as_reflectance(), (tint * (1. - back)).as_reflectance());
         let far = Intersection { point: near.point - near.normal * 2. * crate::material::functions::surface_offset(&near, s), normal: -near.normal, ..near };
-        let (cr, ct) = (Color::new(reflected, reflected, reflected).as_reflectance(), Color::new(through, through, through).as_reflectance());
         let emit = crate::material::functions::direct_lighting(cr, &near, s) + crate::material::functions::direct_lighting(ct, &far, s);
-        let p_reflect = reflected / (reflected + through);
-        let continued = if rand() < p_reflect {
-            crate::material::functions::scatter_lambertian(cr * (1. / p_reflect), &near)
+        let continued = if rand() < back {
+            crate::material::functions::scatter_lambertian(tint.as_reflectance(), &near)
         } else {
-            crate::material::functions::scatter_lambertian(ct * (1. / (1. - p_reflect)), &far)
+            crate::material::functions::scatter_lambertian(tint.as_reflectance(), &far)
         };
         ScatteredRay { emit, light_sampling: crate::material::model::LightSampling::Exclusive, ..continued }
     }
 }
 
 /// A waterfall's curtain as geometry: it lets light through where its water has broken into
-/// drops, as much as `curtain` says.
+/// drops, and where its water is clear (`FallOptics`).
 pub struct Curtain {
     pub mesh: crate::shapes::mesh::SmoothMesh,
-    pub frame: Frame,
-    pub top: f64,
-    pub breakup: f64,
+    pub optics: FallOptics,
 }
 
 impl crate::shapes::geometry::Geometry for Curtain {
@@ -519,10 +614,16 @@ impl crate::shapes::geometry::Geometry for Curtain {
         crate::color::luminance(&self.transmittance_color(r, min, max))
     }
 
+    /// What passes straight through: all of it between the drops; through the water, what
+    /// neither its surface reflects nor its bubbles scatter, less what the water absorbs. (The
+    /// light it diffuses on is its own, `FallingWater`.)
     fn transmittance_color(&self, r: &Ray, min: f64, max: f64) -> Color {
         match self.mesh.intersects_range(r, min, max) {
-            Some(hit) => Color::white() * (1. - curtain(self.top - self.frame.on_planet(&hit.point).1, self.breakup)),
-            None => Color::white(),
+            Some(hit) if self.optics.water(&hit.point) => {
+                let l = self.optics.light(&hit.point, r.rd.normalize().dot(&hit.normal));
+                Color::new(l.clear[0], l.clear[1], l.clear[2]) * ((1. - l.specular) * l.direct)
+            }
+            _ => Color::white(),
         }
     }
 }
@@ -563,6 +664,30 @@ mod tests {
         assert_eq!(curtain(3., 8.), 1.);
         assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
         assert_eq!(curtain(1000., 8.), 0.6);
+    }
+
+    #[test]
+    fn test_a_fall_is_glassy_at_its_lip_and_white_below() {
+        // A fall 5 m wide at the scene's origin, its lip at height 0, on a planet of the Earth's
+        // radius; points below the lip's middle.
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(5., 5., 30.);
+        let optics = FallOptics {
+            frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
+            lip: Vector3::zeros(), across: Vector3::x(), half: 2.5,
+        };
+        let below = |z: f64| Vector3::new(0., -z, 0.);
+        // At the lip: mostly passed straight through, a little reflected, barely diffused.
+        let top = optics.light(&below(0.01), 1.);
+        assert!(top.direct > 0.8 && top.back < 0.05, "{:?}", top);
+        // Some metres down: white, sending back most of the light, little straight through.
+        let low = optics.light(&below(8.), 1.);
+        assert!(low.direct < 1e-3 && low.back > 0.6 && low.back + low.on + low.direct > 0.99, "{:?}", low);
+        // Light diffused in it is barely tinted; what crosses it clear, a little cyan.
+        assert!(low.tint[0] > 0.85 && low.tint[0] < low.tint[2]);
+        // A more turbulent approach whitens it sooner.
+        let rough = FallOptics { jet: jet.with_turbulence(0.25, 0.), ..optics.clone() };
+        assert!(rough.light(&below(0.5), 1.).back > optics.light(&below(0.5), 1.).back);
     }
 
     #[test]

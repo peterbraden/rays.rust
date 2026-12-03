@@ -443,12 +443,19 @@ impl Channel {
 /// y_c = (q² / g)^(1/3) for discharge q per unit width, and leaves the lip at the brink depth,
 /// about 0.715 y_c (Rouse 1936, as Rajaratnam and Muralidhar give it), at the speed continuity
 /// gives, V₀ = q / y_b. From there it is ballistic: x = V₀ t, z = g t² / 2 (drag is small until
-/// it breaks up), thinning as it speeds up, its thickness q / |V| by continuity. Turbulence
-/// roughens and spreads it, and after falling some distance it is no longer a sheet but drops
-/// and spray: the break-up length, here Horeni's L_b ≈ 6 q^0.32 m (q in m²/s; as cited in the
-/// plunge-pool literature, eg. Castillo et al.; to verify). A fall taller than that arrives as a
-/// column of spray, its drops slowed to their terminal speed (about 9 m/s for raindrop-sized
-/// drops) rather than at √(2gH).
+/// it breaks up), thinning as it speeds up, its thickness q / |V| by continuity.
+///
+/// Turbulence roughens it and takes air into it. The approach flow's turbulence at the lip,
+/// Tu = u' / V₀, is its fluctuating velocity, about 1.2 times its shear velocity √(g d S)
+/// (depth-averaged, after Nezu and Nakagawa), over the speed the jet leaves at
+/// (`approach_turbulence`). The disturbance of its surfaces grows into it as it falls,
+/// δ ≈ 0.38 Tu s over a path s (Ervine and Falvey 1987's spread of a turbulent jet), while
+/// the jet thins: the aerated share of its thickness is δ over its half thickness, whole once
+/// they meet (`Jet::aerated`). A little further on there is no core left, only drops and
+/// spray: the break-up length, Castillo's for rectangular jets, L_b = B F² 1.05 / (1.14 Tu
+/// F²)^0.82, B the brink depth and F its Froude number (Castillo et al. 2015). A fall taller
+/// than that arrives as a column of spray, its drops slowed to their terminal speed (about
+/// 9 m/s for raindrop-sized drops) rather than at √(2gH).
 #[derive(Clone, Copy, Debug)]
 pub struct Jet {
     /// Discharge per unit width, m²/s.
@@ -463,7 +470,36 @@ pub struct Jet {
     pub speed: f64,
     /// How far it falls before breaking up, metres.
     pub breakup: f64,
+    /// The turbulence it leaves the lip with, u' / V₀ (`approach_turbulence`).
+    pub turbulence: f64,
+    /// How much of its thickness is aerated as it leaves the lip: whitewater above it.
+    pub aerated: f64,
 }
+
+/// A jet's turbulence at the lip when nothing is known of its approach (Ervine and Falvey's
+/// range for spillways and rivers, 0.01 to 0.08 and more).
+pub const TURBULENCE: f64 = 0.05;
+
+/// The turbulence intensity at a lip, u' / V₀, of a flow `depth` m deep on `slope` arriving at
+/// a lip it leaves at `speed` m/s: its fluctuating velocity about 1.2 times its shear velocity
+/// √(g d S) (Nezu and Nakagawa's profile, averaged over the depth), within the range natural
+/// approach flows have (0.01 to 0.3).
+pub fn approach_turbulence(depth: f64, slope: f64, speed: f64) -> f64 {
+    (1.2 * (G * depth.max(0.) * slope.max(0.)).sqrt() / speed.max(1e-3)).clamp(0.01, 0.3)
+}
+
+/// Air bubbles' and drops' mean radius in aerated water, metres (a millimetre or two: Chanson's
+/// bubble chords in aerated chutes and plunging jets).
+pub const BUBBLE: f64 = 0.0015;
+/// The mean air concentration of an aerated layer (about half, as in self-aerated chute
+/// flows).
+pub const AIR: f64 = 0.5;
+
+/// The scattering optical depth through `thickness` metres of water aerated to `air` (its
+/// volume fraction of air) in bubbles of radius `radius`: each bubble's cross section is twice
+/// its geometric one (extinction efficiency 2 for particles much larger than the wavelength),
+/// so σ = 2 π r² n = 1.5 air / r.
+pub fn bubbles_optical_depth(thickness: f64, air: f64, radius: f64) -> f64 { 1.5 * air * thickness / radius }
 
 /// Brink depth over critical depth at a free overfall (Rouse).
 pub const BRINK: f64 = 0.715;
@@ -476,7 +512,26 @@ impl Jet {
         let q = discharge.max(1e-6) / width;
         let critical_depth = (q * q / G).cbrt();
         let brink_depth = BRINK * critical_depth;
-        Jet { q, width, height, critical_depth, brink_depth, speed: q / brink_depth, breakup: (6. * q.powf(0.32)).min(height) }
+        let speed = q / brink_depth;
+        Jet { q, width, height, critical_depth, brink_depth, speed, breakup: height, turbulence: 0., aerated: 0. }.with_turbulence(TURBULENCE, 0.)
+    }
+
+    /// The jet leaving with turbulence `tu` (u' / V₀) and `aerated` of its thickness already
+    /// aerated: its break-up length by Castillo's relation for rectangular jets.
+    pub fn with_turbulence(self, tu: f64, aerated: f64) -> Jet {
+        let froude2 = self.speed * self.speed / (G * self.brink_depth);
+        let breakup = self.brink_depth * froude2 * 1.05 / (1.14 * tu * froude2).powf(0.82);
+        Jet { breakup: breakup.min(self.height), turbulence: tu, aerated: aerated.clamp(0., 1.), ..self }
+    }
+
+    /// How much of the jet's thickness is aerated `z` metres below the lip, for turbulence `tu`
+    /// there (the fall's own, or more or less in a streak of it): the surfaces' disturbance,
+    /// 0.38 tu over the path fallen, over the half thickness, from what was aerated at the lip.
+    pub fn aerated(&self, z: f64, tu: f64) -> f64 {
+        let t = self.time_to(z);
+        let (x, z, thickness, _) = self.at(t);
+        let disturbed = 0.38 * tu * x.hypot(z);
+        (self.aerated + disturbed / (0.5 * thickness).max(1e-6)).min(1.)
     }
 
     /// Where the jet's centre is `t` seconds after the lip: how far out and how far down
@@ -857,9 +912,21 @@ mod tests {
         let (x, z, h, v) = j.at(t);
         assert!((z - 30.).abs() < 1e-9 && (x - j.speed * t).abs() < 1e-9);
         assert!((h * v - j.q).abs() < 1e-12 && h < j.brink_depth);
-        // It breaks up after some metres, well before the foot of a tall fall.
+        // It breaks up after some metres, well before the foot of a tall fall; sooner the more
+        // turbulent it leaves the lip.
         assert!(j.breakup > 3. && j.breakup < 20., "{}", j.breakup);
         assert_eq!(Jet::new(20., 10., 2.).breakup, 2.);
+        assert!(j.with_turbulence(0.15, 0.).breakup < 0.5 * j.breakup);
+        // Glassy at the lip, aerated through within a few metres, sooner when turbulent or
+        // already white.
+        assert_eq!(j.aerated(0., 0.05), 0.);
+        assert!(j.aerated(0.5, 0.05) < 0.5 && j.aerated(5., 0.05) == 1., "{} {}", j.aerated(0.5, 0.05), j.aerated(5., 0.05));
+        assert!(j.aerated(0.5, 0.15) > j.aerated(0.5, 0.05));
+        assert!(j.with_turbulence(0.05, 0.3).aerated(0.5, 0.05) > j.aerated(0.5, 0.05));
+        // A lowland river's turbulence at a lip is a few per cent; a torrent's much more.
+        assert!(approach_turbulence(1., 1e-3, 3.) < 0.05 && approach_turbulence(0.5, 0.1, 3.) > 0.2);
+        // Aerated water: a few centimetres of it, opaque.
+        assert!(bubbles_optical_depth(0.05, AIR, BUBBLE) > 20.);
     }
 
 }

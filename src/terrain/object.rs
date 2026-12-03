@@ -1286,11 +1286,18 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
             let lip = frame.to_scene(&d, f.top);
             let across = (frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip).normalize();
-            let material = crate::terrain::river_water::FallingWater {
-                frame: frame.clone(), top: f.top, breakup: f.jet.breakup, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
+            // The jet as the flow arriving at the lip leaves it: as turbulent as its shear makes
+            // it for the speed it leaves at, and aerated as far as it is whitewater already.
+            let n = &f.node;
+            let jet = f.jet.with_turbulence(
+                crate::terrain::hydraulics::approach_turbulence(n.depth, n.slope, f.jet.speed),
+                0.5 * crate::terrain::river_water::whitewater(n.froude, 1.5 * n.depth / n.grain.max(1e-4)));
+            let optics = crate::terrain::river_water::FallOptics {
+                frame: frame.clone(), top: f.top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
                 lip, across, half: f.jet.width / 2.,
             };
-            let geometry = crate::terrain::river_water::Curtain { mesh, frame: frame.clone(), top: f.top, breakup: f.jet.breakup };
+            let material = crate::terrain::river_water::FallingWater { optics: optics.clone() };
+            let geometry = crate::terrain::river_water::Curtain { mesh, optics };
             out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
             out.push(spray(f, &frame.to_scene(&patch_dir(&l.domain, f.landing), f.foot), seed));
         }

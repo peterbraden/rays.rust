@@ -1492,14 +1492,6 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
     let here = Vec2::new(x, z);
     let mut p = here;
     let mut jacobian = Vec3::ZERO;
-    // (On a CPU, the foam asks for the source of the point whose normal was just found: the
-    // same three rounds, kept from then, `source_memo`.)
-    #[cfg(not(target_arch = "spirv"))]
-    if !gradient && o.lambda != 0.0 {
-        if let Some(p) = source_memo::get(s.tables, o.base, x, z) {
-            return (p, jacobian);
-        }
-    }
     if o.lambda != 0.0 {
         let rounds = if gradient { 4 } else { 3 };
         let mut round = 0;
@@ -1519,34 +1511,8 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
             }
             round += 1;
         }
-        #[cfg(not(target_arch = "spirv"))]
-        source_memo::set(s.tables, o.base, x, z, p);
     }
     (p, jacobian)
-}
-
-/// The last `wave_source` found on this thread, by its tables, sea and point to the bit: a
-/// sea's vertex asks for the same point's source twice, for its normal and its foam (the
-/// same bits either way).
-#[cfg(not(target_arch = "spirv"))]
-mod source_memo {
-    use spirv_std::glam::Vec2;
-    use std::cell::Cell;
-    type Key = (usize, u32, u32, u32);
-    thread_local! {
-        static LAST: Cell<(Key, Vec2)> = const { Cell::new(((0, 0, 0, 0), Vec2::ZERO)) };
-    }
-    fn key(tables: &[f32], base: u32, x: f32, z: f32) -> Key {
-        (tables.as_ptr() as usize, base, x.to_bits(), z.to_bits())
-    }
-    pub fn get(tables: &[f32], base: u32, x: f32, z: f32) -> Option<Vec2> {
-        // (Taken, so it lasts only from a vertex's normal to its foam.)
-        let (k, p) = LAST.with(|c| c.replace(((0, 0, 0, 0), Vec2::ZERO)));
-        (k == key(tables, base, x, z)).then_some(p)
-    }
-    pub fn set(tables: &[f32], base: u32, x: f32, z: f32, p: Vec2) {
-        LAST.with(|c| c.set((key(tables, base, x, z), p)));
-    }
 }
 
 /// `WaveField::at`: the height of the tiles that displace, and the slopes of all; the choppy

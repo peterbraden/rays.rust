@@ -636,8 +636,8 @@ impl Buffers {
         // curves' segments, in theirs (`pathtrace::CURVE_SIZE`).
         let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. } | Prim::Cone { .. })).collect();
         let curves: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Curve { .. })).collect();
-        let curve_of: std::collections::HashMap<*const Prim, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
-        let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
+        let curve_of: std::collections::HashMap<usize, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim as usize, k as u32)).collect();
+        let record_of: std::collections::HashMap<usize, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim as usize, k as u32)).collect();
         let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>, face: u32| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
@@ -663,9 +663,9 @@ impl Buffers {
                 // boxes (`gpu::rt`).
                 Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => {
                     let (k, kind) = match p {
-                        Prim::Torus { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_TORUS),
-                        Prim::Cone { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_CONE),
-                        _ => (curve_of[&(p as *const Prim)], pathtrace::PRIM_CURVE),
+                        Prim::Torus { .. } => (record_of[&(p as *const Prim as usize)], pathtrace::PRIM_TORUS),
+                        Prim::Cone { .. } => (record_of[&(p as *const Prim as usize)], pathtrace::PRIM_CONE),
+                        _ => (curve_of[&(p as *const Prim as usize)], pathtrace::PRIM_CURVE),
                     };
                     g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
                     g.info.x = kind;
@@ -677,7 +677,7 @@ impl Buffers {
             }
             g
         };
-        let mut prims: Vec<GpuPrim> = flat.prims.iter().enumerate().map(|(i, p)| {
+        let mut prims: Vec<GpuPrim> = flat.prims.par_iter().enumerate().map(|(i, p)| {
             to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
         }).collect();
         // The sea's triangles take their normal from the waves (`pathtrace::normals`).

@@ -3769,3 +3769,149 @@ Steps:
    normal for them (`info.w` 2), `ocean_hit` the smooth sea alone where there is a mesh.
 3. Measure (suite, ocean-boat stages), update the module's documentation (it still describes
    the old tiled mesh), CLAUDE.md, and the stale imports.
+
+
+## 28. Fire: flames that move and light the scene (December 2026)
+
+Goal: fire (a candle, a campfire, a hearth, burning brush) that is animation ready (any frame
+from its time alone, flicker coherent between frames, motion blur from the shutter), casts
+realistic light on what is around it (flickering, soft, physically bright on the sun's scale as
+lightning and lava are), and is cheap enough to sit in a scene that is mostly something else.
+
+### Known (what there is)
+
+- Emitting media (`volume::emission`): a colour or blackbody radiation at a temperature, from a
+  constant or a grid (`"emission": {"temperature": "fire.vol"}`), Planck's law in brightness as
+  well as colour, but normalised to a given luminance at the hottest (`scale`).
+- Emission is counted only where delta tracking makes a real collision, as (1 - α) L_e
+  (`VolumeMaterial::scatter`). A flame is optically thin (σ_t of order 1/m or less), so almost no
+  ray through it collides: the flame is speckled, and a surface beside it is lit only by
+  BSDF-sampled rays that happen to collide in it. Nothing samples the fire as a light. This is
+  the main gap.
+- Grid media with a majorant grid and DDA (`volume::grid`), chromatic media (`"sigma_a"` per
+  channel, `volume::chromatic`), the light BVH (`light_bvh`, pbrt's), point lights with a cosine
+  profile standing in for a glowing area (the eruption's lakes, `ActiveLava::lights`), equi-angular
+  sampling with MIS against collisions (`volume::mis_weights`), a stable-fluids solver with
+  buoyancy (`harris_cumulus`), per-sample time for motion blur (`motion::time`), `"time"` on
+  animated objects and `scripts/animate.py`.
+- The kernels and GPU don't carry grid media or emitting media; such a scene is the host's.
+
+### Reading
+
+Modelling flames:
+- D. Q. Nguyen, R. Fedkiw, H. W. Jensen, "Physically Based Modeling and Animation of Fire",
+  SIGGRAPH 2002: a level set for the blue reaction zone (the thin core, from the excited radicals'
+  lines), hot products advected and cooled, soot as a blackbody; the reference model of a flame's
+  structure and colour.
+- A. Lamorlette, N. Foster, "Structural Modeling of Flames for a Production Environment",
+  SIGGRAPH 2002 (Shrek): procedural flames for animation. Each flame a B-spline spine whose
+  control points are carried by a wind field and buoyancy and resampled; a profile swept about
+  it into a volume; stochastic flicker and buoyant diffusion; Kolmogorov-spectrum noise for detail;
+  procedures for spread, separation and merging. Directable and needs no simulation state.
+- K. Perlin, F. Neyret, "Flow Noise", SIGGRAPH 2001 sketch, and F. Neyret, "Advected Textures",
+  SCA 2003: noise that swirls and is carried with a flow without stretching without bound (two
+  phases regenerated in turn, as `harris_cumulus`'s wavelet turbulence already does).
+- A. R. Fuller et al., "Real-time Procedural Volumetric Fire", I3D 2007 (unverified): spine
+  curves plus noise, the same idea at interactive rates.
+- C. Horvath, W. Geiger, "Directable, High-Resolution Simulation of Fire on the GPU", SIGGRAPH
+  2009 (unverified): coarse 3D simulation, detail by 2D slices; the production compromise.
+
+Rendering flames:
+- V. Pegoraro, S. G. Parker, "Physically-Based Realistic Fire Rendering", Eurographics Workshop
+  on Natural Phenomena 2006: spectral emission and absorption of soot and of species with line
+  spectra, refraction in the hot air, and tone mapping for the eye's adaptation.
+- Soot is a small-particle absorber, κ_λ ≈ C f_v / λ (Hottel and Broughton; C about 7, f_v the
+  soot volume fraction, 1e-7 to 1e-6 in a wood or candle flame), so a flame's emission
+  κ_λ B_λ(T) is absolute: no `scale` needed, and its colour is a little bluer than the
+  blackbody's at the same temperature. Scattering by soot is negligible; smoke above scatters.
+
+Sampling the emission (the light along camera rays, and the fire as a light):
+- F. Simon, J. Hanika, T. Zirr, C. Dachsbacher, "Line Integration for Rendering Heterogeneous
+  Emissive Volumes", EGSR 2017: emission gathered along whole segments rather than at vertices,
+  for both continuing paths and next-event estimation, and forward NEE (segment lengths sampled
+  by transmittance). Much lower variance in thin media; worse in dense ones.
+- W.-F. W. Huang, P. Kutz, Y. K. Li, M. J.-Y. Chiang, "Unbiased Emission and Scattering
+  Importance Sampling For Heterogeneous Volumes", SIGGRAPH 2021 talk (Disney): distances along a
+  ray sampled in proportion to emission (and to scattering) with tabulated bounds, kept unbiased;
+  fire is their motivating case. Also gives the pdf of an NEE sample of an emitting volume, which
+  MIS needs.
+- A. Conty Estevez, C. Kulla, "Importance Sampling of Many Lights with Adaptive Tree Splitting",
+  HPG 2018: the light BVH (ours already), into which an emitting volume's cells go as lights.
+- Disney's cache points (SIGGRAPH 2024) and RenderMan's emissive-volume lights do the same in
+  production: the volume's emission is a light the light sampler chooses among the others.
+
+### Design
+
+Three parts, each useful alone, in the order that gets light onto the scene soonest.
+
+1. **The fire as a light (next-event estimation).** When an emitting medium is built (for a
+   frame's time), tabulate its emitted power over coarse cells, the majorant grid's 16³ or finer:
+   Φ = 4π ∫ σ_a L_e dV per cell (its luminance for choosing; spectral weight at evaluation). The
+   non-empty cells are lights in the light BVH (`LightBounds` with a cell's box and power), so a
+   vertex chooses the fire among other lights by importance as it does now, and nearer cells of a
+   big fire more often. A chosen cell gives a point by the finer grid's emission within it (or
+   uniformly, then weight by σ_a L_e / its bound), whose shadow ray carries the transmittance
+   through the fire's own soot and smoke and everything else (ratio tracking, already there).
+   The sample's pdf in volume measure is P(cell) p(x | cell); for MIS with a path that reaches
+   the fire by its own direction, the path's emission along its segment is weighted point by
+   point against that pdf converted to the segment's measure (Huang et al.), as
+   `volume::mis_weights` weighs equi-angular samples against collisions. Flicker follows from the
+   power table being rebuilt each frame from the field at its time.
+
+   Cheaper, biased fallback (for previews and far fires, and the kernels before they have volume
+   lights): collapse the cells into a handful of point lights by k-means on power (the eruption's
+   approach), with the flame's soft shadows lost.
+
+2. **The flame seen (emission along rays).** Replace the collision estimator with the line
+   integral along each segment through the medium (Simon et al.): ratio-tracking steps under the
+   majorant, accumulating σ_a L_e T, so a flame seen by the camera is smooth at a few samples;
+   or sample distances by emission (Huang et al.) where the flame is thick. Keep the collision
+   estimator for dense media, which emit through their surface.
+
+3. **The flame itself.** `"fire"`: a procedural flame field of time, after Lamorlette and Foster:
+   sources (points, lines, a mesh's faces: wick, logs, a burning edge), spines rising from them
+   carried by buoyancy, a `wind` and a curl-noise turbulence of Kolmogorov's spectrum, their
+   flicker the standing pulsation of buoyant flames (about 1.5/√D Hz for a fire D metres across;
+   Cetegen and Ahmed); about each spine a profile of temperature (reaction zone at the base, the
+   hottest soot above, cooling to smoke at the tip) and soot volume fraction, broken up by flow
+   noise advected along the spine (Neyret's two phases, so any time can be evaluated directly).
+   At build it is baked for the frame's time onto a grid (temperature, soot, smoke), the same
+   grid code as `.vol` files, so its evaluation cost is paid once per frame and tracking uses the
+   majorant grid; motion blur by baking the shutter's two ends and interpolating per sample's
+   time. Emission κ_λ B_λ(T) from soot (absolute, on the sun's scale like lightning), the blue
+   base by the CH and C₂ band heads (431 and 516 nm) in spectral mode, smoke scattering above.
+
+   Later and optional: a combustion simulation on `harris_cumulus`'s solver (fuel, temperature,
+   soot; burn rate, heat release, buoyancy, as Nguyen et al. and production pyro solvers), cached
+   frame by frame, rendered by the same grid. Heat shimmer (Pegoraro and Parker's refraction) is a
+   separate, costly effect: leave until asked.
+
+Performance: a baked grid of 64×128×64 at a campfire is a few million evaluations, tens of
+milliseconds on all cores; a few hundred to a few thousand cell lights in the BVH; shadow rays
+through the flame's thin soot cost a few majorant steps. Most of the cost is what any light adds.
+
+The kernels and the GPU: grid media and volume-cell lights in the kernels are their own step
+(a cell light is a box with an emission table, sampled as an area light is), after the CPU's is
+right; until then a fire scene is the host's, or uses the point-light fallback.
+
+### Steps
+
+1. Emission's absolute form: `"soot"` with κ_λ = C f_v / λ and Planck's law unnormalised,
+   lit on the sun's scale; test a uniform slab's radiance against κ B L for a thin slab and B
+   for a thick one.
+2. Volume-cell lights in the light BVH, NEE from surfaces and from media, MIS with the path's own
+   emission; tests: a uniform glowing box lights a plane as the analytic integral, and the
+   estimate's variance falls by orders against BSDF sampling alone.
+3. Line-integrated emission along camera and path segments; test against the collision
+   estimator's mean.
+4. `"fire"`: spines, profiles, noise, bake per time, motion blur; a campfire on logs in
+   `demo/scenes/stress-test.json`, and a candle; an animation through `scripts/animate.py`
+   checked for frame-to-frame coherence.
+5. The point-light fallback; then the kernels.
+
+### Questions
+
+- Procedural flames first (any frame alone, directable), or a combustion simulation first (more
+  physical, needs frames simulated in order and cached)? The plan assumes procedural.
+- Which fires matter most: a candle or hearth lighting a room, a campfire at night, a burning
+  hillside? The last wants many sources and the point-light fallback far off.

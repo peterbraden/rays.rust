@@ -156,6 +156,9 @@ pub fn d65(lambda: f64) -> f64 {
     interpolate(&cie::D65, lambda) * constants().d65_scale
 }
 
+/// ∫ȳ(λ) dλ over the visible, λ in nm: what `spectrum_to_xyz` divides by.
+pub fn y_integral() -> f64 { constants().y_integral }
+
 /// The XYZ tristimulus values of the spectrum `f`, normalised so that a constant 1 has Y = 1.
 pub fn spectrum_to_xyz(f: impl Fn(f64) -> f64) -> Vector3<f64> {
     let y_integral = constants().y_integral;

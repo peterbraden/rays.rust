@@ -1208,6 +1208,14 @@ impl FlatScene {
         chosen * own
     }
 
+    /// The primitive the kernels sample as the light of the emitting medium `id`
+    /// (`volume::light`), if they sample one: among the lights the host samples, after the rest.
+    pub fn volume_light(&self, id: usize) -> Option<u32> {
+        let listed = self.prims.len() + self.planes.len();
+        self.emitters.iter().rev().take_while(|&&e| e as usize >= listed)
+            .find(|&&e| self.shapes[e as usize - listed].0.geometry.volume_light() == Some(id)).copied()
+    }
+
     /// The shape (its place in `shapes`) a hit's primitive is, if it is one.
     pub fn shape_of(&self, prim: u32) -> Option<usize> {
         (prim as usize).checked_sub(self.prims.len() + self.planes.len()).filter(|&k| k < self.shapes.len())

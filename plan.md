@@ -3915,3 +3915,20 @@ right; until then a fire scene is the host's, or uses the point-light fallback.
   physical, needs frames simulated in order and cached)? The plan assumes procedural.
 - Which fires matter most: a candle or hearth lighting a room, a campfire at night, a burning
   hillside? The last wants many sources and the point-light fallback far off.
+
+### Done (December 2026)
+
+- Step 1: `VolumeEmission::absolute` and `absolute_soot` (Planck's law unnormalised, on the sun's
+  scale; soot's 1/λ tilt), `"emission": {"absolute": true}`; σ_a ≈ 4.9 f_v / λ
+  (`fire::soot_absorption`, Dalzell and Sarofim's index).
+- Step 2: `volume::light::VolumeLight`, every glowing volume a light unless `"light": false`;
+  collisions weighted by the power heuristic against it. Tested: the wavefront, the path tracer
+  and the medium unsampled agree tile by tile, and doubling the collisions' emission fails the
+  test. On a campfire scene at 16 samples, the ground and stones are lit smoothly where the
+  collisions alone gave fireflies (1.6 s against 1.1 s at 480×320).
+- Step 4: `"fire"`, styles campfire and candle; a campfire in `stress-test.json` beside the
+  grid plume, which is now a light too. A 24-frame second at 320×214, 24 samples: 1.4 s a frame,
+  the bake included.
+
+Left: step 3 (line-integrated emission for what the camera sees), motion blur within a frame,
+smoke, the blue base, the kernels and GPU, lights for media filling shapes.

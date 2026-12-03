@@ -31,6 +31,8 @@ pub enum Source {
 }
 
 pub struct VolumeEmission {
+    /// Which emitting medium this is, for its light (`volume::light`) to name.
+    pub id: usize,
     source: Source,
     scale: f64,
     /// For temperatures: one over the luminance of a blackbody at the hottest, so that it has
@@ -40,11 +42,27 @@ pub struct VolumeEmission {
     /// Linear sRGB of a blackbody (times `norm`) at temperatures from 0 to `hottest`, for RGB
     /// mode.
     table: Vec<Color>,
+    /// The emissivity's slope with wavelength: radiance B(λ, T) (550 nm / λ)^tilt. Zero for a
+    /// grey emitter; soot's absorption, and so its emission, goes as 1/λ (`absolute_soot`).
+    tilt: f64,
+}
+
+/// The next emitting medium's `id`.
+static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn next_id() -> usize { NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+
+/// The scene's radiance per W / (m² sr m) of spectral radiance (as `spectrum::planck` gives
+/// it) under a sun of `sun_intensity`, on the scale the scene's physically bright things share
+/// (`terrain::eruption::radiance_per_nit`): a spectrum's Y (`spectrum_to_xyz`, normalised so a
+/// constant one has Y = 1) times 683 lm/W ∫ȳ dλ is its luminance, cd/m².
+pub fn radiance_per_planck(sun_intensity: f64) -> f64 {
+    683e-9 * crate::spectrum::y_integral() * crate::terrain::eruption::radiance_per_nit(sun_intensity)
 }
 
 impl VolumeEmission {
     pub fn color(c: Color, scale: f64) -> VolumeEmission {
-        VolumeEmission { source: Source::Color(c), scale, norm: 1., hottest: 0., table: vec![] }
+        VolumeEmission { id: next_id(), source: Source::Color(c), scale, norm: 1., hottest: 0., table: vec![], tilt: 0. }
     }
 
     /// Blackbody emission at the field's temperature, with luminance `scale` at its hottest.
@@ -52,11 +70,33 @@ impl VolumeEmission {
         let hottest = field.majorant();
         assert!(hottest > 0., "An emitting medium's temperatures must be above zero");
         let norm = 1. / spectrum_to_xyz(|l| planck(l, hottest)).y;
+        VolumeEmission::planck(field, cutoff, scale, norm, 0.)
+    }
+
+    /// Blackbody emission at the field's temperature as bright as Planck's law makes it, on the
+    /// scale of a sun of `sun_intensity` (`radiance_per_planck`): a flame's soot, whose
+    /// emission is then its absorption's, σ_a B(T).
+    pub fn absolute(field: Arc<dyn DensityField>, cutoff: f64, sun_intensity: f64) -> VolumeEmission {
+        VolumeEmission::planck(field, cutoff, radiance_per_planck(sun_intensity), 1., 0.)
+    }
+
+    /// As `absolute`, for soot, whose absorption coefficient falls as 1/λ (small absorbing
+    /// particles: H. C. Hottel and F. P. Broughton, "Determination of True Temperature and Total
+    /// Radiation from Luminous Gas Flames", Industrial and Engineering Chemistry 4, 1932): the
+    /// medium's grey σ_a is soot's at 550 nm, and its emission σ_a(λ) B(λ, T) is tilted to
+    /// match, a little bluer than a blackbody's.
+    pub fn absolute_soot(field: Arc<dyn DensityField>, cutoff: f64, sun_intensity: f64) -> VolumeEmission {
+        VolumeEmission::planck(field, cutoff, radiance_per_planck(sun_intensity), 1., 1.)
+    }
+
+    fn planck(field: Arc<dyn DensityField>, cutoff: f64, scale: f64, norm: f64, tilt: f64) -> VolumeEmission {
+        let hottest = field.majorant();
+        assert!(hottest > 0., "An emitting medium's temperatures must be above zero");
         let table = (0..TABLE_SIZE).map(|i| {
             let t = hottest * i as f64 / (TABLE_SIZE - 1) as f64;
-            xyz_to_srgb(&(spectrum_to_xyz(|l| planck(l, t)) * norm))
+            xyz_to_srgb(&(spectrum_to_xyz(|l| planck(l, t) * (550. / l).powf(tilt)) * norm))
         }).collect();
-        VolumeEmission { source: Source::Temperature { field, cutoff }, scale, norm, hottest, table }
+        VolumeEmission { id: next_id(), source: Source::Temperature { field, cutoff }, scale, norm, hottest, table, tilt }
     }
 
     /// The emitted radiance at `p`, at the current sample's wavelengths in spectral mode.
@@ -69,7 +109,7 @@ impl VolumeEmission {
                     return Color::black();
                 }
                 match current() {
-                    Some(w) => w.map(|l| planck(l, t) * self.norm * self.scale),
+                    Some(w) => w.map(|l| planck(l, t) * (550. / l).powf(self.tilt) * self.norm * self.scale),
                     None => {
                         let x = (t / self.hottest).min(1.) * (TABLE_SIZE - 1) as f64;
                         let i = (x as usize).min(TABLE_SIZE - 2);

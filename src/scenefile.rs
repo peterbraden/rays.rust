@@ -950,6 +950,8 @@ impl SceneFile {
             let name = format!("{}{}", obj["type"].as_str().unwrap_or("?"),
                 obj["src"].as_str().or(obj["item"]["src"].as_str()).map_or(String::new(), |s| format!(" {}", s)));
             crate::report::enter(format!("build: objects[{}] ({})", i, name));
+            // A glowing medium is sampled as a light (`volume::light`) unless `"light": false`.
+            let lit = obj["light"].as_bool() != Some(false);
             let built: Vec<Arc<SceneObject>> = if obj["type"] == "tree" {
                 SceneFile::parse_tree(&obj, materials, media)
             } else if obj["type"] == "cottage" {
@@ -1014,6 +1016,15 @@ impl SceneFile {
             } else {
                 SceneFile::parse_object(obj, materials, media, geometries).into_iter().collect()
             };
+            let mut built = built;
+            if lit {
+                let lights: Vec<Arc<SceneObject>> = built.iter()
+                    .filter(|o| o.geometry.medium().is_some() && crate::volume::light::emitting(o, &o.geometry.bounds().mid()).is_some())
+                    .filter_map(|o| crate::volume::light::VolumeLight::new(o.clone()))
+                    .map(|l| Arc::new(l.object()))
+                    .collect();
+                built.extend(lights);
+            }
             objects.extend(built.iter().map(|x| (i, x.clone())));
             if reusable { kept.insert(key, built); }
             let t = start.elapsed().as_secs_f64();
@@ -1433,6 +1444,10 @@ impl SceneFile {
 
         if t == "lightning" {
             return Some(Arc::new(crate::procedural::lightning::parse_lightning(&o)));
+        }
+
+        if t == "fire" {
+            return Some(Arc::new(crate::procedural::fire::parse_fire(&o)));
         }
 
         if t == "overcast" {
@@ -2517,8 +2532,11 @@ impl SceneFile {
     /// `{"color": colour, "scale": s}`, or blackbody radiation `{"temperature": kelvin, "scale":
     /// s}` with luminance `s` (default 1) at the hottest. The temperature may come from a grid
     /// (`"temperature": "fire.vol"` or inline, see `parse_grid`), its values times
-    /// `temperature_scale`, and below `cutoff` kelvin nothing is emitted. The medium emits
-    /// only as much as it absorbs: give it an albedo below one.
+    /// `temperature_scale`, and below `cutoff` kelvin nothing is emitted. With `"absolute":
+    /// true`, the radiance is Planck's law's itself, on the scale of the scene's sun
+    /// (`emission::absolute`; `sun_intensity`, set from the scene's sun): a flame's soot. The
+    /// medium emits only as much as it absorbs: give it an albedo below one. It is sampled as a
+    /// light (`volume::light`), unless the volume has `"light": false`.
     pub fn parse_volume_emission(o: &Value, bounds: BBox) -> Option<VolumeEmission> {
         let v = o.get("emission")?;
         if v.is_array() {
@@ -2535,7 +2553,13 @@ impl SceneFile {
                     let b = if o.get("min").is_none() { g.bounds.unwrap_or(bounds) } else { bounds };
                     Arc::new(GridDensity::new(b, g, SceneFile::parse_number(&v["temperature_scale"], 1.)))
                 };
-                Some(VolumeEmission::temperature(field, SceneFile::parse_number(&v["cutoff"], 0.), scale))
+                let cutoff = SceneFile::parse_number(&v["cutoff"], 0.);
+                // As bright as Planck's law makes it, on the sun's scale (`emission::absolute`).
+                if v["absolute"].as_bool() == Some(true) {
+                    assert!(v.get("scale").is_none(), "An absolute emission takes no \"scale\": it is as bright as Planck's law makes it");
+                    return Some(VolumeEmission::absolute(field, cutoff, SceneFile::parse_number(&o["sun_intensity"], 1.)));
+                }
+                Some(VolumeEmission::temperature(field, cutoff, scale))
             },
         }
     }
@@ -4920,7 +4944,8 @@ impl SceneFile {
         let intensity = SceneFile::parse_number(&sun["intensity"], 1.);
         // Lightning, and a landscape's erupting lava (`terrain::eruption`), are as bright as they
         // are on the sun's scale.
-        let bright = |o: &Value| matches!(o["type"].as_str(), Some("lightning") | Some("landscape"));
+        let bright = |o: &Value| matches!(o["type"].as_str(), Some("lightning") | Some("landscape") | Some("fire"))
+            || (o["type"].as_str() == Some("volume") && o["emission"]["absolute"].as_bool() == Some(true));
         for o in objects.iter_mut().filter(|o| bright(o) && o.get("sun_intensity").is_none()) {
             o["sun_intensity"] = serde_json::json!(intensity);
         }

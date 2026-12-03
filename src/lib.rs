@@ -140,6 +140,7 @@ pub mod geometry;
 pub mod procedural {
     pub mod box_terrain;
     pub mod fireworks;
+    pub mod fire;
     pub mod tree;
     pub mod succulent;
     pub mod forest;

@@ -1,0 +1,74 @@
+# Fire
+
+Flames that move and light what is around them: a procedural flame field of time
+(`src/procedural/fire.rs`), drawn as a glowing medium (`src/volume/emission.rs`) that is
+sampled as a light (`src/volume/light.rs`). The plan and reading are in `plan.md`, section 28.
+
+```json
+{ "type": "fire", "position": [0, 0, 0], "style": "campfire", "time": 0.25 }
+{ "type": "fire", "position": [0, 0.2, 0], "style": "candle" }
+```
+
+## The flames
+
+After Lamorlette and Foster ("Structural Modeling of Flames for a Production Environment",
+SIGGRAPH 2002): nothing is simulated, so a frame follows from its `time` alone. Animate by
+stepping `time` (`scripts/animate.py` does), render frames in any order, on any machine.
+
+- **Tongues** rise from seeded points on the fuel bed (`radius`), each a teardrop about a spine
+  that leans with the `wind` (by the time the gas takes to rise) and wanders more higher up.
+- **Flicker** is the puffing of buoyant flames, at Cetegen and Ahmed's f ≈ 1.5 / √D Hz for a bed
+  D metres across: each tongue's height pulses at f, and necks and bulges travel up it at the
+  gas's speed √(g H), so blobs break off its tip.
+- **Turbulence** breaks the edges with fractal noise whose coordinates rise with the gas, so the
+  wrinkles climb the flame (flow noise in its simplest form: a uniform flow, never stretching).
+- **Soot and temperature**: no soot at the very base, hottest low in the core, cooler at the
+  edges and tip, which redden.
+
+The field is baked onto two grids over the fire's box (`resolution` voxels up it): soot volume
+fraction and temperature, so the noise is paid for once a frame (a campfire at 96 voxels: a
+fraction of a second on all cores).
+
+## How bright
+
+Soot absorbs as small particles do, σ_a ≈ 4.9 f_v / λ (Rayleigh's limit for soot's index
+1.57 - 0.56i; `soot_absorption`), and by Kirchhoff's law emits σ_a B(λ, T): Planck's law itself,
+not normalised, on the scale of the scene's sun like lightning and lava
+(`VolumeEmission::absolute_soot`; `sun_intensity` is set from the scene's sun, 1.27·10⁵ lux per
+unit). Its emission is tilted by 550 nm / λ to match the absorption, a little bluer than a
+blackbody. With the defaults a candle's flame is about 10⁴ cd/m², as real ones are, and a scene
+lit by fire alone needs a night exposure (`"output": {"exposure": 100}` or so).
+
+Any volume can glow this way: `"emission": {"temperature": ..., "absolute": true}`.
+
+## Lighting the scene
+
+A flame is optically thin, so few rays through it collide there, and the medium's emission was
+counted only at collisions: what it lit was lit by the rare path that wandered into it, as
+fireflies. Now every glowing volume (unless `"light": false`) is also a light the integrators
+sample, as production renderers do (Huang, Kutz, Li and Chiang, "Unbiased Emission and
+Scattering Importance Sampling For Heterogeneous Volumes", SIGGRAPH 2021 talks):
+
+- At build, its box is divided into about 32,000 cells and σ_a L_e integrated over each on a
+  lattice: how much each emits, and how often it is chosen. 2% of samples are uniform over the
+  box, so a cell the lattice missed is still sampled.
+- A sample is a point y in the volume with density p(y); its light at x is
+  T σ_a L_e f / (p d²). That is an area light's estimate with σ_a L_e as the emission and p d² as
+  the density per steradian, so the volume is a shape that samples itself
+  (`Geometry::sample_from`) and every integrator samples it as it does lightning: the path
+  tracer, the kernels on the CPU (`HostShapes::sample_light`).
+- A path that reaches the medium by its own direction still counts its emission at a collision,
+  weighted by the power heuristic against the light's density there (`light::set_weight`,
+  `collision_weight`): the counterpart of the light sample's weight, so the two count the
+  emission once (`test_a_glowing_medium_lights_as_its_collisions_do`: the wavefront, the path
+  tracer and the medium unsampled agree).
+
+## Not yet
+
+- The flame as the camera sees it is still the collision estimator's: fine at a few dozen
+  samples, but a line integral of the emission along each segment (Simon, Hanika, Zirr and
+  Dachsbacher, EGSR 2017) would make thin flames smooth sooner.
+- The GPU: glowing media and lights that sample themselves are the CPU's.
+- Motion blur within a frame (bake the shutter's two ends and interpolate), smoke above the
+  flames, the blue base's CH and C₂ bands, embers and sparks, heat shimmer.
+- A glowing medium filling a `shape` isn't sampled as a light.

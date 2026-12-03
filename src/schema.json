@@ -6039,7 +6039,13 @@
           "name": "emission",
           "kind": "json",
           "default": null,
-          "doc": "Light the medium emits (give it an albedo below 1): a colour, {\"color\", \"scale\"}, or a blackbody {\"temperature\": kelvin or a grid, \"scale\", \"temperature_scale\", \"cutoff\"}."
+          "doc": "Light the medium emits (give it an albedo below 1): a colour, {\"color\", \"scale\"}, or a blackbody {\"temperature\": kelvin or a grid, \"scale\", \"temperature_scale\", \"cutoff\"}, or with \"absolute\": true as bright as Planck's law makes it on the sun's scale. A glowing medium is sampled as a light."
+        },
+        {
+          "name": "light",
+          "kind": "boolean",
+          "default": true,
+          "doc": "With emission: whether to sample the medium as a light, so it lights what is around it smoothly."
         },
         {
           "name": "g",
@@ -8836,6 +8842,27 @@
         {"name": "luminous_energy", "kind": "number", "default": 15000, "doc": "Light per metre of channel per stroke, lm s."},
         {"name": "temperature", "kind": "number", "default": null, "doc": "A blackbody's temperature, K, in place of lightning's spectrum."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "The channel's seed."}
+      ]
+    },
+    "fire": {
+      "label": "Fire",
+      "group": "Lights",
+      "doc": "Flames as a field of time (Lamorlette and Foster): tongues flickering at a buoyant flame's puffing frequency, broken by rising turbulence and leant by the wind; soot glowing as a blackbody, physically bright, sampled as a light. Any frame follows from its time alone.",
+      "example": {"type": "fire", "position": [0, 0, 0], "style": "campfire"},
+      "fields": [
+        {"name": "position", "kind": "vec3", "default": [0, 0, 0], "doc": "The centre of the fuel bed."},
+        {"name": "style", "kind": "string", "default": "campfire", "doc": "\"campfire\" or \"candle\": the rest's defaults."},
+        {"name": "radius", "kind": "number", "default": 0.25, "doc": "The fuel bed's radius, m.", "min": 0.0001},
+        {"name": "height", "kind": "number", "default": 0.6, "doc": "The flames' mean height, m.", "min": 0.001},
+        {"name": "tongues", "kind": "integer", "default": 7, "doc": "How many tongues of flame.", "min": 1},
+        {"name": "time", "kind": "number", "default": 0, "doc": "The time, s: animate by this."},
+        {"name": "seed", "kind": "integer", "default": 1, "doc": "The flames' seed."},
+        {"name": "wind", "kind": "vec3", "default": [0, 0, 0], "doc": "The wind, m/s: leans the flames."},
+        {"name": "temperature", "kind": "number", "default": 1450, "doc": "The soot's hottest temperature, K.", "min": 801},
+        {"name": "soot", "kind": "number", "default": 4e-07, "doc": "The soot's peak volume fraction.", "min": 0},
+        {"name": "turbulence", "kind": "number", "default": 1, "doc": "How turbulent: 0 for a still flame, 1 for a wood fire.", "min": 0},
+        {"name": "resolution", "kind": "integer", "default": 96, "doc": "Voxels up the flames' box.", "min": 8, "max": 512},
+        {"name": "light", "kind": "boolean", "default": true, "doc": "Whether to sample it as a light."}
       ]
     },
     "overcast": {

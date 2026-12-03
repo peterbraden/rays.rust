@@ -167,6 +167,10 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     // Whether the vertex the ray left counted the point lights, which stand in for glowing
     // lava lakes (`terrain::eruption::ActiveLava::lights`).
     crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. }));
+    // A collision in a glowing medium counts its emission against its light's samples.
+    if let Some(w) = crate::volume::light::weight_in_scene(intersection.object, r, &intersection.point, prior, s) {
+        crate::volume::light::set_weight(w);
+    }
     // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`).
     let interaction = crate::path::arriving(prior, || material.scatter(r, &shaded, s));
     if matches!(interaction.light_sampling, LightSampling::None) {

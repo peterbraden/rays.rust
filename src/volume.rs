@@ -49,6 +49,7 @@ use crate::shapes::geometry::Geometry;
 pub mod chromatic;
 pub mod emission;
 pub mod grid;
+pub mod light;
 
 thread_local! {
     /// The state of the path being traced on this thread, for the multiple-scattering
@@ -1398,6 +1399,17 @@ fn diffused_radiance(mu: f64, column: f64, below: f64) -> f64 {
     3. * flux / (4. * std::f64::consts::PI) * (below + 2. / 3.)
 }
 
+impl VolumeMaterial {
+    /// The absorption coefficient σ_a where the density is `density` (at the sample's
+    /// wavelengths in spectral mode): what emits, by Kirchhoff's law (`emission`).
+    pub fn absorption(&self, density: f64) -> Color {
+        match &self.extinction {
+            None => (Color::white() - self.albedo.as_reflectance()) * density,
+            Some((sigma_a, _)) => sigma_a.as_unbounded() * density,
+        }
+    }
+}
+
 impl MaterialModel for VolumeMaterial {
     fn medium(&self) -> Option<&VolumeMaterial> { Some(self) }
 
@@ -1487,8 +1499,12 @@ impl MaterialModel for VolumeMaterial {
             emit = emit + albedo * self.glitter_probe(&incoming, &i.point, &sea, &sun, &phase, s);
         }
         if let Some(e) = &self.emission {
-            // σ_a / σ_t of the emitted radiance (`emission`).
-            emit = emit + (Color::white() - albedo) * e.radiance(&i.point);
+            // σ_a / σ_t of the emitted radiance (`emission`), weighted against the medium's
+            // light's samples (`light::set_weight`).
+            let w = light::take_weight();
+            if w > 0. {
+                emit = emit + (Color::white() - albedo) * e.radiance(&i.point) * w;
+            }
         }
         ScatteredRay {
             ray: Some(Ray { ro: i.point, rd }),

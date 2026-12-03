@@ -168,6 +168,7 @@ pub const HANDOFFS: &[(&str, &str)] = &[
 /// with the path, and clears after: to become arguments of the shading.
 pub const LENT_TO_A_VERTEX: &[(&str, &str)] = &[
     ("src/path.rs", "ARRIVING"),
+    ("src/volume/light.rs", "WEIGHT"),
 ];
 
 /// Thread-locals that aren't a path's: settings scoped to a call (`with`-style), caches and

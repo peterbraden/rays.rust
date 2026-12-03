@@ -882,6 +882,21 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
         }
         v.beta = v.beta * w;
     }
+    // A collision in a glowing medium counts its emission against its light's samples
+    // (`volume::light`), as the kernels sampled it, or the scene where the host shades all.
+    if let Some(id) = crate::volume::light::emitting(o, &hit.point) {
+        let weight = if flat.all_host {
+            let light = s.area_lights.iter().find(|l| l.geometry.volume_light() == Some(id) && s.is_sampled_light(l));
+            light.map(|l| crate::volume::light::collision_weight(v.specular || v.directional, v.lights_counted, v.prev_pdf,
+                || crate::material::functions::area_light_pdf(&v.ray.ro, &hit.point, &hit.geometric, l, s)))
+        } else {
+            flat.volume_light(id).map(|prim| crate::volume::light::collision_weight(v.specular || v.directional, v.lights_counted, v.prev_pdf,
+                || flat.light_pdf(prim, &v.ray.ro, &hit.point, &hit.geometric)))
+        };
+        if let Some(w) = weight {
+            crate::volume::light::set_weight(w);
+        }
+    }
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
         scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
@@ -1384,6 +1399,68 @@ pub mod tests {
         for t in 0..6 {
             for ch in 0..3 {
                 assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_glow() {
+        let scene = |light: bool, sun: bool, bg: f64, rr: bool, alb: f64, density: f64| SceneFile::from_string(format!(r#"{{
+                "width": 24, "height": 16, "background": [{bg}, {bg}, {bg}], {depth}
+                {sun}
+                "camera": {{ "location": [0, 1.5, -5], "lookat": [0, 0.6, 0], "up": [0, 1, 0], "angle": 0.6 }},
+                "materials": {{
+                    "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }},
+                    "M": {{ "type": "lambertian", "albedo": [0.7, 0.5, 0.3] }}
+                }},
+                "objects": [
+                    {{ "type": "quad", "points": [[-6, 0, -6], [-6, 0, 6], [6, 0, -6], [6, 0, 6]], "material": "F" }},
+                    {{ "type": "volume", "min": [-1.2, 0.2, -0.8], "max": [0.8, 1.3, 0.8], "density": {density}, "albedo": [{alb}, {alb}, {alb}], "emission": [1, 0.4, 0.1], "g": 0, "light": {light} }}
+                ]
+            }}"#, sun = if sun { r#""sun": { "direction": [-1, 2, -1], "intensity": 2 },"# } else { "" },
+               depth = if rr { r#""max_depth": 24, "path_termination": "russian_roulette","# } else { r#""max_depth": 4,"# }));
+        for (alb, density) in [(0.0, 2.0), (0.5, 0.3), (0.0, 0.3), (0.9, 2.0)] {
+            let (sun, bg, rr) = (false, 0.0, false);
+            let (lit, unlit) = (scene(true, sun, bg, rr, alb, density), scene(false, sun, bg, rr, alb, density));
+            let (w, h) = (lit.image.width, lit.image.height);
+            let a = tiles(&mean_image(&lit, 1024), w, h, 3, 2);
+            let b = tiles(&path_image(&lit, 1024), w, h, 3, 2);
+            let c = tiles(&mean_image(&unlit, 2048), w, h, 3, 2);
+            let d = tiles(&path_image(&unlit, 2048), w, h, 3, 2);
+            for t in [1, 4] {
+                println!("alb {} density {} sun {} bg {} rr {} tile{} r: wf-lit {:.4} path-lit {:.4} wf-unlit {:.4} path-unlit {:.4}", alb, density, sun, bg, rr, t, a[t][0], b[t][0], c[t][0], d[t][0]);
+            }
+        }
+    }
+
+    /// A glowing medium (`volume::light`) lights the floor under it as its collisions alone
+    /// do, more smoothly: the wavefront, the path tracer and the medium unsampled agree, tile
+    /// by tile, the glow seen and the floor it lights.
+    #[test]
+    fn test_a_glowing_medium_lights_as_its_collisions_do() {
+        let scene = |light: bool| SceneFile::from_string(format!(r#"{{
+            "width": 24, "height": 16, "background": [0, 0, 0], "max_depth": 4,
+            "camera": {{ "location": [0, 1.4, -2.5], "lookat": [0, 0.3, 0], "up": [0, 1, 0], "angle": 0.9 }},
+            "materials": {{ "F": {{ "type": "lambertian", "albedo": [0.6, 0.6, 0.6] }} }},
+            "objects": [
+                {{ "type": "plane", "y": 0, "material": "F" }},
+                {{ "type": "volume", "min": [-0.3, 0.4, -0.3], "max": [0.3, 1.0, 0.3], "density": 2, "albedo": [0.3, 0.3, 0.3],
+                   "noise": {{ "scale": 4, "threshold": 0.3, "octaves": 2 }},
+                   "emission": {{ "color": [1, 0.6, 0.3], "scale": 3 }}, "light": {light} }}
+            ]
+        }}"#).to_string());
+        let (lit, unlit) = (scene(true), scene(false));
+        assert_eq!(lit.area_lights.len(), 1, "the medium is a light");
+        assert!(unlit.area_lights.is_empty());
+        let (w, h) = (lit.image.width, lit.image.height);
+        let a = tiles(&mean_image(&lit, 1024), w, h, 3, 2);
+        let b = tiles(&path_image(&lit, 1024), w, h, 3, 2);
+        let c = tiles(&mean_image(&unlit, 4096), w, h, 3, 2);
+        for t in 0..6 {
+            for ch in 0..3 {
+                assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 2e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
+                assert!((a[t][ch] - c[t][ch]).abs() < 0.05 * c[t][ch] + 2e-3, "tile {} channel {}: sampled {} vs collisions {}", t, ch, a[t][ch], c[t][ch]);
             }
         }
     }

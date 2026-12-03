@@ -1622,8 +1622,8 @@ impl SceneFile {
             }
         }
 
-        // Grow them one at a time, each made at the levels of detail its placements need (in
-        // parallel), so only one tree is ever held in full: what's kept is far smaller. With a
+        // Grow them two at a time, each made at the levels of detail its placements need (in
+        // parallel), so only two trees are ever held in full: what's kept is far smaller. With a
         // `"cache"`, a tree's levels are kept on disk and read back, and a tree whose header is
         // there isn't grown at all (`tree_cache`).
         // Each placement's level, position, yaw and scale; each part's geometry by level.
@@ -1633,8 +1633,9 @@ impl SceneFile {
         // And each distinct tree's species and variant, and its crown's radius.
         type Crowned = (Grown, ((usize, usize), f64));
         let cache = o["cache"].as_str().map(crate::procedural::tree_cache::TreeCache::new);
-        let (mut read, mut made) = (0usize, 0usize);
-        let grown: Vec<Crowned> = distinct.iter().map(|(k, here, p, tree_seed)| {
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        // Two at a time so one tree's growth, which is serial, overlaps the other's levels.
+        let grown: Vec<Crowned> = distinct.chunks(2).flat_map(|pair| pair.par_iter().map(|(k, here, p, tree_seed)| {
             let entry = &entries[*k];
             // On a slope, sink the trunk so its downhill side meets the ground.
             let base_radius = p.scale * p.stems[0].length * p.ratio * p.trunk_scale * (1. + 0.99 * p.flare);
@@ -1690,11 +1691,13 @@ impl SceneFile {
                 }).collect();
                 (geometries, medium)
             }).collect();
-            if shape.get().is_some() { made += 1 } else { read += 1 }
+            if shape.get().is_some() { made.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             // Its crown's radius seen from above, unscaled: half its mean width.
             let crown = 0.25 * ((bounds.max.x - bounds.min.x) + (bounds.max.z - bounds.min.z));
             ((parts, places), ((*k, here[0].variant), crown))
-        }).collect();
+        }).collect::<Vec<_>>()).collect();
+        let made = made.into_inner();
+        let read = distinct.len() - made;
         let (grown, crowns): (Vec<Grown>, std::collections::HashMap<(usize, usize), f64>) = grown.into_iter().unzip();
         let claims: Vec<(Vector3<f64>, f64, f64)> = placements.iter()
             .map(|p| (p.position, clear(p), crowns.get(&(p.species, p.variant)).copied().unwrap_or(0.) * p.scale)).collect();

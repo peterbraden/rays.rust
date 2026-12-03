@@ -436,6 +436,9 @@ const WATER_ABSORPTION: [f64; 3] = [0.35, 0.06, 0.015];
 /// (a model choice: tens, as in snow's and foam's diffuse reflection), at most a few of its
 /// thicknesses.
 const DIFFUSED_PATHS: f64 = 20.;
+/// The margin over which a falling streamer's water thins to nothing at its sides, as a share
+/// of the curtain (a model choice).
+const MISTY: f64 = 0.12;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
 /// much of its water is aerated, so how many bubbles (or, broken up, drops) a ray crosses, and
@@ -489,13 +492,17 @@ impl FallOptics {
         1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
     }
 
-    /// Whether there is water at `p`: in a broken-up jet, the water falls in streamers, noise
-    /// long down the fall and narrow across it (the approach flow's eddies drawn out as the
-    /// jet accelerates), open where it is below the share of the curtain that isn't water
-    /// (`curtain`, `edge`), the streamers breaking into clumps further down. (Chosen at random
-    /// for each sample, the drops were a speckle like gravel.)
-    pub fn water(&self, p: &Vector3<f64>) -> bool {
+    /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet
+    /// the water falls in streamers, noise long down the fall and narrow across it (the
+    /// approach flow's eddies drawn out as the jet accelerates), open where it is below the
+    /// share of the curtain that isn't water (`curtain`, `edge`), the streamers breaking into
+    /// clumps further down; each streamer thins to nothing at its sides over a margin, its
+    /// drops sparser there, so its edges are misty, not cut. (Chosen at random for each
+    /// sample, the drops were a speckle like gravel; cut sharp, the streamers were torn paper.)
+    pub fn cover(&self, p: &Vector3<f64>) -> f64 {
         let z = self.fallen(p);
+        let want = curtain(z, self.jet.breakup) * self.edge(p, z);
+        if want >= 1. { return 1.; }
         let y = self.sideways(p);
         let past = (z - self.jet.breakup).max(0.);
         // Streamers some decimetres wide, metres long, shortening into clumps as they fall.
@@ -504,8 +511,12 @@ impl FallOptics {
         // The noise is near normal about a half, its deviation 0.08: by its distribution's
         // logistic approximation, its share below each value, so the curtain's share is water.
         let share = 1. / (1. + (-1.7 * (gaps - 0.5) / 0.08).exp());
-        share >= 1. - curtain(z, self.jet.breakup) * self.edge(p, z)
+        let t = 1. - want;
+        smoothstep(t - MISTY, t + MISTY, share)
     }
+
+    /// Whether there is any water at `p` (`cover`).
+    pub fn water(&self, p: &Vector3<f64>) -> bool { self.cover(p) > 0.01 }
 
     /// The turbulence at `p`, `z` below the lip: the fall's own, more or less in streaks down
     /// it (noise long down the fall and narrow across it: the approach flow's eddies, drawn out
@@ -523,6 +534,7 @@ impl FallOptics {
         let z = self.fallen(p).max(0.);
         let cos = cos.abs().max(0.05);
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
+        let thickness = thickness * self.cover(p);
         // Broken up, all of it is drops in air.
         let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
@@ -678,9 +690,9 @@ mod tests {
         };
         for z in [jet.breakup + 5., 55.] {
             let n = 4000;
-            let wet = (0..n).filter(|i| optics.water(&Vector3::new(-2. + 4. * (*i as f64) / n as f64, -z, 0.))).count();
+            let wet: f64 = (0..n).map(|i| optics.cover(&Vector3::new(-2. + 4. * (i as f64) / n as f64, -z, 0.))).sum();
             let want = curtain(z, jet.breakup);
-            assert!((wet as f64 / n as f64 - want).abs() < 0.15, "{} {} {}", z, wet, want);
+            assert!((wet / n as f64 - want).abs() < 0.15, "{} {} {}", z, wet, want);
         }
     }
 
@@ -706,7 +718,8 @@ mod tests {
         let top = optics.light(&below(0.01), 1.);
         assert!(top.direct > 0.8 && top.back < 0.05, "{:?}", top);
         // Some metres down: white, sending back most of the light, little straight through.
-        let low = optics.light(&below(8.), 1.);
+        assert!(jet.breakup > 4., "{}", jet.breakup);
+        let low = optics.light(&below(4.), 1.);
         assert!(low.direct < 1e-3 && low.back > 0.6 && low.back + low.on + low.direct > 0.99, "{:?}", low);
         // Light diffused in it is barely tinted; what crosses it clear, a little cyan.
         assert!(low.tint[0] > 0.85 && low.tint[0] < low.tint[2]);

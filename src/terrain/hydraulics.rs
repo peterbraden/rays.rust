@@ -545,7 +545,43 @@ impl Jet {
 
     /// The time to fall `z` metres.
     pub fn time_to(&self, z: f64) -> f64 { (2. * z.max(0.) / G).sqrt() }
+
+    /// The speed it meets the pool at, m/s: ballistic while whole; once broken up, its drops
+    /// slow towards their terminal speed (about 9 m/s), so no faster than that or than it
+    /// was when it broke.
+    pub fn impact_speed(&self) -> f64 {
+        let at = |z: f64| self.speed.hypot((2. * G * z).sqrt());
+        if self.height <= self.breakup { at(self.height) } else { at(self.height).min(at(self.breakup).max(DROP_TERMINAL)) }
+    }
+
+    /// How white a pool `depth` metres deep is with the air the jet plunging into it carries
+    /// down, `ahead` metres downstream of where it lands and `across` to its side, 0 to 1.
+    ///
+    /// A plunging jet entrains air once it meets the water faster than about 1 m/s, the more
+    /// the faster (Ervine et al. 1980; whitewater by 4 m/s). Its bubbles are carried down
+    /// as a plane jet whose centre slows as √(thickness / distance) (u ≈ 2.4 V √(b / x)): to
+    /// their rise speed, 0.25 m/s, only hundreds of metres down, so in a river's pool the
+    /// plume reaches the floor and spreads, rising over about its depth about where the jet
+    /// lands, and carried downstream as they rise by the pool's outflow, q / depth, for
+    /// depth / 0.25 seconds. The white is whole within half that and fades out to it.
+    pub fn plunge(&self, depth: f64, ahead: f64, across: f64) -> f64 {
+        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., self.impact_speed());
+        if strength <= 0. { return 0.; }
+        let depth = depth.max(0.1);
+        let carried = depth * (self.q / depth) / BUBBLE_RISE;
+        let along = if ahead > 0. { ahead / (depth + carried) } else { -ahead / depth };
+        let side = across / (0.5 * self.width + depth);
+        let r = along.hypot(side);
+        strength * (1. - crate::math::smoothstep(0.5, 1., r))
+    }
 }
+
+/// Raindrop-sized drops' terminal speed in air, m/s.
+pub const DROP_TERMINAL: f64 = 9.;
+/// The speed a plunging jet entrains air from, m/s (Ervine et al. 1980: about 1).
+pub const ENTRAINMENT_ONSET: f64 = 1.;
+/// The speed bubbles a millimetre or more across rise through water, m/s.
+pub const BUBBLE_RISE: f64 = 0.25;
 
 /// The flow of mean discharge `mean` (m³/s), at `p`'s multiple of it, down a parabolic channel
 /// `width` wide on `slope`, its bed of sediment or (`bedrock`) bare rock.
@@ -917,6 +953,18 @@ mod tests {
         // turbulent it leaves the lip.
         assert!(j.breakup > 3. && j.breakup < 20., "{}", j.breakup);
         assert_eq!(Jet::new(20., 10., 2.).breakup, 2.);
+        // A tall fall's spray meets its pool no faster than its drops fall; a low one's jet
+        // as fast as it fell.
+        let tall = Jet::new(5., 5., 300.);
+        assert!(tall.impact_speed() < 0.5 * (2. * G * 300.).sqrt());
+        let low = Jet::new(5., 5., 1.);
+        assert!((low.impact_speed() - low.speed.hypot((2. * G).sqrt())).abs() < 1e-9);
+        // White where it lands, further downstream than upstream, fading away.
+        let j = Jet::new(5., 5., 20.);
+        assert!(j.plunge(3., 0., 0.) > 0.99);
+        assert!(j.plunge(3., 4., 0.) > j.plunge(3., -4., 0.));
+        assert_eq!(j.plunge(3., 50., 0.), 0.);
+        assert_eq!(j.plunge(3., 0., 20.), 0.);
         assert!(j.with_turbulence(0.15, 0.).breakup < 0.5 * j.breakup);
         // Glassy at the lip, aerated through within a few metres, sooner when turbulent or
         // already white.

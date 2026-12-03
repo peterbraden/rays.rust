@@ -483,9 +483,10 @@ pub const TURBULENCE: f64 = 0.05;
 /// The turbulence intensity at a lip, u' / V₀, of a flow `depth` m deep on `slope` arriving at
 /// a lip it leaves at `speed` m/s: its fluctuating velocity about 1.2 times its shear velocity
 /// √(g d S) (Nezu and Nakagawa's profile, averaged over the depth), within the range natural
-/// approach flows have (0.01 to 0.3).
+/// approach flows have: from 3%, a smooth weir's (Ervine and Falvey's 3 to 8% for jets off
+/// smooth and rough lips: a river's bed and banks stir even water spilling from a pool), to 0.3.
 pub fn approach_turbulence(depth: f64, slope: f64, speed: f64) -> f64 {
-    (1.2 * (G * depth.max(0.) * slope.max(0.)).sqrt() / speed.max(1e-3)).clamp(0.01, 0.3)
+    (1.2 * (G * depth.max(0.) * slope.max(0.)).sqrt() / speed.max(1e-3)).clamp(0.03, 0.3)
 }
 
 /// Air bubbles' and drops' mean radius in aerated water, metres (a millimetre or two: Chanson's

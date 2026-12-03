@@ -418,12 +418,13 @@ impl MaterialModel for RiverWater {
 }
 
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
-/// breaks up after falling `breakup` metres: whole above that; below, drops spreading apart,
-/// thinning to three fifths over some break-up lengths (a model choice: the drops of a broken
-/// jet still cover most of its width, so a fall is white from top to foot; down to a fifth,
-/// most of a tall fall vanished below its break-up), the rest in its spray (`object::spray`).
+/// breaks up after falling `breakup` metres: whole above that; below, its water gathered into
+/// clumps and streamers falling apart, thinning to two fifths over a couple of break-up lengths
+/// (a model choice: the water of a broken jet hangs in streaks with the rock showing between,
+/// as tall falls are seen; at three fifths, a fall was one even white sheet), the rest in its
+/// spray (`object::spray`).
 pub fn curtain(z: f64, breakup: f64) -> f64 {
-    if z <= breakup { 1. } else { (-(z - breakup) / (4. * breakup + 20.)).exp().max(0.6) }
+    if z <= breakup { 1. } else { (-(z - breakup) / (2. * breakup + 10.)).exp().max(0.4) }
 }
 
 /// Bubbles' and drops' asymmetry parameter: they scatter mostly forwards, refracting light
@@ -488,14 +489,22 @@ impl FallOptics {
         1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
     }
 
-    /// Whether there is water at `p`: in a broken-up jet, the drops fall in streaks, noise
-    /// stretched down the fall, open where it is below the share of the curtain that isn't
-    /// water (`curtain`, `edge`). (Chosen at random for each sample, the drops were a speckle
-    /// like gravel.)
+    /// Whether there is water at `p`: in a broken-up jet, the water falls in streamers, noise
+    /// long down the fall and narrow across it (the approach flow's eddies drawn out as the
+    /// jet accelerates), open where it is below the share of the curtain that isn't water
+    /// (`curtain`, `edge`), the streamers breaking into clumps further down. (Chosen at random
+    /// for each sample, the drops were a speckle like gravel.)
     pub fn water(&self, p: &Vector3<f64>) -> bool {
         let z = self.fallen(p);
-        let gaps = self.noise.fbm(p.x / 0.25 + 3.7, p.z / 0.25 + 1.3, z / 4., 3, 0.5, 2.);
-        gaps >= 1. - curtain(z, self.jet.breakup) * self.edge(p, z)
+        let y = self.sideways(p);
+        let past = (z - self.jet.breakup).max(0.);
+        // Streamers some decimetres wide, metres long, shortening into clumps as they fall.
+        let long = 4. / (1. + past / (self.jet.breakup + 5.));
+        let gaps = self.noise.fbm(y / 0.3 + 3.7, z / long + 1.3, 7.9, 4, 0.5, 2.);
+        // The noise is near normal about a half, its deviation 0.08: by its distribution's
+        // logistic approximation, its share below each value, so the curtain's share is water.
+        let share = 1. / (1. + (-1.7 * (gaps - 0.5) / 0.08).exp());
+        share >= 1. - curtain(z, self.jet.breakup) * self.edge(p, z)
     }
 
     /// The turbulence at `p`, `z` below the lip: the fall's own, more or less in streaks down
@@ -660,10 +669,26 @@ mod tests {
     }
 
     #[test]
+    fn test_a_broken_curtain_is_water_in_its_share() {
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(5., 20., 60.).with_turbulence(0.05, 0.);
+        let optics = FallOptics {
+            frame, top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
+            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 10.,
+        };
+        for z in [jet.breakup + 5., 55.] {
+            let n = 4000;
+            let wet = (0..n).filter(|i| optics.water(&Vector3::new(-2. + 4. * (*i as f64) / n as f64, -z, 0.))).count();
+            let want = curtain(z, jet.breakup);
+            assert!((wet as f64 / n as f64 - want).abs() < 0.15, "{} {} {}", z, wet, want);
+        }
+    }
+
+    #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
         assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
-        assert_eq!(curtain(1000., 8.), 0.6);
+        assert_eq!(curtain(1000., 8.), 0.4);
     }
 
     #[test]

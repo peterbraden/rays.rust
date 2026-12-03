@@ -110,6 +110,117 @@ pub struct Node {
 /// or infinite one, by the slab test.)
 pub const NO_CHILD: u32 = 0xffff_ffff;
 
+/// On a CPU, the tree four children to a node (`widen`): a binary node's children, or where one
+/// is an interior node, that node's children in its place, their boxes in SIMD lanes by axis,
+/// so a ray tests four at once and descends two levels a step. Only the binary nodes a
+/// traversal visits have one, the roots' and every other level below, laid out depth first
+/// with each node's children together.
+#[cfg(not(target_arch = "spirv"))]
+#[derive(Copy, Clone)]
+#[repr(C, align(16))]
+pub struct Wide {
+    /// Each child's box: x, y and z lanes of the minima, then of the maxima.
+    pub min: [[f32; 4]; 3],
+    pub max: [[f32; 4]; 3],
+    /// Each child as the traversal's stack holds it (`child`, an interior one by its wide
+    /// node's index), or `NO_CHILD`.
+    pub child: [u32; 4],
+}
+
+/// The tree four children to a node (`Wide`), from the binary one; and each binary node's
+/// wide node (`NO_CHILD` for one that has none), by which an instance's root
+/// (`instance_record`) is found.
+#[cfg(not(target_arch = "spirv"))]
+pub fn widen(nodes: &[Node]) -> (Vec<Wide>, Vec<u32>) {
+    let slots = |n: &Node| [(n.amin, n.amax, n.a, n.a_count), (n.bmin, n.bmax, n.b, n.b_count)];
+    // The roots: the scene's tree's, and each prototype's, which no node has as a child.
+    let mut referenced = vec![false; nodes.len()];
+    for n in nodes {
+        for (_, _, c, count) in slots(n) {
+            if c != NO_CHILD && count == 0 {
+                referenced[c as usize] = true;
+            }
+        }
+    }
+    let mut index = vec![NO_CHILD; nodes.len()];
+    let mut wide: Vec<Wide> = vec![];
+    let empty = Wide { min: [[0.0; 4]; 3], max: [[0.0; 4]; 3], child: [NO_CHILD; 4] };
+    let mut stack: Vec<u32> = vec![];
+    for root in 0..nodes.len() {
+        if referenced[root] {
+            continue;
+        }
+        index[root] = wide.len() as u32;
+        wide.push(empty);
+        stack.push(root as u32);
+        while let Some(i) = stack.pop() {
+            let mut w = empty;
+            let mut k = 0;
+            let mut later: [u32; 4] = [NO_CHILD; 4];
+            for (min, max, c, count) in slots(&nodes[i as usize]) {
+                if c == NO_CHILD {
+                    continue;
+                }
+                let pieces = if count > 0 { [(min, max, c, count), (min, max, NO_CHILD, 0)] } else { slots(&nodes[c as usize]) };
+                let pieces = if count > 0 { &pieces[..1] } else { &pieces[..] };
+                for &(min, max, g, count) in pieces {
+                    if g == NO_CHILD {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        w.min[axis][k] = min[axis];
+                        w.max[axis][k] = max[axis];
+                    }
+                    w.child[k] = if count > 0 {
+                        child(g, count)
+                    } else {
+                        // Its wide node, made after this one's other children are placed.
+                        index[g as usize] = wide.len() as u32;
+                        wide.push(empty);
+                        later[k] = g;
+                        index[g as usize]
+                    };
+                    k += 1;
+                }
+            }
+            wide[index[i as usize] as usize] = w;
+            for &g in later.iter().rev() {
+                if g != NO_CHILD {
+                    stack.push(g);
+                }
+            }
+        }
+    }
+    (wide, index)
+}
+
+/// Where the ray enters each of a wide node's boxes before `tmax`, or `INF`: `box_entry`'s
+/// arithmetic in each lane, so the same distances to the bit.
+#[cfg(not(target_arch = "spirv"))]
+#[inline(always)]
+fn wide_entry(w: &Wide, ro: Vec3, inv: Vec3, tmax: f32) -> [f32; 4] {
+    let axis = |k: usize, o: f32, i: f32| {
+        let (o, i) = (Vec4::splat(o), Vec4::splat(i));
+        let t1 = (Vec4::from_array(w.min[k]) - o) * i;
+        let t2 = (Vec4::from_array(w.max[k]) - o) * i;
+        let nan = t1.cmpne(t1) | t2.cmpne(t2);
+        (Vec4::select(nan, Vec4::splat(-INF), t1.min(t2)), Vec4::select(nan, Vec4::splat(INF), t2.max(t1)))
+    };
+    let (lx, hx) = axis(0, ro.x, inv.x);
+    let (ly, hy) = axis(1, ro.y, inv.y);
+    let (lz, hz) = axis(2, ro.z, inv.z);
+    let near = lx.max(ly).max(lz);
+    let far = hx.min(hy).min(hz);
+    let miss = far.cmplt(Vec4::ZERO) | near.cmpgt(far) | near.cmpgt(Vec4::splat(tmax));
+    let mut t = Vec4::select(miss, Vec4::splat(INF), near).to_array();
+    for k in 0..4 {
+        if w.child[k] == NO_CHILD {
+            t[k] = INF;
+        }
+    }
+    t
+}
+
 /// A child as the traversal's stack holds it: an interior node's index, or for a leaf, this
 /// bit, its count less one in the next `LEAF_COUNT_BITS` and its first item in the rest.
 pub const LEAF: u32 = 0x8000_0000;
@@ -628,6 +739,13 @@ pub struct Scene<'a> {
     /// On the CPU, the shapes the kernels have no test for (`PRIM_HOST`), for shadow rays.
     #[cfg(not(target_arch = "spirv"))]
     pub host: Option<&'a dyn HostShapes>,
+    /// On the CPU, the tree four children to a node (`widen`), which the traversal takes in
+    /// place of `nodes` where it is given; empty, it takes `nodes`.
+    #[cfg(not(target_arch = "spirv"))]
+    pub wide: &'a [Wide],
+    /// Each binary node's wide node (`widen`), for instances' roots.
+    #[cfg(not(target_arch = "spirv"))]
+    pub wide_index: &'a [u32],
     /// Whether the scene has tori, cones or curves (`PRIM_TORUS`, `PRIM_CONE`, `PRIM_CURVE`): on
     /// the GPU a pipeline-overridable constant (`ANALYTIC_SHAPES`, set as the pipeline is made),
     /// so a scene without them has kernels without their code, which slowed every path through
@@ -1857,6 +1975,10 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, 
                     inv = Vec3::ONE / rd;
                     instance = k;
                     node = root;
+                    #[cfg(not(target_arch = "spirv"))]
+                    if !s.wide.is_empty() {
+                        node = s.wide_index[root as usize];
+                    }
                     end = j;
                     continue;
                 }
@@ -1903,6 +2025,39 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, 
         if next & LEAF != 0 {
             j = next & (MAX_LEAF_ITEMS - 1);
             end = j + ((next & !LEAF) >> (31 - LEAF_COUNT_BITS)) + 1;
+            continue;
+        }
+        #[cfg(not(target_arch = "spirv"))]
+        if !s.wide.is_empty() {
+            let w = &s.wide[next as usize];
+            let mut t = wide_entry(w, ro, inv, best.t);
+            let mut c = w.child;
+            // Nearest first: sorted by where the ray enters (ties keep their order), the
+            // nearest visited next and the rest it enters on the stack, the nearer on top.
+            // (By selects, not branches on distances as good as random.)
+            let mut order = |i: usize, j: usize| {
+                let swap = t[j] < t[i];
+                let (ti, tj, ci, cj) = (t[i], t[j], c[i], c[j]);
+                t[i] = if swap { tj } else { ti };
+                t[j] = if swap { ti } else { tj };
+                c[i] = if swap { cj } else { ci };
+                c[j] = if swap { ci } else { cj };
+            };
+            order(0, 1);
+            order(2, 3);
+            order(0, 2);
+            order(1, 3);
+            order(1, 2);
+            for k in (1..4).rev() {
+                if t[k] < INF && sp < STACK {
+                    stack[sp] = c[k];
+                    entered[sp] = t[k];
+                    sp += 1;
+                }
+            }
+            if t[0] < INF {
+                node = c[0];
+            }
             continue;
         }
         let n = at(s.nodes, next);

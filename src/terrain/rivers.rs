@@ -388,10 +388,13 @@ impl Fall {
 
 /// Noise in [-1, 1] at `q` (patch coordinates) on features about `scale` metres across, for
 /// the ragged faces of falls (`Carve::fall_surface`).
-fn face_noise(q: Point, scale: f64) -> f64 {
+fn face_noise(q: Point, scale: f64) -> f64 { face_noise_at(q, 0.5 * scale, scale, 3) }
+
+/// As `face_noise`, varying with height `z` (metres) too, over `octaves`.
+fn face_noise_at(q: Point, z: f64, scale: f64, octaves: u32) -> f64 {
     static NOISE: std::sync::OnceLock<crate::noise::PerlinNoise> = std::sync::OnceLock::new();
     let n = NOISE.get_or_init(|| crate::noise::PerlinNoise::shuffled(0xa1c0));
-    2. * n.fbm(q[0] / scale, q[1] / scale, 0.5, 3, 0.5, 2.) - 1.
+    2. * n.fbm(q[0] / scale, q[1] / scale, z / scale, octaves, 0.5, 2.) - 1.
 }
 
 /// Slopes steeper than this are bedrock steps: Montgomery and Buffington's steepest alluvial
@@ -831,16 +834,27 @@ impl Carve {
         // (Across the face's line, not along the river, so the face is as steep where it
         // turns.)
         let slope = (line(r + 0.5) - line((r - 0.5).max(0.))) / (r + 0.5 - (r - 0.5).max(0.));
-        let across = (ahead - line(r) - rough) / (1. + slope * slope).sqrt();
-        // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
-        // wandering across the face.
+        let dry = smoothstep(0., 0.5 * jut + 1., beyond);
         let bed = (height / 5.).clamp(1.5, 6.);
-        let phase = FACE * across / bed + 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
-        let beds = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.)));
-        // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
-        // there stood out in front of the curtain and hid it); beds where it is dry.
-        let sheer = 7.5 * FACE * across;
-        let drop = sheer + (beds - sheer) * smoothstep(0., 0.5 * jut + 1., beyond);
+        let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
+        let drop = |rough: f64| {
+            let across = (ahead - line(r) - rough) / (1. + slope * slope).sqrt();
+            // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
+            // wandering across the face.
+            let phase = FACE * across / bed + wander;
+            let beds = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - wander);
+            // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
+            // there stood out in front of the curtain and hid it); beds where it is dry.
+            let sheer = 7.5 * FACE * across;
+            sheer + (beds - sheer) * dry
+        };
+        // Where the rock is dry its face stands further out or back by how far down it is too,
+        // blocks and buttresses down it (its line by place alone made every face an upright
+        // plane, a grey slab with straight edges): found from how far down the face the point
+        // is without them.
+        let depth = drop(rough).clamp(0., height);
+        let blocks = (0.2 * height).clamp(1., half + 2.) * face_noise_at(q, depth, (height / 3.).max(3.), 4) * dry;
+        let drop = drop(rough + blocks);
         Some(below.max(above.min(above - drop)))
     }
 

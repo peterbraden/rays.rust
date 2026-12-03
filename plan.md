@@ -3885,3 +3885,56 @@ renders of rivers, a lake and a waterfall in the coast world.
   750 m patch's within about 100 m but where they meander. The same 750 m patch about two
   foci 20 km apart agrees less (median 526 m), as every level then moves with its focus; so a
   scene pins its `focus`.
+
+### Next: rivers that hold still, and falls the rock places (December 2026)
+
+Drawing is now one swept shape a course (`rivers.rs`: a cross-section of channel, floodplain
+or gorge walls along a long profile, each fall a step in it, `Vertex::below`, with its face
+and amphitheatre, `Carve::fall_step`). What is left wrong is upstream of drawing, in where
+the courses and falls are, and most of it comes from how patches are made:
+
+1. **Rivers move with the focus.** Each patch is snapped to an eighth of its width about the
+   focus and evolved afresh from the coarser patch, which was itself placed about the focus;
+   so a camera moved a few kilometres gets a different chain of patches, each simulation
+   wandering its own way, and rivers and falls move (two foci 20 km apart: median 526 m
+   between the same level's rivers). Pinning `focus` hides it for one scene. The fix is
+   tiles: each level a fixed lattice of tiles in the planet's tangent frames, a tile's key
+   its level and index (not the focus), evolved from the coarser tiles under it and its
+   neighbours' inflows (`world::inlets` already finds those from the coarser water); a
+   camera loads the tiles about it, each identical whoever asks. A tile's edges then meet a
+   neighbour evolved separately, so edges are where the work is: both take their shared
+   rivers' crossings from the coarser level (the same point and bed), and the ground along
+   the edge from the coarser shape (`take_shape`), as patches already do along their outer
+   edges.
+2. **The finer simulation re-decides where the trunk rivers run.** `start_from` lays the
+   coarser streams in, but only lowers, and the finer run is free to leave them. Rivers of
+   more than a few coarser cells' drainage should be held: their coarser course (its
+   polyline, densified, `channel::trace`) carved before the run and kept as fixed receivers
+   through it, the finer simulation adding its tributaries and the long profile's detail
+   (each node's bed), not moving the trunk. That also makes the courses the same at every
+   level that resolves them, so the fine and coarse drawings of one river agree.
+3. **Falls are where the levelled profile is steep, not where the rock is.** Today a fall is
+   any run steeper than `STEP` (`knickpoints`) or a confluence arriving `FALL` above its
+   main river. Many are artefacts: steps between coarse cells, at patch edges, and the
+   tallest (784 m to 1266 m in the coast world) vanish when a finer patch is laid over them.
+   Real falls stand where the river crosses from resistant rock onto weaker below it
+   (Niagara's dolomite cap over shale) or where a glacier left a tributary hanging. The
+   simulation already knows both: the rock and its hardness per cell (`Planet::structure`,
+   `Rock`, the `hardness` field) and where glaciers were and how thick (`Terrain` ice). So:
+   - Contacts: along each course, where the hardness drops downstream across a bed's base
+     by more than a threshold, a knickpoint, its height the hard bed's exposed thickness
+     limited by the drop the profile has there; retreating upstream through the run at a
+     rate from discharge, height and the cap rock's strength (Hayakawa and Matsukura's
+     index), so its place is the simulation's, recorded per course as `lava_time` is.
+   - Hanging valleys: a tributary whose glacier joined a thicker trunk glacier, the
+     difference in their beds at the confluence when the ice left; not any confluence above
+     its main river.
+   - Coarse runs steeper than a fall only for want of resolution become cascades (`STEP`)
+     unless the rock or the ice says otherwise, so the finer patches find the same falls.
+   Falls then are a stage output with the courses, keyed in the world, the same from every
+   camera, and `rivers::falls` reads them rather than finding them.
+
+Order: tiles (1) first, as both others are only checkable once a river is the same from two
+cameras; then held trunks (2), measured by the test of rivers along coarser rivers tightened
+to the same course; then falls from the rock (3), measured by falls found the same at two
+levels and from two foci.

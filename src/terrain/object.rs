@@ -1374,22 +1374,6 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 tris.push([k, k + 2, k + 3]);
             }
         }
-        // The falls' pools: water at the foot over the alcove each is cut into (`Fall::alcove`;
-        // where it is cut no lower than under the jet, the ground hides it). Without it the
-        // alcove was a pit, black in its shadow, under each fall.
-        for f in &carve.falls {
-            let d = patch_dir(&l.domain, f.node.p);
-            if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
-            // Over the alcove's floor as far as it reaches, widening as it does (its sides rise
-            // from that at 45°, so the water meets them; a rectangle wider than the alcove hung
-            // over the slopes either side).
-            let reach = crate::terrain::rivers::dist(f.node.p, f.landing) + 2.;
-            let half = |x: f64| 1.5 * f.node.half + 2. + 0.3 * x;
-            let k = vertices.len();
-            for (x, y) in [(0., -half(0.)), (reach, -half(reach)), (reach, half(reach)), (0., half(0.))] { vertices.push((f.point(x, y), f.foot)); }
-            tris.push([k, k + 1, k + 2]);
-            tris.push([k, k + 2, k + 3]);
-        }
         let base = positions.len();
         for (q, level) in vertices {
             let d = patch_dir(&l.domain, q);

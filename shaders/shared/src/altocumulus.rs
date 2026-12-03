@@ -91,12 +91,38 @@ impl<F: Real> Benard<F> {
         let jitter = half * (one - self.regularity.clamp(F::of(0), one));
         let j0 = (v / row).round().to_i32();
         let (mut f1, mut f2, mut nearest) = (F::far(), F::far(), (0i32, 0i32));
-        let mut j = j0 - 2;
-        while j <= j0 + 2 {
+        // (On a CPU, from the middle row and column out, passing those whose centres, however
+        // jittered, lie beyond the second nearest found: they would change nothing. A
+        // thousandth of a cell's margin for rounding; the same bits.)
+        #[cfg(not(target_arch = "spirv"))]
+        let beyond = |gap: F, f2: F| {
+            let g = (gap.abs() - jitter - F::ratio(1, 1000)).max(F::of(0));
+            g * g > f2
+        };
+        let mut rows = 0;
+        while rows < 5 {
+            #[cfg(not(target_arch = "spirv"))]
+            let j = j0 + if rows & 1 == 1 { -(rows + 1) / 2 } else { rows / 2 };
+            #[cfg(target_arch = "spirv")]
+            let j = j0 - 2 + rows;
+            rows += 1;
+            #[cfg(not(target_arch = "spirv"))]
+            if beyond(F::of(j) * row - v, f2) {
+                continue;
+            }
             let shift = if j & 1 == 1 { half } else { F::of(0) };
             let i0 = (u - shift).round().to_i32();
-            let mut i = i0 - 2;
-            while i <= i0 + 2 {
+            let mut columns = 0;
+            while columns < 5 {
+                #[cfg(not(target_arch = "spirv"))]
+                let i = i0 + if columns & 1 == 1 { -(columns + 1) / 2 } else { columns / 2 };
+                #[cfg(target_arch = "spirv")]
+                let i = i0 - 2 + columns;
+                columns += 1;
+                #[cfg(not(target_arch = "spirv"))]
+                if beyond(F::of(i) + shift - u, f2) {
+                    continue;
+                }
                 let hx: F = cell_hash::<F>(i as u32, j as u32, 0, self.seed) - half;
                 let hy: F = cell_hash::<F>(i as u32, j as u32, 0, self.seed.wrapping_add(1)) - half;
                 let (cx, cy) = (F::of(i) + shift + two * jitter * hx, F::of(j) * row + two * jitter * hy);
@@ -109,9 +135,7 @@ impl<F: Real> Benard<F> {
                 f2 = if closer { f1 } else { second };
                 f1 = if closer { d } else { f1 };
                 nearest = (if closer { i } else { nearest.0 }, if closer { j } else { nearest.1 });
-                i += 1;
             }
-            j += 1;
         }
         // Half the gap between the nearest two centres' distances is (nearly) the distance to
         // the boundary between them: 0.5 at the middle of a regular cell.
@@ -322,5 +346,77 @@ impl<F: Real, T: Tables<F>> Medium<F> for BenardMedium<'_, F, T> {
     #[inline]
     fn majorant_from(&self, x: F, y: F, z: F, dx: F, dy: F, dz: F) -> (F, F) {
         self.0.majorant_from(self.1, x, y, z, dx, dy, dz)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer<F: Real>(regularity: F) -> Benard<F> {
+        let (zero, one) = (F::of(0), F::of(1));
+        Benard {
+            base: zero, thickness: one, max_density: one, cell_size: one, coverage: one, regularity, anisotropy: one,
+            wind: (one, zero), undulation: zero, wavelength: one, patchiness: zero, patch_size: one, warp: zero, lumpiness: zero,
+            detail_size: one, erosion: zero, center: (zero, zero), extent: one, fade: zero, castellanus: zero, turret_height: one,
+            seed: 9, warp_perm: 0, patch_perm: 0, worley: 0,
+            tops: crate::clouds::WeatherGrid { x: zero, z: zero, texel: one, n: 0, corners: 0, maxima: 0 },
+        }
+    }
+
+    /// The whole five by five, in order, as the GPU searches.
+    fn every_cell<F: Real>(b: &Benard<F>, u: F, v: F) -> (F, F, (F, F)) {
+        let (half, one, two) = (F::ratio(1, 2), F::of(1), F::of(2));
+        let row = F::of(3).sqrt() / two;
+        let jitter = half * (one - b.regularity.clamp(F::of(0), one));
+        let j0 = (v / row).round().to_i32();
+        let (mut f1, mut f2, mut nearest) = (F::far(), F::far(), (0i32, 0i32));
+        for j in j0 - 2..j0 + 3 {
+            let shift = if j & 1 == 1 { half } else { F::of(0) };
+            let i0 = (u - shift).round().to_i32();
+            for i in i0 - 2..i0 + 3 {
+                let hx: F = cell_hash::<F>(i as u32, j as u32, 0, b.seed) - half;
+                let hy: F = cell_hash::<F>(i as u32, j as u32, 0, b.seed.wrapping_add(1)) - half;
+                let (cx, cy) = (F::of(i) + shift + two * jitter * hx, F::of(j) * row + two * jitter * hy);
+                let d = (cx - u) * (cx - u) + (cy - v) * (cy - v);
+                if d < f1 {
+                    (f2, f1, nearest) = (f1, d, (i, j));
+                } else if d < f2 {
+                    f2 = d;
+                }
+            }
+        }
+        let to_edge = (f2.sqrt() - f1.sqrt()) / two;
+        let (i, j) = nearest;
+        ((one - two * to_edge).clamp(F::of(0), one), two * f1.sqrt(),
+         (cell_hash(i as u32, j as u32, 0, b.seed.wrapping_add(2)), cell_hash(i as u32, j as u32, 0, b.seed.wrapping_add(3))))
+    }
+
+    /// The cells `cell_at` passes over on a CPU change nothing: the same cell, edge and
+    /// distance as the whole search, to the bit, at every regularity, near the origin and
+    /// hundreds of cells out.
+    fn check<F: Real + core::fmt::Debug>(of: fn(f64) -> F) {
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for regularity in [0., 0.3, 0.4, 0.8, 1.] {
+            let b = layer(of(regularity));
+            for k in 0..100_000 {
+                let reach = if k % 2 == 0 { 4. } else { 600. };
+                let (u, v) = (of((next() - 0.5) * 2. * reach), of((next() - 0.5) * 2. * reach));
+                let c = b.cell_at(u, v);
+                let (edge, radial, hash) = every_cell(&b, u, v);
+                assert!(c.edge == edge && c.radial == radial && c.hash.0 == hash.0 && c.hash.1 == hash.1,
+                    "at ({:?}, {:?}), regularity {}: {:?} against {:?}", u, v, regularity, (c.edge, c.radial, c.hash), (edge, radial, hash));
+            }
+        }
+    }
+
+    #[test]
+    fn test_cell_at_is_the_whole_search() {
+        check::<f32>(|x| x as f32);
+        check::<f64>(|x| x);
     }
 }

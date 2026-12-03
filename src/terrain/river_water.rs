@@ -534,7 +534,10 @@ impl FallOptics {
         let z = self.fallen(p).max(0.);
         let cos = cos.abs().max(0.05);
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
-        let thickness = thickness * self.cover(p);
+        // At a streamer's sides its water is spray, sparse drops: the whole jet's optical depth
+        // is some tens, so in proportion to its share a fringe stayed white to its very edge;
+        // as its fourth power, the outer half of the margin is translucent (a model choice).
+        let thickness = thickness * self.cover(p).powi(4);
         // Broken up, all of it is drops in air.
         let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};

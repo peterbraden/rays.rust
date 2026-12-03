@@ -1286,12 +1286,7 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
             let lip = frame.to_scene(&d, f.top);
             let across = (frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip).normalize();
-            // The jet as the flow arriving at the lip leaves it: as turbulent as its shear makes
-            // it for the speed it leaves at, and aerated as far as it is whitewater already.
-            let n = &f.node;
-            let jet = f.jet.with_turbulence(
-                crate::terrain::hydraulics::approach_turbulence(n.depth, n.slope, f.jet.speed),
-                0.5 * crate::terrain::river_water::whitewater(n.froude, 1.5 * n.depth / n.grain.max(1e-4)));
+            let jet = leaving(f);
             let optics = crate::terrain::river_water::FallOptics {
                 frame: frame.clone(), top: f.top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
                 lip, across, half: f.jet.width / 2.,
@@ -1303,6 +1298,30 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
         }
     }
     out
+}
+
+/// Fall `f`'s jet as the flow arriving at its lip leaves it: as turbulent as its shear makes it
+/// for the speed it leaves at, and aerated as far as it is whitewater already. The flow arriving
+/// is the node's on the river's own slope above the lip (`Fall::approach`; the node's slope is
+/// the simulation's bed's across the fall itself): the same discharge, by Manning's relation
+/// for a wide channel, deeper as d ∝ S^-0.3 and its Froude number F ∝ S^0.45.
+fn leaving(f: &crate::terrain::rivers::Fall) -> crate::terrain::hydraulics::Jet {
+    let n = &f.node;
+    let ratio = (f.approach / n.slope.max(1e-6)).min(1.);
+    let (depth, froude) = (n.depth * ratio.powf(-0.3), n.froude * ratio.powf(0.45));
+    f.jet.with_turbulence(
+        crate::terrain::hydraulics::approach_turbulence(depth, f.approach, f.jet.speed),
+        0.5 * crate::terrain::river_water::whitewater(froude, 1.5 * depth / n.grain.max(1e-4)))
+}
+
+/// How a fall's jet falls, for the report: its discharge per width and speed at the lip, its
+/// turbulence and aeration there, how far it falls before it is aerated through, and before it
+/// breaks up.
+fn describe_jet(f: &crate::terrain::rivers::Fall) -> String {
+    let j = leaving(f);
+    let white = (0..400).map(|k| k as f64 * 0.25).find(|&z| j.aerated(z, j.turbulence) >= 1.).unwrap_or(f64::INFINITY);
+    format!("{:.2} m²/s leaving at {:.1} m/s from a river on a slope of {:.3} (the bed's {:.3}), turbulence {:.3}, {:.0}% aerated at the lip, aerated through after {:.1} m, breaking up after {:.1} m",
+        j.q, j.speed, f.approach, f.node.slope, j.turbulence, 100. * j.aerated, white, j.breakup)
 }
 
 /// The spray a fall throws up where it lands: a cloud of fine drops about the landing, thinning
@@ -1483,7 +1502,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
     // tallest from: downstream and to one side, a little above the ground.
     // Each fall's height, discharge, lip, middle and viewpoint.
-    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>);
+    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>, String);
     let falls: Vec<Seen> = relief.layers.iter().filter_map(|l| Some((l, l.rivers.as_ref()?.carve.get()?)))
         .flat_map(|(l, carve)| carve.falls.iter().filter(move |f| {
             // Only where this layer is the finest: elsewhere a finer one's rivers are drawn.
@@ -1508,7 +1527,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 });
                 clear.then(|| frame.to_scene(&patch_dir(&l.domain, q), eye))
             }).next().unwrap_or(middle);
-            (h, f.node.discharge, at, middle, from)
+            (h, f.node.discharge, at, middle, from, describe_jet(f))
         })).collect();
     if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
         let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
@@ -1517,6 +1536,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             falls.len(), tallest.0, tallest.1, v(&tallest.2), (tallest.2 - view.location).norm(), viewpoint(relief, frame, &tallest.4, &tallest.3)));
         say(format!("Landscape: the nearest waterfall, {:.0} m, is {:.0} m away at {}: see it with {}",
             nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), viewpoint(relief, frame, &nearest.4, &nearest.3)));
+        say(format!("Landscape: its jet: {}", nearest.5));
     }
     for (which, found) in [("nearest", near), ("largest near", largest)] {
         let Some((distance, at, n, seen)) = found else { continue };

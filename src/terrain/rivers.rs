@@ -341,6 +341,9 @@ pub struct Fall {
     /// How far along its course below the lip its plunge pool reaches, metres: the water
     /// there stands at the foot, past where the jet lands.
     pub pool: f64,
+    /// The slope of the river arriving at the lip, its drawn levels' over the stretch above it
+    /// (`approach_slope`; the node's own is the simulation's bed's, over the fall itself).
+    pub approach: f64,
     /// The jet's hydraulics (`hydraulics::Jet`).
     pub jet: crate::terrain::hydraulics::Jet,
 }
@@ -392,6 +395,16 @@ fn face_noise(q: Point, scale: f64) -> f64 {
     static NOISE: std::sync::OnceLock<crate::noise::PerlinNoise> = std::sync::OnceLock::new();
     let n = NOISE.get_or_init(|| crate::noise::PerlinNoise::shuffled(0xa1c0));
     2. * n.fbm(q[0] / scale, q[1] / scale, 0.5, 3, 0.5, 2.) - 1.
+}
+
+/// The slope of a course arriving at its node `lip`, from its `levels` at distances `along` it:
+/// over the stretch above the lip some widths long (twenty, and at least 30 m: the reach that
+/// sets the flow arriving), not less than a gentle river's.
+fn approach_slope(along: &[f64], levels: &[f64], lip: usize, half: f64) -> f64 {
+    let reach = (40. * half).max(30.);
+    let from = (0..lip).rev().find(|&j| along[lip] - along[j] >= reach).unwrap_or(0);
+    if from == lip { return 1e-3; }
+    ((levels[from] - levels[lip]) / (along[lip] - along[from]).max(1e-6)).max(1e-4)
 }
 
 /// Slopes steeper than this are bedrock steps: Montgomery and Buffington's steepest alluvial
@@ -447,7 +460,8 @@ fn knickpoints(k: usize, c: &Course, levels: &mut [f64], kind: &[Kind]) -> Vec<F
         let jet = crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, height);
         let out_to = jet.speed * jet.time_to(height) + 3. + node.half;
         let landing = [node.p[0] + dx / len * out_to, node.p[1] + dz / len * out_to];
-        out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot, landing, pool, jet });
+        let approach = approach_slope(&along, levels, start, node.half);
+        out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot, landing, pool, approach, jet });
     }
     out
 }
@@ -509,6 +523,7 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
         let top = levels[k][lip];
         out.push(Fall {
             course: k, lip, node, along: [dx / len, dz / len], top, foot, landing, pool: back[lip],
+            approach: approach_slope(&back.iter().map(|b| back[0] - b).collect::<Vec<_>>(), &levels[k], lip, node.half),
             jet: crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, top - foot),
         });
     }

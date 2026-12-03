@@ -661,9 +661,9 @@ pub struct Carve {
     pub falls: Vec<Fall>,
 }
 
-/// How steep a fall's face is (rise over run): near vertical, as the cap rock it falls over
-/// is undercut.
-const FACE: f64 = 6.;
+/// How steep a fall's face is overall (rise over run); it stands in beds, near vertical risers
+/// and ledges between them (`Carve::fall_step`), so its risers are some seven times this.
+const FACE: f64 = 2.;
 /// How far a valley's slope is averaged over, metres at least and in widths of the river,
 /// to decide how much of a gorge it is (`Vertex::gorge`).
 const GORGE_WINDOW: (f64, f64) = (10., 2.);
@@ -815,16 +815,29 @@ impl Carve {
         } else {
             (Carve::profile(s, t, r, (half, f.top, deepest), least, widen), below.min(h))
         };
-        // The face's line: straight across the water, curving downstream beyond it (a circle
-        // about half the pool's length across), ragged.
-        let radius = (0.5 * f.pool).max(2. * f.node.half).max(1.);
-        let beyond = (r - f.node.half).max(0.);
-        let rough = (0.15 * height).min(0.5 * f.node.half + 2.) * face_noise(q, (height / 3.).max(2.));
-        let face = beyond * beyond / (2. * radius) + rough * smoothstep(0., f.node.half + 1., beyond);
+        // The face's line: across the water at the lip; beside it the dry rock standing out
+        // downstream, so the water falls in a notch it has cut back (a flat face either side
+        // of the curtain stood as a slab); beyond, curving downstream round the pool (a circle
+        // about half the pool's length across), the amphitheatre; ragged.
+        let half = f.node.half;
+        let jut = (0.25 * height).clamp(2., 2. * half + 2.);
+        let radius = (0.5 * f.pool).max(2. * half).max(1.);
+        let line = |r: f64| {
+            let beyond = (r - half).max(0.);
+            jut * smoothstep(0., 0.5 * jut + 1., beyond) + beyond * beyond / (2. * radius)
+        };
+        let beyond = (r - half).max(0.);
+        let rough = (0.25 * height).min(half + 3.) * face_noise(q, (height / 4.).max(2.)) * smoothstep(0., half + 1., beyond);
         // (Across the face's line, not along the river, so the face is as steep where it
-        // curves.)
-        let across = (ahead - face) / (1. + (beyond / radius).powi(2)).sqrt();
-        Some(below.max(above.min(above - FACE * across)))
+        // turns.)
+        let slope = (line(r + 0.5) - line((r - 0.5).max(0.))) / (r + 0.5 - (r - 0.5).max(0.));
+        let across = (ahead - line(r) - rough) / (1. + slope * slope).sqrt();
+        // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
+        // wandering across the face.
+        let bed = (height / 5.).clamp(1.5, 6.);
+        let phase = FACE * across / bed + 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
+        let drop = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.)));
+        Some(below.max(above.min(above - drop)))
     }
 
     /// The surface of segment `s`'s channel `r` from its centreline at fraction `t` along (where
@@ -1359,17 +1372,22 @@ mod tests {
         let at = |x: f64, y: f64| carve.surface(fall.point(x, y)).unwrap().0;
         let deepest = 1.5 * fall.node.depth;
         assert!((at(-3., 0.) - (fall.top - deepest)).abs() < 1e-6, "{}", at(-3., 0.));
-        assert!(at(1., 0.) < fall.top - deepest - 5. && at(1., 0.) > fall.foot, "{}", at(1., 0.));
-        assert!(at(6., 0.) < fall.foot - deepest - 1., "{}", at(6., 0.));
-        // The face curves downstream beside the river: the amphitheatre round the pool.
-        assert!(at(3., 15.) > at(3., 0.) + 5., "{} {}", at(3., 15.), at(3., 0.));
+        let (height, run) = (fall.top - fall.foot, (fall.top - fall.foot) / FACE);
+        assert!(at(0.5 * run, 0.) < fall.top - deepest - 0.3 * height && at(0.5 * run, 0.) > fall.foot, "{}", at(0.5 * run, 0.));
+        assert!(at(run + 3., 0.) < fall.foot - deepest - 1., "{}", at(run + 3., 0.));
+        // Beside the water the rock stands out downstream, and further out the face curves
+        // downstream round the pool: the amphitheatre.
+        assert!(at(0.5 * run, 15.) > at(0.5 * run, 0.) + 5., "{} {}", at(0.5 * run, 15.), at(0.5 * run, 0.));
+        assert!(at(run + 3., 40.) > at(run + 3., 0.) + 10., "{} {}", at(run + 3., 40.), at(run + 3., 0.));
         // And the whole is one surface: no step on a fine grid steeper than the face.
+        // (The risers are some 7.5 times `FACE`, the smoothstep's steepest, 1.5, over a fifth of
+        // a bed, and steeper where the face's line wanders; a step is the fall's height.)
         let step = 0.25;
-        let grid: Vec<Vec<f64>> = (0..200).map(|i| (0..200).map(|k| at(-20. + step * i as f64, -25. + step * k as f64)).collect()).collect();
-        for i in 0..199 {
+        let grid: Vec<Vec<f64>> = (0..240).map(|i| (0..200).map(|k| at(-20. + step * i as f64, -25. + step * k as f64)).collect()).collect();
+        for i in 0..239 {
             for k in 0..199 {
                 for d in [grid[i + 1][k] - grid[i][k], grid[i][k + 1] - grid[i][k]] {
-                    assert!(d.abs() <= FACE * step * 2., "{} at {} {}", d, i, k);
+                    assert!(d.abs() <= 7.5 * FACE * step * 3., "{} at {} {}", d, i, k);
                 }
             }
         }

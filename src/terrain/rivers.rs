@@ -836,7 +836,11 @@ impl Carve {
         // wandering across the face.
         let bed = (height / 5.).clamp(1.5, 6.);
         let phase = FACE * across / bed + 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
-        let drop = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.)));
+        let beds = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.)));
+        // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
+        // there stood out in front of the curtain and hid it); beds where it is dry.
+        let sheer = 7.5 * FACE * across;
+        let drop = sheer + (beds - sheer) * smoothstep(0., 0.5 * jut + 1., beyond);
         Some(below.max(above.min(above - drop)))
     }
 
@@ -1373,7 +1377,8 @@ mod tests {
         let deepest = 1.5 * fall.node.depth;
         assert!((at(-3., 0.) - (fall.top - deepest)).abs() < 1e-6, "{}", at(-3., 0.));
         let (height, run) = (fall.top - fall.foot, (fall.top - fall.foot) / FACE);
-        assert!(at(0.5 * run, 0.) < fall.top - deepest - 0.3 * height && at(0.5 * run, 0.) > fall.foot, "{}", at(0.5 * run, 0.));
+        // Under the water it drops sheer from the lip.
+        assert!(at(0.5 * run, 0.) < fall.foot - deepest, "{}", at(0.5 * run, 0.));
         assert!(at(run + 3., 0.) < fall.foot - deepest - 1., "{}", at(run + 3., 0.));
         // Beside the water the rock stands out downstream, and further out the face curves
         // downstream round the pool: the amphitheatre.

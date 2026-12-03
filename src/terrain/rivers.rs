@@ -388,13 +388,10 @@ impl Fall {
 
 /// Noise in [-1, 1] at `q` (patch coordinates) on features about `scale` metres across, for
 /// the ragged faces of falls (`Carve::fall_surface`).
-fn face_noise(q: Point, scale: f64) -> f64 { face_noise_at(q, 0.5 * scale, scale, 3) }
-
-/// As `face_noise`, varying with height `z` (metres) too, over `octaves`.
-fn face_noise_at(q: Point, z: f64, scale: f64, octaves: u32) -> f64 {
+fn face_noise(q: Point, scale: f64) -> f64 {
     static NOISE: std::sync::OnceLock<crate::noise::PerlinNoise> = std::sync::OnceLock::new();
     let n = NOISE.get_or_init(|| crate::noise::PerlinNoise::shuffled(0xa1c0));
-    2. * n.fbm(q[0] / scale, q[1] / scale, z / scale, octaves, 0.5, 2.) - 1.
+    2. * n.fbm(q[0] / scale, q[1] / scale, 0.5, 3, 0.5, 2.) - 1.
 }
 
 /// Slopes steeper than this are bedrock steps: Montgomery and Buffington's steepest alluvial
@@ -818,23 +815,23 @@ impl Carve {
         } else {
             (Carve::profile(s, t, r, (half, f.top, deepest), least, widen), below.min(h))
         };
-        // The face's line: across the water at the lip; beside it the dry rock standing out
-        // downstream, so the water falls in a notch it has cut back (a flat face either side
-        // of the curtain stood as a slab); beyond, curving downstream round the pool (a circle
-        // about half the pool's length across), the amphitheatre; ragged.
+        // The face's line: across the water at the lip, and from the water's edges turning
+        // downstream at once, the pool's walls (a circle about half the water's width across,
+        // so the gorge is as narrow as the fall at its head: any face beside the curtain
+        // facing down the gorge, flat or standing out, was a grey slab seen from below it);
+        // ragged.
         let half = f.node.half;
-        let jut = (0.25 * height).clamp(2., 2. * half + 2.);
-        let radius = (0.5 * f.pool).max(2. * half).max(1.);
+        let radius = (0.5 * half).max(2.);
         let line = |r: f64| {
             let beyond = (r - half).max(0.);
-            jut * smoothstep(0., 0.5 * jut + 1., beyond) + beyond * beyond / (2. * radius)
+            beyond * beyond / (2. * radius)
         };
         let beyond = (r - half).max(0.);
         let rough = (0.25 * height).min(half + 3.) * face_noise(q, (height / 4.).max(2.)) * smoothstep(0., half + 1., beyond);
         // (Across the face's line, not along the river, so the face is as steep where it
         // turns.)
         let slope = (line(r + 0.5) - line((r - 0.5).max(0.))) / (r + 0.5 - (r - 0.5).max(0.));
-        let dry = smoothstep(0., 0.5 * jut + 1., beyond);
+        let dry = smoothstep(0., 0.25 * half + 2., beyond);
         let bed = (height / 5.).clamp(1.5, 6.);
         let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
         let drop = |rough: f64| {
@@ -848,13 +845,7 @@ impl Carve {
             let sheer = 7.5 * FACE * across;
             sheer + (beds - sheer) * dry
         };
-        // Where the rock is dry its face stands further out or back by how far down it is too,
-        // blocks and buttresses down it (its line by place alone made every face an upright
-        // plane, a grey slab with straight edges): found from how far down the face the point
-        // is without them.
-        let depth = drop(rough).clamp(0., height);
-        let blocks = (0.2 * height).clamp(1., half + 2.) * face_noise_at(q, depth, (height / 3.).max(3.), 4) * dry;
-        let drop = drop(rough + blocks);
+        let drop = drop(rough);
         Some(below.max(above.min(above - drop)))
     }
 
@@ -1399,14 +1390,15 @@ mod tests {
         assert!(at(0.5 * run, 15.) > at(0.5 * run, 0.) + 5., "{} {}", at(0.5 * run, 15.), at(0.5 * run, 0.));
         assert!(at(run + 3., 40.) > at(run + 3., 0.) + 10., "{} {}", at(run + 3., 40.), at(run + 3., 0.));
         // And the whole is one surface: no step on a fine grid steeper than the face.
-        // (The risers are some 7.5 times `FACE`, the smoothstep's steepest, 1.5, over a fifth of
-        // a bed, and steeper where the face's line wanders; a step is the fall's height.)
+        // (The face is a cliff, so its risers and the pool's walls are near vertical: a quarter
+        // metre may span metres of it; a seam, where the long profile's levels met unmatched,
+        // is the fall's whole height.)
         let step = 0.25;
         let grid: Vec<Vec<f64>> = (0..240).map(|i| (0..200).map(|k| at(-20. + step * i as f64, -25. + step * k as f64)).collect()).collect();
         for i in 0..239 {
             for k in 0..199 {
                 for d in [grid[i + 1][k] - grid[i][k], grid[i][k + 1] - grid[i][k]] {
-                    assert!(d.abs() <= 7.5 * FACE * step * 3., "{} at {} {}", d, i, k);
+                    assert!(d.abs() < 0.5 * height, "{} at {} {}", d, i, k);
                 }
             }
         }

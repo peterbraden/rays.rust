@@ -920,6 +920,16 @@ impl SceneFile {
          let reuse = KEEP_OBJECTS.get();
          let previous = if reuse { KEPT_OBJECTS.take().unwrap_or_default() } else { HashMap::new() };
          let mut kept: HashMap<String, Vec<Arc<SceneObject>>> = HashMap::new();
+         // A tree grows mostly on one thread, and needs nothing built before it: the scene's
+         // trees are grown at once, first, each with how long it took. (Not where objects are
+         // kept between builds, where most are found already built.)
+         let mut grown: HashMap<usize, (Vec<Arc<SceneObject>>, f64)> = if reuse { HashMap::new() } else {
+             objs.par_iter().enumerate().filter(|(_, o)| o["type"] == "tree").map(|(i, o)| {
+                 let start = web_time::Instant::now();
+                 let built = SceneFile::parse_tree(o, materials, media);
+                 (i, (built, start.elapsed().as_secs_f64()))
+             }).collect()
+         };
          for (i, mut obj) in objs.into_iter().enumerate() {
             if SceneFile::on_the_ground(&obj) {
                 continue;
@@ -950,7 +960,10 @@ impl SceneFile {
             let name = format!("{}{}", obj["type"].as_str().unwrap_or("?"),
                 obj["src"].as_str().or(obj["item"]["src"].as_str()).map_or(String::new(), |s| format!(" {}", s)));
             crate::report::enter(format!("build: objects[{}] ({})", i, name));
-            let built: Vec<Arc<SceneObject>> = if obj["type"] == "tree" {
+            let ahead = grown.remove(&i);
+            let built: Vec<Arc<SceneObject>> = if let Some((built, _)) = &ahead {
+                built.clone()
+            } else if obj["type"] == "tree" {
                 SceneFile::parse_tree(&obj, materials, media)
             } else if obj["type"] == "cottage" {
                 SceneFile::parse_cottage(&obj, materials)
@@ -1016,7 +1029,7 @@ impl SceneFile {
             };
             objects.extend(built.iter().map(|x| (i, x.clone())));
             if reusable { kept.insert(key, built); }
-            let t = start.elapsed().as_secs_f64();
+            let t = ahead.map_or(start.elapsed().as_secs_f64(), |(_, t)| t);
             if t >= 0.1 {
                 SceneFile::say(format!("- Built {} in {:.2} s", name, t));
             }

@@ -100,11 +100,14 @@ const BACKSCATTER: f64 = 0.012;
 const SCATTER: f64 = 0.5;
 /// Pure water's backscattering at 500 nm, m⁻¹, falling as λ^-4.32 (Morel 1974).
 const WATER_BACKSCATTER: f64 = 0.0014;
-/// Foam's albedo (as the sea's whitecaps).
-const FOAM: f64 = 0.6;
 /// The margin over which a patch of foam thins to none at its edge, as a share of the surface
 /// (a model choice).
 const FOAM_EDGE: f64 = 0.2;
+/// The largest of the foam's lace, metres: its threads down to an eighth of that.
+const FOAM_LACE: f64 = 0.3;
+/// Thick foam's albedo (a sheet of fresh foam, brighter than the sea's whitecaps' mean, 0.6,
+/// which is foam with water between).
+const FOAM_THICK: f64 = 0.75;
 
 /// Grains' density, kg/m³, and the deposit's porosity.
 const QUARTZ: f64 = 2650.;
@@ -175,18 +178,47 @@ pub fn whitewater(froude: f64, submergence: f64) -> f64 {
 /// white was a patch with a cut edge). Along and across the course, not the scene point
 /// projected on the flow's direction: hundreds of kilometres from the scene's origin, a degree's
 /// turn between a river's nodes moved that by kilometres, and the foam broke into blocks.
-fn foam_at(noise: &crate::noise::PerlinNoise, u: f64, v: f64, cover: f64) -> f64 {
-    if cover <= 0. { return 0.; }
+fn foam_at(noise: &crate::noise::PerlinNoise, u: f64, v: f64, cover: f64, width: f64) -> Foam {
+    if cover <= 0. { return Foam::default(); }
     let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp());
-    // (Octaves no finer than decimetres: through the steep share and a threshold, finer ones
-    // made a speckle of foam centimetres across, seen from afar as little blocks.)
     let streaks = share(noise.fbm(u / 6., v / 1.2, 0.37, 3, 0.5, 2.));
-    let lace = share(noise.fbm(u / 1.5 + 17.1, v / 1. + 5.3, 2.9, 2, 0.5, 2.));
-    let both = 0.6 * streaks + 0.4 * lace;
-    // (The mix of the two is narrower than either: stretched back to about uniform.)
-    let both = (0.5 + (both - 0.5) * 1.35).clamp(0., 1.);
+    let patches = share(noise.fbm(u / 1.5 + 17.1, v / 1. + 5.3, 2.9, 2, 0.5, 2.));
+    // The lace: threads of foam about holes, along the contours of a finer noise (|2n - 1|
+    // of a uniform share is uniform too), down to centimetres; where the pixel's footprint
+    // is wider than its threads, its mean in their place, and the edge of the foam softened by
+    // as much, so the foam's share stays the same and nothing finer than a pixel is drawn.
+    let resolved = 1. - smoothstep(FOAM_LACE / 8., FOAM_LACE, width);
+    let lace = if resolved > 0. {
+        let n = share(noise.fbm(u / FOAM_LACE + 41.7, v / (0.8 * FOAM_LACE) + 9.1, 6.1, 3, 0.5, 2.));
+        1. - (2. * n - 1.).abs()
+    } else { 0.5 };
+    let lace = resolved * lace + (1. - resolved) * 0.5;
+    let all = 0.45 * streaks + 0.3 * patches + 0.25 * lace;
+    // (The mix is narrower than any of them: stretched back to about uniform.)
+    let all = (0.5 + (all - 0.5) * 1.6).clamp(0., 1.);
     let t = 1. - cover.min(1.);
-    smoothstep(t - FOAM_EDGE, t + FOAM_EDGE, both)
+    let edge = FOAM_EDGE + 0.25 * (1. - resolved) * 0.4;
+    // How thick it is: how far above its edge, to whole where it is a sheet.
+    let thick = ((all - t) / (1. - t).max(0.05)).clamp(0., 1.);
+    Foam { share: smoothstep(t - edge, t + edge, all), thick }
+}
+
+/// The foam at a point of a river (`foam_at`): how much of the surface it covers, and how
+/// thick it is there, 0 (bubbles under the surface) to 1 (a sheet of foam).
+#[derive(Default, Clone, Copy, Debug)]
+struct Foam {
+    share: f64,
+    thick: f64,
+}
+
+impl Foam {
+    /// Its albedo: thin foam is bubbles in a film of water, darker and taking the water's
+    /// green-blue; thick foam is white (a model choice, the brightest about a sheet of sea
+    /// foam's).
+    fn albedo(&self) -> Color {
+        let t = self.thick.sqrt();
+        Color::new(0.30, 0.36, 0.36) * (1. - t) + Color::new(FOAM_THICK, FOAM_THICK, FOAM_THICK) * t
+    }
 }
 
 /// The rivers' water, shaded by the flow under each point.
@@ -371,9 +403,9 @@ impl RiverWater {
     }
 
     /// The foam's light, scattered diffusely about the mean surface, at `p`.
-    fn foam_scatter(&self, r: &Ray, p: &Vector3<f64>, s: &Scene) -> ScatteredRay {
+    fn foam_scatter(&self, r: &Ray, p: &Vector3<f64>, foam: &Foam, s: &Scene) -> ScatteredRay {
         let up = (p - self.frame.centre()).normalize();
-        let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
+        let albedo = foam.albedo().as_reflectance();
         crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, p, s)
     }
 }
@@ -413,19 +445,23 @@ impl MaterialModel for RiverWater {
         let intersection = &waved;
         // Where a fall plunges, its pool churned white (`Relief::plunge`).
         let plunge = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
-        // Seen from above, foam over as much of the surface as `foam` says.
+        // Seen from above, foam over as much of the surface as `foam_at` says, as finely as
+        // the pixel's footprint there shows.
         let above = r.rd.dot(&intersection.normal) < 0.;
+        let width = crate::textures::footprint(intersection, s).map_or(0., |(dx, dy)| dx.norm().max(dy.norm()));
         let Some((node, _, station)) = flow else {
             // (Off the river's course, in the scene's own axes.)
             let p = &intersection.point;
-            if plunge > 0. && above && rand() < 0.95 * foam_at(&self.noise, p.x, p.z, plunge) {
-                return self.foam_scatter(r, &intersection.point, s);
+            let foam = foam_at(&self.noise, p.x, p.z, plunge, width);
+            if plunge > 0. && above && rand() < 0.95 * foam.share {
+                return self.foam_scatter(r, &intersection.point, &foam, s);
             }
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
         let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
-        if above && rand() < 0.95 * foam_at(&self.noise, station[0], station[1], cover) {
-            return self.foam_scatter(r, &intersection.point, s);
+        let foam = foam_at(&self.noise, station[0], station[1], cover, width);
+        if above && rand() < 0.95 * foam.share {
+            return self.foam_scatter(r, &intersection.point, &foam, s);
         }
         self.water(&node, cover, &intersection.point).scatter(r, intersection, s)
     }
@@ -791,16 +827,22 @@ mod tests {
     #[test]
     fn test_foam_covers_its_share_and_fades_smoothly() {
         let noise = crate::noise::PerlinNoise::shuffled(5);
-        let mean = |cover: f64| (0..4000).map(|i| foam_at(&noise, (i % 63) as f64 * 0.71, (i / 63) as f64 * 0.23, cover)).sum::<f64>() / 4000.;
-        let mut last = 0.;
-        for k in 1..=10 {
-            let cover = k as f64 / 10.;
-            let m = mean(cover);
-            assert!((m - cover).abs() < 0.12, "{} {}", cover, m);
-            // No step: a tenth more white, at most about a tenth more foam (and a bit).
-            assert!(m - last < 0.2, "{} {} {}", cover, last, m);
-            last = m;
+        // Close up, its lace drawn; from afar, its mean.
+        for width in [0., 1.] {
+            let mean = |cover: f64| (0..4000).map(|i| foam_at(&noise, (i % 63) as f64 * 0.71, (i / 63) as f64 * 0.23, cover, width).share).sum::<f64>() / 4000.;
+            let mut last = 0.;
+            for k in 1..=10 {
+                let cover = k as f64 / 10.;
+                let m = mean(cover);
+                assert!((m - cover).abs() < 0.12, "{} {} {}", width, cover, m);
+                // No step: a tenth more white, at most about a tenth more foam (and a bit).
+                assert!(m - last < 0.2, "{} {} {} {}", width, cover, last, m);
+                last = m;
+            }
         }
+        // Thick foam is bright; bubbles, darker and green-blue.
+        let (thin, thick) = (Foam { share: 1., thick: 0. }.albedo(), Foam { share: 1., thick: 1. }.albedo());
+        assert!(thick.rgb.x > 2. * thin.rgb.x && thin.rgb.z > thin.rgb.x);
     }
 
     #[test]

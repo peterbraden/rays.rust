@@ -102,7 +102,9 @@ const SCATTER: f64 = 0.5;
 const WATER_BACKSCATTER: f64 = 0.0014;
 /// The margin over which a patch of foam thins to none at its edge, as a share of the surface
 /// (a model choice).
-const FOAM_EDGE: f64 = 0.2;
+const FOAM_EDGE: f64 = 0.06;
+/// How far the foam's density varies about its cover, in its logit (a model choice).
+const FOAM_SPREAD: f64 = 3.;
 /// The largest of the foam's lace, metres: its threads down to an eighth of that.
 const FOAM_LACE: f64 = 0.3;
 /// Thick foam's albedo (a sheet of fresh foam, brighter than the sea's whitecaps' mean, 0.6,
@@ -181,26 +183,41 @@ pub fn whitewater(froude: f64, submergence: f64) -> f64 {
 fn foam_at(noise: &crate::noise::PerlinNoise, u: f64, v: f64, cover: f64, width: f64) -> Foam {
     if cover <= 0. { return Foam::default(); }
     let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp());
+    // How densely the foam lies, varying smoothly in streaks along the flow and patches:
+    // `cover` moved up and down by them in its logit (so it stays within 0 and 1, varying
+    // most where the water is half white).
     let streaks = share(noise.fbm(u / 6., v / 1.2, 0.37, 3, 0.5, 2.));
     let patches = share(noise.fbm(u / 1.5 + 17.1, v / 1. + 5.3, 2.9, 2, 0.5, 2.));
-    // The lace: threads of foam about holes, along the contours of a finer noise (|2n - 1|
-    // of a uniform share is uniform too), down to centimetres; where the pixel's footprint
-    // is wider than its threads, its mean in their place, and the edge of the foam softened by
-    // as much, so the foam's share stays the same and nothing finer than a pixel is drawn.
+    let m = (0.5 + (0.6 * streaks + 0.4 * patches - 0.5) * 1.35).clamp(0., 1.);
+    let density = 1. / (1. + (-(foam_logit(cover) + FOAM_SPREAD * (2. * m - 1.))).exp());
+    // The foam itself is lace, threads about holes along the contours of a finer noise (|2n -
+    // 1| of a uniform share is uniform too), as much of it foam as the density: thin threads
+    // where it is sparse, a sheet with holes where dense. Where the pixel's footprint is wider
+    // than its threads, the density itself, so nothing finer than a pixel is drawn. (With the
+    // streaks and patches themselves cut at a threshold, the foam was chunks a metre across.)
     let resolved = 1. - smoothstep(FOAM_LACE / 8., FOAM_LACE, width);
-    let lace = if resolved > 0. {
+    let drawn = if resolved > 0. {
         let n = share(noise.fbm(u / FOAM_LACE + 41.7, v / (0.8 * FOAM_LACE) + 9.1, 6.1, 3, 0.5, 2.));
-        1. - (2. * n - 1.).abs()
-    } else { 0.5 };
-    let lace = resolved * lace + (1. - resolved) * 0.5;
-    let all = 0.45 * streaks + 0.3 * patches + 0.25 * lace;
-    // (The mix is narrower than any of them: stretched back to about uniform.)
-    let all = (0.5 + (all - 0.5) * 1.6).clamp(0., 1.);
-    let t = 1. - cover.min(1.);
-    let edge = FOAM_EDGE + 0.25 * (1. - resolved) * 0.4;
-    // How thick it is: how far above its edge, to whole where it is a sheet.
-    let thick = ((all - t) / (1. - t).max(0.05)).clamp(0., 1.);
-    Foam { share: smoothstep(t - edge, t + edge, all), thick }
+        let lace = 1. - (2. * n - 1.).abs();
+        smoothstep(1. - density - FOAM_EDGE, 1. - density + FOAM_EDGE, lace)
+    } else { 0. };
+    Foam { share: resolved * drawn + (1. - resolved) * density, thick: density }
+}
+
+/// The logit about which the foam's density varies, so that its mean over the streaks' and
+/// patches' share (taken as uniform) is `cover`: for σ(L + S(2m - 1)), m uniform, the mean is
+/// (ln(1 + e^(L+S)) - ln(1 + e^(L-S))) / 2S, solved for L by bisection. (Its logit alone made
+/// sparse foam twice as much as its cover.)
+fn foam_logit(cover: f64) -> f64 {
+    let c = cover.clamp(1e-4, 1. - 1e-4);
+    let soft = |x: f64| if x > 30. { x } else { x.exp().ln_1p() };
+    let mean = |l: f64| (soft(l + FOAM_SPREAD) - soft(l - FOAM_SPREAD)) / (2. * FOAM_SPREAD);
+    let (mut lo, mut hi) = (-30., 30.);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if mean(mid) < c { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
 }
 
 /// The foam at a point of a river (`foam_at`): how much of the surface it covers, and how

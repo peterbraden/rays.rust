@@ -121,7 +121,7 @@ impl Fire {
     pub fn campfire() -> Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
-            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 128,
+            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
             model: Model::Simulated, cache: None,
         }
     }
@@ -284,7 +284,7 @@ impl Fire {
         let across = (self.resolution / 2).next_power_of_two().max(16);
         let d = CombustionParams::campfire();
         CombustionParams {
-            size: (across, across * 3 / 2, across),
+            size: (across, across, across),
             cell: 5.12 * self.radius / across as f64,
             logs: campfire_logs(self.radius),
             vorticity: d.vorticity * self.turbulence,

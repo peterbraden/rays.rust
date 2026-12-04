@@ -117,8 +117,8 @@ impl CombustionParams {
     /// A campfire: two crossed logs over a bed of embers about half a metre across.
     pub fn campfire() -> CombustionParams {
         CombustionParams {
-            size: (64, 96, 64),
-            cell: 0.02,
+            size: (128, 128, 128),
+            cell: 0.01,
             logs: campfire_logs(0.25),
             fuel_rate: 10.,
             source_temperature: 1000.,

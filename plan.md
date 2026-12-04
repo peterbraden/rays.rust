@@ -3935,3 +3935,27 @@ right; until then a fire scene is the host's, or uses the point-light fallback.
 
 Left: step 3 (line-integrated emission for what the camera sees), motion blur within a frame,
 smoke, the blue base, the kernels and GPU, lights for media filling shapes.
+
+### The simulated flame (December 2026)
+
+Measured against a photograph of a wood fire, the procedural flames were far off: real flames
+are thin curved sheets (hollow, holed, bright at their edges seen edge-on) whose tips curl, rising
+from the wood itself, against embers. Read since: Nguyen, Fedkiw and Jensen 2002 (the reaction
+surface, expansion across it); Hong, Shinar and Fedkiw 2007 (wrinkled fronts); Horvath and Geiger
+2009 (coarse simulation refined on camera-facing slices, ILM); Nielsen, Bojsen-Hansen, Stamatelos
+and Bridson 2022 and Nielsen and Bridson 2025 (soot formed and oxidised; ragged tips as erosion);
+Hasinoff and Kutulakos 2007 (fires reconstructed from photos are best fit by density sheets);
+Jamriška et al. 2015 (appearance transfer, 2D); Pirk et al. 2017 and FlameForge 2024 (wood burning).
+
+Done: `procedural::combustion`, fuel from burning patches on the logs reacting with oxygen (fast,
+so in a sheet), soot formed in hot fuel and burned in hot oxygen, expansion as (1/T) DT/Dt imposed
+by the projection, buoyancy, vorticity confinement, drag and sub-grid entrainment, a sponge at the
+sides and top; periodic Fourier projection open at the top. A campfire's `"model"` is now
+`"simulated"`. Found on the way: without entrainment the fuel never burns out and the column fills
+the domain; without drag the plume runs away (20 m/s; McCaffrey's ~5 m/s at the flames' tips);
+at 2 cm cells the tongues are a cell or two across and render as haze, at 1 cm they lick and break
+(18 minutes a simulated second on four cores).
+
+Next: the logs and embers as part of the fire (geometry and a charred, glowing material);
+sub-grid detail (Kim et al.'s wavelet turbulence, carried texture coordinates) so 2 cm suffices;
+the emission's line integral (step 3) against the render's grain; tuning against photographs.

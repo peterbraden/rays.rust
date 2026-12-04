@@ -11,6 +11,32 @@ sampled as a light (`src/volume/light.rs`). The plan and reading are in `plan.md
 
 ## The flames
 
+A campfire is simulated (`"model": "simulated"`, the default; `src/procedural/combustion.rs`);
+a candle, and any fire with `"model": "procedural"`, is shaped by noise (below).
+
+### Simulated
+
+Fuel vapour leaves the logs (two crossed, one across them, embers between, sized by `radius`)
+from burning patches that wander over the wood, and reacts with the air where they meet: a fast
+reaction, so the flame is a sheet about the fuel, as real diffusion flames are (Nguyen, Fedkiw
+and Jensen, SIGGRAPH 2002). Soot forms in hot fuel and burns where hot air reaches it, so the
+flames' tips end raggedly; what cools first leaves as smoke. The heat lifts the gas and expands
+it; vorticity confinement keeps the eddies the grid would lose, and air too fine for the grid
+mixes in (entrainment), so the flames end at a campfire's height.
+
+It is simulated on a 1.28 m cube of 1 cm cells for a campfire (`resolution` 256, twice the
+cells across): coarser grids smear the tongues into a haze. On four cores that is about 18
+minutes per simulated second: 20 minutes to settle (the fire burns 2 s before its time 0), then
+about 45 s per frame at 24 frames a second. With `"cache"`, each frame's state is kept and the
+next frame continues from it, so render an animation's frames in order. The simulation is
+deterministic: the same parameters give the same flames on any machine.
+
+`RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored` draws the
+simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides
+its parameters, as `{"entrainment": 4}`).
+
+### Procedural
+
 After Lamorlette and Foster ("Structural Modeling of Flames for a Production Environment",
 SIGGRAPH 2002): nothing is simulated, so a frame follows from its `time` alone. Animate by
 stepping `time` (`scripts/animate.py` does), render frames in any order, on any machine.
@@ -29,7 +55,7 @@ stepping `time` (`scripts/animate.py` does), render frames in any order, on any 
   Hottest deep in the flames low down (yellow-white), cooler at the edges and up to the tips
   (orange to red).
 
-To tune the shape without rendering, `RAYS_FIRE_LOOK=out.png cargo test --release
+To tune the procedural shape without rendering, `RAYS_FIRE_LOOK=out.png cargo test --release
 look_at_the_flames -- --ignored` draws the baked flames at several times.
 
 The renderer's default camera has a wide aperture (0.2 m); for a fire a metre or two away set

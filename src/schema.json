@@ -8848,7 +8848,7 @@
       "label": "Fire",
       "group": "Lights",
       "doc": "Flames as a field of time (Lamorlette and Foster): tongues flickering at a buoyant flame's puffing frequency, broken by rising turbulence and leant by the wind; soot glowing as a blackbody, physically bright, sampled as a light. Any frame follows from its time alone.",
-      "example": {"type": "fire", "position": [0, 0, 0], "style": "campfire"},
+      "example": {"type": "fire", "position": [0, 0, 0], "style": "campfire", "model": "procedural", "resolution": 32},
       "fields": [
         {"name": "position", "kind": "vec3", "default": [0, 0, 0], "doc": "The centre of the fuel bed."},
         {"name": "style", "kind": "string", "default": "campfire", "doc": "\"campfire\" or \"candle\": the rest's defaults."},
@@ -8861,7 +8861,9 @@
         {"name": "temperature", "kind": "number", "default": 1600, "doc": "The soot's hottest temperature, K.", "min": 801},
         {"name": "soot", "kind": "number", "default": 4e-07, "doc": "The soot's peak volume fraction.", "min": 0},
         {"name": "turbulence", "kind": "number", "default": 1, "doc": "How turbulent: 0 for a still flame, 1 for a wood fire.", "min": 0},
-        {"name": "resolution", "kind": "integer", "default": 128, "doc": "Voxels up the flames' box.", "min": 8, "max": 512},
+        {"name": "resolution", "kind": "integer", "default": 256, "doc": "Simulated: twice the cells across the simulation's cube (256: 1 cm cells for a campfire). Procedural: voxels up the flames' box.", "min": 8, "max": 512},
+        {"name": "model", "kind": "string", "default": "simulated", "doc": "\"simulated\" (the campfire's default): a combustion simulation, flames as sheets where fuel meets air, curling and burning out; \"procedural\" (the candle's): noise about spines, any frame from its time alone."},
+        {"name": "cache", "kind": "string", "default": null, "doc": "Simulated: a directory keeping the simulation's states, so an animation's frames each continue from the one before."},
         {"name": "light", "kind": "boolean", "default": true, "doc": "Whether to sample it as a light."}
       ]
     },

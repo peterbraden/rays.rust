@@ -178,7 +178,7 @@
     {"type": "plane", "y": 0, "material": "SOIL"},
     {"type": "box", "min": [-16, 0, -7.6], "max": [-9.8, 0.06, -3.0], "material": "SLAB"},
     {"type": "volume", "grid": "demo/volumes/plume.vol", "min": [-15.58, 0.06, -5.44], "max": [-13.9, 3.0, -3.7600000000000002], "density": 8, "sigma_a": [0.5, 0.5, 0.5], "sigma_s": [0.5, 0.5, 0.5], "g": 0.3, "emission": {"temperature": "demo/volumes/fire.vol", "temperature_scale": 2000, "cutoff": 800, "scale": 150}},
-    {"type": "fire", "position": [-12.2, 0.06, -3.8], "radius": 0.2, "height": 0.5, "time": 0},
+    {"type": "fire", "position": [-12.2, 0.06, -3.8], "radius": 0.2, "height": 0.5, "time": 0, "model": "procedural"},
     {"type": "transform", "item": {"type": "sphere", "location": [2.3, 0.8, 0.4], "radius": 0.8}, "scale": 0.7, "translate": [-12.5, 0.06, -6.0], "material": "MEDIA_GLASS"},
     {"type": "volume", "shape": {"type": "transform", "item": {"type": "sphere", "location": [2.3, 0.8, 0.4], "radius": 0.8}, "scale": 0.7, "translate": [-12.5, 0.06, -6.0]}, "sigma_a": [0.15, 1.6, 2.4], "sigma_s": [0, 0, 0]},
     {"type": "volume", "shape": {"type": "transform", "item": {"type": "sphere", "location": [0, 0.9, -0.4], "radius": 0.9}, "scale": 0.7, "translate": [-12.5, 0.06, -6.0]}, "sigma_a": [0.01, 0.01, 0.02], "sigma_s": [0.15, 0.6, 2.4], "g": 0},

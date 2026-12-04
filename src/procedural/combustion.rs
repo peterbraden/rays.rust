@@ -1,0 +1,705 @@
+//! A small combustion simulation for fire: fuel vapour from burning wood reacting with air in
+//! a thin flame sheet, soot forming on the fuel's side and burning out where air reaches it,
+//! carried by an incompressible flow that the heat lifts and expands.
+//!
+//! After D. Q. Nguyen, R. Fedkiw and H. W. Jensen, "Physically Based Modeling and Animation of
+//! Fire" (SIGGRAPH 2002), whose flames are a thin reaction surface the gas expands across, and
+//! the production solvers that followed (a fuel field burning into heat, vorticity confinement,
+//! buoyancy; M. B. Nielsen, M. Bojsen-Hansen, K. Stamatelos and R. Bridson, "Physics-Based
+//! Combustion Simulation", ACM Transactions on Graphics 41(5), 2022, for soot formed in hot fuel
+//! and oxidised where air mixes in, which gives flames their ragged tips). Here:
+//!
+//! * **Fuel.** Wood above about 600 K gives off volatiles. Cells on the logs' surfaces inject
+//!   hot fuel vapour, in patches that wander over the wood with time (`source`), as real logs
+//!   flame from spots and cracks rather than evenly.
+//! * **Burning.** Fuel and oxygen react, one unit of fuel with `stoichiometry` of oxygen, at
+//!   `burn_rate` times the reactants where the gas is above `ignition`: a fast reaction, so it
+//!   happens where fuel meets air, a sheet about the fuel (a diffusion flame, as Burke and
+//!   Schumann's). The heat it releases raises the temperature.
+//! * **Expansion.** Heated gas expands: the flow's divergence is (1/T) DT/Dt from the reaction
+//!   and the radiative cooling, imposed by the projection, so gas pushes out from the flame
+//!   sheet as in Nguyen et al.'s jump conditions.
+//! * **Soot** forms where fuel is hot, and burns where oxygen is hot; what cools before it burns
+//!   leaves as smoke.
+//! * **Heat** lifts the gas (buoyancy, g (T - T_a) / T_a) and radiates away (soot's T⁴ loss, a
+//!   share of the heat).
+//! * **Flow.** Semi-Lagrangian advection by MacCormack's method (sharp, so the sheet stays
+//!   thin), vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
+//!   H. W. Jensen, "Visual Simulation of Smoke", SIGGRAPH 2001), and a projection periodic across
+//!   the ground and open at the top, by Fourier modes and a tridiagonal solve up each column
+//!   (as `harris_cumulus`); a sponge round the sides and top returns the air to ambient, so the
+//!   periodic domain draws fresh air in.
+//!
+//! The simulation is deterministic, and its state at a time can be cached (`cached`), so the
+//! frames of an animation each continue from the one before.
+
+use crate::na::Vector3;
+use crate::noise::PerlinNoise;
+use crate::procedural::harris_cumulus::Field;
+use rayon::prelude::*;
+use rustfft::num_complex::Complex;
+
+/// Standard gravity, m/s².
+const G: f64 = 9.81;
+/// The ambient temperature, K.
+pub const AMBIENT: f64 = 290.;
+
+/// A log of fuel: a cylinder from `a` to `b`, in the fire's frame (the bed's centre at the
+/// origin, y up).
+#[derive(Clone, Debug)]
+pub struct Log {
+    pub a: Vector3<f64>,
+    pub b: Vector3<f64>,
+    pub radius: f64,
+}
+
+impl Log {
+    /// The distance from `p` to the log's axis, and the direction out from it.
+    fn from_axis(&self, p: &Vector3<f64>) -> (f64, Vector3<f64>) {
+        let d = self.b - self.a;
+        let t = ((p - self.a).dot(&d) / d.norm_squared()).clamp(0., 1.);
+        let r = p - (self.a + d * t);
+        let n = r.norm();
+        (n, if n > 0. { r / n } else { Vector3::y() })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CombustionParams {
+    /// Cells in x, y and z (x and z powers of two).
+    pub size: (usize, usize, usize),
+    /// A cell's size, m.
+    pub cell: f64,
+    pub logs: Vec<Log>,
+    /// How fast the burning surfaces give off fuel: the volume fraction a surface cell gains
+    /// each second.
+    pub fuel_rate: f64,
+    /// The temperature fuel leaves the wood at, K.
+    pub source_temperature: f64,
+    /// The share of the wood's surface flaming at any time (0 to 1), and the size of its
+    /// patches, m.
+    pub coverage: f64,
+    pub patch: f64,
+    /// Below this the gas doesn't burn, K.
+    pub ignition: f64,
+    /// The reaction's rate per second, per unit of fuel and oxygen.
+    pub burn_rate: f64,
+    /// Oxygen per unit of fuel.
+    pub stoichiometry: f64,
+    /// The temperature rise per unit of fuel burned, K.
+    pub heat: f64,
+    /// How fast hot gas radiates its heat away: per second at 1,800 K, as T³.
+    pub cooling: f64,
+    /// A share of buoyancy (the rest lost to drag the grid doesn't resolve).
+    pub buoyancy: f64,
+    /// Vorticity confinement's strength.
+    pub vorticity: f64,
+    /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
+    pub soot_formation: f64,
+    pub soot_oxidation: f64,
+    /// The wind, m/s, horizontal.
+    pub wind: Vector3<f64>,
+    pub seed: u64,
+    /// The longest step, s.
+    pub max_step: f64,
+}
+
+impl CombustionParams {
+    /// A campfire: two crossed logs over a bed of embers about half a metre across.
+    pub fn campfire() -> CombustionParams {
+        CombustionParams {
+            size: (64, 96, 64),
+            cell: 0.02,
+            logs: campfire_logs(0.25),
+            fuel_rate: 25.,
+            source_temperature: 1000.,
+            coverage: 0.45,
+            patch: 0.1,
+            ignition: 650.,
+            burn_rate: 60.,
+            stoichiometry: 4.,
+            heat: 7000.,
+            cooling: 2.5,
+            buoyancy: 0.4,
+            vorticity: 1.2,
+            soot_formation: 25.,
+            soot_oxidation: 30.,
+            wind: Vector3::zeros(),
+            seed: 1,
+            max_step: 1. / 120.,
+        }
+    }
+
+    /// The domain's size, m.
+    pub fn extent(&self) -> Vector3<f64> {
+        Vector3::new(self.size.0 as f64, self.size.1 as f64, self.size.2 as f64) * self.cell
+    }
+}
+
+/// Logs for a campfire of `radius`: a crossed pair and a third across them, with a bed of
+/// embers (thin logs lying flat) between.
+pub fn campfire_logs(radius: f64) -> Vec<Log> {
+    let r = 0.24 * radius;
+    let log = |a: [f64; 3], b: [f64; 3], k: f64| Log { a: Vector3::from(a) * radius, b: Vector3::from(b) * radius, radius: r * k };
+    vec![
+        log([-1.3, 0.24, -0.5], [1.3, 0.24, 0.6], 1.),
+        log([-1.1, 0.24, 0.8], [1.2, 0.24, -0.7], 1.),
+        log([-0.5, 0.62, -1.1], [0.4, 0.55, 1.1], 0.9),
+        log([-0.6, 0.1, 0.1], [0.5, 0.1, -0.15], 0.45),
+        log([0.1, 0.1, -0.6], [-0.2, 0.1, 0.5], 0.45),
+    ]
+}
+
+pub struct Combustion {
+    pub params: CombustionParams,
+    pub time: f64,
+    /// Velocities on the faces of the cells (x, y, z).
+    pub u: Field,
+    pub v: Field,
+    pub w: Field,
+    /// Fuel and oxygen (volume fractions), the temperature above ambient (K), and soot
+    /// (relative), at the cells' centres.
+    pub fuel: Field,
+    pub oxygen: Field,
+    pub heat: Field,
+    pub soot: Field,
+    /// The burning surfaces' cells: each cell's index and the direction out of the wood.
+    sources: Vec<(usize, Vector3<f64>)>,
+    noise: PerlinNoise,
+}
+
+impl Combustion {
+    pub fn new(params: CombustionParams) -> Combustion {
+        let (nx, ny, nz) = params.size;
+        assert!(nx.is_power_of_two() && nz.is_power_of_two(), "combustion: the grid's x and z sizes must be powers of two");
+        let h = params.cell;
+        let half = Vector3::new(0.5, 0.5, 0.5);
+        let centre = Field::new(nx, ny, nz, h, half);
+        let mut oxygen = centre.clone();
+        oxygen.data.iter_mut().for_each(|o| *o = 1.);
+        let mut sim = Combustion {
+            u: Field::new(nx, ny, nz, h, Vector3::new(0., 0.5, 0.5)),
+            v: Field::new(nx, ny + 1, nz, h, Vector3::new(0.5, 0., 0.5)),
+            w: Field::new(nx, ny, nz, h, Vector3::new(0.5, 0.5, 0.)),
+            fuel: centre.clone(),
+            oxygen,
+            heat: centre.clone(),
+            soot: centre,
+            sources: vec![],
+            noise: PerlinNoise::with_seed(params.seed),
+            time: 0.,
+            params,
+        };
+        // The burning surfaces: cells just outside each log, not underneath it.
+        let corner = sim.corner();
+        sim.sources = (0..sim.fuel.data.len()).filter_map(|n| {
+            let p = sim.fuel.position(n) + corner;
+            sim.params.logs.iter().find_map(|l| {
+                let (d, out) = l.from_axis(&p);
+                (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out))
+            })
+        }).collect();
+        sim
+    }
+
+    /// The domain's corner in the fire's frame: the grid's origin.
+    pub fn corner(&self) -> Vector3<f64> {
+        let e = self.params.extent();
+        Vector3::new(-0.5 * e.x, 0., -0.5 * e.z)
+    }
+
+    #[inline]
+    fn velocity(&self, p: &Vector3<f64>) -> Vector3<f64> {
+        Vector3::new(self.u.sample(p) + self.params.wind.x, self.v.sample(p), self.w.sample(p) + self.params.wind.z)
+    }
+
+    #[inline]
+    fn trace(&self, p: &Vector3<f64>, dt: f64) -> Vector3<f64> {
+        let mid = p - self.velocity(p) * (0.5 * dt);
+        p - self.velocity(&mid) * dt
+    }
+
+    /// `f` carried along the flow for `dt` by MacCormack's method, clamped to the values the
+    /// forward step interpolated between; `ground` keeps the first level at zero (the vertical
+    /// velocity at the ground).
+    fn advect(&self, f: &Field, dt: f64, ground: bool) -> Field {
+        let fixed = |n: usize| ground && f.ijk(n).1 == 0;
+        let mut forward = f.clone();
+        let mut bounds = vec![(0., 0.); f.data.len()];
+        forward.data.par_iter_mut().zip(bounds.par_iter_mut()).enumerate().for_each(|(n, (out, b))| {
+            if fixed(n) {
+                *out = 0.;
+                return;
+            }
+            let (value, lo, hi) = f.sample_bounded(&self.trace(&f.position(n), dt));
+            *out = value;
+            *b = (lo, hi);
+        });
+        let mut result = forward.clone();
+        result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
+            if fixed(n) {
+                return;
+            }
+            let back = forward.sample(&self.trace(&f.position(n), -dt));
+            let (lo, hi) = bounds[n];
+            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+        });
+        result
+    }
+
+    /// A step short enough that nothing crosses more than a cell and a half.
+    pub fn stable_step(&self) -> f64 {
+        let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
+        let speed = (fastest(&self.u) + self.params.wind.x.abs()).max(fastest(&self.v)).max(fastest(&self.w) + self.params.wind.z.abs());
+        self.params.max_step.min(1.5 * self.params.cell / speed.max(1e-9))
+    }
+
+    pub fn step(&mut self, dt: f64) {
+        let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
+        let (fuel, oxygen) = (self.advect(&self.fuel, dt, false), self.advect(&self.oxygen, dt, false));
+        let (heat, soot) = (self.advect(&self.heat, dt, false), self.advect(&self.soot, dt, false));
+        (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot) = (u, v, w, fuel, oxygen, heat, soot);
+        self.inject(dt);
+        let expansion = self.react(dt);
+        self.forces(dt);
+        self.sponge(dt);
+        self.project(&expansion);
+        self.time += dt;
+    }
+
+    /// The surfaces give off fuel, hot, where they are flaming now.
+    fn inject(&mut self, dt: f64) {
+        let p = &self.params;
+        let corner = self.corner();
+        let gain = 1. - (-p.fuel_rate * dt).exp();
+        let source_heat = p.source_temperature - AMBIENT;
+        let t = self.time;
+        let flaming: Vec<f64> = self.sources.par_iter().map(|(n, _)| {
+            let x = (self.fuel.position(*n) + corner) / p.patch;
+            // Patches wandering over the wood, and flaring.
+            let f = 0.5 + 0.5 * self.noise.fbm(x.x, x.y + 0.3 * t, x.z + 0.5 * t, 2, 0.5, 2.0) * 1.6;
+            smoothstep(1. - p.coverage - 0.1, 1. - p.coverage + 0.1, f)
+        }).collect();
+        let jet = 0.3;
+        for ((n, out), f) in self.sources.iter().zip(flaming) {
+            if f <= 0. {
+                continue;
+            }
+            let n = *n;
+            let add = (1. - self.fuel.data[n]) * gain * f;
+            self.fuel.data[n] += add;
+            self.oxygen.data[n] = self.oxygen.data[n].min(1. - self.fuel.data[n]);
+            self.heat.data[n] = self.heat.data[n].max(source_heat * f);
+            // Volatiles leave the wood at a few decimetres a second.
+            let (i, j, k) = self.fuel.ijk(n);
+            let (nx, nz) = (self.params.size.0, self.params.size.2);
+            let push = out * (jet * f);
+            let (a, b, c) = (self.v.idx(i, j + 1, k), self.u.idx((i + 1) % nx, j, k), self.w.idx(i, j, (k + 1) % nz));
+            self.v.data[a] += push.y * gain;
+            self.u.data[b] += push.x * gain;
+            self.w.data[c] += push.z * gain;
+        }
+    }
+
+    /// Burns fuel in oxygen, forms and burns soot, and radiates heat; returns the flow's
+    /// divergence at each cell, (1/T) DT/Dt from these.
+    fn react(&mut self, dt: f64) -> Vec<f64> {
+        let p = self.params.clone();
+        let burn = 1. - (-p.burn_rate * dt).exp();
+        let (fuel, oxygen, heat, soot) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data);
+        fuel.par_iter_mut().zip(oxygen.par_iter_mut()).zip(heat.par_iter_mut()).zip(soot.par_iter_mut())
+            .map(|(((f, o), e), s)| {
+                let t = AMBIENT + *e;
+                let mut raised = 0.;
+                if t > p.ignition && *f > 0. && *o > 0. {
+                    let r = burn * f.min(*o / p.stoichiometry);
+                    *f -= r;
+                    *o -= r * p.stoichiometry;
+                    raised = r * p.heat;
+                    *e += raised;
+                }
+                let t = AMBIENT + *e;
+                // Soot forms in hot fuel and burns in hot oxygen.
+                *s += p.soot_formation * *f * smoothstep(1100., 1600., t) * dt;
+                *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., t) * dt).exp();
+                // Radiated away, as T³ times the excess (a linearised T⁴ loss).
+                let lost = *e * (1. - (-p.cooling * (t / 1800.).powi(3) * dt).exp());
+                *e -= lost;
+                (raised - lost) / dt / t
+            }).collect()
+    }
+
+    /// Buoyancy and vorticity confinement.
+    fn forces(&mut self, dt: f64) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let lift = G * self.params.buoyancy / AMBIENT;
+        let eps = self.params.vorticity;
+        let c = Field::new(nx, ny, nz, h, Vector3::zeros());
+        let centre = |i: i64, j: usize, k: i64| {
+            let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
+            let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);
+            Vector3::new(
+                0.5 * (self.u.at(i0, j, k0) + self.u.at(i1, j, k0)),
+                0.5 * (self.v.at(i0, j, k0) + self.v.at(i0, j + 1, k0)),
+                0.5 * (self.w.at(i0, j, k0) + self.w.at(i0, j, k1)),
+            )
+        };
+        let up = |j: usize| (j + 1).min(ny - 1);
+        let down = |j: usize| j.saturating_sub(1);
+        let omega: Vec<Vector3<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
+            let (i, j, k) = c.ijk(n);
+            let (i, k) = (i as i64, k as i64);
+            let dy = (up(j) - down(j)) as f64 * h;
+            let ddx = (centre(i + 1, j, k) - centre(i - 1, j, k)) / (2. * h);
+            let ddy = (centre(i, up(j), k) - centre(i, down(j), k)) / dy;
+            let ddz = (centre(i, j, k + 1) - centre(i, j, k - 1)) / (2. * h);
+            Vector3::new(ddy.z - ddz.y, ddz.x - ddx.z, ddx.y - ddy.x)
+        }).collect();
+        let mag = |i: i64, j: usize, k: i64| omega[c.idx(i.rem_euclid(nx as i64) as usize, j, k.rem_euclid(nz as i64) as usize)].norm();
+        let confinement: Vec<Vector3<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
+            let (i, j, k) = c.ijk(n);
+            let (i, k) = (i as i64, k as i64);
+            let dy = (up(j) - down(j)) as f64 * h;
+            let grad = Vector3::new(
+                (mag(i + 1, j, k) - mag(i - 1, j, k)) / (2. * h),
+                (mag(i, up(j), k) - mag(i, down(j), k)) / dy,
+                (mag(i, j, k + 1) - mag(i, j, k - 1)) / (2. * h),
+            );
+            let norm = grad.norm();
+            if norm < 1e-12 {
+                return Vector3::zeros();
+            }
+            (grad / norm).cross(&omega[n]) * (eps * h)
+        }).collect();
+        let at = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
+        self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            *u += dt * 0.5 * (confinement[at((i + nx - 1) % nx, j, k)].x + confinement[at(i, j, k)].x);
+        });
+        self.w.data.par_iter_mut().enumerate().for_each(|(n, w)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            *w += dt * 0.5 * (confinement[at(i, j, (k + nz - 1) % nz)].z + confinement[at(i, j, k)].z);
+        });
+        let heat = &self.heat.data;
+        self.v.data.par_iter_mut().enumerate().for_each(|(n, v)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            if j == 0 {
+                return;
+            }
+            let b = at(i, j.min(ny - 1), k);
+            let a = at(i, j - 1, k);
+            *v += dt * (lift * 0.5 * (heat[a] + heat[b]) + 0.5 * (confinement[a].y + confinement[b].y));
+        });
+    }
+
+    /// Round the sides and over the top, the air returns to ambient: so the periodic domain
+    /// draws fresh air in at the sides, and what leaves at the top is gone.
+    fn sponge(&mut self, dt: f64) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let edge = |i: usize, n: usize| {
+            let x = (i as f64 + 0.5) / n as f64;
+            smoothstep(0.38, 0.5, (x - 0.5).abs())
+        };
+        let top = (ny as f64 * 0.8) as usize;
+        let rate = 30.;
+        let keep: Vec<f64> = (0..nx * ny * nz).into_par_iter().map(|n| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            let up = if j >= top { (j - top + 1) as f64 / (ny - top) as f64 } else { 0. };
+            let s = edge(i, nx).max(edge(k, nz)).max(up);
+            (-rate * s * dt).exp()
+        }).collect();
+        for (f, ambient) in [(&mut self.fuel, 0.), (&mut self.oxygen, 1.), (&mut self.heat, 0.), (&mut self.soot, 0.)] {
+            f.data.par_iter_mut().zip(&keep).for_each(|(x, k)| *x = ambient + (*x - ambient) * k);
+        }
+        // Sideways flow calmed at the sides (the top must let the plume out).
+        for f in [&mut self.u, &mut self.w] {
+            f.data.par_iter_mut().enumerate().for_each(|(n, x)| {
+                let (i, k) = (n % nx, (n / nx) % nz);
+                *x *= (-rate * edge(i, nx).max(edge(k, nz)) * dt).exp();
+            });
+        }
+    }
+
+    /// Makes the flow's divergence `target`: subtracts the gradient of φ, where
+    /// ∇²φ = ∇·u - target. Periodic in x and z (by Fourier modes), no flow through the ground,
+    /// and φ zero above the top, which lets the gas out.
+    fn project(&mut self, target: &[f64]) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let mut spectrum: Vec<Complex<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            let du = self.u.at((i + 1) % nx, j, k) - self.u.at(i, j, k);
+            let dv = self.v.at(i, j + 1, k) - self.v.at(i, j, k);
+            let dw = self.w.at(i, j, (k + 1) % nz) - self.w.at(i, j, k);
+            Complex::new((du + dv + dw) / h - target[n], 0.)
+        }).collect();
+        spectrum.par_chunks_mut(slab).for_each(|s| crate::glare::fft2d(s, nx, nz, false));
+        let columns: Vec<Vec<Complex<f64>>> = (0..slab).into_par_iter().map(|m| {
+            let (a, b) = (m % nx, m / nx);
+            let lambda = (2. * (std::f64::consts::TAU * a as f64 / nx as f64).cos() - 2.
+                + 2. * (std::f64::consts::TAU * b as f64 / nz as f64).cos() - 2.) / (h * h);
+            let rhs: Vec<Complex<f64>> = (0..ny).map(|j| spectrum[j * slab + m]).collect();
+            solve_open_column(&rhs, lambda, h)
+        }).collect();
+        let norm = 1. / slab as f64;
+        spectrum.par_chunks_mut(slab).enumerate().for_each(|(j, s)| {
+            for (m, c) in s.iter_mut().enumerate() {
+                *c = columns[m][j];
+            }
+            crate::glare::fft2d(s, nx, nz, true);
+            for c in s.iter_mut() {
+                *c *= norm;
+            }
+        });
+        let phi = |i: usize, j: usize, k: usize| spectrum[i + nx * (k + nz * j)].re;
+        self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            *u -= (phi(i, j, k) - phi((i + nx - 1) % nx, j, k)) / h;
+        });
+        self.w.data.par_iter_mut().enumerate().for_each(|(n, w)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            *w -= (phi(i, j, k) - phi(i, j, (k + nz - 1) % nz)) / h;
+        });
+        self.v.data.par_iter_mut().enumerate().for_each(|(n, v)| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            if j == 0 {
+                return;
+            }
+            // Above the top, φ is minus the top cell's (zero on the top face).
+            let above = if j < ny { phi(i, j, k) } else { -phi(i, ny - 1, k) };
+            *v -= (above - phi(i, j - 1, k)) / h;
+        });
+    }
+
+    /// The divergence at each cell's centre (for tests).
+    pub fn divergence(&self) -> Vec<f64> {
+        let (nx, ny, nz) = self.params.size;
+        let h = self.params.cell;
+        (0..nx * ny * nz).map(|n| {
+            let (i, j, k) = (n % nx, n / (nx * nz), (n / nx) % nz);
+            (self.u.at((i + 1) % nx, j, k) - self.u.at(i, j, k) + self.v.at(i, j + 1, k) - self.v.at(i, j, k)
+                + self.w.at(i, j, (k + 1) % nz) - self.w.at(i, j, k)) / h
+        }).collect()
+    }
+
+    /// Runs to `time`.
+    pub fn advance_to(&mut self, time: f64) {
+        while self.time < time - 1e-9 {
+            let dt = self.stable_step().min(time - self.time);
+            self.step(dt);
+        }
+    }
+
+    /// The soot (relative) and temperature (K) at the cells' centres, for rendering, with the
+    /// box they fill in the fire's frame.
+    pub fn grids(&self) -> (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        // The fields are stored level by level (x, then z); the grids are x, then y, then z.
+        let mut soot = vec![0f32; nx * ny * nz];
+        let mut kelvin = vec![0f32; nx * ny * nz];
+        for j in 0..ny {
+            for k in 0..nz {
+                for i in 0..nx {
+                    let n = i + nx * k + slab * j;
+                    let g = i + nx * (j + ny * k);
+                    soot[g] = self.soot.data[n].max(0.) as f32;
+                    kelvin[g] = (AMBIENT + self.heat.data[n].max(0.)) as f32;
+                }
+            }
+        }
+        let lo = self.corner();
+        (lo, lo + self.params.extent(), [nx, ny, nz], soot, kelvin)
+    }
+
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut bytes = self.time.to_le_bytes().to_vec();
+        for f in [&self.u, &self.v, &self.w, &self.fuel, &self.oxygen, &self.heat, &self.soot] {
+            for x in &f.data {
+                bytes.extend_from_slice(&(*x as f32).to_le_bytes());
+            }
+        }
+        let tmp = path.with_extension("partial");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, path)
+    }
+
+    fn load(params: CombustionParams, path: &std::path::Path) -> std::io::Result<Combustion> {
+        let mut sim = Combustion::new(params);
+        let bytes = std::fs::read(path)?;
+        let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].iter().map(|f| f.data.len()).sum();
+        if bytes.len() != 8 + 4 * cells {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
+        }
+        sim.time = f64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let mut words = bytes[8..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
+        for f in [&mut sim.u, &mut sim.v, &mut sim.w, &mut sim.fuel, &mut sim.oxygen, &mut sim.heat, &mut sim.soot] {
+            for x in f.data.iter_mut() {
+                *x = words.next().unwrap();
+            }
+        }
+        Ok(sim)
+    }
+
+    /// The simulation at `time`, continuing from the latest state saved in `cache` (if given)
+    /// for the same parameters at or before it, and saving the result there: so an animation's
+    /// frames, rendered in order, each simulate only from the one before. Keeps the two latest.
+    pub fn cached(params: CombustionParams, time: f64, cache: Option<&std::path::Path>) -> Combustion {
+        let Some(dir) = cache else {
+            let mut sim = Combustion::new(params);
+            sim.advance_to(time);
+            return sim;
+        };
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", params).hash(&mut hasher);
+        let prefix = format!("fire-{:016x}-", hasher.finish());
+        let _ = std::fs::create_dir_all(dir);
+        let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let ms = name.strip_prefix(&prefix)?.strip_suffix(".state")?.parse::<u64>().ok()?;
+                Some((ms, e.path()))
+            }).collect();
+        saved.sort();
+        let wanted = (time * 1e4).round() as u64;
+        let mut sim = saved.iter().rev().filter(|(t, _)| *t <= wanted)
+            .find_map(|(_, path)| Combustion::load(params.clone(), path).ok())
+            .unwrap_or_else(|| Combustion::new(params.clone()));
+        if sim.time < time - 1e-9 {
+            sim.advance_to(time);
+            let path = dir.join(format!("{}{:012}.state", prefix, wanted));
+            if let Err(e) = sim.save(&path) {
+                eprintln!("  fire: couldn't cache the simulation in {}: {}", path.display(), e);
+            }
+            let newest = saved.iter().map(|(t, _)| *t).filter(|t| *t != wanted).max();
+            for (t, p) in saved.iter() {
+                if *t != wanted && Some(*t) != newest {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        sim
+    }
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// Solves (φ[j-1] - 2φ[j] + φ[j+1]) / h² + λ φ[j] = d[j] up a column, with no flux through
+/// the ground (φ[-1] = φ[0]) and φ zero on the top face (φ[n] = -φ[n-1]), by Thomas' algorithm.
+fn solve_open_column(d: &[Complex<f64>], lambda: f64, h: f64) -> Vec<Complex<f64>> {
+    let n = d.len();
+    let off = 1. / (h * h);
+    let diag = |j: usize| {
+        let ends = if j == 0 { -1. } else if j == n - 1 { -3. } else { -2. };
+        ends * off + lambda
+    };
+    let mut c = vec![0.; n];
+    let mut r = vec![Complex::new(0., 0.); n];
+    c[0] = off / diag(0);
+    r[0] = d[0] / diag(0);
+    for j in 1..n {
+        let m = diag(j) - off * c[j - 1];
+        c[j] = if j < n - 1 { off / m } else { 0. };
+        r[j] = (d[j] - r[j - 1] * off) / m;
+    }
+    let mut x = vec![Complex::new(0., 0.); n];
+    x[n - 1] = r[n - 1];
+    for j in (0..n - 1).rev() {
+        x[j] = r[j] - x[j + 1] * c[j];
+    }
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small() -> CombustionParams {
+        CombustionParams { size: (32, 40, 32), cell: 0.04, ..CombustionParams::campfire() }
+    }
+
+    #[test]
+    fn test_projection_gives_the_divergence_asked() {
+        let mut sim = Combustion::new(small());
+        let noise = PerlinNoise::with_seed(3);
+        for (n, v) in sim.v.data.iter_mut().enumerate() {
+            *v = noise.noise(n as f64 * 0.37, 0.1, 0.2);
+        }
+        for (n, u) in sim.u.data.iter_mut().enumerate() {
+            *u = noise.noise(0.3, n as f64 * 0.21, 0.7);
+        }
+        let target: Vec<f64> = (0..sim.fuel.data.len()).map(|n| noise.noise(1.1, 2.2, n as f64 * 0.13)).collect();
+        sim.project(&target);
+        let worst = sim.divergence().iter().zip(&target).map(|(d, t)| (d - t).abs()).fold(0., f64::max);
+        assert!(worst < 1e-8, "{}", worst);
+    }
+
+    #[test]
+    fn test_a_fire_burns_in_a_sheet_and_rises() {
+        let mut sim = Combustion::new(small());
+        sim.advance_to(1.0);
+        let hottest = sim.heat.data.iter().cloned().fold(0., f64::max) + AMBIENT;
+        assert!(hottest > 1300. && hottest < 2600., "{}", hottest);
+        // Soot formed, and is carried up above the logs.
+        let (nx, ny, nz) = sim.params.size;
+        let level = |j: usize| (0..nx * nz).map(|m| sim.soot.data[j * nx * nz + m]).sum::<f64>();
+        assert!(level(ny / 3) > 0., "no soot a third of the way up");
+        // Flames burn where fuel meets air: fuel and oxygen are hardly ever both plentiful.
+        let both = sim.fuel.data.iter().zip(&sim.oxygen.data).filter(|(f, o)| **f > 0.2 && **o > 0.5).count();
+        let fuel = sim.fuel.data.iter().filter(|f| **f > 0.2).count();
+        assert!(both * 10 < fuel.max(1), "{} of {}", both, fuel);
+    }
+
+    #[test]
+    fn test_the_simulation_is_deterministic() {
+        let mut a = Combustion::new(small());
+        let mut b = Combustion::new(small());
+        a.advance_to(0.2);
+        b.advance_to(0.2);
+        assert_eq!(a.soot.data, b.soot.data);
+    }
+
+    /// The simulated campfire from the front at several times, its soot's glow summed along
+    /// the view: `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored`
+    /// (`RAYS_FIRE_PARAMS` a JSON object of overrides, as `"burn_rate": 80`).
+    #[test]
+    #[ignore]
+    fn look_at_the_simulation() {
+        let out = std::env::var("RAYS_FIRE_LOOK").unwrap();
+        let mut p = CombustionParams::campfire();
+        if let Ok(j) = std::env::var("RAYS_FIRE_PARAMS") {
+            let o: serde_json::Value = serde_json::from_str(&j).unwrap();
+            let num = |k: &str, d: f64| o[k].as_f64().unwrap_or(d);
+            p.burn_rate = num("burn_rate", p.burn_rate);
+            p.heat = num("heat", p.heat);
+            p.cooling = num("cooling", p.cooling);
+            p.buoyancy = num("buoyancy", p.buoyancy);
+            p.vorticity = num("vorticity", p.vorticity);
+            p.soot_formation = num("soot_formation", p.soot_formation);
+            p.soot_oxidation = num("soot_oxidation", p.soot_oxidation);
+            p.fuel_rate = num("fuel_rate", p.fuel_rate);
+            p.coverage = num("coverage", p.coverage);
+            p.cell = num("cell", p.cell);
+        }
+        let start = web_time::Instant::now();
+        let mut sim = Combustion::new(p);
+        let mut panels = vec![];
+        for t in [1.0, 1.5, 2.0, 2.1, 2.2, 2.3] {
+            sim.advance_to(t);
+            let (_, _, n, soot, kelvin) = sim.grids();
+            let hottest = kelvin.iter().cloned().fold(0., f32::max);
+            let most = soot.iter().cloned().fold(0., f32::max);
+            println!("t {:.1}: {:.0} s, hottest {:.0} K, most soot {:.2}", t, start.elapsed().as_secs_f64(), hottest, most);
+            panels.push((n, soot, kelvin));
+        }
+        crate::procedural::fire::look::draw(&panels, &out);
+    }
+}

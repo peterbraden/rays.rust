@@ -363,27 +363,21 @@ mod tests {
 }
 
 #[cfg(test)]
-mod look {
+pub(crate) mod look {
     use super::*;
 
-    /// The baked flames seen from the front, emission summed along z, at several times: a
-    /// quick look at their shape without the renderer's noise, for tuning it.
-    /// `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_flames -- --ignored`.
-    #[test]
-    #[ignore]
-    fn look_at_the_flames() {
-        let out = std::env::var("RAYS_FIRE_LOOK").unwrap();
-        let times = [0., 0.1, 0.2, 0.3, 0.45, 0.6];
+    /// Grids of soot and temperature (x fastest, then y, then z) drawn from the front, their
+    /// emission summed along z, side by side.
+    pub(crate) fn draw(panels: &[([usize; 3], Vec<f32>, Vec<f32>)], out: &str) {
         use crate::spectrum::{planck, spectrum_to_xyz, xyz_to_srgb};
         let unit = spectrum_to_xyz(|l| planck(l, 1600.)).y;
-        let table: Vec<crate::color::Color> = (0..=150).map(|k| {
+        let table: Vec<crate::color::Color> = (0..=200).map(|k| {
             let kelvin = 600. + 10. * k as f64;
             xyz_to_srgb(&(spectrum_to_xyz(|l| planck(l, kelvin) * 550. / l) / unit))
         }).collect();
-        let mut panels = vec![];
-        for &t in &times {
-            let fire = Fire { time: t, ..Fire::campfire() };
-            let (_, n, soot, kelvin) = fire.bake();
+        let (w, h) = (panels[0].0[0], panels[0].0[1]);
+        let mut buf = image::RgbImage::new((w * panels.len()) as u32, h as u32);
+        for (p, (n, soot, kelvin)) in panels.iter().enumerate() {
             let mut img = vec![[0f64; 3]; n[0] * n[1]];
             for z in 0..n[2] {
                 for y in 0..n[1] {
@@ -391,27 +385,35 @@ mod look {
                         let i = x + n[0] * (y + n[1] * z);
                         let (s, k) = (soot[i] as f64, kelvin[i] as f64);
                         if s > 0. && k > CUTOFF {
-                            let c = table[(((k - 600.) / 10.).round() as usize).min(150)];
-                            let b = s;
+                            let c = table[(((k - 600.) / 10.).round() as usize).min(200)];
                             let o = &mut img[x + n[0] * (n[1] - 1 - y)];
-                            o[0] += b * c.rgb.x; o[1] += b * c.rgb.y; o[2] += b * c.rgb.z;
+                            o[0] += s * c.rgb.x; o[1] += s * c.rgb.y; o[2] += s * c.rgb.z;
                         }
                     }
                 }
             }
-            panels.push((n, img));
-        }
-        let (w, h) = (panels[0].0[0], panels[0].0[1]);
-        let mut buf = image::RgbImage::new((w * panels.len()) as u32, h as u32);
-        for (k, (n, img)) in panels.iter().enumerate() {
             for y in 0..n[1].min(h) {
                 for x in 0..n[0].min(w) {
                     let c = img[x + n[0] * y];
                     let px = c.map(|v| (255. * (1. - (-v * 0.15).exp()).powf(1. / 2.2)) as u8);
-                    buf.put_pixel((k * w + x) as u32, y as u32, image::Rgb(px));
+                    buf.put_pixel((p * w + x) as u32, y as u32, image::Rgb(px));
                 }
             }
         }
         buf.save(out).unwrap();
+    }
+
+    /// The baked flames seen from the front at several times: a quick look at their shape
+    /// without the renderer's noise, for tuning it.
+    /// `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_flames -- --ignored`.
+    #[test]
+    #[ignore]
+    fn look_at_the_flames() {
+        let out = std::env::var("RAYS_FIRE_LOOK").unwrap();
+        let panels: Vec<_> = [0., 0.1, 0.2, 0.3, 0.45, 0.6].iter().map(|&t| {
+            let (_, n, soot, kelvin) = Fire { time: t, ..Fire::campfire() }.bake();
+            (n, soot, kelvin)
+        }).collect();
+        draw(&panels, &out);
     }
 }

@@ -324,7 +324,7 @@ impl Field {
     }
 
     #[inline]
-    fn ijk(&self, n: usize) -> (usize, usize, usize) {
+    pub fn ijk(&self, n: usize) -> (usize, usize, usize) {
         (n % self.sx, n / (self.sx * self.sz), (n / self.sx) % self.sz)
     }
 
@@ -339,7 +339,7 @@ impl Field {
         self.at(i.rem_euclid(self.sx as i64) as usize, j, k.rem_euclid(self.sz as i64) as usize)
     }
 
-    fn position(&self, n: usize) -> Vector3<f64> {
+    pub fn position(&self, n: usize) -> Vector3<f64> {
         let (i, j, k) = self.ijk(n);
         (Vector3::new(i as f64, j as f64, k as f64) + self.offset) * self.h
     }

@@ -308,7 +308,7 @@ impl Fire {
 }
 
 /// The simulation's soot where flames are thickest, which `Fire::soot` is the volume fraction of.
-const SIMULATED_SOOT: f32 = 5.;
+const SIMULATED_SOOT: f32 = 1.;
 
 struct Tongue {
     /// Where it rises from, relative to the base.

@@ -108,6 +108,9 @@ pub struct CombustionParams {
     pub seed: u64,
     /// The longest step, s.
     pub max_step: f64,
+    /// The fastest the gas may move, m/s: a guard against the flow running away, which would
+    /// shrink the steps without end.
+    pub max_speed: f64,
 }
 
 impl CombustionParams {
@@ -135,6 +138,7 @@ impl CombustionParams {
             wind: Vector3::zeros(),
             seed: 1,
             max_step: 1. / 120.,
+            max_speed: 12.,
         }
     }
 
@@ -285,7 +289,7 @@ impl Combustion {
     pub fn stable_step(&self) -> f64 {
         let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
         let speed = (fastest(&self.u) + self.params.wind.x.abs()).max(fastest(&self.v)).max(fastest(&self.w) + self.params.wind.z.abs());
-        self.params.max_step.min(1.5 * self.params.cell / speed.max(1e-9))
+        self.params.max_step.min(1.5 * self.params.cell / speed.min(self.params.max_speed).max(1e-9))
     }
 
     pub fn step(&mut self, dt: f64) {
@@ -297,6 +301,10 @@ impl Combustion {
         self.forces(dt);
         self.sponge(dt);
         self.project(&expansion);
+        let most = self.params.max_speed;
+        for f in [&mut self.u, &mut self.v, &mut self.w] {
+            f.data.par_iter_mut().for_each(|x| *x = x.clamp(-most, most));
+        }
         self.time += dt;
     }
 
@@ -755,6 +763,7 @@ mod tests {
             p.drag = num("drag", p.drag);
             p.entrainment = num("entrainment", p.entrainment);
             p.patch = num("patch", p.patch);
+            p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);
             if let Some(n) = o["n"].as_u64() {
                 let n = n as usize;

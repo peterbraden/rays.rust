@@ -102,6 +102,9 @@ const SCATTER: f64 = 0.5;
 const WATER_BACKSCATTER: f64 = 0.0014;
 /// Foam's albedo (as the sea's whitecaps).
 const FOAM: f64 = 0.6;
+/// The margin over which a patch of foam thins to none at its edge, as a share of the surface
+/// (a model choice).
+const FOAM_EDGE: f64 = 0.1;
 
 /// Grains' density, kg/m³, and the deposit's porosity.
 const QUARTZ: f64 = 2650.;
@@ -160,6 +163,20 @@ pub fn riffles(along: f64, width: f64, wander: f64) -> f64 {
 /// submergence `submergence` (depth over grain size).
 pub fn whitewater(froude: f64, submergence: f64) -> f64 {
     (smoothstep(0.7, 2., froude) + (1. - smoothstep(0.5, 3., submergence)) * smoothstep(0.2, 0.6, froude)).min(0.9)
+}
+
+/// How much of a river's surface is foam where it is `cover` white, `u` metres along the flow
+/// and `v` across it (`RiverWater::foam`).
+fn foam_at(noise: &crate::noise::PerlinNoise, u: f64, v: f64, cover: f64) -> f64 {
+    if cover <= 0. { return 0.; }
+    let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp());
+    let streaks = share(noise.fbm(u / 4., v / 0.6, 0.37, 4, 0.5, 2.));
+    let lace = share(noise.fbm(u / 0.5 + 17.1, v / 0.4 + 5.3, 2.9, 3, 0.5, 2.));
+    let both = 0.6 * streaks + 0.4 * lace;
+    // (The mix of the two is narrower than either: stretched back to about uniform.)
+    let both = (0.5 + (both - 0.5) * 1.35).clamp(0., 1.);
+    let t = 1. - cover.min(1.);
+    smoothstep(t - FOAM_EDGE, t + FOAM_EDGE, both)
 }
 
 /// The rivers' water, shaded by the flow under each point.
@@ -343,15 +360,26 @@ impl RiverWater {
         }
     }
 
-    /// Whether `p` is in a streak of foam, where the river is `cover` white: noise stretched
-    /// along the flow, thresholded at its quantile for that cover (taken as uniform, roughly).
-    fn foamy(&self, p: &Vector3<f64>, along: &Vector3<f64>, cover: f64) -> bool {
-        if cover <= 0. { return false; }
+    /// How much of the surface at `p` is foam, 0 to 1, where the river is `cover` white: the
+    /// foam in streaks drawn out along the flow, metres long and decimetres wide, broken by
+    /// lacy holes a few decimetres across, so where it is whole it is a sheet, and where it
+    /// thins it is patches and lace; each patch's edge soft over a margin, its foam thinning
+    /// to bubbles. Each noise's share below its value is taken by its distribution (near
+    /// normal about a half, deviation 0.08), so the share foam is about `cover` (thresholded on
+    /// the noise itself, its narrow spread made foam all or nothing over a step in `cover`,
+    /// and a pool's white was a patch with a cut edge).
+    fn foam(&self, p: &Vector3<f64>, along: &Vector3<f64>, cover: f64) -> f64 {
+        if cover <= 0. { return 0.; }
         let up = (p - self.frame.centre()).normalize();
         let across = up.cross(along).normalize();
-        let (u, v) = (p.dot(along) / 4., p.dot(&across) / 0.6);
-        let n = self.noise.fbm(u, v, 0.37, 4, 0.5, 2.);
-        n > 1. - smoothstep(0., 1., cover).sqrt().min(1.) * 0.8 - 0.1 * (1. - cover)
+        foam_at(&self.noise, p.dot(along), p.dot(&across), cover)
+    }
+
+    /// The foam's light, scattered diffusely about the mean surface, at `p`.
+    fn foam_scatter(&self, r: &Ray, p: &Vector3<f64>, s: &Scene) -> ScatteredRay {
+        let up = (p - self.frame.centre()).normalize();
+        let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
+        crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, p, s)
     }
 }
 
@@ -390,20 +418,17 @@ impl MaterialModel for RiverWater {
         let intersection = &waved;
         // Where a fall plunges, its pool churned white (`Relief::plunge`).
         let plunge = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
+        // Seen from above, foam over as much of the surface as `foam` says.
+        let above = r.rd.dot(&intersection.normal) < 0.;
         let Some((node, along, _)) = flow else {
-            if plunge > 0. && r.rd.dot(&intersection.normal) < 0. && self.foamy(&intersection.point, &Vector3::x(), plunge) && rand() < 0.95 {
-                let up = (intersection.point - self.frame.centre()).normalize();
-                let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
-                return crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, &intersection.point, s);
+            if plunge > 0. && above && rand() < 0.95 * self.foam(&intersection.point, &Vector3::x(), plunge) {
+                return self.foam_scatter(r, &intersection.point, s);
             }
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
         let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
-        // From above, foam scatters diffusely about the mean surface.
-        if r.rd.dot(&intersection.normal) < 0. && self.foamy(&intersection.point, &along, cover) && rand() < 0.95 {
-            let up = (intersection.point - self.frame.centre()).normalize();
-            let albedo = Color::new(FOAM, FOAM, FOAM).as_reflectance();
-            return crate::material::functions::scatter_bsdf(&crate::material::bsdf::LambertianBSDF { albedo, normal: up }, r, &intersection.point, s);
+        if above && rand() < 0.95 * self.foam(&intersection.point, &along, cover) {
+            return self.foam_scatter(r, &intersection.point, s);
         }
         self.water(&node, cover, &intersection.point).scatter(r, intersection, s)
     }
@@ -764,6 +789,21 @@ mod tests {
         assert!(along > 2. * across, "{} {}", along, across);
         // Still water: none.
         assert_eq!(waves.slopes(&Node::still(), [3., 1.]), (0., 0.));
+    }
+
+    #[test]
+    fn test_foam_covers_its_share_and_fades_smoothly() {
+        let noise = crate::noise::PerlinNoise::shuffled(5);
+        let mean = |cover: f64| (0..4000).map(|i| foam_at(&noise, (i % 63) as f64 * 0.71, (i / 63) as f64 * 0.23, cover)).sum::<f64>() / 4000.;
+        let mut last = 0.;
+        for k in 1..=10 {
+            let cover = k as f64 / 10.;
+            let m = mean(cover);
+            assert!((m - cover).abs() < 0.12, "{} {}", cover, m);
+            // No step: a tenth more white, at most about a tenth more foam (and a bit).
+            assert!(m - last < 0.2, "{} {} {}", cover, last, m);
+            last = m;
+        }
     }
 
     #[test]

@@ -559,18 +559,23 @@ impl Jet {
     ///
     /// A plunging jet entrains air once it meets the water faster than about 1 m/s, the more
     /// the faster (Ervine et al. 1980; whitewater by 4 m/s). Its bubbles are carried down
-    /// as a plane jet whose centre slows as √(thickness / distance) (u ≈ 2.4 V √(b / x)): to
-    /// their rise speed, 0.25 m/s, only hundreds of metres down, so in a river's pool the
-    /// plume reaches the floor and spreads, rising over about its depth about where the jet
-    /// lands, and carried downstream as they rise by the pool's outflow, q / depth, for
-    /// depth / 0.25 seconds. The white is whole within half that and fades out to it.
+    /// by it as a plane jet whose centre slows as √(thickness / distance), u ≈ 2.4 V √(b / x):
+    /// to their rise speed, 0.25 m/s, only hundreds of metres on, so in a river's pool the jet
+    /// turns along the floor, carrying them downstream while they rise through the depth
+    /// (depth / 0.25 seconds, T): integrating dx/dt = 2.4 V √b x^-1/2, x = (3.6 V √b T)^(2/3),
+    /// tens of metres below a tall fall (the outflow's mean speed, q / depth, carried them a
+    /// few metres, and the white hid behind the curtain). Upstream and to the sides they
+    /// surface within about the depth, the plume spreading as it goes. The white is whole
+    /// within half that and fades out to it.
     pub fn plunge(&self, depth: f64, ahead: f64, across: f64) -> f64 {
-        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., self.impact_speed());
+        let v = self.impact_speed();
+        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., v);
         if strength <= 0. { return 0.; }
         let depth = depth.max(0.1);
-        let carried = depth * (self.q / depth) / BUBBLE_RISE;
+        let b = self.q / v;
+        let carried = (3.6 * v * b.sqrt() * depth / BUBBLE_RISE).powf(2. / 3.);
         let along = if ahead > 0. { ahead / (depth + carried) } else { -ahead / depth };
-        let side = across / (0.5 * self.width + depth);
+        let side = across / (0.5 * self.width + depth + 0.25 * carried);
         let r = along.hypot(side);
         strength * (1. - crate::math::smoothstep(0.5, 1., r))
     }
@@ -963,8 +968,9 @@ mod tests {
         let j = Jet::new(5., 5., 20.);
         assert!(j.plunge(3., 0., 0.) > 0.99);
         assert!(j.plunge(3., 4., 0.) > j.plunge(3., -4., 0.));
-        assert_eq!(j.plunge(3., 50., 0.), 0.);
-        assert_eq!(j.plunge(3., 0., 20.), 0.);
+        assert!(j.plunge(3., 15., 0.) > 0.5, "{}", j.plunge(3., 15., 0.));
+        assert_eq!(j.plunge(3., 200., 0.), 0.);
+        assert_eq!(j.plunge(3., 0., 40.), 0.);
         assert!(j.with_turbulence(0.15, 0.).breakup < 0.5 * j.breakup);
         // Glassy at the lip, aerated through within a few metres, sooner when turbulent or
         // already white.

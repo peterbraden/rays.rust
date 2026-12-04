@@ -94,6 +94,9 @@ pub struct CombustionParams {
     pub buoyancy: f64,
     /// Vorticity confinement's strength.
     pub vorticity: f64,
+    /// Drag on the flow per second: the momentum the grid's unresolved turbulence carries off
+    /// into the still air about the plume.
+    pub drag: f64,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
     pub soot_oxidation: f64,
@@ -122,6 +125,7 @@ impl CombustionParams {
             cooling: 2.5,
             buoyancy: 0.4,
             vorticity: 1.2,
+            drag: 2.,
             soot_formation: 25.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
@@ -335,6 +339,10 @@ impl Combustion {
         let slab = nx * nz;
         let h = self.params.cell;
         let lift = G * self.params.buoyancy / AMBIENT;
+        let calm = (-self.params.drag * dt).exp();
+        for f in [&mut self.u, &mut self.v, &mut self.w] {
+            f.data.par_iter_mut().for_each(|x| *x *= calm);
+        }
         let eps = self.params.vorticity;
         let c = Field::new(nx, ny, nz, h, Vector3::zeros());
         let centre = |i: i64, j: usize, k: i64| {
@@ -674,6 +682,23 @@ mod tests {
     #[ignore]
     fn look_at_the_simulation() {
         let out = std::env::var("RAYS_FIRE_LOOK").unwrap();
+        let p = overridden();
+        let start = web_time::Instant::now();
+        let mut sim = Combustion::new(p);
+        let mut panels = vec![];
+        for t in [1.0, 1.5, 2.0, 2.1, 2.2, 2.3] {
+            sim.advance_to(t);
+            let (_, _, n, soot, kelvin) = sim.grids();
+            let hottest = kelvin.iter().cloned().fold(0., f32::max);
+            let most = soot.iter().cloned().fold(0., f32::max);
+            println!("t {:.1}: {:.0} s, hottest {:.0} K, most soot {:.2}", t, start.elapsed().as_secs_f64(), hottest, most);
+            panels.push((n, soot, kelvin));
+        }
+        crate::procedural::fire::look::draw(&panels, &out);
+    }
+
+    /// The campfire's parameters with overrides from `RAYS_FIRE_PARAMS`, a JSON object.
+    pub(super) fn overridden() -> CombustionParams {
         let mut p = CombustionParams::campfire();
         if let Ok(j) = std::env::var("RAYS_FIRE_PARAMS") {
             let o: serde_json::Value = serde_json::from_str(&j).unwrap();
@@ -688,18 +713,40 @@ mod tests {
             p.fuel_rate = num("fuel_rate", p.fuel_rate);
             p.coverage = num("coverage", p.coverage);
             p.cell = num("cell", p.cell);
+            p.drag = num("drag", p.drag);
+            if let Some(n) = o["n"].as_u64() {
+                let n = n as usize;
+                p.size = (n, n * 3 / 2, n);
+            }
         }
+        p
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn time_steps() {
+        let mut sim = Combustion::new(super::tests::overridden());
         let start = web_time::Instant::now();
-        let mut sim = Combustion::new(p);
-        let mut panels = vec![];
-        for t in [1.0, 1.5, 2.0, 2.1, 2.2, 2.3] {
-            sim.advance_to(t);
-            let (_, _, n, soot, kelvin) = sim.grids();
-            let hottest = kelvin.iter().cloned().fold(0., f32::max);
-            let most = soot.iter().cloned().fold(0., f32::max);
-            println!("t {:.1}: {:.0} s, hottest {:.0} K, most soot {:.2}", t, start.elapsed().as_secs_f64(), hottest, most);
-            panels.push((n, soot, kelvin));
+        let mut steps = 0;
+        let limit: f64 = std::env::var("T").map_or(0.3, |v| v.parse().unwrap());
+        while sim.time < limit {
+            let dt = sim.stable_step();
+            let t0 = web_time::Instant::now();
+            sim.step(dt);
+            steps += 1;
+            if steps % 10 == 0 {
+                let fast = sim.v.data.iter().map(|v| v.abs()).fold(0., f64::max);
+                let side = sim.u.data.iter().map(|v| v.abs()).fold(0., f64::max);
+                let hot = sim.heat.data.iter().cloned().fold(0., f64::max) + AMBIENT;
+                let soot = sim.soot.data.iter().cloned().fold(0., f64::max);
+                println!("step {} t {:.3} dt {:.4} took {:.2} s; v {:.1} u {:.1} hottest {:.0} soot {:.2}", steps, sim.time, dt, t0.elapsed().as_secs_f64(), fast, side, hot, soot);
+            }
         }
-        crate::procedural::fire::look::draw(&panels, &out);
+        println!("{} steps in {:.1} s", steps, start.elapsed().as_secs_f64());
     }
 }

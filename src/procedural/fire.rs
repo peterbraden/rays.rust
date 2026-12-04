@@ -93,9 +93,28 @@ pub struct Fire {
     pub soot: f64,
     /// How turbulent, 0 for a still candle's flame, about 1 for a wood fire's.
     pub turbulence: f64,
-    /// Voxels up the box.
+    /// Voxels up the box (procedural), or twice the cells across (simulated).
     pub resolution: usize,
+    /// How the flames are made.
+    pub model: Model,
+    /// Where a simulated fire's states are kept, so an animation's frames each continue from
+    /// the one before.
+    pub cache: Option<std::path::PathBuf>,
 }
+
+/// How a fire's flames are made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Model {
+    /// Shaped by noise about spines (this module's documentation): any frame from its time
+    /// alone, but the flames never curl or hollow.
+    Procedural,
+    /// By a combustion simulation (`procedural::combustion`): flames as sheets where fuel
+    /// meets air, curling, breaking and burning out.
+    Simulated,
+}
+
+/// How long a simulated fire burns before its time 0, s: long enough to settle.
+pub const SETTLE: f64 = 2.;
 
 impl Fire {
     /// A campfire: a fuel bed half a metre across, flames about 0.6 m high.
@@ -103,6 +122,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 128,
+            model: Model::Simulated, cache: None,
         }
     }
 
@@ -110,7 +130,7 @@ impl Fire {
     pub fn candle() -> Fire {
         Fire {
             radius: 0.005, height: 0.035, tongues: 1, temperature: 1900., soot: 3e-6, turbulence: 0.06,
-            resolution: 48, ..Fire::campfire()
+            resolution: 48, model: Model::Procedural, ..Fire::campfire()
         }
     }
 
@@ -257,6 +277,39 @@ impl Fire {
     }
 }
 
+impl Fire {
+    /// The simulation's parameters for this fire.
+    pub fn combustion(&self) -> crate::procedural::combustion::CombustionParams {
+        use crate::procedural::combustion::{campfire_logs, CombustionParams};
+        let across = (self.resolution / 2).next_power_of_two().max(16);
+        let d = CombustionParams::campfire();
+        CombustionParams {
+            size: (across, across * 3 / 2, across),
+            cell: 5.12 * self.radius / across as f64,
+            logs: campfire_logs(self.radius),
+            vorticity: d.vorticity * self.turbulence,
+            wind: Vector3::new(self.wind.x, 0., self.wind.z),
+            seed: self.seed,
+            ..d
+        }
+    }
+
+    /// The soot (relative to `soot`) and temperature, simulated to this fire's time, on the
+    /// simulation's grid.
+    pub fn simulate(&self) -> (BBox, [usize; 3], Vec<f32>, Vec<f32>) {
+        let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
+        let (lo, hi, n, mut soot, kelvin) = sim.grids();
+        // The simulation's soot is relative: about this much where flames are thickest.
+        for s in soot.iter_mut() {
+            *s /= SIMULATED_SOOT;
+        }
+        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin)
+    }
+}
+
+/// The simulation's soot where flames are thickest, which `Fire::soot` is the volume fraction of.
+const SIMULATED_SOOT: f32 = 5.;
+
 struct Tongue {
     /// Where it rises from, relative to the base.
     at: Vector3<f64>,
@@ -296,6 +349,13 @@ pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
         soot: num("soot", d.soot).max(0.),
         turbulence: num("turbulence", d.turbulence).max(0.),
         resolution: SceneFile::parse_int(&o["resolution"], d.resolution).clamp(8, 512),
+        model: match o["model"].as_str() {
+            None => d.model,
+            Some("simulated") => Model::Simulated,
+            Some("procedural") => Model::Procedural,
+            Some(m) => panic!("A fire's model is \"simulated\" or \"procedural\", not \"{}\"", m),
+        },
+        cache: o["cache"].as_str().map(std::path::PathBuf::from),
     };
     fire.object(num("sun_intensity", 1.))
 }
@@ -303,7 +363,10 @@ pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
 impl Fire {
     /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`.
     pub fn object(&self, sun_intensity: f64) -> crate::sceneobject::SceneObject {
-        let (bounds, n, soot, kelvin) = self.bake();
+        let (bounds, n, soot, kelvin) = match self.model {
+            Model::Procedural => self.bake(),
+            Model::Simulated => self.simulate(),
+        };
         let soot = Arc::new(Grid::new(n[0], n[1], n[2], soot));
         let kelvin = Arc::new(Grid::new(n[0], n[1], n[2], kelvin));
         let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));

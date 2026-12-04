@@ -97,6 +97,9 @@ pub struct CombustionParams {
     /// Drag on the flow per second: the momentum the grid's unresolved turbulence carries off
     /// into the still air about the plume.
     pub drag: f64,
+    /// How fast air too fine for the grid mixes in, per second: oxygen restored and heat
+    /// diluted (entrainment into the plume).
+    pub entrainment: f64,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
     pub soot_oxidation: f64,
@@ -126,6 +129,7 @@ impl CombustionParams {
             buoyancy: 0.4,
             vorticity: 1.2,
             drag: 2.,
+            entrainment: 0.,
             soot_formation: 25.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
@@ -326,9 +330,19 @@ impl Combustion {
                 // Soot forms in hot fuel and burns in hot oxygen.
                 *s += p.soot_formation * *f * smoothstep(1100., 1600., t) * dt;
                 *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., t) * dt).exp();
-                // Radiated away, as T³ times the excess (a linearised T⁴ loss).
+                // Air finer than the grid mixes in.
+                // A share of ambient air: fuel and soot diluted, oxygen restored.
+                let mixed = 1. - (-p.entrainment * dt).exp();
+                *f *= 1. - mixed;
+                *s *= 1. - mixed;
+                *o += (1. - *o) * mixed;
+                // Radiated away, as T³ times the excess (a linearised T⁴ loss): the gas
+                // contracts as it cools.
                 let lost = *e * (1. - (-p.cooling * (t / 1800.).powi(3) * dt).exp());
                 *e -= lost;
+                // Diluted by the air mixing in (which mixing at constant pressure leaves the
+                // volume as it was).
+                *e *= 1. - mixed;
                 (raised - lost) / dt / t
             }).collect()
     }
@@ -714,6 +728,9 @@ mod tests {
             p.coverage = num("coverage", p.coverage);
             p.cell = num("cell", p.cell);
             p.drag = num("drag", p.drag);
+            p.entrainment = num("entrainment", p.entrainment);
+            p.patch = num("patch", p.patch);
+            p.ignition = num("ignition", p.ignition);
             if let Some(n) = o["n"].as_u64() {
                 let n = n as usize;
                 p.size = (n, n * 3 / 2, n);

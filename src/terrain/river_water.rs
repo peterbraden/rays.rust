@@ -104,7 +104,7 @@ const WATER_BACKSCATTER: f64 = 0.0014;
 const FOAM: f64 = 0.6;
 /// The margin over which a patch of foam thins to none at its edge, as a share of the surface
 /// (a model choice).
-const FOAM_EDGE: f64 = 0.1;
+const FOAM_EDGE: f64 = 0.2;
 
 /// Grains' density, kg/m³, and the deposit's porosity.
 const QUARTZ: f64 = 2650.;
@@ -165,13 +165,23 @@ pub fn whitewater(froude: f64, submergence: f64) -> f64 {
     (smoothstep(0.7, 2., froude) + (1. - smoothstep(0.5, 3., submergence)) * smoothstep(0.2, 0.6, froude)).min(0.9)
 }
 
-/// How much of a river's surface is foam where it is `cover` white, `u` metres along the flow
-/// and `v` across it (`RiverWater::foam`).
+/// How much of a river's surface is foam, 0 to 1, where it is `cover` white, `u` metres along
+/// its course and `v` across it: the foam in streaks drawn out along the flow, metres long and
+/// a metre or so wide, broken by lacy holes, so where it is whole it is a sheet, and where it
+/// thins it is patches and lace; each patch's edge soft over a margin, its foam thinning to
+/// bubbles. Each noise's share below its value is taken by its distribution (near normal about
+/// a half, deviation 0.08), so the share foam is about `cover` (thresholded on the noise
+/// itself, its narrow spread made foam all or nothing over a step in `cover`, and a pool's
+/// white was a patch with a cut edge). Along and across the course, not the scene point
+/// projected on the flow's direction: hundreds of kilometres from the scene's origin, a degree's
+/// turn between a river's nodes moved that by kilometres, and the foam broke into blocks.
 fn foam_at(noise: &crate::noise::PerlinNoise, u: f64, v: f64, cover: f64) -> f64 {
     if cover <= 0. { return 0.; }
     let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp());
-    let streaks = share(noise.fbm(u / 4., v / 0.6, 0.37, 4, 0.5, 2.));
-    let lace = share(noise.fbm(u / 0.5 + 17.1, v / 0.4 + 5.3, 2.9, 3, 0.5, 2.));
+    // (Octaves no finer than decimetres: through the steep share and a threshold, finer ones
+    // made a speckle of foam centimetres across, seen from afar as little blocks.)
+    let streaks = share(noise.fbm(u / 6., v / 1.2, 0.37, 3, 0.5, 2.));
+    let lace = share(noise.fbm(u / 1.5 + 17.1, v / 1. + 5.3, 2.9, 2, 0.5, 2.));
     let both = 0.6 * streaks + 0.4 * lace;
     // (The mix of the two is narrower than either: stretched back to about uniform.)
     let both = (0.5 + (both - 0.5) * 1.35).clamp(0., 1.);
@@ -360,21 +370,6 @@ impl RiverWater {
         }
     }
 
-    /// How much of the surface at `p` is foam, 0 to 1, where the river is `cover` white: the
-    /// foam in streaks drawn out along the flow, metres long and decimetres wide, broken by
-    /// lacy holes a few decimetres across, so where it is whole it is a sheet, and where it
-    /// thins it is patches and lace; each patch's edge soft over a margin, its foam thinning
-    /// to bubbles. Each noise's share below its value is taken by its distribution (near
-    /// normal about a half, deviation 0.08), so the share foam is about `cover` (thresholded on
-    /// the noise itself, its narrow spread made foam all or nothing over a step in `cover`,
-    /// and a pool's white was a patch with a cut edge).
-    fn foam(&self, p: &Vector3<f64>, along: &Vector3<f64>, cover: f64) -> f64 {
-        if cover <= 0. { return 0.; }
-        let up = (p - self.frame.centre()).normalize();
-        let across = up.cross(along).normalize();
-        foam_at(&self.noise, p.dot(along), p.dot(&across), cover)
-    }
-
     /// The foam's light, scattered diffusely about the mean surface, at `p`.
     fn foam_scatter(&self, r: &Ray, p: &Vector3<f64>, s: &Scene) -> ScatteredRay {
         let up = (p - self.frame.centre()).normalize();
@@ -420,14 +415,16 @@ impl MaterialModel for RiverWater {
         let plunge = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
         // Seen from above, foam over as much of the surface as `foam` says.
         let above = r.rd.dot(&intersection.normal) < 0.;
-        let Some((node, along, _)) = flow else {
-            if plunge > 0. && above && rand() < 0.95 * self.foam(&intersection.point, &Vector3::x(), plunge) {
+        let Some((node, _, station)) = flow else {
+            // (Off the river's course, in the scene's own axes.)
+            let p = &intersection.point;
+            if plunge > 0. && above && rand() < 0.95 * foam_at(&self.noise, p.x, p.z, plunge) {
                 return self.foam_scatter(r, &intersection.point, s);
             }
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
         let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
-        if above && rand() < 0.95 * self.foam(&intersection.point, &along, cover) {
+        if above && rand() < 0.95 * foam_at(&self.noise, station[0], station[1], cover) {
             return self.foam_scatter(r, &intersection.point, s);
         }
         self.water(&node, cover, &intersection.point).scatter(r, intersection, s)

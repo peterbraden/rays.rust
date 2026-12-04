@@ -3956,6 +3956,11 @@ the domain; without drag the plume runs away (20 m/s; McCaffrey's ~5 m/s at the 
 at 2 cm cells the tongues are a cell or two across and render as haze, at 1 cm they lick and break
 (18 minutes a simulated second on four cores).
 
-Next: the logs and embers as part of the fire (geometry and a charred, glowing material);
-sub-grid detail (Kim et al.'s wavelet turbulence, carried texture coordinates) so 2 cm suffices;
-the emission's line integral (step 3) against the render's grain; tuning against photographs.
+Then (December 2026): step 3, the emission's line integral (`VolumeLight::along`), which took
+the grain from the campfire (high-frequency noise four times less for twice the time); and the
+fuel bed (`procedural::fuel_bed`): the simulation's logs drawn, charred where the fire reaches,
+cracked into glowing alligator blocks, ash on top, bark beyond.
+
+Next: sub-grid detail (Kim et al.'s wavelet turbulence, carried texture coordinates) so 2 cm
+suffices; the logs' glow sampled as a light and their cracks in relief; tuning against
+photographs.

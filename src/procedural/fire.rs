@@ -330,6 +330,22 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
 /// (set from the scene's sun) the scale it is bright on; `"light": false` not to sample it as a
 /// light.
 pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
+    fire_of(o).object(crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.))
+}
+
+/// The logs a fire from the scene file burns on (`fuel_bed`), if it has any: a campfire's
+/// unless `"logs": false`; a candle has none.
+pub fn parse_fuel_bed(o: &serde_json::Value) -> Vec<crate::sceneobject::SceneObject> {
+    let candle = o["style"].as_str() == Some("candle");
+    if !o["logs"].as_bool().unwrap_or(!candle) {
+        return vec![];
+    }
+    let fire = fire_of(o);
+    crate::procedural::fuel_bed::FuelBed::new(fire.base, fire.radius, crate::procedural::combustion::campfire_logs(fire.radius),
+        fire.seed, crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.)).objects()
+}
+
+fn fire_of(o: &serde_json::Value) -> Fire {
     use crate::scenefile::SceneFile;
     let d = match o["style"].as_str() {
         None | Some("campfire") => Fire::campfire(),
@@ -337,7 +353,7 @@ pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
         Some(s) => panic!("A fire's style is \"campfire\" or \"candle\", not \"{}\"", s),
     };
     let num = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
-    let fire = Fire {
+    Fire {
         base: o.get("position").map_or(d.base, SceneFile::parse_vec3),
         radius: num("radius", d.radius).max(1e-4),
         height: num("height", d.height).max(1e-3),
@@ -356,8 +372,7 @@ pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
             Some(m) => panic!("A fire's model is \"simulated\" or \"procedural\", not \"{}\"", m),
         },
         cache: o["cache"].as_str().map(std::path::PathBuf::from),
-    };
-    fire.object(num("sun_intensity", 1.))
+    }
 }
 
 impl Fire {

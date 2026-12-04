@@ -142,6 +142,7 @@ pub mod procedural {
     pub mod fireworks;
     pub mod combustion;
     pub mod fire;
+    pub mod fuel_bed;
     pub mod tree;
     pub mod succulent;
     pub mod forest;

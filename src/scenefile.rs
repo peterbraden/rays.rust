@@ -1006,6 +1006,12 @@ impl SceneFile {
                     }
                 }
                 x
+            } else if obj["type"] == "fire" {
+                // The flames, and the logs they burn on.
+                let logs = crate::procedural::fire::parse_fuel_bed(&obj);
+                let mut v: Vec<Arc<SceneObject>> = SceneFile::parse_object(obj, materials, media, geometries).into_iter().collect();
+                v.extend(logs.into_iter().map(Arc::new));
+                v
             } else if Some(i) == deck && !hills.is_empty() {
                 vec![Arc::new(SceneFile::parse_overcast_with(&obj, std::mem::take(&mut hills)))]
             } else if obj["type"] == "mountains" && obj.get("cloud").is_some() && !joined[i] {

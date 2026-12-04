@@ -96,18 +96,35 @@ Scattering Importance Sampling For Heterogeneous Volumes", SIGGRAPH 2021 talks):
   the density per steradian, so the volume is a shape that samples itself
   (`Geometry::sample_from`) and every integrator samples it as it does lightning: the path
   tracer, the kernels on the CPU (`HostShapes::sample_light`).
-- A path that reaches the medium by its own direction still counts its emission at a collision,
-  weighted by the power heuristic against the light's density there (`light::set_weight`,
-  `collision_weight`): the counterpart of the light sample's weight, so the two count the
-  emission once (`test_a_glowing_medium_lights_as_its_collisions_do`: the wavefront, the path
-  tracer and the medium unsampled agree).
+- What a path sees of the medium by its own direction is counted along its whole ray, not at
+  the rare collision: ∫ T σ_a L_e w dt up to the surface the ray reaches, from four points
+  stratified along it by the cells' brightness (a tenth uniform), each attenuated by the scene's
+  transmittance (`VolumeLight::along`, `light::emission_along`; Simon, Hanika, Zirr and
+  Dachsbacher, "Line Integration for Rendering Heterogeneous Emissive Volumes", EGSR 2017, in
+  its simplest form). Each point is weighted by the power heuristic against the light's density
+  there (`collision_weight`), the counterpart of the light sample's weight, so the two count the
+  emission once; collisions in a medium so integrated add none
+  (`test_a_glowing_medium_lights_as_its_collisions_do`: the wavefront, the path tracer and the
+  medium unsampled, counted at collisions, agree; `test_emission_along_a_ray_is_its_integral`).
+  On the campfire at night this cut the grain four times for twice the time.
+
+## The fuel bed
+
+A campfire brings its logs (`"logs": false` leaves them out; a candle has none): the logs the
+simulation's fuel rises from (`combustion::campfire_logs`), each a cylinder of a burnt wood's
+material (`src/procedural/fuel_bed.rs`). How much of the fire's heat reaches a point decides
+everything there: most low in the bed's middle and on the faces turned down or in, least out at
+the logs' ends, wandering by noise. Where it is enough the wood is charred, cracked into
+alligator blocks (Worley's cells, longer along the grain), its cracks hottest (up to about
+1,470 K, as charcoal in a bed's heart) and its faces cooler by patches, glowing as blackbodies
+of emissivity 0.9 on the flames' scale; grey ash drifts on the hot char's upper faces and dulls
+its glow. Beyond the flames' reach it is bark.
 
 ## Not yet
 
-- The flame as the camera sees it is still the collision estimator's: fine at a few dozen
-  samples, but a line integral of the emission along each segment (Simon, Hanika, Zirr and
-  Dachsbacher, EGSR 2017) would make thin flames smooth sooner.
 - The GPU: glowing media and lights that sample themselves are the CPU's.
 - Motion blur within a frame (bake the shutter's two ends and interpolate), smoke above the
-  flames, the blue base's CH and C₂ bands, embers and sparks, heat shimmer.
+  flames, the blue base's CH and C₂ bands, sparks, heat shimmer.
+- The logs' glow isn't sampled as a light, only met (fine beside the flames, which outshine it),
+  and their cracks are colour only, not relief.
 - A glowing medium filling a `shape` isn't sampled as a light.

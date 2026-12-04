@@ -55,7 +55,7 @@ pub struct Log {
 
 impl Log {
     /// The distance from `p` to the log's axis, and the direction out from it.
-    fn from_axis(&self, p: &Vector3<f64>) -> (f64, Vector3<f64>) {
+    pub(crate) fn from_axis(&self, p: &Vector3<f64>) -> (f64, Vector3<f64>) {
         let d = self.b - self.a;
         let t = ((p - self.a).dot(&d) / d.norm_squared()).clamp(0., 1.);
         let r = p - (self.a + d * t);

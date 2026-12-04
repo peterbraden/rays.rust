@@ -255,6 +255,32 @@ impl Combustion {
         result
     }
 
+    /// Fields at the cells' centres carried along the flow as `advect` does, sharing the
+    /// traces back and forth (most of the cost).
+    fn advect_centred<const N: usize>(&self, fields: [&Field; N], dt: f64) -> [Field; N] {
+        let f0 = fields[0];
+        let traced: Vec<(Vector3<f64>, Vector3<f64>)> = (0..f0.data.len()).into_par_iter().map(|n| {
+            let p = f0.position(n);
+            (self.trace(&p, dt), self.trace(&p, -dt))
+        }).collect();
+        fields.map(|f| {
+            let mut forward = f.clone();
+            let mut bounds = vec![(0., 0.); f.data.len()];
+            forward.data.par_iter_mut().zip(bounds.par_iter_mut()).zip(&traced).for_each(|((out, b), (from, _))| {
+                let (value, lo, hi) = f.sample_bounded(from);
+                *out = value;
+                *b = (lo, hi);
+            });
+            let mut result = forward.clone();
+            result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
+                let back = forward.sample(&traced[n].1);
+                let (lo, hi) = bounds[n];
+                *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+            });
+            result
+        })
+    }
+
     /// A step short enough that nothing crosses more than a cell and a half.
     pub fn stable_step(&self) -> f64 {
         let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
@@ -264,8 +290,7 @@ impl Combustion {
 
     pub fn step(&mut self, dt: f64) {
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
-        let (fuel, oxygen) = (self.advect(&self.fuel, dt, false), self.advect(&self.oxygen, dt, false));
-        let (heat, soot) = (self.advect(&self.heat, dt, false), self.advect(&self.soot, dt, false));
+        let [fuel, oxygen, heat, soot] = self.advect_centred([&self.fuel, &self.oxygen, &self.heat, &self.soot], dt);
         (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot) = (u, v, w, fuel, oxygen, heat, soot);
         self.inject(dt);
         let expansion = self.react(dt);

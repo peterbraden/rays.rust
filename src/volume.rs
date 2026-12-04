@@ -1501,8 +1501,9 @@ impl MaterialModel for VolumeMaterial {
         if let Some(e) = &self.emission {
             // σ_a / σ_t of the emitted radiance (`emission`), weighted against the medium's
             // light's samples (`light::set_weight`).
+            // (None where its light is integrated along the rays instead, `VolumeLight::along`.)
             let w = light::take_weight();
-            if w > 0. {
+            if w > 0. && !e.is_integrated() {
                 emit = emit + (Color::white() - albedo) * e.radiance(&i.point) * w;
             }
         }

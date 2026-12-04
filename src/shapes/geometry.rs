@@ -197,9 +197,9 @@ pub trait Geometry: Sync{
     // (`volume::Volume::flat`).
     fn medium(&self) -> Option<&crate::volume::Volume> { None }
 
-    /// If this is an emitting medium's light (`volume::light::VolumeLight`), which medium's
-    /// (`VolumeEmission::id`).
-    fn volume_light(&self) -> Option<usize> { None }
+    /// If this is an emitting medium's light (`volume::light::VolumeLight`), that light (its
+    /// `id` the medium's `VolumeEmission::id`).
+    fn volume_light(&self) -> Option<&crate::volume::light::VolumeLight> { None }
 
     // What kind of shape this is, for telling someone which of a scene's objects is in the way
     // of something (the wavefront integrator and the GPU, which need `flatten`): the type's
@@ -318,7 +318,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn kind(&self) -> &'static str { (**self).kind() }
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }
     fn medium(&self) -> Option<&crate::volume::Volume> { (**self).medium() }
-    fn volume_light(&self) -> Option<usize> { (**self).volume_light() }
+    fn volume_light(&self) -> Option<&crate::volume::light::VolumeLight> { (**self).volume_light() }
     fn faces_are_primitives(&self) -> bool { (**self).faces_are_primitives() }
 }
 

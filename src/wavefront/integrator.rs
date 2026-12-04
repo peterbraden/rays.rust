@@ -450,6 +450,7 @@ impl<'a> Kernels<'a> {
             // it start elsewhere, which the shapes see.)
             // (Kept for the round: the host finds a hit on its shapes again when it shades it.)
             let vertices: Vec<_> = paths.iter().map(|(_, p)| crate::kernels::host::leaving(p, &self.buffers.origin)).collect();
+            let integrated = crate::volume::light::any_integrated(self.s);
             for (((place, pixel, k), p), vertex) in paths.iter_mut().zip(&vertices) {
                 let own = self.host_media.then(|| crate::path::HostOnly { wavelengths: None, chroma: chroma.get(place).copied().unwrap_or((None, [1.; 3])) });
                 self.lend(p, *pixel, *k, round, false, self.host_media, own.as_ref());
@@ -468,6 +469,9 @@ impl<'a> Kernels<'a> {
                         p.beta = Vec4::new(p.beta.x * by(0), p.beta.y * by(1), p.beta.z * by(2), p.beta.w);
                         chroma.insert(*place, (hero, ratios));
                     }
+                }
+                if integrated {
+                    self.emission_along(p);
                 }
             }
             lap(&mut stats, Stage::Intersect, paths.len());
@@ -630,6 +634,34 @@ impl Kernels<'_> {
 
     /// One round of a path the host shades throughout, after the kernels found what its `ray`
     /// hits (`p`), as `trace::trace_from` goes on from there.
+    /// Glowing media's light along a path's ray up to what it hit (`volume::light::
+    /// emission_along`), each point weighted against the lights the vertex it left sampled, as
+    /// a collision there is (`host_vertex`), added to what it gathered.
+    fn emission_along(&self, p: &mut PathState) {
+        let (s, flat) = (self.s, self.flat);
+        let ray = host_ray(p.o.truncate(), p.d.truncate(), &self.buffers.origin);
+        let miss = p.state.z == u32::MAX;
+        let dist = if miss { f64::INFINITY } else { p.hit.x as f64 };
+        let collision = !miss && flat.shape_of(p.state.z).is_some_and(|k| flat.shapes[k].0.geometry.is_stochastic());
+        let surface = if collision { s.objects.nearest_surface(&ray, dist) } else { dist };
+        let flags = p.state.y;
+        let specular = flags & (pathtrace::PATH_SPECULAR | pathtrace::PATH_DIRECTIONAL) != 0;
+        let counted = flags & pathtrace::PATH_LIGHTS_COUNTED != 0;
+        if counted && !specular {
+            return;
+        }
+        let prev_pdf = p.d.w as f64;
+        let glow = crate::volume::light::emission_along(s, &ray, surface, &|_, v, y| {
+            match flat.volume_light(v.id) {
+                Some(prim) => crate::volume::light::collision_weight(specular, counted, prev_pdf,
+                    || flat.light_pdf(prim, &ray.ro, y, &Vector3::y())),
+                None => 1.,
+            }
+        });
+        let light = Color::new(p.beta.x as f64, p.beta.y as f64, p.beta.z as f64) * glow;
+        p.l += Vec4::new(light.rgb.x as f32, light.rgb.y as f32, light.rgb.z as f32, 0.);
+    }
+
     fn host_step(&self, p: &PathState, ray: &Ray, pixel: u32, sample: u32, vertex: Option<crate::shapes::leaving::Leaving>) -> PathState {
         let (s, flat) = (self.s, self.flat);
         let mut next = *p;
@@ -658,10 +690,17 @@ impl Kernels<'_> {
         // The lights' glow in media sampled equi-angularly, up to the surface the ray reaches
         // (past a collision): before the collision's vertex, which finds its stretch of the ray
         // by the walk this leaves (`volume::EQUIANGULAR_RAY`).
-        if crate::volume::any_equiangular(s) {
+        // And glowing media's light integrated along the ray (`volume::light::emission_along`).
+        let (equiangular, integrated) = (crate::volume::any_equiangular(s), crate::volume::light::any_integrated(s));
+        if equiangular || integrated {
             let collision = !miss && flat.shape_of(p.state.z).is_some_and(|k| flat.shapes[k].0.geometry.is_stochastic());
             let surface = if collision { s.objects.nearest_surface(ray, dist) } else { dist };
-            light = light + crate::volume::equiangular_inscattering(ray, surface, s);
+            if equiangular {
+                light = light + crate::volume::equiangular_inscattering(ray, surface, s);
+            }
+            if integrated {
+                light = light + crate::volume::light::emission_along_in_scene(s, ray, surface, prior);
+            }
         }
         if miss {
             // The sky, the background, or the sun's disc.
@@ -886,7 +925,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     // (`volume::light`), as the kernels sampled it, or the scene where the host shades all.
     if let Some(id) = crate::volume::light::emitting(o, &hit.point) {
         let weight = if flat.all_host {
-            let light = s.area_lights.iter().find(|l| l.geometry.volume_light() == Some(id) && s.is_sampled_light(l));
+            let light = s.area_lights.iter().find(|l| l.geometry.volume_light().map(|l| l.id) == Some(id) && s.is_sampled_light(l));
             light.map(|l| crate::volume::light::collision_weight(v.specular || v.directional, v.lights_counted, v.prev_pdf,
                 || crate::material::functions::area_light_pdf(&v.ray.ro, &hit.point, &hit.geometric, l, s)))
         } else {

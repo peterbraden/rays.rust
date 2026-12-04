@@ -56,6 +56,30 @@ const LATTICE: usize = 3;
 /// centre (`Near`).
 const NEAR: f64 = 1.5;
 
+/// The share of points along a ray (`VolumeLight::along`) chosen uniformly, so that what the
+/// cells' table missed is still counted.
+const ALONG_UNIFORM: f64 = 0.1;
+
+/// Points along each ray through a glowing medium (`along_in_scene`).
+pub const ALONG_POINTS: usize = 4;
+
+/// Where a ray from `o` along unit `d` is inside `b`: the distances it enters and leaves.
+fn clip(b: &BBox, o: &Vector3<f64>, d: &Vector3<f64>) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for a in 0..3 {
+        if d[a].abs() < 1e-300 {
+            if o[a] < b.min[a] || o[a] > b.max[a] {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((b.min[a] - o[a]) / d[a], (b.max[a] - o[a]) / d[a]);
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    (hi > lo).then_some((lo, hi))
+}
+
 /// No place among the tree's lights.
 const NONE: u32 = u32::MAX;
 
@@ -128,7 +152,7 @@ pub struct VolumeLight {
     /// The medium (a `volume::Volume` filling its box, with a material that emits).
     volume: Arc<SceneObject>,
     /// Which medium it is, as its emission names it (`VolumeEmission::id`).
-    id: usize,
+    pub id: usize,
     bounds: BBox,
     cells: [usize; 3],
     size: Vector3<f64>,
@@ -139,6 +163,11 @@ pub struct VolumeLight {
     leaves: Vec<usize>,
     /// Each cell's place among the tree's lights, or `NONE`.
     leaf_of: Vec<u32>,
+    /// Each cell's weight per unit volume: about its brightest σ_a L_e (luminance), for
+    /// choosing points along a ray (`along`).
+    brightness: Vec<f32>,
+    /// Whether its emission is counted along rays (`along`, `integrated`), not at collisions.
+    pub integrated: bool,
     /// What it emits, σ_a L_e integrated over the box (RGB), times four: a diffuse surface's
     /// radiance times area, as the lights' powers are compared (`SceneFile::light_powers`).
     power: Color,
@@ -217,7 +246,76 @@ impl VolumeLight {
             crate::light_bvh::LightBounds { bounds: BBox::new(lo, lo + size), ..crate::light_bvh::LightBounds::point(lo, weights[i]) }
         }).collect();
         let tree = crate::light_bvh::LightBvh::new(&lights);
-        Some(VolumeLight { volume, id, bounds, cells, size, tree, leaves, leaf_of, power: total * 4. })
+        let brightness = weights.iter().map(|w| (w / cell_volume) as f32).collect();
+        Some(VolumeLight { volume, id, bounds, cells, size, tree, leaves, leaf_of, brightness, integrated: false, power: total * 4. })
+    }
+
+    /// This light, its medium's emission counted along every ray that crosses it (`along`,
+    /// which the integrators call for it: `emission_along`) and no longer at collisions.
+    pub fn integrated(mut self) -> VolumeLight {
+        if let Some(e) = self.volume.medium.material_at(self.bounds.min.coords).medium().and_then(|m| m.emission.as_ref()) {
+            e.integrate();
+            self.integrated = true;
+        }
+        self
+    }
+
+    /// The light emitted along `r` from its origin as far as `reach` (scene units along its
+    /// direction, which needn't be a unit vector) and reaching its origin through what lies
+    /// between (the scene's transmittance): ∫ T σ_a L_e w dt, each point weighted by `weight`
+    /// (its share against the light's samples, `collision_weight`). Estimated from `n` points
+    /// stratified along the ray by the cells' brightness, a tenth of the choice uniform, so the
+    /// emission is counted along the whole of every ray that crosses it rather than at the
+    /// rare collision (D. Simon, J. Hanika, T. Zirr and C. Dachsbacher, "Line Integration for
+    /// Rendering Heterogeneous Emissive Volumes", EGSR 2017, in its simplest form).
+    pub fn along(&self, s: &crate::scene::Scene, r: &Ray, reach: f64, n: usize, weight: &dyn Fn(&Vector3<f64>) -> f64) -> Color {
+        let d = r.rd.normalize();
+        let scale = r.rd.norm();
+        let Some((t0, t1)) = clip(&self.bounds, &r.ro, &d) else { return Color::black() };
+        let (t0, t1) = (t0.max(0.), t1.min(reach * scale));
+        if t1 <= t0 {
+            return Color::black();
+        }
+        let length = t1 - t0;
+        // The ray's stretch through the box in steps of half a cell, each the brightness of
+        // the cell at its middle.
+        let bins = ((length / (0.5 * self.size.min())).ceil() as usize).clamp(1, 4096);
+        let h = length / bins as f64;
+        let q: Vec<f64> = (0..bins).map(|k| {
+            let y = r.ro + d * (t0 + (k as f64 + 0.5) * h);
+            self.cell_of(&y).map_or(0., |i| self.brightness[i] as f64)
+        }).collect();
+        let total: f64 = q.iter().sum::<f64>() * h;
+        let uniform = if total > 0. { ALONG_UNIFORM } else { 1. };
+        let density = |k: usize| uniform / length + if total > 0. { (1. - uniform) * q[k] / total } else { 0. };
+        // The cumulative share at each bin's start.
+        let mut cdf = Vec::with_capacity(bins + 1);
+        cdf.push(0.);
+        for k in 0..bins {
+            cdf.push(cdf[k] + density(k) * h);
+        }
+        let mut sum = Color::black();
+        for j in 0..n {
+            let u = (j as f64 + crate::geometry::rand()) / n as f64 * cdf[bins];
+            let k = cdf.partition_point(|c| *c <= u).clamp(1, bins) - 1;
+            let pdf = density(k);
+            if pdf <= 0. {
+                continue;
+            }
+            let t = t0 + (k as f64 + ((u - cdf[k]) / (pdf * h)).clamp(0., 1.)) * h;
+            let y = r.ro + d * t;
+            let g = glow(&self.volume, &y);
+            if crate::color::luminance(&g) <= 0. {
+                continue;
+            }
+            let w = weight(&y);
+            if w <= 0. {
+                continue;
+            }
+            let through = s.objects.transmittance(&Ray { ro: r.ro, rd: d }, t, f64::MIN_POSITIVE);
+            sum = sum + g * through * (w / (pdf * n as f64));
+        }
+        sum
     }
 
     /// The cell `y` is in, if it is in the box.
@@ -337,7 +435,7 @@ impl Geometry for VolumeLight {
         self.density(from, y) * (y - from).norm_squared()
     }
 
-    fn volume_light(&self) -> Option<usize> { Some(self.id) }
+    fn volume_light(&self) -> Option<&VolumeLight> { Some(self) }
 }
 
 /// A cell sampled from a point near it, or in it: a direction uniformly over the sphere (from
@@ -443,13 +541,45 @@ pub fn emitting(object: &SceneObject, p: &Vector3<f64>) -> Option<usize> {
 pub fn weight_in_scene(object: &SceneObject, r: &Ray, y: &Vector3<f64>, prior: crate::material::model::LightSampling, s: &Scene) -> Option<f64> {
     use crate::material::model::LightSampling;
     let id = emitting(object, y)?;
-    let light = s.area_lights.iter().find(|l| l.geometry.volume_light() == Some(id) && s.is_sampled_light(l))?;
+    let light = s.area_lights.iter().find(|l| l.geometry.volume_light().map(|l| l.id) == Some(id) && s.is_sampled_light(l))?;
     Some(match prior {
         LightSampling::None | LightSampling::Directional => 1.,
         LightSampling::Exclusive | LightSampling::Probed { .. } => 0.,
         LightSampling::MIS { bsdf_pdf } => crate::material::bsdf::power_heuristic(bsdf_pdf,
             crate::material::functions::area_light_pdf(&r.ro, y, &Vector3::y(), light, s)),
     })
+}
+
+/// Whether any of the scene's glowing media has its emission integrated along rays.
+pub fn any_integrated(s: &crate::scene::Scene) -> bool {
+    s.area_lights.iter().any(|l| l.geometry.volume_light().is_some_and(|v| v.integrated))
+}
+
+/// The light of the scene's glowing media whose emission is integrated along rays
+/// (`VolumeLight::integrated`), emitted along `r` up to `reach` and reaching its origin: each
+/// point weighted against the light's samples by `weight` (the light, the point), as a
+/// collision there would be (`collision_weight`). Black where there are none.
+pub fn emission_along(s: &crate::scene::Scene, r: &Ray, reach: f64, weight: &dyn Fn(&SceneObject, &VolumeLight, &Vector3<f64>) -> f64) -> Color {
+    let mut sum = Color::black();
+    for l in &s.area_lights {
+        if let Some(v) = l.geometry.volume_light()
+            && v.integrated && s.is_sampled_light(l) {
+            sum = sum + v.along(s, r, reach, ALONG_POINTS, &|y| weight(l, v, y));
+        }
+    }
+    sum
+}
+
+/// `emission_along` weighted by how the vertex `r` leaves sampled the lights (`prior`), by the
+/// scene's own sampling: the path tracer's, and the host's where it shades every vertex.
+pub fn emission_along_in_scene(s: &crate::scene::Scene, r: &Ray, reach: f64, prior: crate::material::model::LightSampling) -> Color {
+    use crate::material::model::LightSampling;
+    match prior {
+        LightSampling::Exclusive | LightSampling::Probed { .. } => Color::black(),
+        LightSampling::None | LightSampling::Directional => emission_along(s, r, reach, &|_, _, _| 1.),
+        LightSampling::MIS { bsdf_pdf } => emission_along(s, r, reach, &|l, _, y| crate::material::bsdf::power_heuristic(bsdf_pdf,
+            crate::material::functions::area_light_pdf(&r.ro, y, &Vector3::y(), l, s))),
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +644,43 @@ mod tests {
 mod inside {
     use super::*;
     use crate::scenefile::SceneFile;
+
+    /// The emission integrated along a ray through a uniform glowing box, through it from
+    /// outside and from inside to a surface, is (σ_a / σ_t) L_e (1 - exp(-σ_t ℓ)) over the
+    /// stretch ℓ: the line integral, transmittance and all, as collisions would count it.
+    #[test]
+    fn test_emission_along_a_ray_is_its_integral() {
+        let mut bad: Vec<String> = vec![];
+        for (albedo, density) in [(0.0f64, 2f64), (0.5, 0.3), (0.9, 8.)] {
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 4, "height": 4, "background": [0, 0, 0],
+                "camera": {{ "location": [0, 0, -5], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
+                "objects": [ {{ "type": "volume", "min": [-1, -0.5, -0.8], "max": [1, 0.6, 0.8], "density": {}, "albedo": [{a}, {a}, {a}],
+                    "emission": [1, 1, 1] }} ]
+            }}"#, density, a = albedo));
+            assert!(any_integrated(&s), "a lit glowing medium is integrated along rays");
+            crate::geometry::seed_rand(7, 1);
+            // From outside, through the box along x; and from inside, to a wall 0.3 in.
+            for (ro, rd, reach, length) in [
+                (Vector3::new(-3., 0.1, 0.2), Vector3::new(2., 0., 0.), f64::INFINITY, 2.),
+                (Vector3::new(0.2, 0.1, -0.1), Vector3::new(0., 0., 1.), 0.3, 0.3),
+            ] {
+                let r = Ray { ro, rd };
+                let n = 20_000;
+                let mut sum = 0.;
+                for _ in 0..n {
+                    crate::path::begin();
+                    sum += emission_along(&s, &r, reach, &|_, _, _| 1.).rgb.x;
+                }
+                let estimate = sum / n as f64;
+                let reference = (1. - albedo) * (1. - (-density * length).exp());
+                if (estimate - reference).abs() > 0.01 * reference {
+                    bad.push(format!("albedo {} density {} from {:?}: {} against {}", albedo, density, ro, estimate, reference));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{:?}", bad);
+    }
 
     /// From a point inside a uniform glowing box, the light sampled (the scene's transmittance,
     /// an isotropic response) is the light arriving from every direction: per direction,

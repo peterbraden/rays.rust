@@ -1213,7 +1213,7 @@ impl FlatScene {
     pub fn volume_light(&self, id: usize) -> Option<u32> {
         let listed = self.prims.len() + self.planes.len();
         self.emitters.iter().rev().take_while(|&&e| e as usize >= listed)
-            .find(|&&e| self.shapes[e as usize - listed].0.geometry.volume_light() == Some(id)).copied()
+            .find(|&&e| self.shapes[e as usize - listed].0.geometry.volume_light().map(|l| l.id) == Some(id)).copied()
     }
 
     /// The shape (its place in `shapes`) a hit's primitive is, if it is one.

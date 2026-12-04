@@ -51,13 +51,24 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
     // The lights' glow in media sampled equi-angularly, along every ray of the path up to the
     // surface it reaches, past any collision (`volume::equiangular_inscattering`): the glow
     // the camera sees, and the glow seen in mirrors, through glass and lighting surfaces.
-    let glow = if crate::volume::any_equiangular(s) {
+    // And the light of glowing media integrated along the ray likewise (`volume::light::
+    // emission_along`), which their collisions then leave out.
+    let equiangular = crate::volume::any_equiangular(s);
+    let integrated = crate::volume::light::any_integrated(s);
+    let glow = if equiangular || integrated {
         let surface = match &closest {
             Some(x) if x.object.geometry.is_stochastic() => s.objects.nearest_surface(r, x.dist),
             Some(x) => x.dist,
             None => f64::INFINITY,
         };
-        crate::volume::equiangular_inscattering(r, surface, s) * mis
+        let mut glow = Color::black();
+        if equiangular {
+            glow = glow + crate::volume::equiangular_inscattering(r, surface, s);
+        }
+        if integrated {
+            glow = glow + crate::volume::light::emission_along_in_scene(s, r, surface, prior);
+        }
+        glow * mis
     } else {
         Color::black()
     };

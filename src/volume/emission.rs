@@ -45,6 +45,9 @@ pub struct VolumeEmission {
     /// The emissivity's slope with wavelength: radiance B(λ, T) (550 nm / λ)^tilt. Zero for a
     /// grey emitter; soot's absorption, and so its emission, goes as 1/λ (`absolute_soot`).
     tilt: f64,
+    /// Whether its light is counted along every ray that crosses it (`VolumeLight::along`),
+    /// so collisions add none (`VolumeMaterial::scatter`).
+    integrated: std::sync::atomic::AtomicBool,
 }
 
 /// The next emitting medium's `id`.
@@ -61,8 +64,14 @@ pub fn radiance_per_planck(sun_intensity: f64) -> f64 {
 }
 
 impl VolumeEmission {
+    /// Whether its light is counted along rays (`VolumeLight::along`) rather than at collisions.
+    pub fn is_integrated(&self) -> bool { self.integrated.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// Count its light along rays from now on (`VolumeLight::integrated`).
+    pub fn integrate(&self) { self.integrated.store(true, std::sync::atomic::Ordering::Relaxed) }
+
     pub fn color(c: Color, scale: f64) -> VolumeEmission {
-        VolumeEmission { id: next_id(), source: Source::Color(c), scale, norm: 1., hottest: 0., table: vec![], tilt: 0. }
+        VolumeEmission { id: next_id(), source: Source::Color(c), scale, norm: 1., hottest: 0., table: vec![], tilt: 0., integrated: Default::default() }
     }
 
     /// Blackbody emission at the field's temperature, with luminance `scale` at its hottest.
@@ -96,7 +105,7 @@ impl VolumeEmission {
             let t = hottest * i as f64 / (TABLE_SIZE - 1) as f64;
             xyz_to_srgb(&(spectrum_to_xyz(|l| planck(l, t) * (550. / l).powf(tilt)) * norm))
         }).collect();
-        VolumeEmission { id: next_id(), source: Source::Temperature { field, cutoff }, scale, norm, hottest, table, tilt }
+        VolumeEmission { id: next_id(), source: Source::Temperature { field, cutoff }, scale, norm, hottest, table, tilt, integrated: Default::default() }
     }
 
     /// The emitted radiance at `p`, at the current sample's wavelengths in spectral mode.

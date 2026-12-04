@@ -1021,7 +1021,8 @@ impl SceneFile {
                 let lights: Vec<Arc<SceneObject>> = built.iter()
                     .filter(|o| o.geometry.medium().is_some() && crate::volume::light::emitting(o, &o.geometry.bounds().mid()).is_some())
                     .filter_map(|o| crate::volume::light::VolumeLight::new(o.clone()))
-                    .map(|l| Arc::new(l.object()))
+                    // Its emission counted along the rays that cross it, not at collisions.
+                    .map(|l| Arc::new(l.integrated().object()))
                     .collect();
                 built.extend(lights);
             }

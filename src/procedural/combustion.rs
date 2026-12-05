@@ -194,6 +194,9 @@ pub struct Combustion {
     /// through them (Kim, Thürey, James and Gross, "Wavelet Turbulence for Fluid Simulation",
     /// SIGGRAPH 2008).
     pub texture: Vec<Field>,
+    /// Seconds spent so far in each part of a step: advecting the velocity, the species, the
+    /// texture coordinates; injecting and reacting; forces; projecting.
+    pub timing: [f64; 6],
     /// The burning surfaces' cells: each cell's index and the direction out of the wood.
     sources: Vec<(usize, Vector3<f64>)>,
     noise: PerlinNoise,
@@ -216,6 +219,7 @@ impl Combustion {
             oxygen,
             heat: centre.clone(),
             texture: (0..6).map(|_| centre.clone()).collect(),
+            timing: [0.; 6],
             soot: centre,
             sources: vec![],
             noise: PerlinNoise::with_seed(params.seed),
@@ -305,25 +309,35 @@ impl Combustion {
         result
     }
 
-    /// The texture coordinates carried with the gas for `dt` (DD/Dt = -u: advected, less the
-    /// velocity), each set zeroed when its period comes round.
+    /// The texture coordinates carried with the gas for `dt` (DD/Dt = -u: looked up where each
+    /// cell's gas came from, `traced`, less the velocity), each set zeroed when its period comes
+    /// round. Semi-Lagrangian: they only place noise, so their own smoothing doesn't matter.
     fn advect_texture(&self, traced: &[(Vector3<f64>, Vector3<f64>)], dt: f64) -> Vec<Field> {
         let period = self.params.texture_period;
-        (0..6).map(|n| {
-            let phase = 0.5 * (n / 3) as f64;
-            let cycle = |t: f64| (t / period + phase).floor();
-            let mut f = self.advect_traced(&self.texture[n], traced);
-            if cycle(self.time + dt) > cycle(self.time) {
-                f.data.iter_mut().for_each(|x| *x = 0.);
-                return f;
+        let renewed = |set: usize| {
+            let cycle = |t: f64| (t / period + 0.5 * set as f64).floor();
+            cycle(self.time + dt) > cycle(self.time)
+        };
+        let mut out: Vec<Field> = self.texture.iter().map(|f| Field::new(f.sx, f.sy, f.sz, f.h, f.offset)).collect();
+        let live: Vec<usize> = (0..2).filter(|&set| !renewed(set)).collect();
+        let values: Vec<[f64; 6]> = (0..self.fuel.data.len()).into_par_iter().map(|m| {
+            let mut d = [0.; 6];
+            if live.is_empty() {
+                return d;
             }
-            let axis = n % 3;
-            f.data.par_iter_mut().enumerate().for_each(|(m, x)| {
-                let p = self.texture[n].position(m);
-                *x -= self.velocity(&p)[axis] * dt;
-            });
-            f
-        }).collect()
+            let from = &traced[m].0;
+            let u = self.velocity(&self.fuel.position(m)) * dt;
+            for &set in &live {
+                for a in 0..3 {
+                    d[3 * set + a] = self.texture[3 * set + a].sample(from) - u[a];
+                }
+            }
+            d
+        }).collect();
+        for (n, f) in out.iter_mut().enumerate() {
+            f.data.par_iter_mut().zip(&values).for_each(|(x, v)| *x = v[n]);
+        }
+        out
     }
 
     /// The two texture sets' weights now: each rising from 0 when renewed to 1 half a period
@@ -344,21 +358,35 @@ impl Combustion {
     }
 
     pub fn step(&mut self, dt: f64) {
+        let mut clock = web_time::Instant::now();
+        let mut lap = |k: usize, timing: &mut [f64; 6]| {
+            let now = web_time::Instant::now();
+            timing[k] += (now - clock).as_secs_f64();
+            clock = now;
+        };
+        let mut timing = self.timing;
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
+        lap(0, &mut timing);
         let traced = self.traces(&self.fuel, dt);
         let [fuel, oxygen, heat, soot] = [&self.fuel, &self.oxygen, &self.heat, &self.soot].map(|f| self.advect_traced(f, &traced));
+        lap(1, &mut timing);
         let texture = self.advect_texture(&traced, dt);
+        lap(2, &mut timing);
         (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot) = (u, v, w, fuel, oxygen, heat, soot);
         self.texture = texture;
         self.inject(dt);
         let expansion = self.react(dt);
+        lap(3, &mut timing);
         self.forces(dt);
         self.sponge(dt);
+        lap(4, &mut timing);
         self.project(&expansion);
         let most = self.params.max_speed;
         for f in [&mut self.u, &mut self.v, &mut self.w] {
             f.data.par_iter_mut().for_each(|x| *x = x.clamp(-most, most));
         }
+        lap(5, &mut timing);
+        self.timing = timing;
         self.time += dt;
     }
 
@@ -1003,5 +1031,8 @@ mod timing {
             }
         }
         println!("{} steps in {:.1} s", steps, start.elapsed().as_secs_f64());
+        for (name, t) in ["velocity", "species", "texture", "react", "forces", "project"].iter().zip(sim.timing) {
+            println!("  {}: {:.1} s", name, t);
+        }
     }
 }

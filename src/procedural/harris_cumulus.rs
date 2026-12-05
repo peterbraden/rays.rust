@@ -333,12 +333,6 @@ impl Field {
         self.data[self.idx(i, j, k)]
     }
 
-    /// With wrapping in x and z.
-    #[inline]
-    fn wrapped(&self, i: i64, j: usize, k: i64) -> f64 {
-        self.at(i.rem_euclid(self.sx as i64) as usize, j, k.rem_euclid(self.sz as i64) as usize)
-    }
-
     pub fn position(&self, n: usize) -> Vector3<f64> {
         let (i, j, k) = self.ijk(n);
         (Vector3::new(i as f64, j as f64, k as f64) + self.offset) * self.h
@@ -354,8 +348,14 @@ impl Field {
         let gy = g.y.clamp(0., (self.sy - 1) as f64);
         let y0 = (gy.floor() as usize).min(self.sy - 2);
         let fy = gy - y0 as f64;
-        let c = |dx: i64, dy: usize, dz: i64| self.wrapped(x0 + dx, y0 + dy, z0 + dz);
-        let v = [c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1)];
+        // The corners' columns and rows, wrapped once each.
+        let (sx, sz) = (self.sx as i64, self.sz as i64);
+        let (xa, xb) = (x0.rem_euclid(sx) as usize, (x0 + 1).rem_euclid(sx) as usize);
+        let (za, zb) = (z0.rem_euclid(sz) as usize, (z0 + 1).rem_euclid(sz) as usize);
+        let (ra, rb) = (self.sx * (za + self.sz * y0), self.sx * (zb + self.sz * y0));
+        let up = self.sx * self.sz;
+        let d = &self.data;
+        let v = [d[xa + ra], d[xb + ra], d[xa + ra + up], d[xb + ra + up], d[xa + rb], d[xb + rb], d[xa + rb + up], d[xb + rb + up]];
         let lx = |a: f64, b: f64| a + (b - a) * fx;
         let (a, b) = (lx(v[0], v[1]), lx(v[2], v[3]));
         let (c0, d) = (lx(v[4], v[5]), lx(v[6], v[7]));

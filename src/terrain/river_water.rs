@@ -514,6 +514,11 @@ const DIFFUSED_PATHS: f64 = 20.;
 /// The margin over which a falling streamer's water thins to nothing at its sides, as a share
 /// of the curtain (a model choice).
 const MISTY: f64 = 0.12;
+/// A falling jet's ropes: how wide and how long they are, metres, and how far each stands out
+/// from the curtain (`FallOptics::rope`, `bump`; model choices, as falls are seen).
+const ROPE_WIDTH: f64 = 0.3;
+const ROPE_LENGTH: f64 = 8.;
+const ROPE_RELIEF: f64 = 0.06;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
 /// much of its water is aerated, so how many bubbles (or, broken up, drops) a ray crosses, and
@@ -567,41 +572,60 @@ impl FallOptics {
         1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
     }
 
+    /// The ropes the water falls in at `p`, 0 (between them) to 1 (in one's core), about
+    /// uniformly distributed: noise long down the fall and narrow across it, the approach
+    /// flow's eddies drawn out as the jet accelerates, a few decimetres across and metres
+    /// long, shortening somewhat as the broken jet's ropes break into clumps. The same ropes
+    /// whiten first (`turbulence`), stay whole longest below the break-up (`cover`) and stand
+    /// out in relief (`bump`), so a fall is streaked from its lip to its foot. (With a noise of
+    /// its own for each, and the noise's narrow spread taken as it was, the fall whitened as
+    /// one sheet and broke up in spots.)
+    fn rope(&self, y: f64, z: f64) -> f64 {
+        let past = (z - self.jet.breakup).max(0.);
+        let long = ROPE_LENGTH / (1. + past / (2. * (self.jet.breakup + 5.)));
+        let n = self.noise.fbm(y / ROPE_WIDTH + 3.7, z / long + 1.3, 7.9, 3, 0.5, 2.);
+        // The noise is near normal about a half, its deviation 0.08: by its distribution's
+        // logistic approximation, its share below each value.
+        1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp())
+    }
+
     /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet
-    /// the water falls in streamers, noise long down the fall and narrow across it (the
-    /// approach flow's eddies drawn out as the jet accelerates), open where it is below the
-    /// share of the curtain that isn't water (`curtain`, `edge`), the streamers breaking into
-    /// clumps further down; each streamer thins to nothing at its sides over a margin, its
-    /// drops sparser there, so its edges are misty, not cut. (Chosen at random for each
-    /// sample, the drops were a speckle like gravel; cut sharp, the streamers were torn paper.)
+    /// the water falls in its ropes (`rope`), open between them where they are below the share
+    /// of the curtain that isn't water (`curtain`, `edge`); each rope thins to nothing at its
+    /// sides over a margin, its drops sparser there, so its edges are misty, not cut. (Chosen
+    /// at random for each sample, the drops were a speckle like gravel; cut sharp, the
+    /// streamers were torn paper.)
     pub fn cover(&self, p: &Vector3<f64>) -> f64 {
         let z = self.fallen(p);
         let want = curtain(z, self.jet.breakup) * self.edge(p, z);
         if want >= 1. { return 1.; }
-        let y = self.sideways(p);
-        let past = (z - self.jet.breakup).max(0.);
-        // Streamers some decimetres wide, metres long, shortening into clumps as they fall.
-        let long = 4. / (1. + past / (self.jet.breakup + 5.));
-        let gaps = self.noise.fbm(y / 0.3 + 3.7, z / long + 1.3, 7.9, 4, 0.5, 2.);
-        // The noise is near normal about a half, its deviation 0.08: by its distribution's
-        // logistic approximation, its share below each value, so the curtain's share is water.
-        let share = 1. / (1. + (-1.7 * (gaps - 0.5) / 0.08).exp());
         let t = 1. - want;
-        smoothstep(t - MISTY, t + MISTY, share)
+        smoothstep(t - MISTY, t + MISTY, self.rope(self.sideways(p), z))
     }
 
     /// Whether there is any water at `p` (`cover`).
     pub fn water(&self, p: &Vector3<f64>) -> bool { self.cover(p) > 0.01 }
 
-    /// The turbulence at `p`, `z` below the lip: the fall's own, more or less in streaks down
-    /// it (noise long down the fall and narrow across it: the approach flow's eddies, drawn out
-    /// as the jet accelerates), and up to twice and a half at its edges, where the air tears at
-    /// it and its side walls' boundary layers left it.
+    /// How steeply the curtain's surface slopes across the fall at `p`, as its ropes round it:
+    /// each stands out up to `ROPE_RELIEF` (a model choice), a little on the glassy sheet by
+    /// the lip, where the eddies only ripple it, wholly once it is aerated. (A flat sheet, the
+    /// fall was lit evenly, like a screen.)
+    pub fn bump(&self, p: &Vector3<f64>) -> f64 {
+        let z = self.fallen(p);
+        let y = self.sideways(p);
+        let relief = ROPE_RELIEF * (0.25 + 0.75 * self.jet.aerated(z.max(0.), self.jet.turbulence));
+        let e = 0.2 * ROPE_WIDTH;
+        (relief * (self.rope(y + e, z) - self.rope(y - e, z)) / (2. * e)).clamp(-1.5, 1.5)
+    }
+
+    /// The turbulence at `p`, `z` below the lip: the fall's own, more in its ropes and less
+    /// between them, and up to twice and a half at its edges, where the air tears at it and its
+    /// side walls' boundary layers left it.
     fn turbulence(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let y = self.sideways(p);
         let half = (self.half + crate::terrain::rivers::SPREAD * z).max(0.1);
-        let streak = 2. * self.noise.fbm(y / 0.35 + 11.3, z / 4. + 0.3, 5.1, 3, 0.5, 2.) - 1.;
-        self.jet.turbulence * (1. + 0.6 * streak).max(0.2) * (1. + 1.5 * smoothstep(0.6, 1., y.abs() / half))
+        let streak = 2. * self.rope(y, z) - 1.;
+        self.jet.turbulence * (1. + 0.6 * streak) * (1. + 1.5 * smoothstep(0.6, 1., y.abs() / half))
     }
 
     /// The light at a point `p` of the water, met at `cos` to the curtain's normal.
@@ -660,7 +684,10 @@ impl MaterialModel for FallingWater {
             ScatteredRay { emit: Color::black(), attenuate, light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd: r.rd }) }
         };
         if !self.optics.water(&p) { return on(Color::white()); }
+        // The curtain's normal tilted across the fall by its ropes' relief (`bump`).
         let near = intersection.facing(r);
+        let tilted = (near.normal - self.optics.across * self.optics.bump(&p)).normalize();
+        let near = if r.rd.dot(&tilted) < 0. { Intersection { normal: tilted, ..near } } else { near };
         let cos = r.rd.normalize().dot(&near.normal).abs();
         let l = self.optics.light(&p, cos);
         let u = rand();

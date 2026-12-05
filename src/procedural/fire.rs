@@ -286,10 +286,18 @@ impl Fire {
         use crate::procedural::combustion::{campfire_logs, CombustionParams};
         let across = (self.resolution / 2).next_power_of_two().max(16);
         let d = CombustionParams::campfire();
+        let cell = 5.12 * self.radius / across as f64;
+        // A coarser grid resolves less of the mixing and thins the fuel-rich layers where soot
+        // forms: calibrated so that the flames are as tall and as bright as on cells 4% of the
+        // radius (1 cm for a campfire; `flame_height`: at twice that, entrainment 11 rather
+        // than 6 and soot formation 110 rather than 25 give the same height, 0.27 m, and light).
+        let coarser = cell / (0.04 * self.radius);
         CombustionParams {
             size: (across, across, across),
-            cell: 5.12 * self.radius / across as f64,
+            cell,
             logs: campfire_logs(self.radius),
+            entrainment: d.entrainment * coarser.powf(0.87),
+            soot_formation: d.soot_formation * coarser.powf(2.14),
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
             seed: self.seed,

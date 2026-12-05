@@ -3961,6 +3961,12 @@ the grain from the campfire (high-frequency noise four times less for twice the 
 fuel bed (`procedural::fuel_bed`): the simulation's logs drawn, charred where the fire reaches,
 cracked into glowing alligator blocks, ash on top, bark beyond.
 
-Next: sub-grid detail (Kim et al.'s wavelet turbulence, carried texture coordinates) so 2 cm
-suffices; the logs' glow sampled as a light and their cracks in relief; tuning against
-photographs.
+Then sub-grid detail (Kim et al.'s wavelet turbulence on texture coordinates carried with the
+gas, `"detail"`), and the coarse grid calibrated to the fine one (`flame_height`: entrainment and
+soot formation as powers of the cell's size, so 2 cm flames are 1 cm's height and brightness).
+Found: 2 cm with detail is still a smooth wall of flame; the tongues and gaps between them are
+1 cm's own, which detail at the grid's scale doesn't make. So 2 cm is a draft, 1 cm the frame.
+
+Next: the 1 cm simulation faster (18 minutes a simulated second on four cores; f32 fields, fused
+traces, fewer projections); the logs' glow sampled as a light and their cracks in relief; tuning
+against photographs; an animation.

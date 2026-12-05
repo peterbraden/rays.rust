@@ -31,6 +31,20 @@ about 45 s per frame at 24 frames a second. With `"cache"`, each frame's state i
 next frame continues from it, so render an animation's frames in order. The simulation is
 deterministic: the same parameters give the same flames on any machine.
 
+A coarser grid is a quick draft: `"resolution": 128` (2 cm cells) settles in about a minute
+and takes a few seconds a frame. Its mixing and soot are calibrated so its flames are as tall
+and as bright as at 1 cm (`Fire::combustion`; `flame_height`, an ignored test, measures the
+height below which 90% of the light lies: 0.27 m on both), but it draws them as a smooth wall
+of flame, without 1 cm's separate tongues and dark gaps between them.
+
+`"detail"` draws the flames that many times finer than the simulation's cells, synthesising the
+turbulence between (`Combustion::detailed_grids`, after Kim, Thürey, James and Gross's wavelet
+turbulence): each fine cell reads the soot and temperature from a point displaced by noise in
+octaves below the cell's size, each by its own size, where the gas churns below the grid
+(Smagorinsky's eddy viscosity). The noise is read at texture coordinates the simulation carries
+with the gas, renewed in turn every 0.12 s, so the detail rises with the flames. It frays the
+flames' edges; it can't make tongues a coarse grid never had.
+
 `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored` draws the
 simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides
 its parameters, as `{"entrainment": 4}`).

@@ -502,6 +502,15 @@ pub fn curtain(z: f64, breakup: f64) -> f64 {
     if z <= breakup { 1. } else { (-(z - breakup) / (2. * breakup + 10.)).exp().max(0.4) }
 }
 
+/// The mean over a curtain's ropes of their water's share (`FallOptics::share`), cover^4, where
+/// it is cut at `t`: the ropes' value taken as uniform, cover = smoothstep(t - MISTY, t +
+/// MISTY, r), by the midpoint rule.
+fn rope_mean(t: f64) -> f64 {
+    const N: usize = 64;
+    let sum: f64 = (0..N).map(|k| smoothstep(t - MISTY, t + MISTY, (k as f64 + 0.5) / N as f64).powi(4)).sum();
+    (sum / N as f64).max(1e-3)
+}
+
 /// Bubbles' and drops' asymmetry parameter: they scatter mostly forwards, refracting light
 /// through and about them (about 0.85 for bubbles in water, and for drops in air).
 const BUBBLE_G: f64 = 0.85;
@@ -603,6 +612,23 @@ impl FallOptics {
         smoothstep(t - MISTY, t + MISTY, self.rope(self.sideways(p), z))
     }
 
+    /// How much of the jet's water per unit width (its thickness, `Jet::at`, a multiple of it)
+    /// is at `p`, `z` below the lip, so that the discharge over the lip is the discharge at
+    /// every height. The jet widens as it falls (`rivers::SPREAD`), thinning as much; it falls
+    /// in ropes, and the water of the gaps between them is in them: at a rope's sides its water
+    /// is spray, sparse drops (the whole jet's optical depth is some tens, so in proportion to
+    /// its cover a fringe stayed white to its very edge; as its fourth power, the outer half of
+    /// the margin is translucent, a model choice), and the rest is gathered into its core, as
+    /// much as the share of the curtain that is water (`curtain`, `edge`) leaves out. (Leaving
+    /// the gaps' and the frayed edges' water out, the curtain carried four fifths of the
+    /// river's discharge at its lip and two fifths at its foot.)
+    fn share(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z);
+        let want = curtain(z, self.jet.breakup) * self.edge(p, z);
+        if want >= 1. { return widening; }
+        widening * self.cover(p).powi(4) / rope_mean(1. - want)
+    }
+
     /// Whether there is any water at `p` (`cover`).
     pub fn water(&self, p: &Vector3<f64>) -> bool { self.cover(p) > 0.01 }
 
@@ -633,10 +659,7 @@ impl FallOptics {
         let z = self.fallen(p).max(0.);
         let cos = cos.abs().max(0.05);
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
-        // At a streamer's sides its water is spray, sparse drops: the whole jet's optical depth
-        // is some tens, so in proportion to its share a fringe stayed white to its very edge;
-        // as its fourth power, the outer half of the margin is translucent (a model choice).
-        let thickness = thickness * self.cover(p).powi(4);
+        let thickness = thickness * self.share(p, z);
         // Broken up, all of it is drops in air.
         let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
@@ -802,6 +825,31 @@ mod tests {
     }
 
     #[test]
+    fn test_a_fall_carries_its_rivers_discharge_all_the_way_down() {
+        // 3.3 m³/s over a lip 6 m wide, falling 18 m: at each height, the water across the
+        // curtain times its speed, over a few patterns of its ropes, is the discharge.
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.).with_turbulence(0.03, 0.);
+        for z in [0.5, 3., 9., 15.] {
+            let (_, _, thickness, speed) = jet.at(jet.time_to(z));
+            let half = 3. + crate::terrain::rivers::SPREAD * z;
+            let (n, seeds) = (600, 20);
+            let mut flux = 0.;
+            for seed in 0..seeds {
+                let o = FallOptics {
+                    frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(100 + seed),
+                    lip: Vector3::zeros(), across: Vector3::x(), half: 3.,
+                };
+                for k in 0..n {
+                    let y = -half + 2. * half * (k as f64 + 0.5) / n as f64;
+                    flux += thickness * o.share(&Vector3::new(y, -z, 0.), z) * speed * 2. * half / (n * seeds as usize) as f64;
+                }
+            }
+            assert!((flux / 3.3 - 1.).abs() < 0.1, "{} {}", z, flux);
+        }
+    }
+
+    #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
         assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
@@ -903,3 +951,4 @@ mod tests {
         assert!(r.iter().all(|&x| x > 0.3 && x < 1.7));
     }
 }
+

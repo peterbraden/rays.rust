@@ -49,6 +49,8 @@ pub struct Burnt {
     pub kelvin: f64,
     /// How much of it glows (ash covers the rest).
     pub glowing: f64,
+    /// The shading normal: the char's blocks domed, its cracks grooves between them.
+    pub normal: Vector3<f64>,
 }
 
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
@@ -82,11 +84,34 @@ impl FuelBed {
             let d = |l: &Log| l.axis_offset(q).0 - l.radius;
             d(a).total_cmp(&d(b))
         })?;
+        Some((log, Self::local(log, q)))
+    }
+
+    /// `q` in `log`'s frame: along its axis, and across it two ways.
+    fn local(log: &Log, q: &Vector3<f64>) -> Vector3<f64> {
         let axis = (log.b - log.a).normalize();
         let u = if axis.y.abs() < 0.9 { axis.cross(&Vector3::y()).normalize() } else { axis.cross(&Vector3::x()).normalize() };
         let v = axis.cross(&u);
         let r = q - log.a;
-        Some((log, Vector3::new(r.dot(&axis), r.dot(&u), r.dot(&v))))
+        Vector3::new(r.dot(&axis), r.dot(&u), r.dot(&v))
+    }
+
+    /// The size of `log`'s char blocks, m: a few centimetres on a log, smaller on thin embers.
+    fn block(log: &Log) -> f64 {
+        (0.3 * log.radius).clamp(0.005, 0.02)
+    }
+
+    /// The cracks about a point in a log's frame (`cracks`), the blocks longer along the grain.
+    fn cracks_at(&self, log: &Log, local: &Vector3<f64>) -> (f64, f64) {
+        let size = Self::block(log);
+        cracks(&Vector3::new(local.x / (1.6 * size), local.y / size, local.z / size), self.seed)
+    }
+
+    /// The char's surface over the log's at `q` (fire frame), m: a groove a twentieth of a
+    /// block deep at each crack, its sides rounding over onto the block's flat face.
+    fn relief(&self, log: &Log, q: &Vector3<f64>) -> f64 {
+        let (edge, _) = self.cracks_at(log, &Self::local(log, q));
+        0.05 * Self::block(log) * smoothstep(0., 0.06, edge)
     }
 
     /// How much of the fire's heat reaches a point of the bed (in the fire's frame) facing
@@ -108,15 +133,13 @@ impl FuelBed {
         let q = p - self.base;
         let heat = self.heat(&q, normal);
         let Some((log, local)) = self.on_log(&q) else {
-            return Burnt { albedo: Color::new(0.2, 0.14, 0.09), kelvin: 0., glowing: 0. };
+            return Burnt { albedo: Color::new(0.2, 0.14, 0.09), kelvin: 0., glowing: 0., normal: *normal };
         };
         let fbm = |s: f64, o: f64| self.noise.fbm(local.x / s + o, local.y / s - o, local.z / s, 3, 0.5, 2.);
         // Charred where the fire reaches, the edge wandering.
         let char = smoothstep(0.1, 0.3, heat + 0.25 * (fbm(0.06, 7.3) - 0.5));
-        // Alligator cracks: blocks longer along the grain than across, a few centimetres on a
-        // log, smaller on thin embers.
-        let size = (0.3 * log.radius).clamp(0.005, 0.02);
-        let (edge, cell) = cracks(&Vector3::new(local.x / (1.6 * size), local.y / size, local.z / size), self.seed);
+        // Alligator cracks.
+        let (edge, cell) = self.cracks_at(log, &local);
         let crack = char * (1. - smoothstep(0.008, 0.03, edge));
         // Ash on the hot char's upper faces, in drifts.
         let ash = char * (1. - crack) * smoothstep(0.25, 0.6, heat) * smoothstep(-0.2, 0.6, normal.y)
@@ -131,7 +154,17 @@ impl FuelBed {
         let face = 650. + 720. * heat * heat * (0.75 + 0.5 * cell);
         let crack_kelvin = 950. + 520. * heat;
         let kelvin = face + (crack_kelvin - face).max(0.) * crack;
-        Burnt { albedo, kelvin: if char > 0. { kelvin } else { 0. }, glowing: char * (1. - 0.85 * ash) }
+        // Relief where it's charred: the surface's slope from differences across it.
+        let shading = if char > 0.01 {
+            let t1 = normal.cross(&if normal.y.abs() < 0.9 { Vector3::y() } else { Vector3::x() }).normalize();
+            let t2 = normal.cross(&t1);
+            let e = 0.03 * Self::block(log);
+            let slope = |t: &Vector3<f64>| (self.relief(log, &(q + t * e)) - self.relief(log, &(q - t * e))) / (2. * e);
+            (normal - (t1 * slope(&t1) + t2 * slope(&t2)) * char).normalize()
+        } else {
+            *normal
+        };
+        Burnt { albedo, kelvin: if char > 0. { kelvin } else { 0. }, glowing: char * (1. - 0.85 * ash), normal: shading }
     }
 
     /// The radiance the bed glows with at `p`.
@@ -175,7 +208,9 @@ impl MaterialModel for Shared {
     fn scatter(&self, r: &Ray, i: &Intersection, s: &Scene) -> ScatteredRay {
         let i = &i.facing(r);
         let b = self.0.burnt(&i.point, &i.normal);
-        let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: i.normal, sigma: 0.5 };
+        // (Shaded by the relief's normal, kept in the hemisphere of the surface's.)
+        let n = if b.normal.dot(&i.normal) > 0.05 { b.normal } else { i.normal };
+        let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: n, sigma: 0.5 };
         let mut sr = crate::material::functions::scatter_bsdf(&bsdf, r, &i.point, s);
         sr.emit = sr.emit + self.0.glow(&b);
         sr
@@ -215,6 +250,27 @@ mod tests {
         let x = b.burnt(&end, &-Vector3::y());
         assert!(x.kelvin < DARK, "{}", x.kelvin);
         assert!(x.albedo.rgb.x > 0.1, "{:?}", x.albedo);
+    }
+
+    /// The char is in relief: across a charred log the shading normal tilts in the cracks'
+    /// grooves, a few tens of degrees at most, and lies flat on the blocks' faces.
+    #[test]
+    fn test_the_char_is_in_relief() {
+        let b = bed();
+        let log = &b.logs[3];
+        let mid = (log.a + log.b) * 0.5;
+        let n = -Vector3::y();
+        let (mut flat, mut tilted, mut most) = (0, 0, 0f64);
+        for k in 0..2000 {
+            let along = (log.b - log.a).normalize() * ((k as f64 / 2000. - 0.5) * 0.08);
+            let p = mid + along + Vector3::new(0.001 * (k % 7) as f64, -log.radius, 0.);
+            let x = b.burnt(&p, &n);
+            let angle = x.normal.dot(&n).clamp(-1., 1.).acos().to_degrees();
+            assert!((x.normal.norm() - 1.).abs() < 1e-9);
+            most = most.max(angle);
+            if angle < 1. { flat += 1 } else if angle > 5. { tilted += 1 }
+        }
+        assert!(flat > 500 && tilted > 100 && most < 70., "{} flat, {} tilted, most {}", flat, tilted, most);
     }
 
     fn luminance(c: &Color) -> f64 { crate::color::luminance(c) }

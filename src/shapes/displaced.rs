@@ -302,6 +302,8 @@ struct Residual {
     pixel: f64,
     offscreen: f64,
     unseen: Vec<bool>,
+    /// Whether each cell is diced coarser than its pixels would have it: only those are bumped.
+    short: Vec<bool>,
     min_spacing: f64,
     /// Whether any cell is diced coarser than its pixels would have it, so that some hits
     /// are bumped: such a terrain can't be flattened into triangles for the kernels, which
@@ -595,7 +597,9 @@ impl DisplacedTerrain {
             bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None };
         // Diced only as finely as parallax, silhouettes and shadows need, the rest as bumps.
         if let Some(tolerance) = detail.parallax && !eyes.is_empty() {
+            let began = web_time::Instant::now();
             let relief = terrain.relief_by_level(min_spacing);
+            crate::report::phase("displacement: relief sampled by level, for parallax", began.elapsed().as_secs_f64());
             let t = &terrain;
             terrain.levels = (0 .. nx * nz).into_par_iter().map(|k| {
                 let (w, unseen) = wanted[k];
@@ -612,6 +616,7 @@ impl DisplacedTerrain {
                 pixel: pixel_angle * detail.pixels,
                 offscreen: detail.offscreen.max(1.),
                 unseen: wanted.iter().map(|&(_, u)| u).collect(),
+                short: t.levels.iter().zip(&wanted).map(|(&l, &(w, _))| l < w).collect(),
                 // As finely as a level cell is ever diced (from `min_spacing`, a power of two
                 // down from the cell): no finer, or cells diced to their finest would be bumped too.
                 min_spacing: cell * 0.5f64.powi(((cell / min_spacing).log2().floor().max(0.) as u32).min(MAX_CELL_LEVEL) as i32),
@@ -834,7 +839,14 @@ impl DisplacedTerrain {
             _ => g.smooth(x, z),
         };
         let base = Vector3::new(x, y, z);
-        match self.moves(x, z, (y, hx, hz), g.cell * scale) {
+        // Where the relief left out is bumped, the graph is filtered to the vertices' spacing
+        // along the surface, which up a slope is wider than across the grid: so the diced
+        // surface is exactly the graph filtered so, without octaves too fine for its vertices
+        // aliasing into it, and the bumps (`residual_normal`) add the rest. (Without bumps it
+        // keeps the grid's spacing, so detail across a cliff isn't blurred away.)
+        let spacing = g.cell * scale;
+        let filter = if self.residual.is_some() { spacing * (1. + hx * hx + hz * hz).sqrt() } else { spacing };
+        match self.moves(x, z, (y, hx, hz), filter) {
             Some([a, b, c]) => base + a + b + c,
             None => base,
         }
@@ -895,9 +907,9 @@ impl DisplacedTerrain {
 
     /// The normal at a hit `p` on cell k, tilted from the diced surface's `n` by the relief its
     /// dicing left out: the graph filtered to the pixel there (`fine_filter`) less the graph
-    /// filtered to the cell's vertices, which the diced surface already shows. None where the
-    /// cell is diced as finely as the pixel (nothing is left out) or the tilt would turn the
-    /// normal over.
+    /// filtered to the cell's vertices' spacing along the surface, which the diced surface
+    /// already shows. None where the cell is diced as finely as its pixels (nothing is left out)
+    /// or the tilt would turn the normal over.
     ///
     /// This is Becker and Max's transition from displacement to bump mapping (Barry G. Becker
     /// and Nelson L. Max, "Smooth transitions between bump rendering algorithms", SIGGRAPH
@@ -909,16 +921,26 @@ impl DisplacedTerrain {
     /// surface's tangents along x and z, moved by the residual displacement's derivatives
     /// (central differences half a footprint apart, as `bump::Bump` takes them), crossed.
     fn residual_normal(&self, p: &Vector3<f64>, k: usize, n: &Vector3<f64>) -> Option<Vector3<f64>> {
-        let (x, z, spacing) = self.base_under(p, k)?;
-        let fine = self.fine_filter(p, k)?;
-        if fine >= spacing {
+        // Only cells diced short of their pixels: the rest show all the camera can see, and
+        // most hits are on them, so they shouldn't pay for finding where they came from.
+        if !self.residual.as_ref()?.short.get(k).copied().unwrap_or(false) {
             return None;
         }
-        let e = 0.5 * fine;
-        let residual = |x: f64, z: f64| self.offset(x, z, fine) - self.offset(x, z, spacing);
-        let rx = (residual(x + e, z) - residual(x - e, z)) / (2. * e);
-        let rz = (residual(x, z + e) - residual(x, z - e)) / (2. * e);
+        let fine = self.fine_filter(p, k)?;
+        let (x, z, spacing) = self.base_under(p, k)?;
+        // The vertices are `spacing` apart across the grid, but further along a slope: up a
+        // cliff, a metre's cell may hold twenty of rock. What the diced surface shows is the
+        // relief down to that distance along it.
         let (_, hx, hz) = self.base_at(x, z);
+        let along = spacing * (1. + hx * hx + hz * hz).sqrt();
+        if fine >= along {
+            return None;
+        }
+        // Half a footprint apart along the surface, so fewer across the grid where it is steep.
+        let (ex, ez) = (0.5 * fine / (1. + hx * hx).sqrt(), 0.5 * fine / (1. + hz * hz).sqrt());
+        let residual = |x: f64, z: f64| self.offset(x, z, fine) - self.offset(x, z, along);
+        let rx = (residual(x + ex, z) - residual(x - ex, z)) / (2. * ex);
+        let rz = (residual(x, z + ez) - residual(x, z - ez)) / (2. * ez);
         // The base's tangents laid on the diced surface, then moved by the residual relief.
         let along = |t: Vector3<f64>| t - n * n.dot(&t);
         let (tx, tz) = (along(Vector3::new(1., hx, 0.)) + rx, along(Vector3::new(0., hz, 1.)) + rz);
@@ -1772,21 +1794,59 @@ mod tests {
         let bumped = terrain(g, detail(2, true));
         assert!(fine_bumped.residual.as_ref().is_some_and(|r| !r.coarsened));
         assert!(bumped.residual.as_ref().is_some_and(|r| r.coarsened));
-        let (mut plain, mut restored) = (0., 0.);
+        let (mut plain, mut restored, mut whole) = (0., 0., 0.);
         for i in 0 .. 400 {
             let (x, z) = (-1. + 0.005 * i as f64, -0.5 + 0.0037 * i as f64);
             let truth = normal_under(&fine, x, z);
-            assert_eq!(normal_under(&fine_bumped, x, z), truth);
             let angle = |n: Vector3<f64>| n.dot(&truth).clamp(-1., 1.).acos();
             plain += angle(normal_under(&coarse, x, z));
             restored += angle(normal_under(&bumped, x, z));
+            // (Diced in full, a bumped terrain differs only in filtering its graph by the
+            // vertices' spacing along its gentle slopes rather than across the grid.)
+            whole += angle(normal_under(&fine_bumped, x, z));
         }
         assert!(restored < 0.3 * plain, "bumped {} against coarse {} (radians, summed)", restored, plain);
+        assert!(whole < 0.05 * plain, "diced in full and bumped {} against coarse {}", whole, plain);
         // Shading reads the graph as finely as the bumps, and the bumps keep it off the kernels.
         let p = bumped.intersects(&Ray { ro: Vector3::new(0.3, 10., 0.2), rd: -Vector3::y() }).unwrap();
         assert!(bumped.undisplaced(&p.point, p.face).unwrap().filter < 0.25 * bumped.grid.cell / 4.);
         assert!(bumped.flatten().is_none());
         assert!(fine_bumped.flatten_within(u64::MAX).is_some());
+    }
+
+    /// On a cliff, where each cell spans several times its width of rock, the bumps restore
+    /// the relief the dicing left out along the slope, not only across the grid.
+    #[test]
+    fn test_bumps_restore_the_relief_up_a_cliff() {
+        // Rising 6 m a metre along x.
+        let cliff = || Arc::new(HeightGrid::from_heights((-4., -4.), 1., 8, 8,
+            (0 .. 81).map(|k| 6. * (k % 9) as f64).collect()));
+        // (Octaves no finer than 5 cm, which the fully diced face resolves: its vertices are a
+        // cell's spacing apart across the grid but six times that up the face, and the graph is
+        // filtered by the first.)
+        let g = || Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.05, "amplitude": 0.05})).unwrap();
+        // Looking at the face from out in front of it, along +x.
+        let eye = Vector3::new(-30., 20., 0.);
+        let terrain = |max_level: u32, bump: bool| DisplacedTerrain::new(cliff(), g(), false,
+            &Detail { eye: Some((eye, 0.0005)), max_level, bump, ..Default::default() }).unwrap();
+        let (fine, coarse, bumped) = (terrain(10, false), terrain(3, false), terrain(3, true));
+        // Along the face's normal, so each meets the same relief on either surface: seen
+        // obliquely, the coarse and fine surfaces are met at different points of it (parallax,
+        // which no bump can mend).
+        let across = Vector3::new(-6., 1., 0.).normalize();
+        let normal_at = |t: &DisplacedTerrain, x: f64, z: f64| {
+            let on = Vector3::new(x, 6. * (x + 4.), z);
+            t.intersects(&Ray { ro: on + across * 3., rd: -across }).unwrap().normal
+        };
+        let (mut plain, mut restored) = (0., 0.);
+        for i in 0 .. 300 {
+            let (x, z) = (0.1 + 0.0027 * i as f64, -1. + 0.0071 * i as f64);
+            let truth = normal_at(&fine, x, z);
+            let angle = |n: Vector3<f64>| n.dot(&truth).clamp(-1., 1.).acos();
+            plain += angle(normal_at(&coarse, x, z));
+            restored += angle(normal_at(&bumped, x, z));
+        }
+        assert!(restored < 0.6 * plain, "bumped {} against coarse {} (radians, summed)", restored, plain);
     }
 
     /// With `parallax`, a cell is diced finely where its relief would show in outline (seen

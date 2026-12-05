@@ -126,7 +126,12 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   leaves out as bumps: where a cell is diced coarser than the camera's pixels there (by
   `max_level`, `offscreen` or `parallax`), the normal at a hit is tilted by the graph filtered
   to the pixel less the graph filtered to the cell's vertices, the part the geometry lacks
-  (`DisplacedTerrain::residual_normal`). The relief is then geometry above one scale and bumps
+  (`DisplacedTerrain::residual_normal`). Up a slope the vertices are further apart along the
+  surface than across the grid (a metre's cell may hold twenty of cliff), so with `bump` the
+  graph is diced filtered by that distance, and the bumps take over from it: the diced cliff
+  then holds no octaves too fine for its vertices, aliased, and the relief between the vertices
+  and the pixel is shaded rather than lost. Only cells diced short of their pixels are bumped, so
+  the rest pay nothing for it. The relief is then geometry above one scale and bumps
   below it, each exactly the other's remainder, so nothing is counted twice or lost where a
   cell's level changes: Becker and Max's smooth transition between displacement and bump
   mapping ("Smooth transitions between bump rendering algorithms", SIGGRAPH 1993), as

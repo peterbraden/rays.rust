@@ -27,10 +27,10 @@ pub const DROP: f64 = 1.5e-3;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
-pub const MIST: f64 = 0.01;
+pub const MIST: f64 = 0.005;
 /// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
 /// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
-pub const DROPS_SPREAD: f64 = 0.06;
+pub const DROPS_SPREAD: f64 = 0.03;
 /// The most water a cloud of drops holds, as a volume fraction.
 const MOST_WATER: f64 = 0.6;
 
@@ -120,17 +120,18 @@ impl Waterfall {
     }
 
     /// The spray its landing throws up: a cloud of fine drops about where it lands, thinning
-    /// out from it and up from the pool (a model choice in its extent: about a seventh of the
-    /// fall's height across and a third of it up, billowed by noise), as dense as the water
-    /// landing and the speed it lands at make it (scattering 0.05 per metre at its heart for
-    /// 10 m³/s landing at 10 m/s, with the square roots of both), white and forward scattering
-    /// as drops are.
+    /// out from it and up from the pool (a model choice in its extent: about a twelfth of the
+    /// fall's height and a third of its width across, a seventh of its height up, billowed by
+    /// noise), as dense as the water landing and the speed it lands at make it (scattering 0.02
+    /// per metre at its heart for 10 m³/s landing at 10 m/s, with the square roots of both:
+    /// more, an 18 m fall stood in a cloud twice its width), white and forward scattering as
+    /// drops are.
     fn spray(&self, seed: u64) -> SceneObject {
         let at = self.centre(self.height);
         let h = self.height.max(1.);
-        let (across, up) = (0.15 * h + 0.5 * self.jet.width + 3., 0.3 * h + 3.);
+        let (across, up) = (0.08 * h + 0.3 * self.jet.width + 1., 0.15 * h + 1.5);
         let discharge = self.jet.q * self.jet.width;
-        let strength = (0.05 * (discharge / 10.).sqrt() * (self.jet.impact_speed() / 10.).sqrt()).clamp(0.002, 0.3);
+        let strength = (0.02 * (discharge / 10.).sqrt() * (self.jet.impact_speed() / 10.).sqrt()).clamp(0.002, 0.3);
         let o = serde_json::json!({
             "type": "volume",
             "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],
@@ -183,8 +184,9 @@ impl Drops {
         0.5 * thickness + DROPS_SPREAD * (z - 0.8 * f.jet.breakup).max(0.)
     }
 
-    /// The mist's half width: four times the drops' and more.
-    fn mist_width(&self, z: f64) -> f64 { 4. * self.width(z) + 0.2 }
+    /// The mist's half width: half again the drops' and a little (a model choice; four times,
+    /// a veil metres wide hung about an 18 m fall).
+    fn mist_width(&self, z: f64) -> f64 { 1.5 * self.width(z) + 0.1 }
 
     /// Where `p` is: how far below the lip, across the fall, and out from the jet's path
     /// (across its direction of fall).
@@ -207,7 +209,7 @@ impl Drops {
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
         let water = (2. * thickness * gathered * peak).min(MOST_WATER);
-        let mist = MIST * thickness * peak / 4.;
+        let mist = MIST * thickness * peak / 1.5;
         (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
     }
 

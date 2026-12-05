@@ -28,6 +28,23 @@ pub enum Source {
     Color(Color),
     /// Blackbody radiation at the field's temperature (kelvin), zero below `cutoff`.
     Temperature { field: Arc<dyn DensityField>, cutoff: f64 },
+    /// A flame (`VolumeEmission::flame`): soot glowing at the temperature, and light from the
+    /// reaction itself in its bands, each in proportion to its share of the absorption.
+    Flame { temperature: Arc<dyn DensityField>, cutoff: f64, soot: Arc<dyn DensityField>, glow: Arc<dyn DensityField>, band: Band },
+}
+
+/// Light given off in bands, as a spectrum: radiance per unit absorption.
+pub struct Band {
+    /// Spectral radiance, W/(m² sr m), at a wavelength in nm.
+    pub spectrum: fn(f64) -> f64,
+    /// The spectrum's linear sRGB (`spectrum_to_xyz`), for RGB mode.
+    rgb: Color,
+}
+
+impl Band {
+    pub fn new(spectrum: fn(f64) -> f64) -> Band {
+        Band { spectrum, rgb: xyz_to_srgb(&spectrum_to_xyz(spectrum)) }
+    }
 }
 
 pub struct VolumeEmission {
@@ -108,24 +125,49 @@ impl VolumeEmission {
         VolumeEmission { id: next_id(), source: Source::Temperature { field, cutoff }, scale, norm, hottest, table, tilt, integrated: Default::default() }
     }
 
+    /// A flame's emission: soot, whose absorption is `soot` (per metre), glowing as
+    /// `absolute_soot` at `temperature`; and the reaction's own light, its absorption `glow`
+    /// and its radiance per unit of that `band` (in W/(m² sr m), on the scale of a sun of
+    /// `sun_intensity` as `absolute`). The medium's absorption must be the sum of the two
+    /// (`volume::Sum`), so that σ_a L_e is the soot's σ B(T) plus the band's σ_g L_band: each
+    /// part's emission where it is, whatever the other's.
+    pub fn flame(temperature: Arc<dyn DensityField>, cutoff: f64, soot: Arc<dyn DensityField>, glow: Arc<dyn DensityField>, band: Band, sun_intensity: f64) -> VolumeEmission {
+        let mut e = VolumeEmission::planck(temperature.clone(), cutoff, radiance_per_planck(sun_intensity), 1., 1.);
+        e.source = Source::Flame { temperature, cutoff, soot, glow, band };
+        e
+    }
+
+    /// A blackbody's radiance at `t`, tilted and scaled as this emission's.
+    fn blackbody(&self, t: f64, cutoff: f64) -> Color {
+        if t <= cutoff || t <= 0. {
+            return Color::black();
+        }
+        match current() {
+            Some(w) => w.map(|l| planck(l, t) * (550. / l).powf(self.tilt) * self.norm * self.scale),
+            None => {
+                let x = (t / self.hottest).min(1.) * (TABLE_SIZE - 1) as f64;
+                let i = (x as usize).min(TABLE_SIZE - 2);
+                let f = x - i as f64;
+                (self.table[i] * (1. - f) + self.table[i + 1] * f) * self.scale
+            },
+        }
+    }
+
     /// The emitted radiance at `p`, at the current sample's wavelengths in spectral mode.
     pub fn radiance(&self, p: &Vector3<f64>) -> Color {
         match &self.source {
             Source::Color(c) => c.as_illuminant() * self.scale,
-            Source::Temperature { field, cutoff } => {
-                let t = field.density(p);
-                if t <= *cutoff || t <= 0. {
+            Source::Temperature { field, cutoff } => self.blackbody(field.density(p), *cutoff),
+            Source::Flame { temperature, cutoff, soot, glow, band } => {
+                let (s, g) = (soot.density(p).max(0.), glow.density(p).max(0.));
+                if s + g <= 0. {
                     return Color::black();
                 }
-                match current() {
-                    Some(w) => w.map(|l| planck(l, t) * (550. / l).powf(self.tilt) * self.norm * self.scale),
-                    None => {
-                        let x = (t / self.hottest).min(1.) * (TABLE_SIZE - 1) as f64;
-                        let i = (x as usize).min(TABLE_SIZE - 2);
-                        let f = x - i as f64;
-                        (self.table[i] * (1. - f) + self.table[i + 1] * f) * self.scale
-                    },
-                }
+                let light = match current() {
+                    Some(w) => w.map(|l| (band.spectrum)(l) * self.scale),
+                    None => band.rgb * self.scale,
+                };
+                (self.blackbody(temperature.density(p), *cutoff) * s + light * g) * (1. / (s + g))
             },
         }
     }
@@ -144,6 +186,21 @@ mod tests {
         assert!((luminance(&c) - 3.).abs() < 0.01, "{}", c);
         // Orange-red: far more red than blue.
         assert!(c.rgb.x > 5. * c.rgb.z, "{}", c);
+    }
+
+    #[test]
+    fn test_a_flame_emits_each_parts_light_where_it_is() {
+        fn band(l: f64) -> f64 { if (l - 450.).abs() < 20. { 1e9 } else { 0. } }
+        let flame = |soot: f64, glow: f64| VolumeEmission::flame(Arc::new(ConstantDensity(1500.)), 800., Arc::new(ConstantDensity(soot)), Arc::new(ConstantDensity(glow)), Band::new(band), 1.);
+        let p = Vector3::zeros();
+        // Soot alone glows as a blackbody; the reaction alone, in its band; and together, each
+        // by its share of the absorption, so σ_a L_e is the sum of the parts'.
+        let sooty = flame(2., 0.).radiance(&p);
+        let blue = flame(0., 3.).radiance(&p);
+        assert!(sooty.rgb.x > 5. * sooty.rgb.z && blue.rgb.z > 5. * blue.rgb.x, "{} {}", sooty, blue);
+        let both = flame(2., 3.).radiance(&p) * 5.;
+        let parts = sooty * 2. + blue * 3.;
+        assert!((both.rgb - parts.rgb).norm() < 1e-9 * parts.rgb.norm(), "{} {}", both, parts);
     }
 
     #[test]

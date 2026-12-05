@@ -44,6 +44,9 @@ const G: f64 = 9.81;
 /// The ambient temperature, K.
 pub const AMBIENT: f64 = 290.;
 
+/// Air's heat capacity per volume at `AMBIENT`, J/(m³ K): ρ c_p, 1.2 kg/m³ times 1005 J/(kg K).
+const AIR_HEAT_CAPACITY: f64 = 1206.;
+
 /// Soot (relative) and temperature (K) on a grid, x fastest then y then z, with the box it
 /// fills in the fire's frame (its low and high corners) and its cells each way.
 pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
@@ -694,6 +697,33 @@ impl Combustion {
         (lo, lo + self.params.extent(), [nx, ny, nz], soot, kelvin)
     }
 
+    /// The heat each cell's burning releases, W/m³, on the grid of `grids` (x fastest, then
+    /// y, then z): fuel and oxygen reacting where the gas is above ignition, at the rate of a
+    /// full step (`react`), times the gas's heat capacity per volume there (air's, ρ c_p, its
+    /// density falling as 1/T at constant pressure).
+    pub fn heat_release(&self) -> Vec<f32> {
+        let p = &self.params;
+        let (nx, ny, nz) = p.size;
+        let slab = nx * nz;
+        let rate = (1. - (-p.burn_rate * p.max_step).exp()) / p.max_step;
+        let mut out = vec![0f32; nx * ny * nz];
+        for j in 0..ny {
+            for k in 0..nz {
+                for i in 0..nx {
+                    let n = i + nx * k + slab * j;
+                    let (f, o) = (self.fuel.data[n], self.oxygen.data[n]);
+                    let t = AMBIENT + self.heat.data[n].max(0.);
+                    if t <= p.ignition || f <= 0. || o <= 0. {
+                        continue;
+                    }
+                    let warming = rate * f.min(o / p.stoichiometry) * p.heat;
+                    out[i + nx * (j + ny * k)] = (AIR_HEAT_CAPACITY * AMBIENT / t * warming) as f32;
+                }
+            }
+        }
+        out
+    }
+
     /// As `grids`, `factor` times finer each way, with the turbulence too fine for the
     /// simulation's cells synthesised (after Kim, Thürey, James and Gross, "Wavelet Turbulence
     /// for Fluid Simulation", SIGGRAPH 2008). Each fine cell reads the simulation's soot and
@@ -1076,6 +1106,8 @@ mod tests {
         }
         let fastest = sim.v.data.iter().cloned().fold(0., f64::max);
         println!("fastest rise {:.2} m/s", fastest);
+        let q: f64 = sim.heat_release().iter().map(|q| *q as f64).sum::<f64>() * h * h * h;
+        println!("heat released {:.1} kW", q / 1e3);
     }
 
     /// How turbulent the flow is: from a saved state (`RAYS_FIRE_STATE`, a 1 cm campfire's),

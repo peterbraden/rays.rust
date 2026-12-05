@@ -105,6 +105,23 @@ lit by fire alone needs a night exposure (`"output": {"exposure": 100}` or so).
 
 Any volume can glow this way: `"emission": {"temperature": ..., "absolute": true}`.
 
+### The reaction's own light
+
+Where fuel meets air and burns before soot forms, at the flames' base and about the wood, a
+flame is blue: chemiluminescence, light from molecules the reaction leaves excited (CH* at
+431 nm, C₂*'s Swan bands at 474, 516 and 564 nm, CO₂*'s continuum through the blue; Gaydon,
+"The Spectroscopy of Flames"), in proportion to the heat it releases. A simulated fire draws it
+from its heat release (`Combustion::heat_release`, read from the fuel, oxygen and temperature,
+so cached states need nothing new), a share `CHEMILUMINESCENCE` of it (5·10⁻⁵: a laminar flame
+sheet a blue of a few hundred cd/m², an estimate, as measurements give the emitters'
+concentrations but not this share) in the bands' spectrum (`flame_bands`). The simulation's heat
+release is about five times a real campfire's of its flame height (130 kW against Heskestad's
+22 kW), so it is taken at a fifth (`SIMULATED_HEAT`). The light is emitted by gas that hardly
+absorbs; the medium's emission is σ_a L_e, so the reaction's light is given a small absorption of
+its own beside the soot's and the matching radiance (`VolumeEmission::flame`: each part's light
+by its share of the absorption, so σ_a L_e is the sum of the parts'). It is dim beside the soot,
+so at a campfire's exposure it tints only the base; `"chemiluminescence"` scales it (0 for none).
+
 ## Lighting the scene
 
 A flame is optically thin, so few rays through it collide there, and the medium's emission was
@@ -152,7 +169,7 @@ its glow. Beyond the flames' reach it is bark.
 
 - The GPU: glowing media and lights that sample themselves are the CPU's.
 - Motion blur within a frame (bake the shutter's two ends and interpolate), smoke above the
-  flames, the blue base's CH and C₂ bands, sparks, heat shimmer.
+  flames, sparks, heat shimmer.
 - The logs' glow isn't sampled as a light, only met (fine beside the flames, which outshine it),
   and their cracks are colour only, not relief.
 - A glowing medium filling a `shape` isn't sampled as a light.

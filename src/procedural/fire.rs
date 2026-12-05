@@ -103,6 +103,10 @@ pub struct Fire {
     /// Simulated: how many times finer than the simulation's cells the flames are drawn, the
     /// turbulence between synthesised (`Combustion::detailed_grids`); 1 for none.
     pub detail: usize,
+    /// Simulated: the light of the reaction itself (CH and C₂ bands and CO₂'s continuum, the
+    /// blue at the flames' base where no soot has formed yet) relative to `CHEMILUMINESCENCE`;
+    /// 0 for none.
+    pub chemiluminescence: f64,
 }
 
 /// How a fire's flames are made.
@@ -125,7 +129,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
-            model: Model::Simulated, cache: None, detail: 1,
+            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1.,
         }
     }
 
@@ -307,8 +311,9 @@ impl Fire {
     }
 
     /// The soot (relative to `soot`) and temperature, simulated to this fire's time, on the
-    /// simulation's grid.
-    pub fn simulate(&self) -> (BBox, [usize; 3], Vec<f32>, Vec<f32>) {
+    /// simulation's grid (`detail` times finer), and the reaction's light (W/(m³ sr), over all
+    /// its bands) on the simulation's own grid.
+    pub fn simulate(&self) -> (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>)) {
         let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
         // Octaves of sub-grid turbulence down to the drawn grid's cells.
         let octaves = (self.detail as f64).log2().ceil() as usize + 1;
@@ -317,8 +322,43 @@ impl Fire {
         for s in soot.iter_mut() {
             *s /= SIMULATED_SOOT;
         }
-        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin)
+        let per_heat = (CHEMILUMINESCENCE * SIMULATED_HEAT * self.chemiluminescence / (4. * PI)) as f32;
+        let glow = sim.heat_release().into_iter().map(|q| q * per_heat).collect();
+        let (nx, ny, nz) = sim.params.size;
+        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow))
     }
+}
+
+/// The share of a flame's heat release given off as light in the reaction's visible bands
+/// (`flame_bands`): chemiluminescence, from CH, C₂ and CO₂ formed excited by the reaction
+/// (A. G. Gaydon, "The Spectroscopy of Flames", 1974). Measurements give its species'
+/// concentrations and its proportionality to heat release (CO₂*'s continuum most closely:
+/// Samaniego et al.), not this share in absolute terms; 5e-5 makes a laminar flame sheet, about
+/// 0.8 MW/m² of heat release, a blue of a few hundred cd/m², dim beside soot's glow (a candle's
+/// is about 10⁴) as a gas flame's blue is.
+pub const CHEMILUMINESCENCE: f64 = 5e-5;
+
+/// The simulation's heat release that is a fire's: its heat per unit of fuel is set for its
+/// temperatures, and its campfire releases about 130 kW (`flow_structure`), where Heskestad's
+/// flame height, L = 0.235 Q^(2/5) - 1.02 D, makes flames 0.3 m tall on a bed 0.5 m across
+/// about 22 kW.
+const SIMULATED_HEAT: f64 = 0.2;
+
+/// The absorption of the reaction's light per unit of it, per metre per W/(m³ sr): it is
+/// emitted by a gas that hardly absorbs, but a medium's emission is σ_a L_e, so it is given
+/// this small absorption and radiance to match (`flame_bands`).
+const BAND_ABSORPTION: f64 = 1e-4;
+
+/// The reaction's light as spectral radiance (W/(m² sr m)) per unit of its absorption: its
+/// bands' shape, unit area over wavelength in metres, over `BAND_ABSORPTION`. A hydrocarbon
+/// flame's chemiluminescence (Gaydon): CO₂*'s continuum peaking in the blue, CH*'s A-X band at
+/// 431 nm (and B-X at 389), and C₂*'s Swan bands, strongest at 516.5 nm, with 473.7 and 563.5;
+/// shares as in a diffusion flame's base.
+pub fn flame_bands(lambda: f64) -> f64 {
+    let g = |c: f64, s: f64| (-0.5 * ((lambda - c) / s).powi(2)).exp() / (s * (2. * PI).sqrt());
+    let per_nm = 0.45 * g(430., 70.) + 0.25 * g(431.4, 2.5) + 0.03 * g(389., 2.)
+        + 0.15 * g(516.5, 2.5) + 0.07 * g(473.7, 2.5) + 0.05 * g(563.5, 2.5);
+    per_nm * 1e9 / BAND_ABSORPTION
 }
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
@@ -391,26 +431,42 @@ fn fire_of(o: &serde_json::Value) -> Fire {
         },
         cache: o["cache"].as_str().map(std::path::PathBuf::from),
         detail: SceneFile::parse_int(&o["detail"], d.detail).clamp(1, 8),
+        chemiluminescence: num("chemiluminescence", d.chemiluminescence).max(0.),
     }
 }
 
 impl Fire {
     /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`.
     pub fn object(&self, sun_intensity: f64) -> crate::sceneobject::SceneObject {
-        let (bounds, n, soot, kelvin) = match self.model {
-            Model::Procedural => self.bake(),
-            Model::Simulated => self.simulate(),
+        let (bounds, n, soot, kelvin, glow) = match self.model {
+            Model::Procedural => {
+                let (b, n, s, k) = self.bake();
+                (b, n, s, k, None)
+            },
+            Model::Simulated => {
+                let (b, n, s, k, g) = self.simulate();
+                (b, n, s, k, Some(g))
+            },
         };
         let soot = Arc::new(Grid::new(n[0], n[1], n[2], soot));
         let kelvin = Arc::new(Grid::new(n[0], n[1], n[2], kelvin));
-        let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));
+        let soot: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));
         let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, kelvin, 1.));
+        use crate::volume::emission::{Band, VolumeEmission};
+        let (density, emission): (Arc<dyn DensityField>, VolumeEmission) = match glow {
+            Some((m, g)) if g.iter().any(|x| *x > 0.) => {
+                let glow: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(Grid::new(m[0], m[1], m[2], g)), BAND_ABSORPTION));
+                let sum = crate::volume::Sum { fields: vec![soot.clone(), glow.clone()] };
+                (Arc::new(sum), VolumeEmission::flame(temperature, CUTOFF, soot, glow, Band::new(flame_bands), sun_intensity))
+            },
+            _ => (soot, VolumeEmission::absolute_soot(temperature, CUTOFF, sun_intensity)),
+        };
         let volume = crate::volume::Volume::new(bounds, density);
         let mut scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({}), 0.);
         // Soot absorbs: its scattering is negligible beside it.
         scattering.albedo = crate::color::Color::black();
         scattering.sun_probes = false;
-        scattering.emission = Some(crate::volume::emission::VolumeEmission::absolute_soot(temperature, CUTOFF, sun_intensity));
+        scattering.emission = Some(emission);
         crate::volume::create_medium(volume, scattering)
     }
 }
@@ -418,6 +474,19 @@ impl Fire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_reactions_light_is_a_dim_blue() {
+        // A laminar flame sheet, about 0.8 MW/m² of heat release (1.2 kg/m³ × 0.4 m/s × 1000
+        // J/(kg K) × 1700 K), seen face on: its radiance per unit of the band's absorption,
+        // times the absorption the sheet's light adds along a ray.
+        let sheet = CHEMILUMINESCENCE * 0.8e6 / (4. * PI) * BAND_ABSORPTION;
+        let xyz = crate::spectrum::spectrum_to_xyz(|l| flame_bands(l) * sheet);
+        let nits = xyz.y * 683e-9 * crate::spectrum::y_integral();
+        assert!(nits > 100. && nits < 1000., "{} cd/m²", nits);
+        let rgb = crate::spectrum::xyz_to_srgb(&xyz);
+        assert!(rgb.rgb.z > 2. * rgb.rgb.x && rgb.rgb.z > rgb.rgb.y, "{}", rgb);
+    }
 
     #[test]
     fn test_soot_absorbs_as_measured() {

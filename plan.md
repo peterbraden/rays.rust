@@ -3976,6 +3976,11 @@ on the way (`flow_structure`): in the periodic domain, what the plume lifts came
 at 2 m/s and, with the faster rise, spread the flames over the ground; so the domain's sides now
 give off the air the plume draws in at each height (`Combustion::far_field`).
 
+Then the reaction's own light: chemiluminescence (CH*, C₂*, CO₂*) from the simulation's heat
+release (`Combustion::heat_release`, `flame_bands`, `VolumeEmission::flame`), the blue at the
+flames' base; its absolute share an estimate, and the simulation's heat release found to be about
+five times a real campfire's (`SIMULATED_HEAT`).
+
 Next: the 1 cm simulation faster (18 minutes a simulated second on four cores; f32 fields, fused
 traces, fewer projections); the logs' glow sampled as a light and their cracks in relief; tuning
 against photographs; an animation.

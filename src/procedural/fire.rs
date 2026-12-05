@@ -100,6 +100,9 @@ pub struct Fire {
     /// Where a simulated fire's states are kept, so an animation's frames each continue from
     /// the one before.
     pub cache: Option<std::path::PathBuf>,
+    /// Simulated: how many times finer than the simulation's cells the flames are drawn, the
+    /// turbulence between synthesised (`Combustion::detailed_grids`); 1 for none.
+    pub detail: usize,
 }
 
 /// How a fire's flames are made.
@@ -122,7 +125,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
-            model: Model::Simulated, cache: None,
+            model: Model::Simulated, cache: None, detail: 1,
         }
     }
 
@@ -298,7 +301,9 @@ impl Fire {
     /// simulation's grid.
     pub fn simulate(&self) -> (BBox, [usize; 3], Vec<f32>, Vec<f32>) {
         let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
-        let (lo, hi, n, mut soot, kelvin) = sim.grids();
+        // Octaves of sub-grid turbulence down to the drawn grid's cells.
+        let octaves = (self.detail as f64).log2().ceil() as usize + 1;
+        let (lo, hi, n, mut soot, kelvin) = sim.detailed_grids(self.detail, DETAIL_STRENGTH, octaves);
         // The simulation's soot is relative: about this much where flames are thickest.
         for s in soot.iter_mut() {
             *s /= SIMULATED_SOOT;
@@ -306,6 +311,10 @@ impl Fire {
         (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin)
     }
 }
+
+/// How far the synthesised sub-grid eddies displace the flames, in units of their size
+/// (`Combustion::detailed_grids`).
+const DETAIL_STRENGTH: f64 = 1.;
 
 /// The simulation's soot where flames are thickest, which `Fire::soot` is the volume fraction of.
 const SIMULATED_SOOT: f32 = 1.;
@@ -372,6 +381,7 @@ fn fire_of(o: &serde_json::Value) -> Fire {
             Some(m) => panic!("A fire's model is \"simulated\" or \"procedural\", not \"{}\"", m),
         },
         cache: o["cache"].as_str().map(std::path::PathBuf::from),
+        detail: SceneFile::parse_int(&o["detail"], d.detail).clamp(1, 8),
     }
 }
 

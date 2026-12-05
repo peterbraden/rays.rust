@@ -44,6 +44,9 @@ const G: f64 = 9.81;
 /// The ambient temperature, K.
 pub const AMBIENT: f64 = 290.;
 
+/// Smagorinsky's constant, C_s.
+const SMAGORINSKY: f64 = 0.17;
+
 /// A log of fuel: a cylinder from `a` to `b`, in the fire's frame (the bed's centre at the
 /// origin, y up).
 #[derive(Clone, Debug)]
@@ -111,6 +114,10 @@ pub struct CombustionParams {
     /// The fastest the gas may move, m/s: a guard against the flow running away, which would
     /// shrink the steps without end.
     pub max_speed: f64,
+    /// How often (s) each set of texture coordinates carried with the gas is renewed
+    /// (`Combustion::texture`), the two sets half a period apart: about the time the gas takes
+    /// to rise through the flames, before the rising stretches them beyond recognition.
+    pub texture_period: f64,
 }
 
 impl CombustionParams {
@@ -139,6 +146,7 @@ impl CombustionParams {
             seed: 1,
             max_step: 1. / 120.,
             max_speed: 12.,
+            texture_period: 0.12,
         }
     }
 
@@ -175,6 +183,13 @@ pub struct Combustion {
     pub oxygen: Field,
     pub heat: Field,
     pub soot: Field,
+    /// Two sets of texture coordinates carried with the gas, as displacements D from where each
+    /// cell is (x, y, z of the first set, then the second's): DD/Dt = -u, each renewed (D = 0)
+    /// every `texture_period`, half a period after the other. Sub-grid detail is noise looked up
+    /// at them (`detailed_grids`), so it rises and curls with the flames rather than sliding
+    /// through them (Kim, Thürey, James and Gross, "Wavelet Turbulence for Fluid Simulation",
+    /// SIGGRAPH 2008).
+    pub texture: Vec<Field>,
     /// The burning surfaces' cells: each cell's index and the direction out of the wood.
     sources: Vec<(usize, Vector3<f64>)>,
     noise: PerlinNoise,
@@ -196,6 +211,7 @@ impl Combustion {
             fuel: centre.clone(),
             oxygen,
             heat: centre.clone(),
+            texture: (0..6).map(|_| centre.clone()).collect(),
             soot: centre,
             sources: vec![],
             noise: PerlinNoise::with_seed(params.seed),
@@ -259,30 +275,61 @@ impl Combustion {
         result
     }
 
-    /// Fields at the cells' centres carried along the flow as `advect` does, sharing the
-    /// traces back and forth (most of the cost).
-    fn advect_centred<const N: usize>(&self, fields: [&Field; N], dt: f64) -> [Field; N] {
-        let f0 = fields[0];
-        let traced: Vec<(Vector3<f64>, Vector3<f64>)> = (0..f0.data.len()).into_par_iter().map(|n| {
+    /// Where each cell's centre came from over `dt`, and where it goes.
+    fn traces(&self, f0: &Field, dt: f64) -> Vec<(Vector3<f64>, Vector3<f64>)> {
+        (0..f0.data.len()).into_par_iter().map(|n| {
             let p = f0.position(n);
             (self.trace(&p, dt), self.trace(&p, -dt))
-        }).collect();
-        fields.map(|f| {
-            let mut forward = f.clone();
-            let mut bounds = vec![(0., 0.); f.data.len()];
-            forward.data.par_iter_mut().zip(bounds.par_iter_mut()).zip(&traced).for_each(|((out, b), (from, _))| {
-                let (value, lo, hi) = f.sample_bounded(from);
-                *out = value;
-                *b = (lo, hi);
+        }).collect()
+    }
+
+    /// A field at the cells' centres carried along `traced` (`traces`) by MacCormack's method.
+    fn advect_traced(&self, f: &Field, traced: &[(Vector3<f64>, Vector3<f64>)]) -> Field {
+        let mut forward = f.clone();
+        let mut bounds = vec![(0., 0.); f.data.len()];
+        forward.data.par_iter_mut().zip(bounds.par_iter_mut()).zip(traced).for_each(|((out, b), (from, _))| {
+            let (value, lo, hi) = f.sample_bounded(from);
+            *out = value;
+            *b = (lo, hi);
+        });
+        let mut result = forward.clone();
+        result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
+            let back = forward.sample(&traced[n].1);
+            let (lo, hi) = bounds[n];
+            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+        });
+        result
+    }
+
+    /// The texture coordinates carried with the gas for `dt` (DD/Dt = -u: advected, less the
+    /// velocity), each set zeroed when its period comes round.
+    fn advect_texture(&self, traced: &[(Vector3<f64>, Vector3<f64>)], dt: f64) -> Vec<Field> {
+        let period = self.params.texture_period;
+        (0..6).map(|n| {
+            let phase = 0.5 * (n / 3) as f64;
+            let cycle = |t: f64| (t / period + phase).floor();
+            let mut f = self.advect_traced(&self.texture[n], traced);
+            if cycle(self.time + dt) > cycle(self.time) {
+                f.data.iter_mut().for_each(|x| *x = 0.);
+                return f;
+            }
+            let axis = n % 3;
+            f.data.par_iter_mut().enumerate().for_each(|(m, x)| {
+                let p = self.texture[n].position(m);
+                *x -= self.velocity(&p)[axis] * dt;
             });
-            let mut result = forward.clone();
-            result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
-                let back = forward.sample(&traced[n].1);
-                let (lo, hi) = bounds[n];
-                *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
-            });
-            result
-        })
+            f
+        }).collect()
+    }
+
+    /// The two texture sets' weights now: each rising from 0 when renewed to 1 half a period
+    /// later and back; their squares' sum is renormalised where they are used.
+    pub fn texture_weights(&self) -> (f64, f64) {
+        let w = |phase: f64| {
+            let x = self.time / self.params.texture_period + phase;
+            1. - (2. * (x - x.floor()) - 1.).abs()
+        };
+        (w(0.), w(0.5))
     }
 
     /// A step short enough that nothing crosses more than a cell and a half.
@@ -294,8 +341,11 @@ impl Combustion {
 
     pub fn step(&mut self, dt: f64) {
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
-        let [fuel, oxygen, heat, soot] = self.advect_centred([&self.fuel, &self.oxygen, &self.heat, &self.soot], dt);
+        let traced = self.traces(&self.fuel, dt);
+        let [fuel, oxygen, heat, soot] = [&self.fuel, &self.oxygen, &self.heat, &self.soot].map(|f| self.advect_traced(f, &traced));
+        let texture = self.advect_texture(&traced, dt);
         (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot) = (u, v, w, fuel, oxygen, heat, soot);
+        self.texture = texture;
         self.inject(dt);
         let expansion = self.react(dt);
         self.forces(dt);
@@ -571,9 +621,103 @@ impl Combustion {
         (lo, lo + self.params.extent(), [nx, ny, nz], soot, kelvin)
     }
 
+    /// As `grids`, `factor` times finer each way, with the turbulence too fine for the
+    /// simulation's cells synthesised (after Kim, Thürey, James and Gross, "Wavelet Turbulence
+    /// for Fluid Simulation", SIGGRAPH 2008). Each fine cell reads the simulation's soot and
+    /// temperature from a point displaced by noise in `octaves` from the cell's size down, each
+    /// half the last: by Kolmogorov's scaling an eddy of size ℓ moves its gas about ℓ in its own
+    /// turnover time, so each octave displaces by its size, times `strength`, times how strongly
+    /// the gas is churning there below the grid's scale (Smagorinsky's eddy viscosity from the
+    /// resolved strain: the flame's sheared edges and breaking tips, not its still core). The
+    /// noise is read at the texture coordinates carried with the gas (`texture`), the two sets
+    /// blended as each is renewed in turn, so the detail rises and curls with the flames.
+    pub fn detailed_grids(&self, factor: usize, strength: f64, octaves: usize) -> (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>) {
+        if factor <= 1 || strength <= 0. || octaves == 0 {
+            return self.grids();
+        }
+        let (nx, ny, nz) = self.params.size;
+        let h = self.params.cell;
+        // How hard the gas churns below the grid's scale, 0 to 1, per cell: the sub-grid
+        // velocity ν / (C_k Δ) from Smagorinsky's ν = (C_s Δ)² |S|, against 0.3 m/s.
+        let mut eddies = self.fuel.clone();
+        eddies.data.par_iter_mut().enumerate().for_each(|(m, out)| {
+            let p = self.fuel.position(m);
+            let g: [Vector3<f64>; 3] = [0, 1, 2].map(|a| {
+                let e = Vector3::ith(a, h);
+                (self.velocity(&(p + e)) - self.velocity(&(p - e))) / (2. * h)
+            });
+            let mut s2 = 0.;
+            for a in 0..3 {
+                for b in 0..3 {
+                    let sab = 0.5 * (g[b][a] + g[a][b]);
+                    s2 += sab * sab;
+                }
+            }
+            let nu = (SMAGORINSKY * h).powi(2) * (2. * s2).sqrt();
+            let speed = nu / (0.1 * h);
+            *out = speed / (speed + 0.3);
+        });
+        // Cells within reach of soot or flame: the rest are read without detail.
+        let reach = (strength * 2. * 3f64.sqrt()).ceil() as i64 + 1;
+        let slab = nx * nz;
+        let lit = |n: usize| self.soot.data[n] > 1e-4 || self.heat.data[n] > 300.;
+        let mut active = vec![false; nx * ny * nz];
+        for n in (0..nx * ny * nz).filter(|&n| lit(n)) {
+            let (i, j, k) = ((n % slab) % nx, n / slab, (n % slab) / nx);
+            for dj in -reach..=reach {
+                let jj = j as i64 + dj;
+                if jj < 0 || jj >= ny as i64 {
+                    continue;
+                }
+                for dk in -reach..=reach {
+                    for di in -reach..=reach {
+                        let ii = (i as i64 + di).rem_euclid(nx as i64) as usize;
+                        let kk = (k as i64 + dk).rem_euclid(nz as i64) as usize;
+                        active[ii + nx * kk + slab * jj as usize] = true;
+                    }
+                }
+            }
+        }
+        let (wa, wb) = self.texture_weights();
+        let norm = 1. / (wa * wa + wb * wb).sqrt().max(1e-6);
+        let [fx, fy, fz] = [nx * factor, ny * factor, nz * factor];
+        let fine = h / factor as f64;
+        let cells: Vec<(f32, f32)> = (0..fx * fy * fz).into_par_iter().map(|g| {
+            let (i, j, k) = (g % fx, (g / fx) % fy, g / (fx * fy));
+            let p = Vector3::new(i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5) * fine;
+            let coarse = (i / factor) + nx * (k / factor) + slab * (j / factor);
+            let q = if active[coarse] {
+                let churn = eddies.sample(&p);
+                let mut offset = Vector3::zeros();
+                if churn > 1e-3 {
+                    for (set, w) in [(0, wa), (1, wb)] {
+                        if w <= 0. {
+                            continue;
+                        }
+                        let t = p + Vector3::new(self.texture[3 * set].sample(&p), self.texture[3 * set + 1].sample(&p), self.texture[3 * set + 2].sample(&p));
+                        let mut size = h;
+                        for octave in 0..octaves {
+                            let x = t / size + Vector3::repeat(17.31 * (octave + 7 * set) as f64);
+                            let n = |o: f64| self.noise.noise(x.x + o, x.y - o, x.z + 0.5 * o);
+                            offset += Vector3::new(n(0.), n(31.7), n(73.1)) * (size * w);
+                            size *= 0.5;
+                        }
+                    }
+                }
+                p + offset * (strength * churn * norm)
+            } else {
+                p
+            };
+            (self.soot.sample(&q).max(0.) as f32, (AMBIENT + self.heat.sample(&q).max(0.)) as f32)
+        }).collect();
+        let (soot, kelvin) = cells.into_iter().unzip();
+        let lo = self.corner();
+        (lo, lo + self.params.extent(), [fx, fy, fz], soot, kelvin)
+    }
+
     fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut bytes = self.time.to_le_bytes().to_vec();
-        for f in [&self.u, &self.v, &self.w, &self.fuel, &self.oxygen, &self.heat, &self.soot] {
+        for f in [&self.u, &self.v, &self.w, &self.fuel, &self.oxygen, &self.heat, &self.soot].into_iter().chain(self.texture.iter()) {
             for x in &f.data {
                 bytes.extend_from_slice(&(*x as f32).to_le_bytes());
             }
@@ -586,13 +730,13 @@ impl Combustion {
     fn load(params: CombustionParams, path: &std::path::Path) -> std::io::Result<Combustion> {
         let mut sim = Combustion::new(params);
         let bytes = std::fs::read(path)?;
-        let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].iter().map(|f| f.data.len()).sum();
+        let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].into_iter().chain(sim.texture.iter()).map(|f| f.data.len()).sum();
         if bytes.len() != 8 + 4 * cells {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
         }
         sim.time = f64::from_le_bytes(bytes[..8].try_into().unwrap());
         let mut words = bytes[8..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
-        for f in [&mut sim.u, &mut sim.v, &mut sim.w, &mut sim.fuel, &mut sim.oxygen, &mut sim.heat, &mut sim.soot] {
+        for f in [&mut sim.u, &mut sim.v, &mut sim.w, &mut sim.fuel, &mut sim.oxygen, &mut sim.heat, &mut sim.soot].into_iter().chain(sim.texture.iter_mut()) {
             for x in f.data.iter_mut() {
                 *x = words.next().unwrap();
             }
@@ -722,6 +866,40 @@ mod tests {
         assert_eq!(a.soot.data, b.soot.data);
     }
 
+    /// The texture coordinates ride the gas: in still air with a wind, a set's displacement is
+    /// the wind's travel since it was renewed (less, for the steps' clamping, never more).
+    #[test]
+    fn test_texture_coordinates_ride_with_the_gas() {
+        let p = CombustionParams { logs: vec![], wind: Vector3::new(1.5, 0., 0.), texture_period: 1., ..small() };
+        let mut sim = Combustion::new(p);
+        sim.advance_to(0.3);
+        // The first set was renewed at 0, the second at -0.5 (so at 0.5 next).
+        let m = sim.texture[0].data.len() / 2;
+        assert!((sim.texture[0].data[m] + 1.5 * 0.3).abs() < 1e-6, "{}", sim.texture[0].data[m]);
+        assert!(sim.texture[1].data[m].abs() < 1e-9 && sim.texture[2].data[m].abs() < 1e-9);
+        sim.advance_to(0.6);
+        assert!((sim.texture[3].data[m] + 1.5 * 0.1).abs() < 0.02, "{}", sim.texture[3].data[m]);
+        let (wa, wb) = sim.texture_weights();
+        assert!((wa - 0.8).abs() < 1e-9 && (wb - 0.2).abs() < 1e-9, "{} {}", wa, wb);
+    }
+
+    /// Detail finer than the grid keeps the flames' soot and heat about where they were, and
+    /// adds structure plain interpolation hasn't.
+    #[test]
+    fn test_detail_keeps_the_flames_and_adds_to_them() {
+        let mut sim = Combustion::new(small());
+        sim.advance_to(0.6);
+        let (_, _, n, soot, kelvin) = sim.grids();
+        let (_, _, m, fine, hot) = sim.detailed_grids(2, 1., 2);
+        assert_eq!(m, [2 * n[0], 2 * n[1], 2 * n[2]]);
+        let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+        assert!((mean(&fine) / mean(&soot) - 1.).abs() < 0.1, "{} {}", mean(&fine), mean(&soot));
+        assert!((mean(&hot) / mean(&kelvin) - 1.).abs() < 0.02);
+        let (_, _, _, plain, _) = sim.detailed_grids(2, 1e-9, 2);
+        let moved = fine.iter().zip(&plain).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / plain.iter().map(|x| *x as f64).sum::<f64>();
+        assert!(moved > 0.05, "{}", moved);
+    }
+
     /// The simulated campfire from the front at several times, its soot's glow summed along
     /// the view: `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored`
     /// (`RAYS_FIRE_PARAMS` a JSON object of overrides, as `"burn_rate": 80`).
@@ -742,6 +920,32 @@ mod tests {
             panels.push((n, soot, kelvin));
         }
         crate::procedural::fire::look::draw(&panels, &out);
+    }
+
+    /// How tall the flames are: the height below which 90% of their light lies (soot times a
+    /// blackbody's luminance at its temperature), every 0.05 s from 2 to 2.5 s, and its mean:
+    /// `RAYS_FIRE_PARAMS='{"cell": 0.02, "n": 64}' cargo test --release flame_height -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn flame_height() {
+        let p = overridden();
+        let h = p.cell;
+        let mut sim = Combustion::new(p);
+        let (nx, ny, nz) = sim.params.size;
+        let mut heights = vec![];
+        for k in 0..=10 {
+            sim.advance_to(2. + 0.05 * k as f64);
+            let level: Vec<f64> = (0..ny).map(|j| (0..nx * nz).map(|m| {
+                let n = j * nx * nz + m;
+                sim.soot.data[n].max(0.) * crate::terrain::eruption::luminance(AMBIENT + sim.heat.data[n].max(0.))
+            }).sum()).collect();
+            let total: f64 = level.iter().sum();
+            let mut sum = 0.;
+            let j = level.iter().position(|l| { sum += l; sum >= 0.9 * total }).unwrap_or(ny);
+            heights.push((j as f64 + 0.5) * h);
+            println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
+        }
+        println!("mean {:.3} m", heights.iter().sum::<f64>() / heights.len() as f64);
     }
 
     /// The campfire's parameters with overrides from `RAYS_FIRE_PARAMS`, a JSON object.
@@ -767,7 +971,7 @@ mod tests {
             p.ignition = num("ignition", p.ignition);
             if let Some(n) = o["n"].as_u64() {
                 let n = n as usize;
-                p.size = (n, n * 3 / 2, n);
+                p.size = (n, o["ny"].as_u64().map_or(n * 3 / 2, |y| y as usize), n);
             }
         }
         p

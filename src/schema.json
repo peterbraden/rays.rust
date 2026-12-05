@@ -8864,6 +8864,7 @@
         {"name": "resolution", "kind": "integer", "default": 256, "doc": "Simulated: twice the cells across the simulation's cube (256: 1 cm cells for a campfire). Procedural: voxels up the flames' box.", "min": 8, "max": 512},
         {"name": "model", "kind": "string", "default": "simulated", "doc": "\"simulated\" (the campfire's default): a combustion simulation, flames as sheets where fuel meets air, curling and burning out; \"procedural\" (the candle's): noise about spines, any frame from its time alone."},
         {"name": "cache", "kind": "string", "default": null, "doc": "Simulated: a directory keeping the simulation's states, so an animation's frames each continue from the one before."},
+        {"name": "detail", "kind": "integer", "default": 1, "doc": "Simulated: draw the flames this many times finer than the simulation's cells, the turbulence between synthesised (wavelet turbulence, carried with the gas).", "min": 1, "max": 8},
         {"name": "logs", "kind": "boolean", "default": true, "doc": "Draw the logs the flames burn from: charred where the fire reaches, glowing in their cracks, ash on top (a candle has none)."},
         {"name": "light", "kind": "boolean", "default": true, "doc": "Whether to sample it as a light."}
       ]

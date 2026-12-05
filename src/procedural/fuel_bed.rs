@@ -79,7 +79,7 @@ impl FuelBed {
     /// coordinates (along the axis, and across it in two directions).
     fn on_log(&self, q: &Vector3<f64>) -> Option<(&Log, Vector3<f64>)> {
         let log = self.logs.iter().min_by(|a, b| {
-            let d = |l: &Log| l.from_axis(q).0 - l.radius;
+            let d = |l: &Log| l.axis_offset(q).0 - l.radius;
             d(a).total_cmp(&d(b))
         })?;
         let axis = (log.b - log.a).normalize();

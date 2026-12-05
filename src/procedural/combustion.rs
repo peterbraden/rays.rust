@@ -44,6 +44,10 @@ const G: f64 = 9.81;
 /// The ambient temperature, K.
 pub const AMBIENT: f64 = 290.;
 
+/// Soot (relative) and temperature (K) on a grid, x fastest then y then z, with the box it
+/// fills in the fire's frame (its low and high corners) and its cells each way.
+pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
+
 /// Smagorinsky's constant, C_s.
 const SMAGORINSKY: f64 = 0.17;
 
@@ -58,7 +62,7 @@ pub struct Log {
 
 impl Log {
     /// The distance from `p` to the log's axis, and the direction out from it.
-    pub(crate) fn from_axis(&self, p: &Vector3<f64>) -> (f64, Vector3<f64>) {
+    pub(crate) fn axis_offset(&self, p: &Vector3<f64>) -> (f64, Vector3<f64>) {
         let d = self.b - self.a;
         let t = ((p - self.a).dot(&d) / d.norm_squared()).clamp(0., 1.);
         let r = p - (self.a + d * t);
@@ -223,7 +227,7 @@ impl Combustion {
         sim.sources = (0..sim.fuel.data.len()).filter_map(|n| {
             let p = sim.fuel.position(n) + corner;
             sim.params.logs.iter().find_map(|l| {
-                let (d, out) = l.from_axis(&p);
+                let (d, out) = l.axis_offset(&p);
                 (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out))
             })
         }).collect();
@@ -601,7 +605,7 @@ impl Combustion {
 
     /// The soot (relative) and temperature (K) at the cells' centres, for rendering, with the
     /// box they fill in the fire's frame.
-    pub fn grids(&self) -> (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>) {
+    pub fn grids(&self) -> Grids {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
         // The fields are stored level by level (x, then z); the grids are x, then y, then z.
@@ -631,7 +635,7 @@ impl Combustion {
     /// resolved strain: the flame's sheared edges and breaking tips, not its still core). The
     /// noise is read at the texture coordinates carried with the gas (`texture`), the two sets
     /// blended as each is renewed in turn, so the detail rises and curls with the flames.
-    pub fn detailed_grids(&self, factor: usize, strength: f64, octaves: usize) -> (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>) {
+    pub fn detailed_grids(&self, factor: usize, strength: f64, octaves: usize) -> Grids {
         if factor <= 1 || strength <= 0. || octaves == 0 {
             return self.grids();
         }
@@ -646,13 +650,9 @@ impl Combustion {
                 let e = Vector3::ith(a, h);
                 (self.velocity(&(p + e)) - self.velocity(&(p - e))) / (2. * h)
             });
-            let mut s2 = 0.;
-            for a in 0..3 {
-                for b in 0..3 {
-                    let sab = 0.5 * (g[b][a] + g[a][b]);
-                    s2 += sab * sab;
-                }
-            }
+            // The strain rate, the velocity gradient's symmetric part.
+            let grad = crate::na::Matrix3::from_columns(&g);
+            let s2 = ((grad + grad.transpose()) * 0.5).norm_squared();
             let nu = (SMAGORINSKY * h).powi(2) * (2. * s2).sqrt();
             let speed = nu / (0.1 * h);
             *out = speed / (speed + 0.3);

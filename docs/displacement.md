@@ -122,6 +122,33 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   frustum, a few pixels wider, and wider still for what its lens blurs in from beyond the focus)
   are seen only through the shadows and light they cast, and are diced `offscreen` times
   coarser (`"displacement_detail": {"offscreen": 4}`, the default; 1 dices them like the rest).
+- **The rest as bumps.** `"displacement_detail": {"bump": true}` shades the relief that dicing
+  leaves out as bumps: where a cell is diced coarser than the camera's pixels there (by
+  `max_level`, `offscreen` or `parallax`), the normal at a hit is tilted by the graph filtered
+  to the pixel less the graph filtered to the cell's vertices, the part the geometry lacks
+  (`DisplacedTerrain::residual_normal`). The relief is then geometry above one scale and bumps
+  below it, each exactly the other's remainder, so nothing is counted twice or lost where a
+  cell's level changes: Becker and Max's smooth transition between displacement and bump
+  mapping ("Smooth transitions between bump rendering algorithms", SIGGRAPH 1993), as
+  production renderers do when their dicing stops short (Arnold's autobump). Shading graphs
+  (masks, rock colours) are read as finely as the bumps show the relief. A terrain bumped
+  anywhere isn't flattened for the kernels, which would lose the bumps: it stays the host's
+  shape (so the GPU leaves the scene to the CPU).
+- **Diced for its outline and shadows.** `"displacement_detail": {"parallax": 0.5}` dices each
+  cell only as finely as its relief needs for its outline, its parallax and its shadows to be
+  right to within that many pixels, and bumps the rest (it implies `bump`). Bump mapping fails
+  at silhouettes and in the shadows relief casts, not where the surface faces the camera
+  (Becker and Max switch to displacement where the relief's parallax shows; Sander et al.,
+  "Silhouette clipping", SIGGRAPH 2000, keep coarse geometry with normal maps and fix only the
+  outline; Hoppe, "View-dependent refinement of progressive meshes", SIGGRAPH 1997, refines
+  near silhouettes). Relief h high on a surface whose normal is θ from the view shifts by
+  h sin θ across it, and casts shadows h tan θs long with the sun θs from the normal
+  (`DisplacedTerrain::parallax_level`). The relief each level leaves out, and how far the
+  surface diced to it tilts (rough ground is seen edge-on somewhere however it lies), are
+  sampled over the terrain when it is built (`relief_by_level`). So ground seen from above
+  under a high sun is diced coarsely and bumped; ground seen edge-on, along the skyline or
+  under a low sun is diced to its pixels as before. A full-scale `landscape` takes `bump` but
+  not `parallax`: its graphs read the simulation's fields, which it is given only once built.
 - **Moved and copied.** A displaced terrain inside transforms, or a named geometry placed
   several times (`{"type": "transform", "item": "cliff", ...}`), learns where each copy is
   (`SceneFile::displaced_instances` follows the scene's transforms and references, and writes

@@ -1754,6 +1754,10 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
         let joined = Joined { surface: &surface, outer: outer.as_ref().map(|o| &*o.1), min, max, band: 3. * cell };
         let grid = Arc::new(HeightGrid::sample(&joined, min, max, cell));
         let mut displacement = SceneFile::parse_displacement(d, &po);
+        // Its graphs read the landscape's fields, which it is given only once built
+        // (`with_fields`): the relief sampled to choose levels by parallax would be the
+        // fieldless graph's, so a landscape dices to its pixels, bumping what `max_level` leaves.
+        displacement.detail.parallax = None;
         let falloff = if k == n - 1 {
             // The rings are coarsest at the outermost patch's corners.
             let coarsest = [min, (min.0, max.1), (max.0, min.1), max].iter().map(|&(x, z)| {

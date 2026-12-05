@@ -954,6 +954,8 @@ impl SceneFile {
                 SceneFile::parse_tree(&obj, materials, media)
             } else if obj["type"] == "cottage" {
                 SceneFile::parse_cottage(&obj, materials)
+            } else if obj["type"] == "waterfall" {
+                SceneFile::parse_waterfall(&obj)
             } else if obj["type"] == "forest" {
                 SceneFile::parse_forest(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
             } else if obj["type"] == "grass" && (obj.get("where").is_some() || matches!(obj["heightmap"].as_str(), Some("landscape" | "surface"))) {
@@ -4437,6 +4439,24 @@ impl SceneFile {
     /// `stone_3`), `dressed_stone`, `mortar`, `pots`, `roof`, `trim`, `door`, `iron`, `snow`,
     /// `icicles`, `wreath`, `ribbon`, and `window`: by default glass over a lamplit room,
     /// `"light"` (4) bright at `"light_temperature"` (2700 K); `"lit": false` for dark glass.
+    /// A waterfall (`procedural::waterfall`): `{"type": "waterfall", "lip": [x, y, z] (the
+    /// middle of its lip), "direction": [x, y, z] (the way the water leaves it, made level;
+    /// [0, 0, 1]), "width": metres (6), "height": metres it falls to its pool (18),
+    /// "discharge": m³/s (3.3), "turbulence": the approach flow's u'/V (0.03, a smooth
+    /// lip's), "aerated": share of it white as it leaves the lip (0), "seed"}`: the sheet, its
+    /// drops and mist, and the spray at its foot.
+    pub fn parse_waterfall(o: &Value) -> Vec<Arc<SceneObject>> {
+        let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let lip = SceneFile::parse_vec3_def(o, "lip", Vector3::new(0., 0., 0.));
+        let along = SceneFile::parse_vec3_def(o, "direction", Vector3::new(0., 0., 1.));
+        let (width, height, discharge) = (n("width", 6.).max(0.1), n("height", 18.).max(0.5), n("discharge", 3.3).max(1e-3));
+        let jet = crate::terrain::hydraulics::Jet::new(discharge, width, height)
+            .with_turbulence(n("turbulence", 0.03).clamp(0.01, 0.3), n("aerated", 0.).clamp(0., 1.));
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let fall = crate::procedural::waterfall::Waterfall::new(lip, along, Vector3::new(0., 1., 0.), height, jet, &frame, SceneFile::parse_int(&o["seed"], 0) as u64);
+        fall.objects(SceneFile::parse_int(&o["seed"], 0) as u64).into_iter().map(Arc::new).collect()
+    }
+
     pub fn parse_cottage(o: &Value, materials: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
         use crate::procedural::building::{Chimney, Cottage, Part, Style};
         let d = match o["style"].as_str().unwrap_or("log") {

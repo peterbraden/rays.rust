@@ -1278,23 +1278,13 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
         for f in &carve.falls {
             let d = patch_dir(&l.domain, f.node.p);
             if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
-            let (vertices, triangles) = f.sheet(48, 8);
-            let positions: Vec<Vector3<f64>> = vertices.iter().map(|(q, h, _)| frame.to_scene(&patch_dir(&l.domain, *q), *h)).collect();
-            // Normals across the sheet: facing out along the jet, as a flat sheet's would.
-            let out_dir = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - frame.to_scene(&d, f.top);
-            let normals = vec![out_dir.normalize(); positions.len()];
-            let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+            // In the scene, by the shared builder (`procedural::waterfall`): its lip, the way
+            // it leaves and the planet's up there.
             let lip = frame.to_scene(&d, f.top);
-            let across = (frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip).normalize();
-            let jet = leaving(f);
-            let optics = crate::terrain::river_water::FallOptics {
-                frame: frame.clone(), top: f.top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
-                lip, across, half: f.jet.width / 2.,
-            };
-            let material = crate::terrain::river_water::FallingWater { optics: optics.clone() };
-            let geometry = crate::terrain::river_water::Curtain { mesh, optics };
-            out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
-            out.push(spray(f, &frame.to_scene(&patch_dir(&l.domain, f.landing), f.foot), seed));
+            let along = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - lip;
+            let up = (lip - frame.centre()).normalize();
+            let fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, seed);
+            out.extend(fall.objects(seed));
         }
     }
     out
@@ -1322,31 +1312,6 @@ fn describe_jet(f: &crate::terrain::rivers::Fall) -> String {
     let white = (0..400).map(|k| k as f64 * 0.25).find(|&z| j.aerated(z, j.turbulence) >= 1.).unwrap_or(f64::INFINITY);
     format!("{:.2} m²/s leaving at {:.1} m/s from a river on a slope of {:.3} (the bed's {:.3}), turbulence {:.3}, {:.0}% aerated at the lip, aerated through after {:.1} m, breaking up after {:.1} m",
         j.q, j.speed, f.approach, f.node.slope, j.turbulence, 100. * j.aerated, white, j.breakup)
-}
-
-/// The spray a fall throws up where it lands: a cloud of fine drops about the landing, thinning
-/// out from it and up from the pool (a model choice in its extent: about a seventh of the fall's
-/// height across and a third of it up, billowed by noise), as dense as the water landing and
-/// the height it falls makes it (scattering 0.03 per metre at its heart for 10 m³/s falling
-/// 50 m, with the square roots of both: a veil about the pool; ten times that, a fall of
-/// 4 m³/s seen from 100 m was lost in fog), white and forward scattering as drops are.
-fn spray(f: &crate::terrain::rivers::Fall, at: &Vector3<f64>, seed: u64) -> SceneObject {
-    let h = (f.top - f.foot).max(1.);
-    let (across, up) = (0.15 * h + 3., 0.3 * h + 3.);
-    let strength = (0.03 * (f.node.discharge / 10.).sqrt() * (h / 50.).sqrt()).clamp(0.002, 0.2);
-    let o = serde_json::json!({
-        "type": "volume",
-        "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],
-        "max": [at.x + 2. * across, at.y + 2. * up, at.z + 2. * across],
-        "density": {"node": "expr",
-            "expr": format!("max(0, exp(-((x - {x})^2 + (z - {z})^2) / {r2}) * exp(-max(y - {y}, 0) / {up}) * (0.4 + 1.2 * n))", x = at.x, z = at.z, y = at.y, r2 = across * across, up = up),
-            "inputs": {"n": {"node": "fractal", "scale": across / 3., "seed": seed % 997}},
-            "range": [0, 1.6]},
-        "sigma_a": [0, 0, 0],
-        "sigma_s": [strength, strength, strength],
-        "g": 0.8,
-    });
-    SceneFile::parse_volume_over(&o, &crate::scenefile::GeometryLibrary::new(serde_json::Map::new()), None)
 }
 
 /// Where the planet's radius through direction `d` crosses the scene's plane y = 0: the

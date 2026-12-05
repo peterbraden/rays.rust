@@ -505,7 +505,7 @@ pub fn curtain(z: f64, breakup: f64) -> f64 {
 /// The mean over a curtain's ropes of their water's share (`FallOptics::share`), cover^4, where
 /// it is cut at `t`: the ropes' value taken as uniform, cover = smoothstep(t - MISTY, t +
 /// MISTY, r), by the midpoint rule.
-fn rope_mean(t: f64) -> f64 {
+pub fn rope_mean(t: f64) -> f64 {
     const N: usize = 64;
     let sum: f64 = (0..N).map(|k| smoothstep(t - MISTY, t + MISTY, (k as f64 + 0.5) / N as f64).powi(4)).sum();
     (sum / N as f64).max(1e-3)
@@ -566,9 +566,9 @@ pub struct FallLight {
 }
 
 impl FallOptics {
-    fn fallen(&self, p: &Vector3<f64>) -> f64 { self.top - self.frame.on_planet(p).1 }
+    pub fn fallen(&self, p: &Vector3<f64>) -> f64 { self.top - self.frame.on_planet(p).1 }
 
-    fn sideways(&self, p: &Vector3<f64>) -> f64 { (p - self.lip).dot(&self.across) }
+    pub fn sideways(&self, p: &Vector3<f64>) -> f64 { (p - self.lip).dot(&self.across) }
 
     /// How much of the curtain at `p`, `z` below the lip, is water for being near its edges: all
     /// of it in the middle half of its width, thinning to none at its edge, the line between
@@ -589,7 +589,7 @@ impl FallOptics {
     /// out in relief (`bump`), so a fall is streaked from its lip to its foot. (With a noise of
     /// its own for each, and the noise's narrow spread taken as it was, the fall whitened as
     /// one sheet and broke up in spots.)
-    fn rope(&self, y: f64, z: f64) -> f64 {
+    pub fn rope(&self, y: f64, z: f64) -> f64 {
         let past = (z - self.jet.breakup).max(0.);
         let long = ROPE_LENGTH / (1. + past / (2. * (self.jet.breakup + 5.)));
         let n = self.noise.fbm(y / ROPE_WIDTH + 3.7, z / long + 1.3, 7.9, 3, 0.5, 2.);
@@ -622,15 +622,25 @@ impl FallOptics {
     /// much as the share of the curtain that is water (`curtain`, `edge`) leaves out. (Leaving
     /// the gaps' and the frayed edges' water out, the curtain carried four fifths of the
     /// river's discharge at its lip and two fifths at its foot.)
-    fn share(&self, p: &Vector3<f64>, z: f64) -> f64 {
+    pub fn share(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z);
         let want = curtain(z, self.jet.breakup) * self.edge(p, z);
         if want >= 1. { return widening; }
         widening * self.cover(p).powi(4) / rope_mean(1. - want)
     }
 
-    /// Whether there is any water at `p` (`cover`).
-    pub fn water(&self, p: &Vector3<f64>) -> bool { self.cover(p) > 0.01 }
+    /// How far the jet falls `y` across it before it is no longer a sheet but drops
+    /// (`procedural::waterfall::Drops`): its break-up length, rope by rope, from four fifths
+    /// of it to six fifths (so it ends in ropes, not a line across it).
+    pub fn breaks_at(&self, y: f64) -> f64 {
+        self.jet.breakup * (0.8 + 0.4 * self.rope(y, self.jet.breakup))
+    }
+
+    /// Whether there is any of the sheet's water at `p` (`cover`): none past where its rope
+    /// breaks up (`breaks_at`), where it falls as drops.
+    pub fn water(&self, p: &Vector3<f64>) -> bool {
+        self.fallen(p) < self.breaks_at(self.sideways(p)) && self.cover(p) > 0.01
+    }
 
     /// How steeply the curtain's surface slopes across the fall at `p`, as its ropes round it:
     /// each stands out up to `ROPE_RELIEF` (a model choice), a little on the glassy sheet by

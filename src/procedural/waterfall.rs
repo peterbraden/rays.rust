@@ -1,0 +1,268 @@
+//! A waterfall as its water falls: a sheet while the jet holds together, then drops.
+//!
+//! A jet leaving a lip (`terrain::hydraulics::Jet`) is a coherent sheet of water, glassy at
+//! first and whitening as its surfaces' disturbance grows into it, until it breaks up into
+//! ropes, clumps and drops some metres down (Castillo's break-up length). The sheet is a
+//! surface (`terrain::river_water::Curtain`, lit by `FallOptics`), down to where each of its
+//! ropes breaks up (`FallOptics::breaks_at`). Below that its water is a cloud of drops
+//! (`Drops`): a medium about the jet's ballistic path, spreading as it falls, its water the
+//! discharge over the lip at every height, gathered into the same ropes, and scattering by
+//! the drops' cross sections, 1.5 C / r for water of volume fraction C in drops of radius r.
+//! About it, a veil of mist, the fine drops torn from it, and at its foot the spray its
+//! landing throws up.
+//!
+//! The same builder draws a landscape's falls (`terrain::object::waterfalls`) and a scene's
+//! own (`"type": "waterfall"`, `SceneFile::parse_waterfall`).
+
+use crate::na::Vector3;
+use crate::sceneobject::SceneObject;
+use crate::terrain::hydraulics::{Jet, G};
+use crate::terrain::river_water::FallOptics;
+use crate::math::smoothstep;
+use std::sync::Arc;
+
+/// The broken jet's drops' mean radius, metres (millimetres: the drops a broken jet falls as,
+/// as raindrops; Castillo and others' measurements of falling jets).
+pub const DROP: f64 = 1.5e-3;
+/// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
+pub const MIST_DROP: f64 = 1.5e-4;
+/// The share of the broken jet's water torn off as mist about it (a model choice).
+pub const MIST: f64 = 0.01;
+/// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
+/// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
+pub const DROPS_SPREAD: f64 = 0.06;
+/// The most water a cloud of drops holds, as a volume fraction.
+const MOST_WATER: f64 = 0.6;
+
+/// A waterfall in the scene: its lip's middle and frame, its height and its jet.
+#[derive(Clone)]
+pub struct Waterfall {
+    pub lip: Vector3<f64>,
+    /// Horizontal, the way the water leaves the lip; across it; and up.
+    pub along: Vector3<f64>,
+    pub across: Vector3<f64>,
+    pub up: Vector3<f64>,
+    /// How far it falls to its pool, metres.
+    pub height: f64,
+    pub jet: Jet,
+    pub optics: FallOptics,
+}
+
+impl Waterfall {
+    /// A fall from `lip` (scene), leaving `along` (made horizontal to `up`), falling `height`
+    /// metres, its jet `jet`, its height above the planet as `frame` measures it.
+    pub fn new(lip: Vector3<f64>, along: Vector3<f64>, up: Vector3<f64>, height: f64, jet: Jet, frame: &crate::terrain::scenery::Frame, seed: u64) -> Waterfall {
+        let up = up.normalize();
+        let along = (along - up * along.dot(&up)).normalize();
+        let across = up.cross(&along).normalize();
+        let top = frame.on_planet(&lip).1;
+        let optics = FallOptics {
+            frame: frame.clone(), top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
+            lip, across, half: jet.width / 2.,
+        };
+        Waterfall { lip, along, across, up, height, jet, optics }
+    }
+
+    /// The middle of the jet `z` metres below the lip.
+    pub fn centre(&self, z: f64) -> Vector3<f64> {
+        let (x, _, _, _) = self.jet.at(self.jet.time_to(z));
+        self.lip + self.along * x - self.up * z
+    }
+
+    /// The jet's half width `z` below the lip.
+    fn half(&self, z: f64) -> f64 { self.jet.width / 2. + crate::terrain::rivers::SPREAD * z }
+
+    /// The sheet as a mesh, from the lip to below where its last rope breaks up: rows down its
+    /// path, finer near the lip where it bends most, widening as it falls.
+    pub fn sheet(&self, rows: usize, columns: usize) -> crate::shapes::mesh::SmoothMesh {
+        use crate::shapes::mesh::{IndexedMesh, SmoothMesh};
+        let end = (1.25 * self.jet.breakup).min(self.height);
+        let mut positions = vec![];
+        let mut normals = vec![];
+        for r in 0..=rows {
+            let z = end * (r as f64 / rows as f64).powf(1.5);
+            let t = self.jet.time_to(z);
+            // Facing out of the jet, across its path.
+            let normal = (self.along * G * t + self.up * self.jet.speed).normalize();
+            let half = self.half(z);
+            for c in 0..=columns {
+                let y = half * (2. * c as f64 / columns as f64 - 1.);
+                positions.push(self.centre(z) + self.across * y);
+                normals.push(normal);
+            }
+        }
+        let w = columns + 1;
+        let mut triangles = vec![];
+        for r in 0..rows {
+            for c in 0..columns {
+                let (a, b) = (r * w + c, (r + 1) * w + c);
+                triangles.push([a, b, a + 1]);
+                triangles.push([a + 1, b, b + 1]);
+            }
+        }
+        SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }])
+    }
+
+    /// The fall's objects: its sheet, its drops and mist, and the spray at its foot.
+    pub fn objects(&self, seed: u64) -> Vec<SceneObject> {
+        let material = crate::terrain::river_water::FallingWater { optics: self.optics.clone() };
+        let curtain = crate::terrain::river_water::Curtain { mesh: self.sheet(64, 24), optics: self.optics.clone() };
+        let mut out = vec![SceneObject { geometry: Box::new(curtain), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) }];
+        if self.height > 0.8 * self.jet.breakup {
+            let drops = Drops::new(self.clone());
+            let bounds = drops.bounds();
+            let volume = crate::volume::Volume::new(bounds, Arc::new(drops));
+            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85}), 0.85);
+            out.push(crate::volume::create_medium(volume, scattering));
+        }
+        out.push(self.spray(seed));
+        out
+    }
+
+    /// The spray its landing throws up: a cloud of fine drops about where it lands, thinning
+    /// out from it and up from the pool (a model choice in its extent: about a seventh of the
+    /// fall's height across and a third of it up, billowed by noise), as dense as the water
+    /// landing and the speed it lands at make it (scattering 0.05 per metre at its heart for
+    /// 10 m³/s landing at 10 m/s, with the square roots of both), white and forward scattering
+    /// as drops are.
+    fn spray(&self, seed: u64) -> SceneObject {
+        let at = self.centre(self.height);
+        let h = self.height.max(1.);
+        let (across, up) = (0.15 * h + 0.5 * self.jet.width + 3., 0.3 * h + 3.);
+        let discharge = self.jet.q * self.jet.width;
+        let strength = (0.05 * (discharge / 10.).sqrt() * (self.jet.impact_speed() / 10.).sqrt()).clamp(0.002, 0.3);
+        let o = serde_json::json!({
+            "type": "volume",
+            "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],
+            "max": [at.x + 2. * across, at.y + 2. * up, at.z + 2. * across],
+            "density": {"node": "expr",
+                "expr": format!("max(0, exp(-((x - {x})^2 + (z - {z})^2) / {r2}) * exp(-max(y - {y}, 0) / {up}) * (0.4 + 1.2 * n))", x = at.x, z = at.z, y = at.y, r2 = across * across, up = up),
+                "inputs": {"n": {"node": "fractal", "scale": across / 3., "seed": seed % 997}},
+                "range": [0, 1.6]},
+            "sigma_a": [0, 0, 0],
+            "sigma_s": [strength, strength, strength],
+            "g": 0.8,
+        });
+        crate::scenefile::SceneFile::parse_volume_over(&o, &crate::scenefile::GeometryLibrary::new(serde_json::Map::new()), None)
+    }
+}
+
+/// A broken jet's drops, and the mist about them: their scattering per metre.
+pub struct Drops {
+    fall: Waterfall,
+}
+
+impl Drops {
+    pub fn new(fall: Waterfall) -> Drops { Drops { fall } }
+
+    /// The box they fill.
+    fn bounds(&self) -> crate::shapes::bbox::BBox {
+        let f = &self.fall;
+        let reach = self.mist_width(f.height) * 3. + 1.;
+        let half = f.half(f.height) + reach;
+        let (a, b) = (f.centre(0.6 * f.jet.breakup), f.centre(f.height + 0.5));
+        let mut min = a.inf(&b);
+        let mut max = a.sup(&b);
+        for c in [a, b] {
+            for s in [-1., 1.] {
+                for o in [-1., 1.] {
+                    let q = c + f.across * s * half + f.along * o * reach;
+                    min = min.inf(&q);
+                    max = max.sup(&q);
+                }
+            }
+        }
+        crate::shapes::bbox::BBox::new(min - Vector3::repeat(0.5), max + Vector3::repeat(0.5))
+    }
+
+    /// The half width (a standard deviation) of the cloud of drops across the jet's path `z`
+    /// below the lip: the sheet's half thickness, then widening as the drops spread.
+    fn width(&self, z: f64) -> f64 {
+        let f = &self.fall;
+        let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z));
+        0.5 * thickness + DROPS_SPREAD * (z - 0.8 * f.jet.breakup).max(0.)
+    }
+
+    /// The mist's half width: four times the drops' and more.
+    fn mist_width(&self, z: f64) -> f64 { 4. * self.width(z) + 0.2 }
+
+    /// Where `p` is: how far below the lip, across the fall, and out from the jet's path
+    /// (across its direction of fall).
+    fn place(&self, p: &Vector3<f64>) -> (f64, f64, f64) {
+        let f = &self.fall;
+        let z = f.optics.fallen(p);
+        let rel = p - f.lip;
+        let (x, _, _, speed) = f.jet.at(f.jet.time_to(z.max(0.)));
+        // Out from the path: the horizontal offset, as much as the path is steep.
+        let steep = G * f.jet.time_to(z.max(0.)) / speed.max(1e-6);
+        (z, rel.dot(&f.across), (rel.dot(&f.along) - x) * steep)
+    }
+
+    /// The most the drops and the mist scatter about `z` below the lip, per metre, on the jet's
+    /// path (`density` keeps to their sum).
+    fn peaks(&self, z: f64) -> (f64, f64) {
+        let f = &self.fall;
+        let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z.max(0.)));
+        let w = self.width(z);
+        let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
+        let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
+        let water = (2. * thickness * gathered * peak).min(MOST_WATER);
+        let mist = MIST * thickness * peak / 4.;
+        (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
+    }
+
+    fn bound(&self, z: f64) -> f64 {
+        let (water, mist) = self.peaks(z);
+        water + mist
+    }
+}
+
+impl crate::volume::DensityField for Drops {
+    fn density(&self, p: &Vector3<f64>) -> f64 {
+        let f = &self.fall;
+        let (z, y, out) = self.place(p);
+        if z < 0.6 * f.jet.breakup || z > f.height + 0.5 { return 0.; }
+        let half = f.half(z);
+        let (w, mw) = (self.width(z), self.mist_width(z));
+        if out.abs() > 4. * mw || y.abs() > half + 4. * mw { return 0. }
+        // Drops only where the sheet has broken up, rope by rope.
+        let broken = smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y));
+        if broken <= 0. { return 0.; }
+        let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z));
+        let gauss = |d: f64, s: f64| (-0.5 * (d / s).powi(2)).exp() / (s * (2. * std::f64::consts::PI).sqrt());
+        // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
+        // which keeps the discharge), spread across its path.
+        let share = if y.abs() < half { f.optics.share(p, z) } else { 0. };
+        let water = (thickness * share * gauss(out, w)).min(MOST_WATER);
+        // The mist: a little of it, fine drops in a wider veil, over the whole width and past
+        // its edges.
+        let edge = 1. - smoothstep(half, half + 2. * mw, y.abs());
+        let mist = MIST * thickness * gauss(out, mw) * edge * smoothstep(0., f.jet.breakup, z - f.jet.breakup);
+        (broken * (1.5 * water / DROP + 1.5 * mist / MIST_DROP)).min(self.bound(z))
+    }
+
+    fn majorant(&self) -> f64 { self.bound(0.6 * self.fall.jet.breakup) }
+
+    /// Nothing far from the jet's path; near it, the most it holds at this height, for a step
+    /// a part of its width.
+    fn majorant_from(&self, p: &Vector3<f64>, _d: &Vector3<f64>) -> (f64, f64) {
+        let f = &self.fall;
+        let (z, y, out) = self.place(p);
+        // Above where it breaks up, or below the pool: as far as the height between.
+        let (from, to) = (0.6 * f.jet.breakup, f.height + 0.5);
+        if z < from - 0.1 { return (0., 0.8 * (from - z)); }
+        if z > to + 0.1 { return (0., 0.8 * (z - to)); }
+        let mw = self.mist_width(z.max(0.));
+        let gap = (out.abs() - 4. * mw).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
+        if gap > 0.05 { return (0., 0.8 * gap); }
+        // Over a step, the most each could be: the drops' at the nearest the step comes to
+        // the path (`out` changes by at most the step, and half as much again as the path's
+        // own place moves with height), the mist's at its peak. (With the drops' peak
+        // everywhere, a ray crossed the metres of mist in millimetre steps.)
+        let w = self.width(z.max(0.));
+        let step = (0.3 * w).max(0.2 * out.abs()).min(0.3 * mw);
+        let nearest = (out.abs() - 1.5 * step).max(0.);
+        let (water, mist) = self.peaks(z);
+        (water * (-0.5 * (nearest / w).powi(2)).exp() + mist, step)
+    }
+}

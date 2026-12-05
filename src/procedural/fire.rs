@@ -288,16 +288,17 @@ impl Fire {
         let d = CombustionParams::campfire();
         let cell = 5.12 * self.radius / across as f64;
         // A coarser grid resolves less of the mixing and thins the fuel-rich layers where soot
-        // forms: calibrated so that the flames are as tall and as bright as on cells 4% of the
-        // radius (1 cm for a campfire; `flame_height`: at twice that, entrainment 11 rather
-        // than 6 and soot formation 110 rather than 25 give the same height, 0.27 m, and light).
+        // forms: calibrated so that the flames are about as tall and as bright as on cells 4%
+        // of the radius (1 cm for a campfire; `flame_height`: at twice that, entrainment 11
+        // rather than 6 and soot formation 63 rather than 33 give the same light, and flames
+        // 0.27 m rather than 0.30 m tall).
         let coarser = cell / (0.04 * self.radius);
         CombustionParams {
             size: (across, across, across),
             cell,
             logs: campfire_logs(self.radius),
             entrainment: d.entrainment * coarser.powf(0.87),
-            soot_formation: d.soot_formation * coarser.powf(2.14),
+            soot_formation: d.soot_formation * coarser.powf(0.93),
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
             seed: self.seed,

@@ -97,12 +97,15 @@ pub struct CombustionParams {
     pub heat: f64,
     /// How fast hot gas radiates its heat away: per second at 1,800 K, as T³.
     pub cooling: f64,
-    /// A share of buoyancy (the rest lost to drag the grid doesn't resolve).
+    /// A share of buoyancy (the rest lost to drag the grid doesn't resolve): 0.7 makes the
+    /// campfire's gas rise as McCaffrey measured fire plumes' centrelines to (about 2.6, 3.7
+    /// and 3.8 m/s at 0.15, 0.3 and 0.5 m for its ~30 kW; `flame_height` prints the rise).
     pub buoyancy: f64,
     /// Vorticity confinement's strength.
     pub vorticity: f64,
     /// Drag on the flow per second: the momentum the grid's unresolved turbulence carries off
-    /// into the still air about the plume.
+    /// into the still air about the plume. None for the campfire: drag everywhere also damps
+    /// the eddies, and slowed its gas to half the measured rise near the logs.
     pub drag: f64,
     /// How fast air too fine for the grid mixes in, per second: oxygen restored and heat
     /// diluted (entrainment into the plume).
@@ -140,11 +143,11 @@ impl CombustionParams {
             stoichiometry: 4.,
             heat: 7000.,
             cooling: 2.5,
-            buoyancy: 0.4,
+            buoyancy: 0.7,
             vorticity: 2.5,
-            drag: 1.,
+            drag: 0.,
             entrainment: 6.,
-            soot_formation: 25.,
+            soot_formation: 33.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
             seed: 1,
@@ -158,6 +161,12 @@ impl CombustionParams {
     pub fn extent(&self) -> Vector3<f64> {
         Vector3::new(self.size.0 as f64, self.size.1 as f64, self.size.2 as f64) * self.cell
     }
+}
+
+/// How far cell `i` of `n` is into the sponge at the domain's sides (0 to 1).
+fn side(i: usize, n: usize) -> f64 {
+    let x = (i as f64 + 0.5) / n as f64;
+    smoothstep(0.38, 0.5, (x - 0.5).abs())
 }
 
 /// Logs for a campfire of `radius`: a crossed pair and a third across them, with a bed of
@@ -379,6 +388,8 @@ impl Combustion {
         lap(3, &mut timing);
         self.forces(dt);
         self.sponge(dt);
+        let mut expansion = expansion;
+        self.far_field(&mut expansion);
         lap(4, &mut timing);
         self.project(&expansion);
         let most = self.params.max_speed;
@@ -536,10 +547,7 @@ impl Combustion {
     fn sponge(&mut self, dt: f64) {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
-        let edge = |i: usize, n: usize| {
-            let x = (i as f64 + 0.5) / n as f64;
-            smoothstep(0.38, 0.5, (x - 0.5).abs())
-        };
+        let edge = side;
         let top = (ny as f64 * 0.8) as usize;
         let rate = 30.;
         let keep: Vec<f64> = (0..nx * ny * nz).into_par_iter().map(|n| {
@@ -557,6 +565,39 @@ impl Combustion {
                 let (i, k) = (n % nx, (n / nx) % nz);
                 *x *= (-rate * edge(i, nx).max(edge(k, nz)) * dt).exp();
             });
+        }
+    }
+
+    /// Air drawn in from beyond the domain. The domain is periodic across the ground and closed
+    /// below, so without this all the gas the plume lifts must come down again inside it, and
+    /// does, down the plume's axis (a downdraft of 2 m/s that spread the flames over the
+    /// ground). A real fire draws its air from far off, sideways: here each layer's sides (the
+    /// sponge) give off as much air as the plume's upward flux (through its hot cells) gains
+    /// across the layer, less what the layer's expansion already gives, so the plume's flux is
+    /// supplied from the sides and leaves at the top.
+    fn far_field(&self, target: &mut [f64]) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let top = (ny as f64 * 0.8) as usize;
+        let heat = &self.heat.data;
+        let up: Vec<f64> = (0..top).into_par_iter().map(|j| (0..slab).map(|m| {
+            let n = j * slab + m;
+            let hot = if j > 0 { 0.5 * (heat[n] + heat[n - slab]) } else { heat[n] };
+            if hot > 50. { self.v.data[n].max(0.) } else { 0. }
+        }).sum::<f64>() * h * h).collect();
+        let weight: Vec<f64> = (0..slab).map(|m| side(m % nx, nx).max(side(m / nx, nz))).collect();
+        let total: f64 = weight.iter().sum();
+        let mut flux = 0.;
+        for j in 0..top - 1 {
+            let layer = &mut target[j * slab..(j + 1) * slab];
+            let natural = flux + layer.iter().sum::<f64>() * h * h * h;
+            let wanted = natural.max(up[j + 1]);
+            let source = (wanted - natural) / (total * h * h * h);
+            for (t, w) in layer.iter_mut().zip(&weight) {
+                *t += source * w;
+            }
+            flux = wanted;
         }
     }
 
@@ -951,18 +992,27 @@ mod tests {
     }
 
     /// How tall the flames are: the height below which 90% of their light lies (soot times a
-    /// blackbody's luminance at its temperature), every 0.05 s from 2 to 2.5 s, and its mean:
+    /// blackbody's luminance at its temperature), every 0.1 s from 2 to 3 s, and its mean:
     /// `RAYS_FIRE_PARAMS='{"cell": 0.02, "n": 64}' cargo test --release flame_height -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn flame_height() {
         let p = overridden();
         let h = p.cell;
-        let mut sim = Combustion::new(p);
+        // With `RAYS_FIRE_CACHE`, the states are kept there as a fire's are (`cached`).
+        let cache = std::env::var("RAYS_FIRE_CACHE").ok().map(std::path::PathBuf::from);
+        let mut sim = Combustion::new(p.clone());
         let (nx, ny, nz) = sim.params.size;
         let mut heights = vec![];
+        let mut lights = vec![];
+        // The rise in the hot gas at 0.15, 0.3 and 0.5 m: its mean and 90th percentile (near
+        // the axis), against McCaffrey's centreline 2.6, 3.7 and 3.8 m/s for a fire of ~30 kW.
+        let mut rises = [(0., 0.); 3];
         for k in 0..=10 {
-            sim.advance_to(2. + 0.05 * k as f64);
+            match &cache {
+                Some(dir) => sim = Combustion::cached(p.clone(), 2. + 0.1 * k as f64, Some(dir)),
+                None => sim.advance_to(2. + 0.1 * k as f64),
+            }
             let level: Vec<f64> = (0..ny).map(|j| (0..nx * nz).map(|m| {
                 let n = j * nx * nz + m;
                 sim.soot.data[n].max(0.) * crate::terrain::eruption::luminance(AMBIENT + sim.heat.data[n].max(0.))
@@ -971,9 +1021,61 @@ mod tests {
             let mut sum = 0.;
             let j = level.iter().position(|l| { sum += l; sum >= 0.9 * total }).unwrap_or(ny);
             heights.push((j as f64 + 0.5) * h);
+            lights.push(total * h * h * h);
+            for (r, z) in rises.iter_mut().zip([0.15, 0.3, 0.5]) {
+                let j = (z / h) as usize;
+                let mut v: Vec<f64> = (0..nx * nz).filter(|m| sim.heat.data[j * nx * nz + m] > 300.).map(|m| sim.v.data[j * nx * nz + m]).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                r.0 += v.iter().sum::<f64>() / v.len() as f64 / 11.;
+                r.1 += v[v.len() * 9 / 10] / 11.;
+            }
             println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
         }
-        println!("mean {:.3} m", heights.iter().sum::<f64>() / heights.len() as f64);
+        println!("mean {:.3} m, light {:.3e}", heights.iter().sum::<f64>() / heights.len() as f64, lights.iter().sum::<f64>() / lights.len() as f64);
+        for (r, z) in rises.iter().zip([0.15, 0.3, 0.5]) {
+            println!("rise at {:.2} m: mean {:.2} m/s, 90th percentile {:.2}", z, r.0, r.1);
+        }
+    }
+
+    /// The flow's structure in a saved state (`RAYS_FIRE_STATE`): by height, the mean inflow
+    /// towards the axis and rise in rings about it, and where the fuel and soot are.
+    #[test]
+    #[ignore]
+    fn flow_structure() {
+        let path = std::env::var("RAYS_FIRE_STATE").unwrap();
+        let p = overridden();
+        let sim = Combustion::load(p, std::path::Path::new(&path)).unwrap();
+        let (nx, ny, nz) = sim.params.size;
+        let h = sim.params.cell;
+        let rings = [0.1, 0.2, 0.3, 0.4, 0.5, 0.64];
+        for z in [0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8, 1.1] {
+            let j = ((z / h) as usize).min(ny - 2);
+            let mut sums = vec![(0., 0., 0., 0., 0.); rings.len()];
+            for i in 0..nx {
+                for k in 0..nz {
+                    let x = (i as f64 + 0.5) * h - 0.5 * nx as f64 * h;
+                    let y = (k as f64 + 0.5) * h - 0.5 * nz as f64 * h;
+                    let r = (x * x + y * y).sqrt();
+                    let Some(b) = rings.iter().position(|&e| r < e) else { continue };
+                    let u = 0.5 * (sim.u.at(i, j, k) + sim.u.at((i + 1) % nx, j, k));
+                    let w = 0.5 * (sim.w.at(i, j, k) + sim.w.at(i, j, (k + 1) % nz));
+                    let v = 0.5 * (sim.v.at(i, j, k) + sim.v.at(i, j + 1, k));
+                    let s = &mut sums[b];
+                    s.0 += 1.;
+                    s.1 += -(u * x + w * y) / r.max(1e-6);
+                    s.2 += v;
+                    s.3 += sim.fuel.at(i, j, k);
+                    s.4 += sim.soot.at(i, j, k);
+                }
+            }
+            let line: Vec<String> = sums.iter().zip(rings).map(|(s, e)| format!("<{:.2}: in {:+.2} up {:+.2} fuel {:.3} soot {:.3}", e, s.1 / s.0, s.2 / s.0, s.3 / s.0, s.4 / s.0)).collect();
+            println!("z {:.2}: {}", z, line.join(" | "));
+        }
+        let fastest = sim.v.data.iter().cloned().fold(0., f64::max);
+        println!("fastest rise {:.2} m/s", fastest);
     }
 
     /// How turbulent the flow is: from a saved state (`RAYS_FIRE_STATE`, a 1 cm campfire's),

@@ -3967,6 +3967,15 @@ soot formation as powers of the cell's size, so 2 cm flames are 1 cm's height an
 Found: 2 cm with detail is still a smooth wall of flame; the tongues and gaps between them are
 1 cm's own, which detail at the grid's scale doesn't make. So 2 cm is a draft, 1 cm the frame.
 
+Then the flow against measurements (`turbulence_statistics`): its eddies were as strong as the
+rise and its spectrum near -5/3 down to 4 cells, but the gas rose at half McCaffrey's speeds near
+the logs (0.8 against 2.6 m/s at 0.15 m), held back by buoyancy at 0.4 and drag everywhere. Now
+buoyancy 0.7 and no drag (2.9, 4.2, 5.3 m/s at 0.15, 0.3, 0.5 m, against 2.6, 3.7, 3.8), soot
+formation 33 for the same light (light is linear in it: the soot doesn't move the gas). Found
+on the way (`flow_structure`): in the periodic domain, what the plume lifts came down its axis
+at 2 m/s and, with the faster rise, spread the flames over the ground; so the domain's sides now
+give off the air the plume draws in at each height (`Combustion::far_field`).
+
 Next: the 1 cm simulation faster (18 minutes a simulated second on four cores; f32 fields, fused
 traces, fewer projections); the logs' glow sampled as a light and their cracks in relief; tuning
 against photographs; an animation.

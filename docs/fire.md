@@ -24,6 +24,19 @@ flames' tips end raggedly; what cools first leaves as smoke. The heat lifts the 
 it; vorticity confinement keeps the eddies the grid would lose, and air too fine for the grid
 mixes in (entrainment), so the flames end at a campfire's height.
 
+The gas rises as fast as in measured fire plumes: McCaffrey's centreline speeds for a fire of
+about 30 kW are 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m, and the simulation's fastest tenth
+of its hot gas rises at 2.9, 4.2 and 5.3 m/s (`flame_height` prints them). Its eddies are about
+as strong as the rise (rms of the velocity in the flames about 1 m/s), with a spectrum near
+Kolmogorov's -5/3 down to eddies about 4 cells across (`turbulence_statistics`, an ignored
+test, measures a saved state). Buoyancy is 0.7 of the hot gas's full lift, with no drag: an
+earlier 0.4 with drag everywhere halved the rise near the logs, so that the tongues churned in
+place instead of being stretched up. The domain is periodic across the ground, so the air the
+plume lifts would have to come down again inside it, down the fire's axis (`flow_structure`
+found 2 m/s downdrafts there, which spread the flames over the ground once the rise was
+faster); instead its sides give off air at each height as fast as the plume's upward flux grows
+there (`Combustion::far_field`), as a real fire draws its air from far off.
+
 It is simulated on a 1.28 m cube of 1 cm cells for a campfire (`resolution` 256, twice the
 cells across): coarser grids smear the tongues into a haze. On four cores that is about 18
 minutes per simulated second: 20 minutes to settle (the fire burns 2 s before its time 0), then
@@ -34,7 +47,8 @@ deterministic: the same parameters give the same flames on any machine.
 A coarser grid is a quick draft: `"resolution": 128` (2 cm cells) settles in about a minute
 and takes a few seconds a frame. Its mixing and soot are calibrated so its flames are as tall
 and as bright as at 1 cm (`Fire::combustion`; `flame_height`, an ignored test, measures the
-height below which 90% of the light lies: 0.27 m on both), but it draws them as a smooth wall
+height below which 90% of the light lies, averaged over a second: 0.30 m at 1 cm and 0.27 m at
+2 cm, the same light), but it draws them as a smooth wall
 of flame, without 1 cm's separate tongues and dark gaps between them.
 
 `"detail"` draws the flames that many times finer than the simulation's cells, synthesising the

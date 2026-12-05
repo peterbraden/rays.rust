@@ -64,6 +64,9 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     if s.render.motion {
         crate::motion::begin_sample(crate::kernels::sample_time(s, pixel as usize, sample as usize));
     }
+    // What the kernels' record says of the path (`Flags`): the truth for it, which on the
+    // device may have changed since the host last saw it.
+    let came = Flags::decode(p.state.y);
     let flags = p.state.y & !(PATH_HOST | PATH_ACTIVE);
     next.state.y = flags;
     next.state.z = 0;
@@ -86,13 +89,13 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         beta: Color::new(p.beta.x as f64, p.beta.y as f64, p.beta.z as f64),
         l: Color::black(),
         depth,
-        specular: p.state.y & PATH_SPECULAR != 0,
-        lights_counted: p.state.y & PATH_LIGHTS_COUNTED != 0,
-        directional: p.state.y & PATH_DIRECTIONAL != 0,
+        specular: came.specular,
+        lights_counted: came.lights_counted,
+        directional: came.directional,
         prev_pdf: p.d.w as f64,
-        scattered: p.state.y & PATH_SCATTERED != 0,
-        volume: volume_state(flat, p.state.y),
-        diffused: diffused(flat, p.state.y),
+        scattered: came.scattered,
+        volume: came.volume(flat),
+        diffused: came.diffused(flat),
         done: false,
         defer: defer && !host_shapes(flat),
         deferred: Vec::new(),
@@ -171,7 +174,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
             let side = if ray.rd.dot(&hit.geometric) < 0. { hit.geometric } else { -hit.geometric };
             let from = hit.point - origin;
             next.o = f32s(&(from + side * (4e-6 * (1. + from.amax())))).extend(p.o.w);
-            next.state.y = (p.state.y & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | pathtrace::PATH_DEFERRED | pathtrace::PATH_SHADOWS_ONLY;
+            next.state.y = came.shadows_only();
         }
         return next;
     }
@@ -192,14 +195,14 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     }
     next.d = f32s(&v.ray.rd).extend(v.prev_pdf as f32);
     next.beta = f32s(&v.beta.rgb).extend(v.depth as f32);
-    let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+    let went = Flags { specular: v.specular, scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, media: came.media };
     // (A surface leaves what the path has done in media as it was; a collision in a medium
     // the host walks counts there.)
-    let media = match flat.shape_of(prim) {
-        Some(k) if flat.shapes[k].0.geometry.is_stochastic() => host_medium_flags(flat, p.state.y, k, v.volume.0),
-        _ => p.state.y,
+    let went = match flat.shape_of(prim) {
+        Some(k) if flat.shapes[k].0.geometry.is_stochastic() => went.scattered_in_host_medium(flat, k, v.volume.0),
+        _ => went,
     };
-    next.state.y = (media & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN)) | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(v.specular, PATH_SPECULAR) | flag(v.scattered, PATH_SCATTERED) | flag(v.lights_counted, PATH_LIGHTS_COUNTED) | flag(v.directional, PATH_DIRECTIONAL);
+    next.state.y = went.encode(deferring);
     next
 }
 
@@ -317,9 +320,88 @@ fn host_medium_flags(flat: &FlatScene, flags: u32, k: usize, scatterings: u32) -
 /// left it, for the scene's own code to walk the media the host does: before a round's
 /// intersection, and a vertex's shadow rays (`left`).
 pub fn resume_path(flat: &FlatScene, flags: u32, left: bool) {
-    let (scatterings, scale) = volume_state(flat, flags);
+    let f = Flags::decode(flags);
+    let (scatterings, scale) = f.volume(flat);
     crate::volume::resume_path(scatterings, scale, left);
-    crate::volume::set_diffused(diffused(flat, flags));
+    crate::volume::set_diffused(f.diffused(flat));
+}
+
+/// What the kernels' record keeps of a path in its flags (`PathState::state.y`) that the
+/// host reads and writes back, decoded in one place (`decode`) and encoded in one (`encode`,
+/// `shadows_only`), so that the host's vertices and the kernels agree on every bit
+/// (`test_the_hosts_flags_are_the_kernels`). The record is the truth for these: on the device
+/// a path takes bounces between the host's visits, which change them, so the host decodes
+/// them at each visit rather than keeping its own copy (`path`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flags {
+    /// Its last vertex scattered specularly (`PATH_SPECULAR`).
+    pub specular: bool,
+    /// It has scattered off a rough surface, so GGX is regularised (`PATH_SCATTERED`).
+    pub scattered: bool,
+    /// Its last vertex counted the lights by sampling them (`PATH_LIGHTS_COUNTED`), and only
+    /// the distant ones (`PATH_DIRECTIONAL`).
+    pub lights_counted: bool,
+    pub directional: bool,
+    /// What it has done in media, as the kernels keep it (`PATH_MEDIA | PATH_PROVEN`): the
+    /// medium it last scattered in, how many times in all, and whether a walk has met a
+    /// density over its bound. Read by `volume` and `diffused`.
+    pub media: u32,
+}
+
+/// The flags the host keeps of a path that goes on from its vertex; the others are the
+/// kernels' own and are cleared there (`FLAGS_THE_HOST_CLEARS`).
+pub const FLAGS_THE_HOST_KEEPS: u32 = PATH_ACTIVE | PATH_SPECULAR | PATH_SCATTERED | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL
+    | pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN | pathtrace::PATH_DEFERRED;
+
+/// The kernels' flags a host vertex clears: the path is no longer waiting for it
+/// (`PATH_HOST`); its light hasn't yet been added (`PATH_ADDED`); its next vertex takes no
+/// probe's share (`PATH_SUN_SHARED`: a host vertex is a surface's, or a medium's that sends no
+/// probes, `volume::without_probes`); and it isn't ending (`PATH_SHADOWS_ONLY`, but see
+/// `Flags::shadows_only`).
+pub const FLAGS_THE_HOST_CLEARS: u32 = PATH_HOST | pathtrace::PATH_ADDED | pathtrace::PATH_SUN_SHARED | pathtrace::PATH_SHADOWS_ONLY;
+
+impl Flags {
+    /// A path's flags as the kernels' record has them.
+    pub fn decode(flags: u32) -> Flags {
+        Flags {
+            specular: flags & PATH_SPECULAR != 0,
+            scattered: flags & PATH_SCATTERED != 0,
+            lights_counted: flags & PATH_LIGHTS_COUNTED != 0,
+            directional: flags & PATH_DIRECTIONAL != 0,
+            media: flags & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN),
+        }
+    }
+
+    /// The record's flags for a path that goes on from the host's vertex with these: active,
+    /// with its sun's and sky's shadow rays left to the next round if `deferring`.
+    pub fn encode(&self, deferring: bool) -> u32 {
+        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+        self.media | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(self.specular, PATH_SPECULAR)
+            | flag(self.scattered, PATH_SCATTERED) | flag(self.lights_counted, PATH_LIGHTS_COUNTED) | flag(self.directional, PATH_DIRECTIONAL)
+    }
+
+    /// The record's flags for a path that ended at the host's vertex but for the shadow rays
+    /// it left to the next round, which traces them alone (`PATH_SHADOWS_ONLY`).
+    pub fn shadows_only(&self) -> u32 {
+        self.media | PATH_ACTIVE | pathtrace::PATH_DEFERRED | pathtrace::PATH_SHADOWS_ONLY
+    }
+
+    /// How many times it has scattered in media, and the factor that left on their densities
+    /// (`volume_state`).
+    pub fn volume(&self, flat: &FlatScene) -> (u32, f64) {
+        volume_state(flat, self.media)
+    }
+
+    /// Whether it has gathered the sunlight diffused through a medium (`diffused`).
+    pub fn diffused(&self, flat: &FlatScene) -> bool {
+        diffused(flat, self.media)
+    }
+
+    /// As after scattering in the medium the host walks as shape `k` of `FlatScene::shapes`,
+    /// `scatterings` times in all (`host_medium_flags`).
+    pub fn scattered_in_host_medium(self, flat: &FlatScene, k: usize, scatterings: u32) -> Flags {
+        Flags { media: host_medium_flags(flat, self.media, k, scatterings) & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN), ..self }
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +464,87 @@ mod deferred_tests {
         }
         assert_eq!(pathtrace::pack_distance(1e30), pathtrace::DISTANCE_UNBOUNDED);
         assert!(pathtrace::unpack_distance(pathtrace::DISTANCE_UNBOUNDED) > 1e38);
+    }
+}
+
+#[cfg(test)]
+mod flags_tests {
+    use super::*;
+    use crate::scenefile::SceneFile;
+
+    /// Every flag in the kernels' record is either kept by a host vertex or cleared there,
+    /// never both, and the shader has no flag this side doesn't know: a new one must be
+    /// classified (`FLAGS_THE_HOST_KEEPS`, `FLAGS_THE_HOST_CLEARS`).
+    #[test]
+    fn test_every_path_flag_is_kept_or_cleared_by_the_host() {
+        assert_eq!(FLAGS_THE_HOST_KEEPS & FLAGS_THE_HOST_CLEARS, 0);
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/pathtrace/src/lib.rs")).unwrap();
+        let named: Vec<&str> = source.lines()
+            .filter_map(|l| l.strip_prefix("pub const PATH_"))
+            .filter_map(|l| l.split(':').next())
+            .filter(|n| !n.ends_with("_SHIFT"))
+            .collect();
+        let value = |n: &str| match n {
+            "ACTIVE" => PATH_ACTIVE, "SPECULAR" => PATH_SPECULAR, "SCATTERED" => PATH_SCATTERED,
+            "ADDED" => pathtrace::PATH_ADDED, "HOST" => PATH_HOST, "LIGHTS_COUNTED" => PATH_LIGHTS_COUNTED,
+            "DIRECTIONAL" => PATH_DIRECTIONAL, "SUN_SHARED" => pathtrace::PATH_SUN_SHARED, "MEDIA" => pathtrace::PATH_MEDIA,
+            "PROVEN" => pathtrace::PATH_PROVEN, "DEFERRED" => pathtrace::PATH_DEFERRED, "SHADOWS_ONLY" => pathtrace::PATH_SHADOWS_ONLY,
+            other => panic!("PATH_{} is a flag the host doesn't classify: add it to FLAGS_THE_HOST_KEEPS or FLAGS_THE_HOST_CLEARS", other),
+        };
+        let mut all = 0;
+        for n in named {
+            let v = value(n);
+            assert_eq!(v & (FLAGS_THE_HOST_KEEPS | FLAGS_THE_HOST_CLEARS), v, "PATH_{} is neither kept nor cleared", n);
+            all |= v;
+        }
+        assert_eq!(all, FLAGS_THE_HOST_KEEPS | FLAGS_THE_HOST_CLEARS);
+    }
+
+    /// Decoding a record's flags and encoding them again keeps what the host keeps, bit for
+    /// bit, and clears the rest; a path ending but for its shadow rays keeps its media.
+    #[test]
+    fn test_the_hosts_flags_are_the_kernels() {
+        let mut rng = crate::geometry::Pcg32::new(11, 3);
+        for i in 0..20_000u32 {
+            // Every combination of the low flags, and random media bits beside them.
+            let flags = (i & 0xff) | (rng.next_u32() & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN | pathtrace::PATH_DEFERRED | pathtrace::PATH_SHADOWS_ONLY));
+            let f = Flags::decode(flags);
+            let deferring = flags & pathtrace::PATH_DEFERRED != 0;
+            assert_eq!(f.encode(deferring), (flags & FLAGS_THE_HOST_KEEPS) | PATH_ACTIVE, "{:#x}", flags);
+            assert_eq!(Flags::decode(f.encode(deferring)), f);
+            let ending = f.shadows_only();
+            assert_eq!(ending & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN), flags & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN));
+            assert_eq!(ending & !(pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN), PATH_ACTIVE | pathtrace::PATH_DEFERRED | pathtrace::PATH_SHADOWS_ONLY);
+        }
+    }
+
+    /// A path that scatters in a medium the host walks, encoded and decoded again, has the
+    /// scatterings it had (up to the record's 255) and that medium's density scale for them;
+    /// what else it carries is untouched.
+    #[test]
+    fn test_scattering_in_a_host_medium_survives_the_record() {
+        let s = SceneFile::from_string(r#"{
+            "camera": { "location": [0, 1, -3], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 },
+            "objects": [ { "type": "volume", "min": [-1, -1, -1], "max": [1, 1, 1], "noise": { "scale": 1 },
+                           "g": 0.8, "similarity_after": 2 } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.media.is_empty() && flat.shapes[0].0.geometry.is_stochastic());
+        let medium = host_medium(&flat, 1).unwrap();
+        // (Its densities are reduced further from the second scattering on, so the scale
+        // tells how many scatterings the record kept.)
+        assert!(medium.density_scale(3) < medium.density_scale(1), "{} {}", medium.density_scale(1), medium.density_scale(3));
+        let before = Flags { specular: true, scattered: false, lights_counted: true, directional: false, media: pathtrace::PATH_PROVEN };
+        assert_eq!(before.volume(&flat), (0, 1.));
+        for n in [1u32, 2, 3, 7, 254, 255, 300] {
+            let after = before.scattered_in_host_medium(&flat, 0, n);
+            let back = Flags::decode(after.encode(false));
+            assert_eq!(back, after);
+            let kept = n.min(255);
+            assert_eq!(back.volume(&flat), (kept, medium.density_scale(kept)), "{} scatterings", n);
+            assert_eq!(back.diffused(&flat), medium.approximation.diffusion.is_some());
+            assert_eq!((back.specular, back.scattered, back.lights_counted, back.directional), (true, false, true, false));
+            assert_ne!(back.media & pathtrace::PATH_PROVEN, 0);
+        }
     }
 }

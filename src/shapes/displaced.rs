@@ -597,9 +597,7 @@ impl DisplacedTerrain {
             bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None };
         // Diced only as finely as parallax, silhouettes and shadows need, the rest as bumps.
         if let Some(tolerance) = detail.parallax && !eyes.is_empty() {
-            let began = web_time::Instant::now();
             let relief = terrain.relief_by_level(min_spacing);
-            crate::report::phase("displacement: relief sampled by level, for parallax", began.elapsed().as_secs_f64());
             let t = &terrain;
             terrain.levels = (0 .. nx * nz).into_par_iter().map(|k| {
                 let (w, unseen) = wanted[k];

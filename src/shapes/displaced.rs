@@ -665,9 +665,14 @@ impl DisplacedTerrain {
                 (residual, dx.hypot(dz).atan())
             }).unzip()
         }).collect();
-        let most = |pick: fn(&(Vec<f64>, Vec<f64>)) -> &Vec<f64>| (0 .. levels)
-            .map(|l| each.iter().map(|e| pick(e)[l]).fold(0., f64::max)).collect();
-        ReliefByLevel { residual: most(|e| &e.0), tilt: most(|e| &e.1) }
+        let (mut residual, mut tilt) = (vec![0.; levels], vec![0.; levels]);
+        for (r, t) in &each {
+            for l in 0 .. levels {
+                residual[l] = f64::max(residual[l], r[l]);
+                tilt[l] = f64::max(tilt[l], t[l]);
+            }
+        }
+        ReliefByLevel { residual, tilt }
     }
 
     /// The coarsest level, up to `wanted` (as the camera's pixels would have it), at which the
@@ -686,6 +691,7 @@ impl DisplacedTerrain {
     /// angle the cell's bounds subtend, how far its base's normals turn, and how far the relief
     /// diced to the level tilts the surface (`ReliefByLevel::tilt`), since rough ground is
     /// seen edge-on somewhere however it lies.
+    #[allow(clippy::too_many_arguments)]
     fn parallax_level(&self, k: usize, eyes: &[(Vector3<f64>, Option<View>)], pixel: f64, tolerance: f64,
         light: Option<&Vector3<f64>>, relief: &ReliefByLevel, wanted: u32) -> u32
     {
@@ -1788,7 +1794,9 @@ mod tests {
     #[test]
     fn test_parallax_dices_finely_only_where_relief_shows() {
         let flat = || Arc::new(HeightGrid::from_heights((-4., -4.), 1., 8, 8, vec![0.; 81]));
-        let g = || Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.01})).unwrap();
+        // (Relief of a few centimetres: millimetres would be under half a pixel even edge-on, and
+        // diced to level 0 from anywhere.)
+        let g = || Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05})).unwrap();
         let levels = |eye: Vector3<f64>, parallax: Option<f64>, light: Option<Vector3<f64>>|
             DisplacedTerrain::new(flat(), g(), false, &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, light, ..Default::default() })
                 .unwrap().levels;

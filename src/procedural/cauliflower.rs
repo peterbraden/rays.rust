@@ -188,6 +188,9 @@ impl Cauliflower {
 /// whose reach covers its point, while a whole cumulus has some 20000; growing every tree in
 /// full was a third of a cumulus scene's render, as the shadow rays of a low sun touch
 /// thousands of clouds, most only a few times.
+/// How deep `Grown::clearance` looks.
+const CLEARANCE_LEVELS: usize = 2;
+
 pub struct Grown {
     roots: Vec<Node>,
     /// The root spheres, for the burial test (`Cauliflower::buried`).
@@ -236,6 +239,33 @@ impl Grown {
             }
         }
         best
+    }
+
+    /// How far `p` is outside the reach of every root's tree (negative within one): no sphere
+    /// grown from them comes nearer, so `depth` is at most minus this.
+    /// Through the turrets grown so far, down to `CLEARANCE_LEVELS`: each subtree's spheres
+    /// are no nearer than its reach, nor than the nearer of its own sphere and its turrets'.
+    pub fn clearance(&self, tree: &Cauliflower, p: &Vector3<f64>) -> f64 {
+        let mut best = f64::INFINITY;
+        for n in &self.roots {
+            best = best.min(Self::clear_of(tree, n, p, best));
+        }
+        best
+    }
+
+    fn clear_of(tree: &Cauliflower, n: &Node, p: &Vector3<f64>, best: f64) -> f64 {
+        let dist = (p - n.sphere.centre).norm();
+        let reach = dist - n.sphere.radius * tree.reach[n.level as usize];
+        // Nothing nearer than found already, or as deep as it looks.
+        if reach >= best || n.level as usize >= CLEARANCE_LEVELS {
+            return reach;
+        }
+        let Some(children) = n.children.get() else { return reach };
+        let mut nearest = (dist - n.sphere.radius).min(best);
+        for c in children.iter() {
+            nearest = nearest.min(Self::clear_of(tree, c, p, nearest));
+        }
+        reach.max(nearest)
     }
 
     fn visit(&self, tree: &Cauliflower, n: &Node, p: &Vector3<f64>, enough: f64, best: &mut f64) {
@@ -705,6 +735,26 @@ impl crate::volume::DensityField for Cumulus {
     fn majorant(&self) -> f64 {
         self.max_density
     }
+
+    /// Clear air where the point looked up, leaned and frayed, stays beyond the surface's
+    /// margin of every root's reach (`Grown::clearance`), and below the base going down; delta
+    /// tracking skips it rather than stepping through the box's empty corners and sky.
+    fn majorant_from(&self, p: &Vector3<f64>, d: &Vector3<f64>) -> (f64, f64) {
+        if p.y <= self.base && d.y <= 0. {
+            return (0., f64::INFINITY);
+        }
+        // The fraying moves a point by at most √3 wisps for noise in [-1, 1], which it is only
+        // roughly within: a quarter more. The lean moves it `lean` per metre of height, so the
+        // looked-up point moves at most 1 + lean per metre along the ray.
+        let frayed = 1.25 * 3f64.sqrt() * self.surface.wisps;
+        let u = p - self.wind * (self.lean * (p.y - self.base));
+        let clear = self.grown.clearance(&self.tree, &u) - frayed - self.surface.margin();
+        if clear > 0. {
+            (0., clear / (1. + self.lean))
+        } else {
+            (self.max_density, self.surface.margin() + frayed)
+        }
+    }
 }
 
 /// The direction turrets grow (`up`), and two unit vectors across it: computed once for a whole
@@ -746,6 +796,45 @@ mod tests {
                     all_spheres_of(c, &child, level + 1, up, out, roots, from);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_cumulus_majorant_bounds_density() {
+        let tree = Cauliflower::cumulus();
+        for (k, c) in [
+            Cumulus::new(Cauliflower::cumulus(), Surface::new(80), crate::na::Vector2::new(0., 0.), 1000., 900., 1800., 0.35, 0.8, 0.25, crate::na::Vector2::new(1., 0.2), 3),
+            Cumulus::tower(tree, Surface::new(81), crate::na::Vector2::new(100., -50.), 800., 1200., 5000., 0.35, 0.1, crate::na::Vector2::new(0., 1.), Some(5000.), 4),
+        ].into_iter().enumerate() {
+            use crate::volume::DensityField;
+            let b = c.bounds();
+            let mut rng = crate::geometry::Pcg32::new(7, k as u64);
+            let (mut skipped, mut checked) = (0., 0);
+            // Grow turrets as renders do, by looking the density up, so the bound descends.
+            for _ in 0..20000 {
+                let p = Vector3::new(b.min.x + rng.next_f64() * (b.max.x - b.min.x), b.min.y + rng.next_f64() * (b.max.y - b.min.y),
+                                     b.min.z + rng.next_f64() * (b.max.z - b.min.z));
+                c.density(&p);
+            }
+            for _ in 0..4000 {
+                let p = Vector3::new(b.min.x + rng.next_f64() * (b.max.x - b.min.x), b.min.y - 200. + rng.next_f64() * (b.max.y - b.min.y + 400.),
+                                     b.min.z + rng.next_f64() * (b.max.z - b.min.z));
+                let d = Vector3::new(rng.next_f64() - 0.5, rng.next_f64() - 0.5, rng.next_f64() - 0.5).normalize();
+                let (bound, length) = c.majorant_from(&p, &d);
+                assert!(length > 0.);
+                if bound == 0. {
+                    skipped += length.min(1e4);
+                }
+                let reach = length.min(b.max.y - b.min.y + 1e4);
+                for i in 0..40 {
+                    let q = p + d * (reach * i as f64 / 40.);
+                    assert!(c.density(&q) <= bound, "density {} over {} at {:?}, {:?} along {:?}", c.density(&q), bound, q, i, d);
+                    checked += 1;
+                }
+            }
+            // It does skip: on average hundreds of metres a lookup.
+            assert!(skipped / 4000. > 100., "skips {} m a lookup", skipped / 4000.);
+            assert!(checked > 0);
         }
     }
 

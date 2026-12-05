@@ -37,20 +37,9 @@ use crate::noise::{worley_hash, PerlinNoise};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex;
 
-pub const GRAVITY: f64 = 9.81;
-/// Specific heat of dry air at constant pressure, J/(kg K); its gas constant; latent heat of
-/// vaporisation, J/kg.
-const CP: f64 = 1005.;
-const RD: f64 = 287.;
-const LV: f64 = 2.5e6;
-/// Latent heat of fusion, J/kg.
-const LF: f64 = 3.34e5;
-/// Between these temperatures (K) cloud is mixed-phase, all water above and all ice below
-/// (homogeneous freezing at about -38 °C).
-const FREEZING: f64 = 273.15;
-const GLACIATED: f64 = 235.15;
-const P0: f64 = 1e5;
-const KAPPA: f64 = RD / CP;
+// The air's thermodynamics, shared with the weather's soundings (`weather::thermo`).
+pub use crate::weather::thermo::{exner_of, ice_fraction, pressure_at, saturation_mixing_ratio, saturation_mixing_ratio_ice, GRAVITY};
+use crate::weather::thermo::{CP, LF, LV, RD};
 /// Kessler's autoconversion: cloud water beyond this (kg/kg) turns to rain at this rate (per
 /// second), the rain falling straight out. Without it, cloud water piles up in the layer
 /// beneath the inversion.
@@ -70,36 +59,6 @@ const SMAGORINSKY: f64 = 0.18;
 const MIXING_DEPTH: f64 = 100.;
 /// Density of air near the ground, kg/m³, for turning fluxes into rates.
 const AIR_DENSITY: f64 = 1.15;
-
-/// Pressure (Pa) at height `z` (m) above ground where the pressure is `surface`, with the
-/// standard atmosphere's lapse rate.
-pub fn pressure_at(z: f64, surface: f64) -> f64 {
-    surface * (1. - 2.25577e-5 * z).max(0.01).powf(5.25588)
-}
-
-/// The Exner function (p/p₀)^κ: temperature over potential temperature, at pressure `p`.
-pub fn exner_of(p: f64) -> f64 {
-    (p / P0).powf(KAPPA)
-}
-
-/// Saturation mixing ratio (kg/kg) over water at temperature `t` (K) and pressure `p` (Pa),
-/// by Tetens' formula.
-pub fn saturation_mixing_ratio(t: f64, p: f64) -> f64 {
-    380.2 / p * (17.67 * (t - 273.15) / (t - 29.65)).exp()
-}
-
-/// Saturation mixing ratio over ice (Magnus's formula over ice), kg/kg.
-pub fn saturation_mixing_ratio_ice(t: f64, p: f64) -> f64 {
-    let c = t - 273.15;
-    380.2 / p * (22.46 * c / (272.62 + c)).exp()
-}
-
-/// The share of a cloud's condensate that is ice at temperature `t`: none above freezing, all
-/// below about -38 °C, linear between (the diagnostic mixed phase of bulk models, eg. the
-/// ECMWF's).
-pub fn ice_fraction(t: f64) -> f64 {
-    ((FREEZING - t) / (FREEZING - GLACIATED)).clamp(0., 1.)
-}
 
 /// A quantity given at points (heights, or times), linear between them and constant beyond.
 #[derive(Debug, Clone, PartialEq)]

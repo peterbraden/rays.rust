@@ -14,6 +14,11 @@ env:
   # checks, and drop debug info (it only slows linking and bloats the cache).
   CARGO_PROFILE_DEV_OPT_LEVEL: 2
   CARGO_PROFILE_DEV_DEBUG: 0
+  # The release profile's fat LTO in one codegen unit makes every release build here take
+  # minutes, for renders of a few seconds: CI builds release in parallel, without LTO (the
+  # same pictures; only the speed of the binary differs).
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
 jobs:
   lint:
@@ -27,15 +32,31 @@ jobs:
       run: cargo clippy -- -D errors
 
   test:
+    # In three parts on runners of their own, by the tests' names: in one, the suite took nine
+    # minutes on four cores, a few long simulations (a cumulus day, full-scale worlds) most of it.
+    # The parts are disjoint and together the whole: names with "terrain::", then those with
+    # "procedural::" but not "terrain::", then the rest (with the doctests and the command line's).
+    name: test (${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - part: terrain
+          args: "--lib -- terrain::"
+        - part: procedural
+          args: "--lib -- procedural:: --skip terrain::"
+        - part: rest
+          args: "-- --skip terrain:: --skip procedural::"
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
     - name: Build tests
       run: cargo test --no-run
     - name: Run tests
-      run: cargo test
+      run: cargo test ${{ matrix.args }}
     - name: Build the library without the command line
+      if: matrix.part == 'rest'
       run: cargo check --lib --no-default-features
 
   examples:
@@ -52,8 +73,50 @@ jobs:
     - name: Run examples
       run: for f in demo/*.json; do ./target/release/rays --width 60 --height 40 $f; done
 
+  shaders:
+    # The GPU shader (shaders/, rust-gpu on its pinned nightly), built once for the jobs that
+    # need it and kept between runs by a hash of its sources (scripts/shader-sources.sh, as
+    # build.rs checks), so a change that doesn't touch the shader doesn't rebuild it.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Key the shader by its sources
+      id: key
+      run: echo "key=gpu-shader-$(cat scripts/build-shaders.sh | sha256sum | cut -c1-8)-$(scripts/shader-sources.sh | sha256sum | cut -c1-32)-$(git rev-parse HEAD:vendor/wgpu | cut -c1-12)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v5
+      id: cache
+      with:
+        path: |
+          src/gpu/pathtrace.spv
+          src/gpu/pathtrace.wgsl
+          src/gpu/pathtrace-rq.wgsl
+          src/gpu/pathtrace.spv.sources
+        key: ${{ steps.key.outputs.key }}
+    - name: Fetch naga and the shaders' toolchain
+      if: steps.cache.outputs.cache-hit != 'true'
+      # Before rust-cache, which reads the shaders' workspace (naga is in the submodule).
+      run: git submodule update --init --depth 1 vendor/wgpu && (cd shaders && rustup toolchain install)
+    - uses: Swatinem/rust-cache@v2
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        workspaces: shaders -> target
+    - name: Build the GPU shader
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: scripts/build-shaders.sh
+    - uses: actions/upload-artifact@v7
+      with:
+        name: gpu-shader
+        path: |
+          src/gpu/pathtrace.spv
+          src/gpu/pathtrace.wgsl
+          src/gpu/pathtrace-rq.wgsl
+          src/gpu/pathtrace.spv.sources
+        if-no-files-found: error
+        retention-days: 1
+
   gpu:
     # The GPU path tracer (--features gpu) on Mesa's software Vulkan driver, lavapipe.
+    needs: shaders
     runs-on: ubuntu-latest
     # lavapipe at 128-bit vectors. On runners with an AMD EPYC 9V45 (Zen 5; Mesa 26.0.8 on
     # LLVM 21) the kernels as rust-gpu's SPIR-V render a few percent too bright at the
@@ -71,13 +134,12 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
+    - name: Fetch the GPU shader
+      # Not committed: built by the shaders job (build.rs finds it matches its sources).
+      uses: actions/download-artifact@v8
       with:
-        workspaces: |
-          . -> target
-          shaders -> target
-    - name: Build the GPU shader
-      # Not committed: built from shaders/ on the nightly they pin (build.rs would too, unseen).
-      run: (cd shaders && rustup toolchain install) && scripts/build-shaders.sh
+        name: gpu-shader
+        path: src/gpu
     - name: Install lavapipe
       run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
     - name: Install Clippy
@@ -112,6 +174,7 @@ jobs:
   web:
     # The browser version (web/): the library for wasm32, rendering through WebGPU in headless
     # Chromium (SwiftShader), compared with the native GPU renderer's image of the same scene.
+    needs: shaders
     runs-on: ubuntu-latest
     # (The native one on lavapipe at 128-bit vectors, without AVX-512: see the gpu job.)
     env:
@@ -120,17 +183,22 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
+    - name: Fetch the GPU shader
+      # Not committed: built by the shaders job (build.rs finds it matches its sources).
+      uses: actions/download-artifact@v8
       with:
-        workspaces: |
-          . -> target
-          shaders -> target
-    - name: Build the GPU shader
-      # Not committed: built from shaders/ on the nightly they pin (build.rs would too, unseen).
-      run: (cd shaders && rustup toolchain install) && scripts/build-shaders.sh
+        name: gpu-shader
+        path: src/gpu
     - name: Check the library builds for wasm32
       run: rustup target add wasm32-unknown-unknown && cargo check --lib --no-default-features --features gpu --target wasm32-unknown-unknown
+    - name: Find wasm-bindgen's version
+      id: bindgen
+      run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' web/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
     - name: Install wasm-bindgen
-      run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' web/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+      # A prebuilt binary, rather than compiling it.
+      uses: taiki-e/install-action@v2
+      with:
+        tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
     - name: Build the browser version
       run: scripts/build-web.sh
     - name: Install Chromium and lavapipe

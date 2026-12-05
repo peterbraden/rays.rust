@@ -163,7 +163,7 @@ pub struct SkyMaterial {
     rayleigh_thickness: f64,
     
     /// Scale height for Mie scattering in meters
-    mie_thickness: f64,
+    pub(crate) mie_thickness: f64,
     
     /// Overall brightness/intensity of the sky
     brightness: f64,
@@ -172,10 +172,19 @@ pub struct SkyMaterial {
     rayleigh_coefficients: Vector3<f64>,
     
     /// Mie scattering coefficient (wavelength-independent)
-    mie_coefficient: f64,
+    pub(crate) mie_coefficient: f64,
     
     /// Mie anisotropy factor (controls the size of the glow around the sun)
     mie_anisotropy: f64,
+
+    /// The aerosol's colour: its Ångström exponent α, its scattering going as (λ / 550 nm)^-α
+    /// (0 grey; about 1.3 for continental haze, 1.5 or more for smoke and smog, nearer 0 for
+    /// sea salt and dust), and its extinction over its scattering at 680, 550 and 440 nm (one
+    /// over its single-scattering albedo; 1.1 in each by default), so that soot absorbs and
+    /// dust absorbs the blue (A. Ångström, "On the atmospheric transmission of sun radiation and
+    /// on dust in the air", Geografiska Annaler 11, 1929; Hess, Koepke and Schult 1998, OPAC).
+    pub(crate) mie_angstrom: f64,
+    pub(crate) mie_extinction: Vector3<f64>,
 
     /// Ozone's absorption coefficients per channel (zero to leave it out).
     ozone: Vector3<f64>,
@@ -375,7 +384,7 @@ impl SkyMaterial {
             sun_direction: direction.normalize(), brightness,
             rayleigh_thickness: self.rayleigh_thickness, mie_thickness: self.mie_thickness,
             rayleigh_coefficients: self.rayleigh_coefficients, mie_coefficient: self.mie_coefficient,
-            mie_anisotropy: self.mie_anisotropy, ozone: self.ozone,
+            mie_anisotropy: self.mie_anisotropy, mie_angstrom: self.mie_angstrom, mie_extinction: self.mie_extinction, ozone: self.ozone,
             sun_table: std::sync::OnceLock::new(),
             multiple_scattering: self.multiple_scattering, ground_albedo: self.ground_albedo,
             ms_table: std::sync::OnceLock::new(), spectral_ms: std::sync::OnceLock::new(),
@@ -513,20 +522,22 @@ fn bin_picks(lambda: f64) -> [(usize, f64); 2] {
 struct Channels {
     rayleigh: Vector3<f64>,
     ozone: Vector3<f64>,
-    mie: f64,
+    /// The aerosol's scattering and extinction coefficients.
+    mie: Vector3<f64>,
+    mie_extinction: Vector3<f64>,
 }
 
 impl Channels {
     /// The scattering coefficient times a step, from that step's optical depths. Ozone only
     /// absorbs.
     fn scattered(&self, d: Depths) -> Vector3<f64> {
-        self.rayleigh * d.r + Vector3::repeat(self.mie * d.m)
+        self.rayleigh * d.r + self.mie * d.m
     }
 
     /// The transmittance for accumulated optical depths: Rayleigh scattering, Mie scattering
-    /// and absorption (extinction 1.1 times scattering), and ozone absorption.
+    /// and absorption (`SkyMaterial::mie_extinction`), and ozone absorption.
     fn transmittance(&self, d: Depths) -> Vector3<f64> {
-        (self.rayleigh * d.r + Vector3::repeat(self.mie * 1.1 * d.m) + self.ozone * d.o).map(|t| (-t).exp())
+        (self.rayleigh * d.r + self.mie_extinction * d.m + self.ozone * d.o).map(|t| (-t).exp())
     }
 }
 
@@ -552,7 +563,25 @@ pub struct Air<'a> {
 
 impl SkyMaterial {
     fn rgb_channels(&self) -> Channels {
-        Channels { rayleigh: self.rayleigh_coefficients, ozone: self.ozone, mie: self.mie_coefficient }
+        let mie = self.mie_rgb();
+        Channels { rayleigh: self.rayleigh_coefficients, ozone: self.ozone, mie, mie_extinction: mie.component_mul(&self.mie_extinction) }
+    }
+
+    /// The aerosol's scattering coefficient at `lambda` nm (Ångström's law about 550 nm).
+    fn mie_at(&self, lambda: f64) -> f64 {
+        self.mie_coefficient * (lambda / 550.).powf(-self.mie_angstrom)
+    }
+
+    /// Its scattering at the red, green and blue channels' 680, 550 and 440 nm.
+    pub fn mie_rgb(&self) -> Vector3<f64> {
+        Vector3::new(self.mie_at(680.), self.mie_coefficient, self.mie_at(440.))
+    }
+
+    /// Its extinction over its scattering at `lambda` nm, linear between the channels'.
+    fn mie_extinction_at(&self, lambda: f64) -> f64 {
+        let e = self.mie_extinction;
+        let l = lambda.clamp(440., 680.);
+        if l >= 550. { e.y + (e.x - e.y) * (l - 550.) / 130. } else { e.z + (e.y - e.z) * (l - 440.) / 110. }
     }
 
     /// The Rayleigh coefficient at `lambda` nm: a quadratic in log β against log λ through the
@@ -587,7 +616,8 @@ impl SkyMaterial {
         Channels {
             rayleigh: Vector3::from(lambda.map(|l| self.rayleigh_at(l))),
             ozone: Vector3::from(lambda.map(|l| if ozone { crate::spectrum::atmosphere::ozone_absorption(l) } else { 0. })),
-            mie: self.mie_coefficient,
+            mie: Vector3::from(lambda.map(|l| self.mie_at(l))),
+            mie_extinction: Vector3::from(lambda.map(|l| self.mie_at(l) * self.mie_extinction_at(l))),
         }
     }
 
@@ -714,7 +744,7 @@ impl<'a> Air<'a> {
             // And on through the rest of the step.
             depth = depth + here * 0.5;
         }
-        (rayleigh_sum.component_mul(&self.c.rayleigh), mie_sum * self.c.mie, multiple_sum)
+        (rayleigh_sum.component_mul(&self.c.rayleigh), mie_sum.component_mul(&self.c.mie), multiple_sum)
     }
 
     /// For light reaching `origin` along the unit direction `d` from `distance` away: the
@@ -764,7 +794,7 @@ impl<'a> Air<'a> {
             mie += attenuation * here.m;
             depth = depth + here * 0.5;
         }
-        let inscattered = self.apply_phase(d, rayleigh.component_mul(&self.c.rayleigh), mie * self.c.mie, multiple)
+        let inscattered = self.apply_phase(d, rayleigh.component_mul(&self.c.rayleigh), mie.component_mul(&self.c.mie), multiple)
             * SKY_CALIBRATION;
         (self.c.transmittance(depth), inscattered)
     }
@@ -787,7 +817,7 @@ impl<'a> Air<'a> {
             let here = self.sky.depths((p - self.sky.earth.center).norm() - self.sky.earth.radius, step);
             depth = depth + here * 0.5;
             let lit = self.c.transmittance(depth + self.sky.sun_depths_at(&p));
-            let scattered = self.c.rayleigh * (here.r * rayleigh) + Vector3::repeat(self.c.mie * here.m * mie);
+            let scattered = self.c.rayleigh * (here.r * rayleigh) + self.c.mie * here.m * mie;
             depth = depth + here * 0.5;
             (t, step, lit.component_mul(&scattered).component_mul(&self.sun) * scale)
         }).collect()
@@ -1291,7 +1321,9 @@ pub struct AirExport {
     pub mie_thickness: f64,
     pub brightness: f64,
     pub rayleigh: Vector3<f64>,
-    pub mie: f64,
+    /// The aerosol's scattering and extinction coefficients per channel.
+    pub mie: Vector3<f64>,
+    pub mie_extinction: Vector3<f64>,
     pub mie_anisotropy: f64,
     pub ozone: Vector3<f64>,
     /// `sun_depths_at`'s table: `SUN_TABLE_ALTITUDES` rows of `SUN_TABLE_ANGLES` depths
@@ -1313,8 +1345,8 @@ impl SkyMaterial {
         AirExport {
             earth_centre: self.earth.center, earth_radius: self.earth.radius, atmosphere_radius: self.atmosphere.radius,
             sun_direction: self.sun_direction, rayleigh_thickness: self.rayleigh_thickness, mie_thickness: self.mie_thickness,
-            brightness: self.brightness, rayleigh: self.rayleigh_coefficients, mie: self.mie_coefficient,
-            mie_anisotropy: self.mie_anisotropy, ozone: self.ozone,
+            brightness: self.brightness, rayleigh: self.rayleigh_coefficients, mie: self.mie_rgb(),
+            mie_extinction: self.rgb_channels().mie_extinction, mie_anisotropy: self.mie_anisotropy, ozone: self.ozone,
             sun_table: self.sun_table.get().unwrap().iter().map(|d| [d.r, d.m, d.o]).collect(),
             multiple: self.multiple_scattering.then(|| self.rgb_ms().psi.clone()),
             lut: None, moon: None,
@@ -1481,6 +1513,13 @@ pub fn parse_sky_params(o: &Value) -> SkyMaterial {
         rayleigh_coefficients,
         mie_coefficient,
         mie_anisotropy,
+        mie_angstrom: SceneFile::parse_number(&o["mie_angstrom"], 0.),
+        // `mie_albedo`, a number or [r, g, b]: the aerosol's single-scattering albedo.
+        mie_extinction: match &o["mie_albedo"] {
+            Value::Null => Vector3::repeat(1.1),
+            Value::Number(n) => Vector3::repeat(1. / n.as_f64().unwrap_or(1.).clamp(0.05, 1.)),
+            _ => SceneFile::parse_color_def(o, "mie_albedo", Color::white()).rgb.map(|w| 1. / w.clamp(0.05, 1.)),
+        },
         sun_table: std::sync::OnceLock::new(),
         ozone: if o["ozone"].as_bool() == Some(false) { Vector3::zeros() } else { Vector3::from(OZONE_ABSORPTION) },
         multiple_scattering: o["multiple_scattering"].as_bool().unwrap_or(true),
@@ -1526,6 +1565,7 @@ pub fn table_file(dir: &str, o: &Value) -> String {
     let parameters = format!("{:?}", (
         (s.atmosphere.center, s.atmosphere.radius, s.earth.center, s.earth.radius, s.sun_direction),
         (s.rayleigh_thickness, s.mie_thickness, s.brightness, s.rayleigh_coefficients, s.mie_coefficient, s.mie_anisotropy),
+        (s.mie_angstrom, s.mie_extinction),
         (s.ozone, s.multiple_scattering, s.ground_albedo, LUT_ALTITUDES, width, height)));
     let key = crate::world::key(&["sky tables", TABLE_FILE_VERSION, &parameters]);
     std::path::Path::new(dir).join(format!("sky-{}.bin", key)).to_string_lossy().into_owned()
@@ -2026,6 +2066,8 @@ mod tests {
             rayleigh_coefficients: Vector3::new(DEFAULT_RAYLEIGH_R, DEFAULT_RAYLEIGH_G, DEFAULT_RAYLEIGH_B),
             mie_coefficient: DEFAULT_MIE_COEFFICIENT,
             mie_anisotropy: DEFAULT_MIE_ANISOTROPY,
+            mie_angstrom: 0.,
+            mie_extinction: Vector3::repeat(1.1),
             sun_table: Default::default(),
             ozone: Vector3::zeros(),
             multiple_scattering: false,
@@ -2071,6 +2113,8 @@ mod tests {
             rayleigh_coefficients: Vector3::new(DEFAULT_RAYLEIGH_R, DEFAULT_RAYLEIGH_G, DEFAULT_RAYLEIGH_B),
             mie_coefficient: DEFAULT_MIE_COEFFICIENT,
             mie_anisotropy: DEFAULT_MIE_ANISOTROPY,
+            mie_angstrom: 0.,
+            mie_extinction: Vector3::repeat(1.1),
             sun_table: Default::default(),
             ozone: Vector3::zeros(),
             multiple_scattering: false,
@@ -2132,6 +2176,8 @@ mod tests {
             rayleigh_coefficients: Vector3::new(DEFAULT_RAYLEIGH_R, DEFAULT_RAYLEIGH_G, DEFAULT_RAYLEIGH_B),
             mie_coefficient: DEFAULT_MIE_COEFFICIENT,
             mie_anisotropy: DEFAULT_MIE_ANISOTROPY,
+            mie_angstrom: 0.,
+            mie_extinction: Vector3::repeat(1.1),
             sun_table: Default::default(),
             ozone: Vector3::zeros(),
             multiple_scattering: false,
@@ -2159,6 +2205,8 @@ mod tests {
             rayleigh_coefficients: Vector3::new(DEFAULT_RAYLEIGH_R, DEFAULT_RAYLEIGH_G, DEFAULT_RAYLEIGH_B),
             mie_coefficient: DEFAULT_MIE_COEFFICIENT,
             mie_anisotropy: DEFAULT_MIE_ANISOTROPY,
+            mie_angstrom: 0.,
+            mie_extinction: Vector3::repeat(1.1),
             sun_table: Default::default(),
             ozone: Vector3::zeros(),
             multiple_scattering: false,
@@ -2188,6 +2236,8 @@ mod tests {
             rayleigh_coefficients: Vector3::new(DEFAULT_RAYLEIGH_R, DEFAULT_RAYLEIGH_G, DEFAULT_RAYLEIGH_B),
             mie_coefficient: DEFAULT_MIE_COEFFICIENT,
             mie_anisotropy: DEFAULT_MIE_ANISOTROPY,
+            mie_angstrom: 0.,
+            mie_extinction: Vector3::repeat(1.1),
             sun_table: Default::default(),
             ozone: Vector3::zeros(),
             multiple_scattering: false,
@@ -2343,6 +2393,30 @@ mod tests {
         let rgb = sky.rgb_air().c.transmittance(sky.sun_depths_at(&p));
         let spectral = air.c.transmittance(sky.sun_depths_at(&p));
         assert!((rgb - spectral).norm() < 1e-3, "{} vs {}", rgb, spectral);
+    }
+
+    #[test]
+    fn test_coloured_haze() {
+        let sky = |extra: &str| parse_sky_material(&serde_json::from_str(&format!(
+            r#"{{"sun_direction": [0, 0.3, 1], "multiple_scattering": false, "mie_coefficient": 1e-4{}}}"#, extra)).unwrap());
+        let grey = sky("");
+        let blue = sky(r#", "mie_angstrom": 1.5"#);
+        let dusty = sky(r#", "mie_albedo": [0.97, 0.93, 0.84]"#);
+        // Grey by default, as it was; Ångström's law scatters the blue more.
+        assert_eq!(grey.rgb_channels().mie, Vector3::repeat(1e-4));
+        assert_eq!(grey.rgb_channels().mie_extinction, Vector3::repeat(1e-4 * 1.1));
+        let m = blue.rgb_channels().mie;
+        assert!(m.z > 1.3 * m.y && m.y > 1.3 * m.x, "{}", m);
+        // Dust absorbs the blue: it transmits less blue than grey haze does.
+        let d = Depths { r: 0., m: 3000., o: 0. };
+        let (g, t) = (grey.rgb_channels().transmittance(d), dusty.rgb_channels().transmittance(d));
+        assert!(t.z < g.z && t.x > t.z, "{} {}", g, t);
+        // The spectral sky agrees with the RGB at the channels' wavelengths.
+        let lambda = [680., 550., 440.];
+        for s in [&blue, &dusty] {
+            let (a, b) = (s.rgb_channels(), s.channels_at(lambda));
+            assert!((a.mie - b.mie).norm() < 1e-12 && (a.mie_extinction - b.mie_extinction).norm() < 1e-12);
+        }
     }
 
     /// Multiple scattering, interpolated between the spectral bins, is close to a table built

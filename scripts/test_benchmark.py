@@ -317,6 +317,11 @@ class Plot(unittest.TestCase):
         lines = plot.series(rows, keys, {"r1": 0, "r2": 1, "r3": 2}, lambda r: 1.0, lambda r: 0)
         self.assertEqual(plot.moves(lines), {1: {("path-tracer", "gpu"): 2}, 2: {("gpu", "wavefront"): 1}})
 
+    def test_each_move_is_lettered_and_noted_in_order(self):
+        """Moves are lettered left to right, the larger share of a version's moves first."""
+        notes = plot.move_notes({3: {("wavefront", "gpu"): 1}, 1: {("path-tracer", "gpu"): 2, ("path-tracer", "wavefront"): 5}})
+        self.assertEqual(notes, [(1, "a", "5 to wavefront, 2 to GPU"), (3, "b", "1 to GPU from wavefront")])
+
 
 class Files(unittest.TestCase):
     def test_new_columns_rewrite_the_file(self):

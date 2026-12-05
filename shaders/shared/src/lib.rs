@@ -45,6 +45,18 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 pub trait Real: Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> {
     /// An integer, exactly.
     fn of(n: i32) -> Self;
+    /// `noise::perlin`'s eight corners' gradients against the point's offsets from them (x,
+    /// y and z in the cell, less one along the axes the corner is up), as `noise::grad` gives
+    /// each for its hash. On a CPU only: a float may give them at once (f32 with AVX2).
+    #[cfg(not(target_arch = "spirv"))]
+    #[inline]
+    fn corner_grads(hashes: [u32; 8], x: Self, y: Self, z: Self) -> [Self; 8] {
+        let one = Self::of(1);
+        let (x1, y1, z1) = (x - one, y - one, z - one);
+        let g = crate::noise::grad;
+        [g(hashes[0], x, y, z), g(hashes[1], x1, y, z), g(hashes[2], x, y1, z), g(hashes[3], x1, y1, z),
+         g(hashes[4], x, y, z1), g(hashes[5], x1, y, z1), g(hashes[6], x, y1, z1), g(hashes[7], x1, y1, z1)]
+    }
     fn floor(self) -> Self;
     fn sqrt(self) -> Self;
     /// Towards zero, as `as i32`.
@@ -132,6 +144,35 @@ pub trait Real: Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self> + Mu
 }
 
 impl Real for f32 {
+    /// The eight corners in the lanes of AVX2, each lane's arithmetic `noise::grad`'s: the
+    /// same sum of the same two coordinates, negated alike, so the same bits; without its
+    /// remainder by 12 and four selects on each of eight hashes as good as random.
+    #[cfg(all(not(target_arch = "spirv"), target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline]
+    fn corner_grads(hashes: [u32; 8], x: f32, y: f32, z: f32) -> [f32; 8] {
+        use core::arch::x86_64::*;
+        let (x1, y1, z1) = (x - 1.0, y - 1.0, z - 1.0);
+        let mut out = [0.0f32; 8];
+        // SAFETY: AVX2 is enabled for the build (the cfg above); loads and stores are unaligned.
+        unsafe {
+            let h = _mm256_loadu_si256(hashes.as_ptr() as *const __m256i);
+            // h mod 12, by h / 12 = (h 43691) >> 19, exact below 2^16 (hashes are below 512).
+            let q = _mm256_srli_epi32::<19>(_mm256_mullo_epi32(h, _mm256_set1_epi32(43691)));
+            let m = _mm256_sub_epi32(h, _mm256_mullo_epi32(q, _mm256_set1_epi32(12)));
+            let xs = _mm256_setr_ps(x, x1, x, x1, x, x1, x, x1);
+            let ys = _mm256_setr_ps(y, y, y1, y1, y, y, y1, y1);
+            let zs = _mm256_setr_ps(z, z, z, z, z1, z1, z1, z1);
+            let below8 = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), m));
+            let below4 = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), m));
+            let first = _mm256_blendv_ps(ys, xs, below8);
+            let second = _mm256_blendv_ps(zs, ys, below4);
+            let flip1 = _mm256_castsi256_ps(_mm256_slli_epi32::<31>(_mm256_and_si256(m, _mm256_set1_epi32(1))));
+            let flip2 = _mm256_castsi256_ps(_mm256_slli_epi32::<30>(_mm256_and_si256(m, _mm256_set1_epi32(2))));
+            let sum = _mm256_add_ps(_mm256_xor_ps(first, flip1), _mm256_xor_ps(second, flip2));
+            _mm256_storeu_ps(out.as_mut_ptr(), sum);
+        }
+        out
+    }
     #[inline]
     fn of(n: i32) -> f32 { n as f32 }
     #[inline]

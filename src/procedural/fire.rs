@@ -313,7 +313,7 @@ impl Fire {
     /// The soot (relative to `soot`) and temperature, simulated to this fire's time, on the
     /// simulation's grid (`detail` times finer), and the reaction's light (W/(m³ sr), over all
     /// its bands) on the simulation's own grid.
-    pub fn simulate(&self) -> (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>)) {
+    pub fn simulate(&self) -> Simulated {
         let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
         // Octaves of sub-grid turbulence down to the drawn grid's cells.
         let octaves = (self.detail as f64).log2().ceil() as usize + 1;
@@ -360,6 +360,10 @@ pub fn flame_bands(lambda: f64) -> f64 {
         + 0.15 * g(516.5, 2.5) + 0.07 * g(473.7, 2.5) + 0.05 * g(563.5, 2.5);
     per_nm * 1e9 / BAND_ABSORPTION
 }
+
+/// A simulated fire's bounds, its drawn grids' size, soot and temperature, and the reaction's
+/// light on the simulation's own grid (`Fire::simulate`).
+pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>));
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
 /// (`Combustion::detailed_grids`).

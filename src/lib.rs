@@ -168,6 +168,7 @@ pub mod procedural {
     pub mod arcus;
     pub mod lightning;
     pub mod valley_fog;
+    pub mod fog;
     pub mod harris_cumulus;
     pub mod space;
 }

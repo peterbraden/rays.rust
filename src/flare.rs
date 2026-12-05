@@ -186,31 +186,44 @@ pub struct Source {
 /// Macleod, "Thin-Film Optical Filters", chapter 2), with complex angles where a layer is
 /// crossed beyond its critical angle.
 pub fn reflectance(cos0: f64, n0: f64, n2: f64, lambda: f64, layers: &[(f64, f64)]) -> f64 {
+    reflectances(cos0, n0, n2, [lambda], layers)[0]
+}
+
+/// `reflectance` at each of `lambdas`: what doesn't depend on the wavelength (the angles in
+/// each medium) found once, and each layer's phase once for both polarisations.
+pub fn reflectances<const N: usize>(cos0: f64, n0: f64, n2: f64, lambdas: [f64; N], layers: &[(f64, f64)]) -> [f64; N] {
     let sin0 = (1. - cos0 * cos0).max(0.).sqrt();
     if n0 * sin0 >= n2 {
-        return 1.;
+        return [1.; N];
     }
     let one = Complex::new(1., 0.);
     let i = Complex::new(0., 1.);
-    // cos θ in a medium of index n (Snell's law), complex beyond the critical angle.
-    let cos_in = |n: f64| (one - Complex::new((n0 * sin0 / n).powi(2), 0.)).sqrt();
-    let mut total = 0.;
-    for s_polarised in [true, false] {
-        // Each medium's tilted admittance: n cos θ for s, n / cos θ for p.
-        let eta = |n: f64| if s_polarised { cos_in(n) * n } else { Complex::new(n, 0.) / cos_in(n) };
-        let (mut b, mut c) = (one, eta(n2));
-        // [B, C] = M_1 ... M_k [1, η_substrate], so the last layer's matrix applies first.
-        for &(n, d) in layers.iter().rev() {
-            let delta = cos_in(n) * (2. * PI * n * d / lambda);
-            let e = eta(n);
+    // cos θ in a medium of index n (Snell's law), complex beyond the critical angle; and the
+    // medium's tilted admittances, n cos θ for s and n / cos θ for p.
+    let medium = |n: f64| {
+        let cos = (one - Complex::new((n0 * sin0 / n).powi(2), 0.)).sqrt();
+        (cos, cos * n, Complex::new(n, 0.) / cos)
+    };
+    // [B, C] = M_1 ... M_k [1, η_substrate], so the last layer's matrix applies first: for each
+    // wavelength, s then p.
+    let (_, s2, p2) = medium(n2);
+    let mut bc = [[(one, s2), (one, p2)]; N];
+    for &(n, d) in layers.iter().rev() {
+        let (cos, es, ep) = medium(n);
+        for (pair, &lambda) in bc.iter_mut().zip(&lambdas) {
+            let delta = cos * (2. * PI * n * d / lambda);
             let (cs, sn) = (delta.cos(), delta.sin());
-            (b, c) = (cs * b + i * sn / e * c, i * e * sn * b + cs * c);
+            for ((b, c), e) in pair.iter_mut().zip([es, ep]) {
+                (*b, *c) = (cs * *b + i * sn / e * *c, i * e * sn * *b + cs * *c);
+            }
         }
-        let e0 = eta(n0);
-        let r = (e0 * b - c) / (e0 * b + c);
-        total += 0.5 * r.norm_sqr();
     }
-    total.min(1.)
+    let (_, s0, p0) = medium(n0);
+    bc.map(|[(bs, cs), (bp, cp)]| {
+        let rs = (s0 * bs - cs) / (s0 * bs + cs);
+        let rp = (p0 * bp - cp) / (p0 * bp + cp);
+        (0.5 * rs.norm_sqr() + 0.5 * rp.norm_sqr()).min(1.)
+    })
 }
 
 /// What an air-glass surface is coated with.
@@ -356,8 +369,8 @@ impl Flare {
                 layers.reverse();
             }
             let reflect = step == Step::Reflect;
-            for (wgt, offset) in weight.iter_mut().zip(BAND) {
-                let r = reflectance(cos, ni, nt, lambda + offset, &layers);
+            let rs = reflectances(cos, ni, nt, BAND.map(|offset| lambda + offset), &layers);
+            for (wgt, r) in weight.iter_mut().zip(rs) {
                 *wgt *= if reflect { r } else { 1. - r };
             }
             match step {
@@ -859,6 +872,53 @@ mod tests {
         }
         Flare { lens, film: (0.036, 0.024), threshold: 10., sources: 4, ghosts: 1., starburst: 1., grid: 48,
                 coating: Coating::Single, imperfection: 0., seed: 1 }
+    }
+
+        /// The reflectance as it was, one wavelength and polarisation at a time.
+    fn reflectance_before(cos0: f64, n0: f64, n2: f64, lambda: f64, layers: &[(f64, f64)]) -> f64 {
+        let sin0 = (1. - cos0 * cos0).max(0.).sqrt();
+        if n0 * sin0 >= n2 {
+            return 1.;
+        }
+        let one = Complex::new(1., 0.);
+        let i = Complex::new(0., 1.);
+        // cos θ in a medium of index n (Snell's law), complex beyond the critical angle.
+        let cos_in = |n: f64| (one - Complex::new((n0 * sin0 / n).powi(2), 0.)).sqrt();
+        let mut total = 0.;
+        for s_polarised in [true, false] {
+            // Each medium's tilted admittance: n cos θ for s, n / cos θ for p.
+            let eta = |n: f64| if s_polarised { cos_in(n) * n } else { Complex::new(n, 0.) / cos_in(n) };
+            let (mut b, mut c) = (one, eta(n2));
+            // [B, C] = M_1 ... M_k [1, η_substrate], so the last layer's matrix applies first.
+            for &(n, d) in layers.iter().rev() {
+                let delta = cos_in(n) * (2. * PI * n * d / lambda);
+                let e = eta(n);
+                let (cs, sn) = (delta.cos(), delta.sin());
+                (b, c) = (cs * b + i * sn / e * c, i * e * sn * b + cs * c);
+            }
+            let e0 = eta(n0);
+            let r = (e0 * b - c) / (e0 * b + c);
+            total += 0.5 * r.norm_sqr();
+        }
+        total.min(1.)
+    }
+
+    #[test]
+    fn test_reflectances_are_reflectance_as_it_was() {
+        let mut rng = crate::geometry::Pcg32::new(7, 9);
+        for _ in 0..20000 {
+            let cos = rng.next_f64();
+            let glass = 1.4 + 0.6 * rng.next_f64();
+            let coating = [Coating::Uncoated, Coating::Single, Coating::Multi][(rng.next_f64() * 3.) as usize];
+            let mut layers = coating.layers(glass);
+            let (n0, n2) = if rng.next_f64() < 0.5 { (1., glass) } else { layers.reverse(); (glass, 1.) };
+            let lambda = 400. + 300. * rng.next_f64();
+            let band = BAND.map(|o| lambda + o);
+            let all = reflectances(cos, n0, n2, band, &layers);
+            for (r, l) in all.iter().zip(band) {
+                assert_eq!(r.to_bits(), reflectance_before(cos, n0, n2, l, &layers).to_bits());
+            }
+        }
     }
 
     #[test]

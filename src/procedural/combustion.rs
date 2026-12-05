@@ -976,6 +976,88 @@ mod tests {
         println!("mean {:.3} m", heights.iter().sum::<f64>() / heights.len() as f64);
     }
 
+    /// How turbulent the flow is: from a saved state (`RAYS_FIRE_STATE`, a 1 cm campfire's),
+    /// by height in the flames, the mean rise, the rms of the velocity about its local mean
+    /// (eddies under 9 cells) and about the band's mean, and spectra of the rise across the
+    /// plume; then, run on for a second, the rise at a probe on the axis over time.
+    #[test]
+    #[ignore]
+    fn turbulence_statistics() {
+        let path = std::env::var("RAYS_FIRE_STATE").unwrap();
+        let p = CombustionParams::campfire();
+        let mut sim = Combustion::load(p, std::path::Path::new(&path)).unwrap();
+        let (nx, ny, nz) = sim.params.size;
+        let h = sim.params.cell;
+        let stats = |sim: &Combustion| {
+            let centre = |i: usize, j: usize, k: usize| Vector3::new(
+                0.5 * (sim.u.at(i, j, k) + sim.u.at((i + 1) % nx, j, k)),
+                0.5 * (sim.v.at(i, j, k) + sim.v.at(i, (j + 1).min(ny - 1), k)),
+                0.5 * (sim.w.at(i, j, k) + sim.w.at(i, j, (k + 1) % nz)),
+            );
+            for j in (5..ny).step_by(5) {
+                let hot: Vec<(usize, usize)> = (0..nx).flat_map(|i| (0..nz).map(move |k| (i, k)))
+                    .filter(|&(i, k)| sim.heat.at(i, j, k) > 300.).collect();
+                if hot.len() < 10 {
+                    continue;
+                }
+                let vel: Vec<Vector3<f64>> = hot.iter().map(|&(i, k)| centre(i, j, k)).collect();
+                let mean = vel.iter().sum::<Vector3<f64>>() / vel.len() as f64;
+                let spread = (vel.iter().map(|v| (v - mean).norm_squared()).sum::<f64>() / vel.len() as f64 / 3.).sqrt();
+                let small = (hot.iter().zip(&vel).map(|(&(i, k), v)| {
+                    let mut local = Vector3::zeros();
+                    for di in 0..9 {
+                        for dk in 0..9 {
+                            for dj in 0..9usize {
+                                let jj = (j + dj).saturating_sub(4).min(ny - 1);
+                                local += centre((i + nx + di - 4) % nx, jj, (k + nz + dk - 4) % nz);
+                            }
+                        }
+                    }
+                    (v - local / 729.).norm_squared()
+                }).sum::<f64>() / vel.len() as f64 / 3.).sqrt();
+                println!("z {:.2} m: {:4} hot cells, rise {:.2} m/s, horizontal {:.2}, rms about the band {:.2}, about 9 cells {:.2}",
+                    (j as f64 + 0.5) * h, hot.len(), mean.y, (mean.x * mean.x + mean.z * mean.z).sqrt(), spread, small);
+            }
+        };
+        stats(&sim);
+        // The rise's spectrum along x, over rows through the flames, at three heights.
+        let mut planner = rustfft::FftPlanner::new();
+        let fft = planner.plan_fft_forward(nx);
+        for z in [0.15, 0.3, 0.5] {
+            let j = (z / h) as usize;
+            let mut power = vec![0.; nx / 2];
+            for k in 0..nz {
+                if (0..nx).all(|i| sim.heat.at(i, j, k) < 300.) {
+                    continue;
+                }
+                let mut row: Vec<rustfft::num_complex::Complex<f64>> = (0..nx).map(|i| rustfft::num_complex::Complex::new(sim.v.at(i, j, k), 0.)).collect();
+                fft.process(&mut row);
+                for (m, p) in power.iter_mut().enumerate().skip(1) {
+                    *p += row[m].norm_sqr();
+                }
+            }
+            let line: Vec<String> = [2, 4, 8, 16, 32, 63].iter().map(|&m| format!("{:.0} cm: {:.2e}", 100. * nx as f64 * h / m as f64, power[m])).collect();
+            let slope = (power[24].ln() - power[6].ln()) / (24f64 / 6.).ln();
+            println!("rise at {:.2} m by wavelength: {} (slope 6 to 24 cycles {:.2}; Kolmogorov -5/3)", z, line.join(", "), slope);
+        }
+        // A probe on the axis, 0.3 m up, for a second.
+        let (i, j, k) = (nx / 2, (0.3 / h) as usize, nz / 2);
+        let start = sim.time;
+        let mut series = vec![];
+        while sim.time < start + 1. {
+            sim.advance_to(sim.time + 0.005);
+            series.push((sim.v.at(i, j, k), sim.heat.at(i, j, k)));
+        }
+        let n = series.len() as f64;
+        let mean = series.iter().map(|s| s.0).sum::<f64>() / n;
+        let rms = (series.iter().map(|s| (s.0 - mean).powi(2)).sum::<f64>() / n).sqrt();
+        let hot = series.iter().filter(|s| s.1 > 300.).count() as f64 / n;
+        println!("probe on the axis 0.3 m up: rise {:.2} m/s, rms {:.2} (intensity {:.2}), hot {:.0}% of the time", mean, rms, rms / mean, 100. * hot);
+        let crossings = series.windows(2).filter(|w| (w[0].0 - mean) * (w[1].0 - mean) < 0.).count();
+        println!("{} crossings of the mean in 1 s", crossings);
+        stats(&sim);
+    }
+
     /// The campfire's parameters with overrides from `RAYS_FIRE_PARAMS`, a JSON object.
     pub(super) fn overridden() -> CombustionParams {
         let mut p = CombustionParams::campfire();

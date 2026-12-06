@@ -781,7 +781,8 @@ impl DisplacedTerrain {
     }
 
     fn report(&self) {
-        let levels = &self.levels;
+        // Its own cells: not those of a hole a finer terrain fills.
+        let levels: Vec<u8> = self.cells.iter().map(|&k| self.levels[k as usize]).collect();
         let vertices: f64 = levels.iter().map(|&l| ((1u64 << l) as f64 + 1.).powi(2)).sum();
         println!("Displaced terrain: {} x {} cells diced to levels {} to {}, up to {:.1} million vertices if all are seen{}",
             self.grid.nx, self.grid.nz, levels.iter().min().unwrap_or(&0), levels.iter().max().unwrap_or(&0), vertices / 1e6,

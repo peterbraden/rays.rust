@@ -309,8 +309,11 @@ fn ring_normals(ring: &[Vector3<f64>], n: usize) -> Vec<[i16; 2]> {
 struct CellHit {
     t: f64,
     normal: Vector3<f64>,
-    at: Option<(f64, f64, usize)>,
+    at: Option<OnCell>,
 }
+
+/// Where on a cell a hit is, 0 to 1 each way, and its tile's quads a side.
+type OnCell = (f64, f64, usize);
 
 /// The most levels of quads a tile's quadtree has (`intersect_cell`'s stack): a cell diced to
 /// 2^16 a side would be 4 billion vertices.
@@ -1463,7 +1466,7 @@ impl DisplacedTerrain {
     /// Where a ray hit cell k's diced surface and the base it was displaced from there (see
     /// `CellHit`): the bump map's normal if the cell has one, and the base point given to
     /// `base_under`, which shading asks for, rather than searched for.
-    fn shade_hit(&self, k: usize, x: &mut RawIntersection, at: Option<(f64, f64, usize)>) {
+    fn shade_hit(&self, k: usize, x: &mut RawIntersection, at: Option<OnCell>) {
         let Some((u, v, n)) = at else {
             if self.residual.is_some() && let Some(m) = self.residual_normal(&x.point, k, &x.normal) {
                 x.normal = m;
@@ -1590,7 +1593,7 @@ impl DisplacedTerrain {
     /// The nearest hit in [min, max) (world distances).
     fn nearest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> {
         let len = r.rd.norm();
-        let last: Cell<Option<(usize, f64, Option<(f64, f64, usize)>)>> = Cell::new(None);
+        let last: Cell<Option<(usize, f64, Option<OnCell>)>> = Cell::new(None);
         self.bvh.nearest(r, min, max, |i, best| {
             let k = self.cells[i] as usize;
             let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);

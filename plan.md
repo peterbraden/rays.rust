@@ -3981,6 +3981,15 @@ release (`Combustion::heat_release`, `flame_bands`, `VolumeEmission::flame`), th
 flames' base; its absolute share an estimate, and the simulation's heat release found to be about
 five times a real campfire's (`SIMULATED_HEAT`).
 
+Then the energy (`energy_budget`): the five times was the fuel, blown in at about 80 l/s, twenty
+times a campfire's, which sub-grid entrainment, buoyancy at 0.7 and `SIMULATED_HEAT` had been
+hiding. Now the wood gives off vapour at a flux (`blowing`, 1.5 cm/s, Babrauskas' ~10 g/m²s),
+with full buoyancy and no entrainment: 33 kW released, McCaffrey's rise. The budget then showed
+the plume carrying several times what was released, gained above the flames: temperature
+interpolated by volume makes heat where hot and cold mix; heat is now advected as the density
+deficit 1 - T_a/T, which mixes by volume at constant pressure. Left: ~40 kW from the bed's hot
+cells (as glowing char's, plausibly) and ~30 kW still gained by advection near the bed.
+
 Next: the 1 cm simulation faster (18 minutes a simulated second on four cores; f32 fields, fused
 traces, fewer projections); the logs' glow sampled as a light and their cracks in relief; tuning
 against photographs; an animation.

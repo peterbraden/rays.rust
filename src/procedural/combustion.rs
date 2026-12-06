@@ -156,7 +156,7 @@ impl CombustionParams {
             vorticity: 2.5,
             drag: 0.,
             entrainment: 0.,
-            soot_formation: 2660.,
+            soot_formation: 560.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
             seed: 1,

@@ -39,10 +39,16 @@ growing with height above the flames: temperature interpolated by volume weighs 
 as much as dense cold, so the advection's smoothing made heat. Gas mixing at constant pressure
 keeps its volume and enthalpy, and the quantity that mixes by volume is the density deficit
 1 - T_a/T (ρ c_p ΔT per volume is ρ_a c_p T_a times it), so the heat is advected as that.
+Now the budget closes: about 100 kW rises through the plume, the 45 kW the flames release plus
+40 kW from the bed (the vapour leaves the wood at the embers' temperature and the embers heat
+the air over them, as burning char does; char holds about a third of wood's heat) and 30 kW the
+advection still gains near the bed, less 15 kW radiated. The soot, no longer cooled by mixing
+that made heat, glows about five times brighter, so its formation was cut by as much to keep
+the flames' light.
 
 The gas rises as fast as in measured fire plumes: McCaffrey's centreline speeds for a fire of
 about 30 kW are 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m, and the simulation's fastest tenth
-of its hot gas rises at 2.9, 4.2 and 5.3 m/s (`flame_height` prints them). Its eddies are about
+of its hot gas rises at 2.8, 4.2 and 5.0 m/s (`flame_height` prints them). Its eddies are about
 as strong as the rise (rms of the velocity in the flames about 1 m/s), with a spectrum near
 Kolmogorov's -5/3 down to eddies about 4 cells across (`turbulence_statistics`, an ignored
 test, measures a saved state). Buoyancy is the hot gas's full lift, with no drag: an
@@ -61,9 +67,9 @@ next frame continues from it, so render an animation's frames in order. The simu
 deterministic: the same parameters give the same flames on any machine.
 
 A coarser grid is a quick draft: `"resolution": 128` (2 cm cells) settles in about a minute
-and takes a few seconds a frame. Its mixing and soot are calibrated so its flames are as tall
-and as bright as at 1 cm (`Fire::combustion`; `flame_height`, an ignored test, measures the
-height below which 90% of the light lies, averaged over a second: 0.30 m at 1 cm and 0.27 m at
+and takes a few seconds a frame. Its soot formation is calibrated so its flames are as bright
+as at 1 cm (`Fire::combustion`; `flame_height`, an ignored test, measures the
+height below which 90% of the light lies, averaged over a second: 0.23 m at 1 cm and 0.25 m at
 2 cm, the same light), but it draws them as a smooth wall
 of flame, without 1 cm's separate tongues and dark gaps between them.
 

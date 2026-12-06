@@ -21,16 +21,17 @@ use crate::terrain::river_water::{FallOptics, PACKET_CONTRAST};
 use crate::math::smoothstep;
 use std::sync::Arc;
 
-/// The broken jet's drops' mean radius, metres (millimetres: the drops a broken jet falls as,
+/// The broken jet's drops' mean radius, metres (a millimetre: the drops a broken jet falls as,
 /// as raindrops; Castillo and others' measurements of falling jets).
-pub const DROP: f64 = 1.5e-3;
+pub const DROP: f64 = 1e-3;
+/// What the jet's water is in as it breaks up: ligaments and clumps, aerated, scattering as
+/// drops of about this radius would, metres, breaking into drops (`DROP`) over three break-up
+/// lengths more (`Drops::radius`). (At 2.5 mm, the cloud was a dozen optical depths through its
+/// middle, which by its forward scattering (g 0.85) is a couple of transport depths: it
+/// reflected half the light and showed the rock through, grey where photographs of falls show
+/// them white; it is translucent only where its water is thinnest, between its strands.)
+pub const CLUMP: f64 = 1.5e-3;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
-/// What the jet's water is in as it breaks up: ligaments and clumps, about this radius, metres
-/// (a centimetre or so across, as photographs of breaking jets show), breaking into drops
-/// (`DROP`) over three break-up lengths more (`Drops::radius`). (As drops from the first, the
-/// cloud was a few dozen optical depths thick, opaque white throughout; in clumps it is a few,
-/// a translucent veil where its water is thinnest.)
-pub const CLUMP: f64 = 2.5e-3;
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
 pub const MIST: f64 = 0.005;

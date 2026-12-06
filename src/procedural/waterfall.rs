@@ -127,7 +127,12 @@ impl Waterfall {
             let drops = Drops::new(self.clone());
             let bounds = drops.bounds();
             let volume = crate::volume::Volume::new(bounds, Arc::new(drops));
-            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1}), 0.85);
+            // Tens of optical depths thick, its white is light scattered many times: by the
+            // similarity relations past the first scattering, and sunlight diffused through it
+            // as a slab at a path's first vertex in it, so it is white at any depth of path. (A
+            // walk scattered there scores of times; cut at a landscape's half dozen bounces, or
+            // a dozen, the fall was grey, and at sixty-four, slow.)
+            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1, "diffusion": true}), 0.85);
             out.push(crate::volume::create_medium(volume, scattering));
         }
         out.push(self.spray(seed));

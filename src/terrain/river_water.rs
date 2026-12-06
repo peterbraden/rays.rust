@@ -550,7 +550,7 @@ pub const PACKET_CONTRAST: f64 = 3.;
 /// The least water a strand and a packet's tail hold, as shares of the mean (model choices:
 /// without, a third of every packet was empty, and the broken jet was sticks with the rock
 /// between; photographs show tails streaky white, not gaps).
-const STRAND_FLOOR: f64 = 0.3;
+const STRAND_FLOOR: f64 = 0.4;
 const PACKET_FLOOR: f64 = 0.35;
 const STRAND_RELIEF: f64 = 0.01;
 
@@ -736,10 +736,12 @@ impl FallOptics {
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
         let thickness = thickness * self.share(p, z);
         // The strands whiten it more or less: a sheet is one body of water, so they gather its
-        // air, not its water (gathering its water, the glassy sheet split into strings).
+        // air, not its water (gathering its water, the glassy sheet split into strings), the
+        // thinnest whitening a little later than the mean (with none, they stayed clear to
+        // the break-up, strings again).
         let strands = self.strands(self.sideways(p), z, 0.);
         // Broken up, all of it is drops in air.
-        let aerated = if z >= self.jet.breakup { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands).min(1.) };
+        let aerated = if z >= self.jet.breakup { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands.max(0.6)).min(1.) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
         // The disturbed layer takes in air as it deepens: at first the disturbance only
         // ruffles the surfaces, so its air grows with it, to a self-aerated layer's half once

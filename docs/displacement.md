@@ -124,21 +124,27 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   coarser (`"displacement_detail": {"offscreen": 4}`, the default; 1 dices them like the rest).
 - **The rest as bumps.** `"displacement_detail": {"bump": true}` shades the relief that dicing
   leaves out as bumps: where a cell is diced coarser than the camera's pixels there (by
-  `max_level`, `offscreen` or `parallax`), the normal at a hit is tilted by the graph filtered
-  to the pixel less the graph filtered to the cell's vertices, the part the geometry lacks
-  (`DisplacedTerrain::residual_normal`). Up a slope the vertices are further apart along the
-  surface than across the grid (a metre's cell may hold twenty of cliff), so with `bump` the
-  graph is diced filtered by that distance, and the bumps take over from it: the diced cliff
-  then holds no octaves too fine for its vertices, aliased, and the relief between the vertices
-  and the pixel is shaded rather than lost. Only cells diced short of their pixels are bumped, so
-  the rest pay nothing for it. The relief is then geometry above one scale and bumps
-  below it, each exactly the other's remainder, so nothing is counted twice or lost where a
-  cell's level changes: Becker and Max's smooth transition between displacement and bump
-  mapping ("Smooth transitions between bump rendering algorithms", SIGGRAPH 1993), as
+  `max_level`, `offscreen` or `parallax`), a hit takes the normal of the surface diced to the
+  pixel there, at the point of the base it was displaced from
+  (`DisplacedTerrain::residual_normal`): the diced surface places the hit, casts its shadows and
+  draws its outline, and the normal is the relief's at the pixel. Up a slope the vertices are
+  further apart along the surface than across the grid (a metre's cell may hold twenty of
+  cliff), so with `bump` the graph is diced filtered by that distance, and the bumps take over
+  from it: the diced cliff then holds no octaves too fine for its vertices, aliased, and the
+  relief between the vertices and the pixel is shaded rather than lost. Only cells diced short
+  of their pixels are bumped, so the rest pay nothing for it. The relief is then geometry above
+  one scale and bumps below it: Becker and Max's smooth transition between displacement and
+  bump mapping ("Smooth transitions between bump rendering algorithms", SIGGRAPH 1993), as
   production renderers do when their dicing stops short (Arnold's autobump). Shading graphs
   (masks, rock colours) are read as finely as the bumps show the relief. A terrain bumped
   anywhere isn't flattened for the kernels, which would lose the bumps: it stays the host's
   shape (so the GPU leaves the scene to the CPU).
+  Becker and Max take the bump as the height filtered to the pixel less the height filtered to
+  the vertices, which holds only where every node of the graph fades with its filter; `cells`
+  and `stones` don't, and their relief would be lost from both the geometry's levels and the
+  bumps. So the normal is the fine surface's own, and the relief each level leaves out
+  (`relief_by_level`, below) is the fine surface less what the level's vertices draw between
+  them.
 - **Diced for its outline and shadows.** `"displacement_detail": {"parallax": 0.5}` dices each
   cell only as finely as its relief needs for its outline, its parallax and its shadows to be
   right to within that many pixels, and bumps the rest (it implies `bump`). Bump mapping fails
@@ -154,7 +160,11 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   itself and its neighbours (`relief_by_level`, about a thousand blocks), so smooth ground
   coarsens while talus and cliffs beside it stay fine. So ground seen from above
   under a high sun is diced coarsely and bumped; ground seen edge-on, along the skyline or
-  under a low sun is diced to its pixels as before. A full-scale `landscape` takes `bump` but
+  under a low sun is diced to its pixels as before. `scripts/displacement-suite.py` renders the
+  scenes in `demo/benchmarks/displacement/` (cobbles in smooth ground under a high and a low
+  sun, a skyline from eye height, a cliff face on) diced in full, coarsely, coarsely with bumps,
+  and by parallax, and compares each with full dicing: time, memory, block RMS, brightness and
+  fine detail, with a contact sheet. A full-scale `landscape` takes `bump` but
   not `parallax`: its graphs read the simulation's fields, which it is given only once built.
 - **Moved and copied.** A displaced terrain inside transforms, or a named geometry placed
   several times (`{"type": "transform", "item": "cliff", ...}`), learns where each copy is

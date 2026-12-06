@@ -30,7 +30,7 @@ pub const DROP: f64 = 1.5e-3;
 /// (`DROP`) over three break-up lengths more (`Drops::radius`). (As drops from the first, the
 /// cloud was a few dozen optical depths thick, opaque white throughout; in clumps it is a few,
 /// a translucent veil where its water is thinnest.)
-pub const CLUMP: f64 = 6e-3;
+pub const CLUMP: f64 = 3.5e-3;
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
 pub const MIST: f64 = 0.005;

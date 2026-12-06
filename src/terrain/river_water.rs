@@ -541,7 +541,7 @@ const ROPE_RELIEF: f64 = 0.06;
 /// than the mean (`FallOptics::strands`: k + 1 for a factor (k + 1) u^k of a uniform u).
 pub const STRAND_WIDTH: f64 = 0.06;
 pub const STRAND_LENGTH: f64 = 1.2;
-pub const STRAND_CONTRAST: f64 = 1.5;
+pub const STRAND_CONTRAST: f64 = 1.;
 /// The packets down each strand: how far apart, metres, near the lip (drawn out further down),
 /// and how much of their water is at their heads (model choices, as photographs show them).
 pub const PACKET_LENGTH: f64 = 0.6;

@@ -3912,8 +3912,10 @@ Each: what is known, why it matters, and a suggestion. All pending a decision.
    4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`, `NO_PROBES`) as arguments.
    5. An explicit context only where code moves into `shaders/shared`, which can't hold
       thread-locals anyway.
-   To check, open: whether anything a vertex calls waits on rayon (a thread stealing another
-   path's work would overwrite this one's state).
+   Checked (#201): whether anything a vertex calls waits on rayon (a thread stealing another
+   path's work would overwrite this one's state). One did: river and lake waves, built when
+   first shaded, measuring their slopes in parallel; now built apart (`geometry::build_apart`).
+   `path::Batch` now panics if a thread takes up paths while tracing others.
 2. **The core traits grow a getter per feature** (pending a decision). `Geometry` has 28
    methods, many asking what kind of thing it is (`flatten`, `ocean`, `medium`,
    `faces_are_primitives`, `kind`, `transmits`, `undisplaced`, `tangent`); `MaterialModel`

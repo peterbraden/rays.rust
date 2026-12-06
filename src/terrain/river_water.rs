@@ -494,13 +494,13 @@ impl MaterialModel for RiverWater {
 
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
 /// breaks up after falling `breakup` metres: whole above that; below, its water gathered into
-/// clumps and streamers falling apart, thinning to three quarters over a few break-up lengths
+/// clumps and streamers falling apart, thinning to nine tenths over a few break-up lengths
 /// (a model choice: the gaps between its ropes; its strands and packets, `FallOptics::strands`,
 /// open it more finely. Without those, a curtain three fifths water was one even white sheet;
-/// with them, two fifths was sparse sticks over the rock, where photographs of falls show a
-/// white mass streaked and veiled.)
+/// with them, two fifths and then three quarters were sticks with the rock between, where
+/// photographs of falls show a white mass streaked and veiled.)
 pub fn curtain(z: f64, breakup: f64) -> f64 {
-    if z <= breakup { 1. } else { (-(z - breakup) / (3. * breakup + 15.)).exp().max(0.75) }
+    if z <= breakup { 1. } else { (-(z - breakup) / (3. * breakup + 15.)).exp().max(0.9) }
 }
 
 /// How much of the curtain is water where `want` of it is and its rope is `rope`
@@ -720,13 +720,14 @@ impl FallOptics {
     }
 
     /// The turbulence at `p`, `z` below the lip: the fall's own, more in its ropes and less
-    /// between them, and up to twice and a half at its edges, where the air tears at it and its
+    /// between them (by three tenths: by six, with the onset of aeration the weakest ropes
+    /// stayed glassy to the break-up), and up to twice and a half at its edges, where the air tears at it and its
     /// side walls' boundary layers left it.
     fn turbulence(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let y = self.sideways(p);
         let half = (self.half + crate::terrain::rivers::SPREAD * z).max(0.1);
         let streak = 2. * self.rope(y, z) - 1.;
-        self.jet.turbulence * (1. + 0.6 * streak) * (1. + 1.5 * smoothstep(0.6, 1., y.abs() / half))
+        self.jet.turbulence * (1. + 0.3 * streak) * (1. + 1.5 * smoothstep(0.6, 1., y.abs() / half))
     }
 
     /// The light at a point `p` of the water, met at `cos` to the curtain's normal.
@@ -947,8 +948,8 @@ mod tests {
     #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
-        assert!(curtain(12., 8.) < 0.95 && curtain(12., 8.) > curtain(20., 8.));
-        assert_eq!(curtain(1000., 8.), 0.75);
+        assert!(curtain(10., 8.) < 0.97 && curtain(10., 8.) > curtain(12., 8.));
+        assert_eq!(curtain(1000., 8.), 0.9);
     }
 
     #[test]

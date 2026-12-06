@@ -494,17 +494,15 @@ impl MaterialModel for RiverWater {
 
 /// How much of a falling jet's curtain is water, `z` metres below its lip, for a jet that
 /// breaks up after falling `breakup` metres: whole above that; below, its water gathered into
-/// clumps and streamers falling apart, thinning to two fifths over a couple of break-up lengths
-/// (a model choice: the water of a broken jet hangs in streaks with the rock showing between,
-/// as tall falls are seen; at three fifths, a fall was one even white sheet), the rest in its
-/// spray (`object::spray`).
+/// clumps and streamers falling apart, thinning to three quarters over a few break-up lengths
+/// (a model choice: the gaps between its ropes; its strands and packets, `FallOptics::strands`,
+/// open it more finely. Without those, a curtain three fifths water was one even white sheet;
+/// with them, two fifths was sparse sticks over the rock, where photographs of falls show a
+/// white mass streaked and veiled.)
 pub fn curtain(z: f64, breakup: f64) -> f64 {
-    if z <= breakup { 1. } else { (-(z - breakup) / (2. * breakup + 10.)).exp().max(0.4) }
+    if z <= breakup { 1. } else { (-(z - breakup) / (3. * breakup + 15.)).exp().max(0.75) }
 }
 
-/// The mean over a curtain's ropes of their water's share (`FallOptics::share`), cover^4, where
-/// it is cut at `t`: the ropes' value taken as uniform, cover = smoothstep(t - MISTY, t +
-/// MISTY, r), by the midpoint rule.
 /// How much of the curtain is water where `want` of it is and its rope is `rope`
 /// (`FallOptics::cover`).
 fn cover_of(want: f64, rope: f64) -> f64 {
@@ -512,6 +510,9 @@ fn cover_of(want: f64, rope: f64) -> f64 {
     smoothstep(t - MISTY, t + MISTY, rope)
 }
 
+/// The mean over a curtain's ropes of their water's share (`FallOptics::share`), cover^4, where
+/// it is cut at `t`: the ropes' value taken as uniform, cover = smoothstep(t - MISTY, t +
+/// MISTY, r), by the midpoint rule.
 pub fn rope_mean(t: f64) -> f64 {
     const N: usize = 64;
     let sum: f64 = (0..N).map(|k| smoothstep(t - MISTY, t + MISTY, (k as f64 + 0.5) / N as f64).powi(4)).sum();
@@ -927,8 +928,8 @@ mod tests {
     #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
-        assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
-        assert_eq!(curtain(1000., 8.), 0.4);
+        assert!(curtain(12., 8.) < 0.95 && curtain(12., 8.) > curtain(20., 8.));
+        assert_eq!(curtain(1000., 8.), 0.75);
     }
 
     #[test]

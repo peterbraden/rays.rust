@@ -540,12 +540,12 @@ const ROPE_RELIEF: f64 = 0.06;
 /// fine eddies drawn out by its acceleration (falls' water is fibrous at this scale, seen in
 /// photographs as streaks; model choices), and how much more water the thickest of them holds
 /// than the mean (`FallOptics::strands`: k + 1 for a factor (k + 1) u^k of a uniform u).
-pub const STRAND_WIDTH: f64 = 0.06;
+pub const STRAND_WIDTH: f64 = 0.12;
 pub const STRAND_LENGTH: f64 = 1.2;
 pub const STRAND_CONTRAST: f64 = 1.;
 /// The packets down each strand: how far apart, metres, near the lip (drawn out further down),
 /// and how much of their water is at their heads (model choices, as photographs show them).
-pub const PACKET_LENGTH: f64 = 0.6;
+pub const PACKET_LENGTH: f64 = 1.;
 pub const PACKET_CONTRAST: f64 = 3.;
 /// The least water a strand and a packet's tail hold, as shares of the mean (model choices:
 /// without, a third of every packet was empty, and the broken jet was sticks with the rock

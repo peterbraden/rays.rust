@@ -150,7 +150,9 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   h sin θ across it, and casts shadows h tan θs long with the sun θs from the normal
   (`DisplacedTerrain::parallax_level`). The relief each level leaves out, and how far the
   surface diced to it tilts (rough ground is seen edge-on somewhere however it lies), are
-  sampled over the terrain when it is built (`relief_by_level`). So ground seen from above
+  sampled when the terrain is built, block by block of cells, each block taking the most over
+  itself and its neighbours (`relief_by_level`, about a thousand blocks), so smooth ground
+  coarsens while talus and cliffs beside it stay fine. So ground seen from above
   under a high sun is diced coarsely and bumped; ground seen edge-on, along the skyline or
   under a low sun is diced to its pixels as before. A full-scale `landscape` takes `bump` but
   not `parallax`: its graphs read the simulation's fields, which it is given only once built.

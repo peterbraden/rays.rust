@@ -68,8 +68,21 @@ use std::sync::{Arc, LazyLock, OnceLock};
 /// displaced terrain (one pool each would start a thread per core for each).
 static DICING: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
+/// The key of `base_under`'s last answer on a thread: the terrain (`DisplacedTerrain::id`), the
+/// cell and the point's bits.
+/// Where a hit was displaced from: the base's x and z and the cell's spacing.
+type BaseAt = (f64, f64, f64);
+type BaseKey = (u64, usize, [u64; 3]);
+
+/// Each displaced terrain's own number, for `LAST_BASE` (an address can be another's later).
+static TERRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
     static ROUGHLY: Cell<bool> = const { Cell::new(false) };
+    /// `base_under`'s last answer on this thread: a hit's shading asks where it came from many
+    /// times over (the bump, then every graph its material reads, `Geometry::undisplaced`), and
+    /// each search descends the cell's quadtree.
+    static LAST_BASE: Cell<Option<(BaseKey, Option<BaseAt>)>> = const { Cell::new(None) };
 }
 
 /// Run `f` with displaced terrains seen roughly, as their heightmaps' flat cells, without
@@ -294,6 +307,8 @@ pub struct DisplacedTerrain {
     /// (radians, times `Detail::pixels`), whether each cell is out of view (and so diced
     /// `offscreen` times coarser), and the finest spacing worth evaluating.
     residual: Option<Residual>,
+    /// Its own number (`TERRAINS`).
+    id: u64,
 }
 
 /// What `DisplacedTerrain::residual_normal` needs (see `Detail::bump`).
@@ -311,13 +326,28 @@ struct Residual {
     coarsened: bool,
 }
 
-/// How a displacement's relief varies with the scale it's diced to, sampled over a terrain
-/// (`DisplacedTerrain::relief_by_level`): for each level, the most that the relief finer than
-/// that level's spacing moves the surface (metres), and the steepest the surface diced to it
-/// is tilted from its base (radians).
+/// How a displacement's relief varies with the scale it's diced to, sampled block by block of
+/// a terrain's cells (`DisplacedTerrain::relief_by_level`): for each block and level, the most
+/// that the relief finer than that level's spacing moves the surface (metres), and the
+/// steepest the surface diced to it is tilted from its base (radians), over the block and its
+/// neighbours. By region, so that smooth ground coarsens while talus and cliffs beside it
+/// stay finely diced.
 struct ReliefByLevel {
-    residual: Vec<f64>,
-    tilt: Vec<f64>,
+    /// Cells to a block's side, and blocks across.
+    block: usize,
+    across: usize,
+    levels: usize,
+    /// A block's levels' residuals then tilts, block after block.
+    table: Vec<f64>,
+}
+
+impl ReliefByLevel {
+    /// Cell k's block's residual and tilt at each level.
+    fn at(&self, k: usize, nx: usize) -> (&[f64], &[f64]) {
+        let b = (k / nx / self.block) * self.across + (k % nx) / self.block;
+        let row = &self.table[b * 2 * self.levels .. (b + 1) * 2 * self.levels];
+        row.split_at(self.levels)
+    }
 }
 
 /// The finest level a cell is diced to.
@@ -594,10 +624,12 @@ impl DisplacedTerrain {
         let levels: Vec<u8> = wanted.iter().zip(&floor).map(|(&(w, _), &f)| w.min(max_level).max(f)).collect();
         let tiles = (0 .. nx * nz).map(|_| OnceLock::new()).collect();
         let mut terrain = DisplacedTerrain { grid, graph, vertical, lift, sideways, falloff: falloff.max(0.), range, levels, cell_bounds, tiles,
-            bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None };
+            bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None,
+            id: TERRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
         // Diced only as finely as parallax, silhouettes and shadows need, the rest as bumps.
         if let Some(tolerance) = detail.parallax && !eyes.is_empty() {
-            let relief = terrain.relief_by_level(min_spacing);
+            let most = wanted.iter().map(|&(w, _)| w as usize).max().unwrap_or(0).min(max_level as usize);
+            let relief = terrain.relief_by_level(min_spacing, most + 1);
             let t = &terrain;
             terrain.levels = (0 .. nx * nz).into_par_iter().map(|k| {
                 let (w, unseen) = wanted[k];
@@ -633,21 +665,20 @@ impl DisplacedTerrain {
     }
 
     /// How the relief varies with the level it is diced to (`ReliefByLevel`), sampled at
-    /// points scattered over the terrain's cells: at each, the displacement filtered to the
-    /// finest spacing against it filtered to each level's, and the tilt of the surface diced to
-    /// that level by central differences a vertex apart. The most of either over the points: a
-    /// sample, not a bound, but the decision it serves is of quality, not of correctness.
-    fn relief_by_level(&self, min_spacing: f64) -> ReliefByLevel {
+    /// points scattered over each block of cells (about a thousand blocks, four points each,
+    /// up to level `levels`): at each, the displacement filtered to the finest spacing against
+    /// it filtered to each level's, and the tilt of the surface diced to that level by central
+    /// differences a vertex apart. Each block takes the most of either over its own points and
+    /// its neighbours', so a rough patch sampled in one block is seen in the next: a sample,
+    /// not a bound, but the decision it serves is of quality, not of correctness.
+    fn relief_by_level(&self, min_spacing: f64, levels: usize) -> ReliefByLevel {
         use rayon::prelude::*;
         let g = &self.grid;
-        let levels = MAX_CELL_LEVEL as usize + 1;
-        let open: Vec<usize> = (0 .. g.nx * g.nz).filter(|&k| self.hole.is_none_or(|(x0, x1, z0, z1)| {
-            let (ix, iz) = (k % g.nx, k / g.nx);
-            !(ix >= x0 && ix < x1 && iz >= z0 && iz < z1)
-        })).collect();
-        if open.is_empty() {
-            return ReliefByLevel { residual: vec![0.; levels], tilt: vec![0.; levels] };
-        }
+        const BLOCKS: f64 = 1024.;
+        const SAMPLES: u64 = 4;
+        let block = ((g.nx * g.nz) as f64 / BLOCKS).sqrt().ceil().max(1.) as usize;
+        let (across, down) = (g.nx.div_ceil(block), g.nz.div_ceil(block));
+        let open = |ix: usize, iz: usize| self.hole.is_none_or(|(x0, x1, z0, z1)| !(ix >= x0 && ix < x1 && iz >= z0 && iz < z1));
         // A fixed scatter (splitmix64), so the same terrain is diced alike in every render.
         let hash = |i: u64| {
             let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -655,27 +686,43 @@ impl DisplacedTerrain {
             z ^ (z >> 31)
         };
         let unit = |i: u64| (hash(i) >> 11) as f64 / (1u64 << 53) as f64;
-        const SAMPLES: u64 = 256;
-        let each: Vec<(Vec<f64>, Vec<f64>)> = (0 .. SAMPLES).into_par_iter().map(|i| {
-            let k = open[(hash(3 * i) % open.len() as u64) as usize];
-            let (x, z) = (g.min.0 + ((k % g.nx) as f64 + unit(3 * i + 1)) * g.cell, g.min.1 + ((k / g.nx) as f64 + unit(3 * i + 2)) * g.cell);
-            let fine = self.offset(x, z, min_spacing);
-            (0 .. levels).map(|l| {
-                let s = (g.cell * 0.5f64.powi(l as i32)).max(min_spacing);
-                let residual = (fine - self.offset(x, z, s)).norm();
-                let dx = (self.offset(x + s, z, s) - self.offset(x - s, z, s)).norm() / (2. * s);
-                let dz = (self.offset(x, z + s, s) - self.offset(x, z - s, s)).norm() / (2. * s);
-                (residual, dx.hypot(dz).atan())
-            }).unzip()
+        let own: Vec<f64> = (0 .. across * down).into_par_iter().flat_map_iter(|b| {
+            let (bx, bz) = (b % across, b / across);
+            let (x0, z0) = (bx * block, bz * block);
+            let (w, h) = (block.min(g.nx - x0), block.min(g.nz - z0));
+            let mut most = vec![0.; 2 * levels];
+            for i in 0 .. SAMPLES {
+                let n = 4 * (b as u64 * SAMPLES + i);
+                let (ix, iz) = (x0 + (hash(n) % w as u64) as usize, z0 + (hash(n + 1) % h as u64) as usize);
+                if !open(ix, iz) { continue; }
+                let (x, z) = (g.min.0 + (ix as f64 + unit(n + 2)) * g.cell, g.min.1 + (iz as f64 + unit(n + 3)) * g.cell);
+                let fine = self.offset(x, z, min_spacing);
+                for l in 0 .. levels {
+                    let s = (g.cell * 0.5f64.powi(l as i32)).max(min_spacing);
+                    let residual = (fine - self.offset(x, z, s)).norm();
+                    let dx = (self.offset(x + s, z, s) - self.offset(x - s, z, s)).norm() / (2. * s);
+                    let dz = (self.offset(x, z + s, s) - self.offset(x, z - s, s)).norm() / (2. * s);
+                    most[l] = f64::max(most[l], residual);
+                    most[levels + l] = f64::max(most[levels + l], dx.hypot(dz).atan());
+                }
+            }
+            most
         }).collect();
-        let (mut residual, mut tilt) = (vec![0.; levels], vec![0.; levels]);
-        for (r, t) in &each {
-            for l in 0 .. levels {
-                residual[l] = f64::max(residual[l], r[l]);
-                tilt[l] = f64::max(tilt[l], t[l]);
+        let mut table = vec![0.; own.len()];
+        for bz in 0 .. down {
+            for bx in 0 .. across {
+                let to = (bz * across + bx) * 2 * levels;
+                for nz in bz.saturating_sub(1) ..= (bz + 1).min(down - 1) {
+                    for nx in bx.saturating_sub(1) ..= (bx + 1).min(across - 1) {
+                        let from = (nz * across + nx) * 2 * levels;
+                        for j in 0 .. 2 * levels {
+                            table[to + j] = f64::max(table[to + j], own[from + j]);
+                        }
+                    }
+                }
             }
         }
-        ReliefByLevel { residual, tilt }
+        ReliefByLevel { block, across, levels, table }
     }
 
     /// The coarsest level, up to `wanted` (as the camera's pixels would have it), at which the
@@ -692,8 +739,8 @@ impl DisplacedTerrain {
     /// and coarsely where it is seen face-on; and it casts shadows h tan θs long with the sun θs
     /// from its normal. θ is the most it can be over the cell: from its centre, plus the
     /// angle the cell's bounds subtend, how far its base's normals turn, and how far the relief
-    /// diced to the level tilts the surface (`ReliefByLevel::tilt`), since rough ground is
-    /// seen edge-on somewhere however it lies.
+    /// diced to the level tilts the surface in the cell's region (`ReliefByLevel`), since rough
+    /// ground is seen edge-on somewhere however it lies.
     #[allow(clippy::too_many_arguments)]
     fn parallax_level(&self, k: usize, eyes: &[(Vector3<f64>, Option<View>)], pixel: f64, tolerance: f64,
         light: Option<&Vector3<f64>>, relief: &ReliefByLevel, wanted: u32) -> u32
@@ -722,8 +769,9 @@ impl DisplacedTerrain {
             (theta + turn, footprint)
         }).collect();
         let sun = light.map(|l| l.normalize().dot(&normal).clamp(-1., 1.).acos() + turn);
-        for level in 0 .. wanted {
-            let (h, tilt) = (relief.residual[level as usize], relief.tilt[level as usize]);
+        let (residual, tilts) = relief.at(k, g.nx);
+        for level in 0 .. wanted.min(relief.levels as u32) {
+            let (h, tilt) = (residual[level as usize], tilts[level as usize]);
             let shadow = sun.map_or(0., |s| (s + tilt).min(89.9f64.to_radians()).tan());
             if seen.iter().all(|&(theta, footprint)| h * (theta + tilt).min(FRAC_PI_2).sin().max(shadow) <= tolerance * footprint) {
                 return level;
@@ -934,11 +982,13 @@ impl DisplacedTerrain {
         if fine >= along {
             return None;
         }
-        // Half a footprint apart along the surface, so fewer across the grid where it is steep.
+        // Half a footprint apart along the surface, so fewer across the grid where it is steep;
+        // forward differences, three points rather than four, as each is two of the graph.
         let (ex, ez) = (0.5 * fine / (1. + hx * hx).sqrt(), 0.5 * fine / (1. + hz * hz).sqrt());
         let residual = |x: f64, z: f64| self.offset(x, z, fine) - self.offset(x, z, along);
-        let rx = (residual(x + ex, z) - residual(x - ex, z)) / (2. * ex);
-        let rz = (residual(x, z + ez) - residual(x, z - ez)) / (2. * ez);
+        let here = residual(x, z);
+        let rx = (residual(x + ex, z) - here) / ex;
+        let rz = (residual(x, z + ez) - here) / ez;
         // The base's tangents laid on the diced surface, then moved by the residual relief.
         let along = |t: Vector3<f64>| t - n * n.dot(&t);
         let (tx, tz) = (along(Vector3::new(1., hx, 0.)) + rx, along(Vector3::new(0., hz, 1.)) + rz);
@@ -1246,6 +1296,20 @@ impl DisplacedTerrain {
     /// the quad of the cell's tile nearest it, as the grid position its corners were displaced
     /// from, interpolated there; with the spacing of the tile's vertices.
     fn base_under(&self, p: &Vector3<f64>, k: usize) -> Option<(f64, f64, f64)> {
+        let key = (self.id, k, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        if let Some((last, found)) = LAST_BASE.with(Cell::get) && last == key {
+            return found;
+        }
+        let found = self.search_base(p, k);
+        // (Only once the cell's tile is kept: until then there is none to have searched.)
+        if self.tiles.get(k).is_some_and(|t| t.get().is_some()) {
+            LAST_BASE.with(|c| c.set(Some((key, found))));
+        }
+        found
+    }
+
+    /// `base_under`, searched.
+    fn search_base(&self, p: &Vector3<f64>, k: usize) -> Option<(f64, f64, f64)> {
         let g = &self.grid;
         let tile = self.tiles.get(k)?.get()?;
         let n = tile.n;
@@ -1874,6 +1938,26 @@ mod tests {
         assert_eq!(levels(grazing, None, None)[centre], full[centre]);
         let edge_on = levels(grazing, Some(0.5), None)[centre];
         assert!(edge_on > by_parallax[centre], "edge-on {} from above {} (full {})", edge_on, by_parallax[centre], full[centre]);
+    }
+
+    /// Parallax is judged region by region: smooth ground beside rough is diced coarsely, the
+    /// rough as finely as the camera's pixels ask.
+    #[test]
+    fn test_parallax_coarsens_smooth_ground_beside_rough() {
+        let flat = Arc::new(HeightGrid::from_heights((-16., -2.), 1., 32, 4, vec![0.; 33 * 5]));
+        // Relief of a few centimetres east of x = 2, none west of x = -2.
+        let g = || Graph::parse(&json!({"node": "multiply", "inputs": [
+            {"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05},
+            {"node": "smoothstep", "from": -2, "to": 2, "input": {"node": "expr", "expr": "x", "range": [-16, 16]}}]})).unwrap();
+        let eye = Vector3::new(0., 6., 0.);
+        let levels = |parallax: Option<f64>| DisplacedTerrain::new(flat.clone(), g(), false,
+            &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() }).unwrap().levels;
+        let (full, by_parallax) = (levels(None), levels(Some(0.5)));
+        // Cells as far west and east of the camera.
+        let (west, east) = (32 + 4, 32 + 27);
+        assert_eq!(full[west], full[east]);
+        assert_eq!(by_parallax[west], 0, "{:?}", by_parallax);
+        assert!(by_parallax[east] > 2, "{:?}", by_parallax);
     }
 
     /// Cells near the camera are diced finer than far ones.

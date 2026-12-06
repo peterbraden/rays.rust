@@ -1905,6 +1905,8 @@ mod analytic_tests {
     /// (`pathtrace::bump_normal`) is the host's (`FlatScene::bumped`, by `refine`).
     #[test]
     fn test_the_kernels_bump_maps_are_the_hosts() {
+        // (A bumped triangle is no larger than a smooth one, so no scene's primitives grow.)
+        assert!(std::mem::size_of::<Prim>() <= 160, "a primitive is {} bytes", std::mem::size_of::<Prim>());
         let s = crate::scenefile::SceneFile::from_string(r#"{
             "width": 64, "height": 64, "background": [0, 0, 0],
             "camera": { "location": [0, 6, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.6 },

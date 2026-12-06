@@ -44,10 +44,11 @@ pub enum Prim {
     /// normal follows the winding, (v1 - v0) × (v2 - v0).
     Triangle { v: [Vector3<f64>; 3], n: Option<[Vector3<f64>; 3]> },
     /// A triangle shaded by a bump map (a displaced terrain's cell diced coarser than its
-    /// pixels): its vertices, their normals (where the map has none), where each is on its
-    /// face (0 to 1 each way), and the map, `FlatScene::bump_maps[map]` (`NO_BUMP_MAP` from the
+    /// pixels): its vertices, their normals (in single precision, to keep `Prim` no larger:
+    /// for baking at vertices, and for a plain triangle if the shape has no map after all),
+    /// where each is on its face (0 to 1 each way), and the map, `FlatScene::bump_maps[map]` (`NO_BUMP_MAP` from the
     /// shape, until the flattening asks it for its face's, `Geometry::bump_map`).
-    Bumped { v: [Vector3<f64>; 3], n: [Vector3<f64>; 3], uv: [[f32; 2]; 3], map: u32 },
+    Bumped { v: [Vector3<f64>; 3], n: [[f32; 3]; 3], uv: [[f32; 2]; 3], map: u32 },
     Sphere { center: Vector3<f64>, radius: f64 },
     /// The infinite plane y = `y`, its normal facing each ray (as `Plane`); kept out of the BVH.
     Plane { y: f64 },
@@ -339,7 +340,7 @@ impl Prim {
     pub fn intersect(&self, r: &Ray, min: f64, max: f64) -> Option<(f64, Vector3<f64>, Vector3<f64>)> {
         match self {
             // (Its map's normal is the flattening's to give: `FlatScene::refine`.)
-            Prim::Bumped { v, n, .. } => Prim::Triangle { v: *v, n: Some(*n) }.intersect(r, min, max),
+            Prim::Bumped { v, .. } => Prim::Triangle { v: *v, n: None }.intersect(r, min, max),
             Prim::Triangle { v, n } => {
                 // Möller and Trumbore.
                 let (e1, e2) = (v[1] - v[0], v[2] - v[0]);
@@ -469,7 +470,10 @@ impl Prim {
             },
             Prim::Bumped { v, n, uv, map } => {
                 let v = [point(&v[0]), point(&v[1]), point(&v[2])];
-                let n = [(normal_matrix * n[0]).normalize(), (normal_matrix * n[1]).normalize(), (normal_matrix * n[2]).normalize()];
+                let n = n.map(|n| {
+                    let m = (normal_matrix * Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)).normalize();
+                    [m.x as f32, m.y as f32, m.z as f32]
+                });
                 Some(if linear.determinant() < 0. {
                     Prim::Bumped { v: [v[0], v[2], v[1]], n: [n[0], n[2], n[1]], uv: [uv[0], uv[2], uv[1]], map: *map }
                 } else {
@@ -574,7 +578,7 @@ fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>,
     use rayon::prelude::*;
     let corners = |p: &Prim| match p {
         Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
-        Prim::Bumped { v, n, .. } => Some((*v, *n)),
+        Prim::Bumped { v, n, .. } => Some((*v, n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)))),
         _ => None,
     };
     let at = |point: Vector3<f64>, normal: Vector3<f64>, face: u32| crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 };
@@ -694,7 +698,7 @@ fn resolve_bumps<'a>(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send), 
                 let key = (std::sync::Arc::as_ptr(&b.texels) as usize, std::array::from_fn(|k| b.to_world[k].to_bits()));
                 *map = *kept.entry(key).or_insert_with(|| { maps.push(b); maps.len() as u32 - 1 });
             },
-            None => *p = Prim::Triangle { v: *v, n: Some(*n) },
+            None => *p = Prim::Triangle { v: *v, n: Some(n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64))) },
         }
     }
 }

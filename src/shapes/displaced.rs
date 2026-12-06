@@ -233,6 +233,11 @@ struct Tile {
     pos: Vec<[f32; 3]>,
     nrm: Vec<[i16; 2]>,
     boxes: Vec<Vec<[f32; 6]>>,
+    /// Where the cell is diced coarser than its pixels: the normals of the surface diced as
+    /// finely as they would have it, `map_n` quads a side (`DisplacedTerrain::bump_map`), for
+    /// its hits' bumps; else empty.
+    map_n: usize,
+    map: Vec<[i16; 2]>,
 }
 
 impl Tile {
@@ -243,6 +248,28 @@ impl Tile {
 
     fn normal(&self, i: usize) -> Vector3<f64> {
         crate::shapes::lod::decode_normal(self.nrm[i])
+    }
+
+    /// The bump map's normal at (u, v) across the cell (0 to 1 each way), interpolated
+    /// bilinearly between its texels; None without one.
+    fn bumped(&self, u: f64, v: f64) -> Option<Vector3<f64>> {
+        if self.map_n == 0 {
+            return None;
+        }
+        let m = self.map_n;
+        let (x, y) = ((u * m as f64).clamp(0., m as f64), (v * m as f64).clamp(0., m as f64));
+        let (i, j) = ((x.floor() as usize).min(m - 1), (y.floor() as usize).min(m - 1));
+        let (fx, fy) = (x - i as f64, y - j as f64);
+        let at = |a: usize, b: usize| crate::shapes::lod::decode_normal(self.map[b * (m + 1) + a]);
+        let n = at(i, j) * ((1. - fx) * (1. - fy)) + at(i + 1, j) * (fx * (1. - fy))
+            + at(i, j + 1) * ((1. - fx) * fy) + at(i + 1, j + 1) * (fx * fy);
+        n.try_normalize(1e-12)
+    }
+
+    /// The memory it takes, bytes.
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Tile>() + self.pos.len() * 12 + self.nrm.len() * 4 + self.map.len() * 4
+            + self.boxes.iter().map(|b| b.len() * 24 + std::mem::size_of::<Vec<[f32; 6]>>()).sum::<usize>()
     }
 
     /// Block `b` of depth `depth`'s bounds.
@@ -259,9 +286,38 @@ fn rounding_margin(b: &BBox) -> BBox {
     BBox::new(b.min.coords - Vector3::repeat(m), b.max.coords + Vector3::repeat(m))
 }
 
+/// The normals at the vertices of an n-quad cell from its vertices with a ring outside
+/// (`DisplacedTerrain::ring`): central differences, crossed.
+fn ring_normals(ring: &[Vector3<f64>], n: usize) -> Vec<[i16; 2]> {
+    let w = n + 3;
+    let mut nrm = Vec::with_capacity((n + 1) * (n + 1));
+    for j in 0 ..= n {
+        for i in 0 ..= n {
+            let tu = ring[(j + 1) * w + i + 2] - ring[(j + 1) * w + i];
+            let tv = ring[(j + 2) * w + i + 1] - ring[j * w + i + 1];
+            let m = tv.cross(&tu);
+            let m = if m.norm() > 0. { m.normalize() } else { Vector3::y() };
+            nrm.push(crate::shapes::lod::encode_normal(&m));
+        }
+    }
+    nrm
+}
+
+/// A ray's hit on a cell's diced surface (`DisplacedTerrain::intersect_cell`): its distance
+/// (in multiples of the ray's direction), interpolated normal, and, on a kept tile, where on
+/// the cell it is (0 to 1 each way) and the tile's quads a side.
+struct CellHit {
+    t: f64,
+    normal: Vector3<f64>,
+    at: Option<(f64, f64, usize)>,
+}
+
 /// The most levels of quads a tile's quadtree has (`intersect_cell`'s stack): a cell diced to
 /// 2^16 a side would be 4 billion vertices.
 const MAX_TILE_LEVEL: usize = 16;
+
+/// The finest level a cell's bump map is made at (`Tile::map`): 513 texels a side, a megabyte.
+const MAX_BUMP_LEVEL: u8 = 9;
 
 /// How many of its cells either way a terrain's base is taken over for its broad normal
 /// (`DisplacedTerrain::broad_normal`).
@@ -339,6 +395,9 @@ struct Residual {
     unseen: Vec<bool>,
     /// Whether each cell is diced coarser than its pixels would have it: only those are bumped.
     short: Vec<bool>,
+    /// The level each such cell's bump map is made at (`Tile::map`): its pixels', up to
+    /// `MAX_BUMP_LEVEL`.
+    bump_levels: Vec<u8>,
     min_spacing: f64,
     /// Whether any cell is diced coarser than its pixels would have it, so that some hits
     /// are bumped: such a terrain can't be flattened into triangles for the kernels, which
@@ -681,6 +740,7 @@ impl DisplacedTerrain {
             offscreen: c.offscreen,
             unseen: c.wanted.iter().map(|&(_, u)| u).collect(),
             short: self.levels.iter().zip(&c.wanted).map(|(&l, &(w, _))| l < w).collect(),
+            bump_levels: c.wanted.iter().map(|&(w, _)| w.min(MAX_BUMP_LEVEL)).collect(),
             // As finely as a level cell is ever diced (from `min_spacing`, a power of two
             // down from the cell): no finer, or cells diced to their finest would be bumped too.
             min_spacing: cell * 0.5f64.powi(((cell / c.min_spacing).log2().floor().max(0.) as u32).min(MAX_CELL_LEVEL) as i32),
@@ -1139,7 +1199,12 @@ impl DisplacedTerrain {
     }
 
     fn dice(&self, k: usize, parallel: bool) -> Tile {
-        self.dice_at(k, self.levels[k] as u32, parallel)
+        let mut tile = self.dice_at(k, self.levels[k] as u32, parallel);
+        if let Some(level) = self.bump_level(k) {
+            tile.map = self.bump_map(k, level, parallel);
+            tile.map_n = 1 << level;
+        }
+        tile
     }
 
     /// Cell k diced to `level`.
@@ -1147,31 +1212,16 @@ impl DisplacedTerrain {
         let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
         let n = 1usize << level;
         let ni = n as i64;
-        // With a ring of vertices outside the cell, for normals.
+        let ring = self.ring(k, level, parallel);
         let w = n + 3;
-        let ring_point = |q: usize| {
-            let (i, j) = ((q % w) as i64 - 1, (q / w) as i64 - 1);
-            self.point(ix * ni + i, iz * ni + j, level)
-        };
-        let ring: Vec<Vector3<f64>> = if parallel {
-            use rayon::prelude::*;
-            (0 .. w * w).into_par_iter().with_min_len(256).map(ring_point).collect()
-        } else {
-            (0 .. w * w).map(ring_point).collect()
-        };
         let at = |i: usize, j: usize| ring[(j + 1) * w + i + 1];
         let mut pos = Vec::with_capacity((n + 1) * (n + 1));
-        let mut nrm: Vec<[i16; 2]> = Vec::with_capacity((n + 1) * (n + 1));
         for j in 0 ..= n {
             for i in 0 ..= n {
                 pos.push(at(i, j));
-                let tu = ring[(j + 1) * w + i + 2] - ring[(j + 1) * w + i];
-                let tv = ring[(j + 2) * w + i + 1] - ring[j * w + i + 1];
-                let m = tv.cross(&tu);
-                let m = if m.norm() > 0. { m.normalize() } else { Vector3::y() };
-                nrm.push(crate::shapes::lod::encode_normal(&m));
             }
         }
+        let nrm = ring_normals(&ring, n);
         // Edges: where the neighbour across is coarser, follow its edge; and evaluate the
         // points on the edge filtered for the coarser of the two.
         // (edge's first vertex as (i, j), step along it, the neighbour's offset)
@@ -1231,7 +1281,42 @@ impl DisplacedTerrain {
             boxes.push(level_boxes);
             size *= 2;
         }
-        Tile { n, origin, pos, nrm, boxes }
+        Tile { n, origin, pos, nrm, boxes, map_n: 0, map: vec![] }
+    }
+
+    /// Cell k's vertices at `level`, with a ring of them outside it (for normals): (2^level +
+    /// 3) a side, row by row.
+    fn ring(&self, k: usize, level: u32, parallel: bool) -> Vec<Vector3<f64>> {
+        let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
+        let ni = 1i64 << level;
+        let w = (1usize << level) + 3;
+        let ring_point = |q: usize| {
+            let (i, j) = ((q % w) as i64 - 1, (q / w) as i64 - 1);
+            self.point(ix * ni + i, iz * ni + j, level)
+        };
+        if parallel {
+            use rayon::prelude::*;
+            (0 .. w * w).into_par_iter().with_min_len(256).map(ring_point).collect()
+        } else {
+            (0 .. w * w).map(ring_point).collect()
+        }
+    }
+
+    /// The level of cell k's bump map, if it has one: where it is diced coarser than its
+    /// pixels (`Residual::short`) and bumped.
+    fn bump_level(&self, k: usize) -> Option<u32> {
+        let r = self.residual.as_ref()?;
+        let l = *r.bump_levels.get(k)? as u32;
+        (r.short.get(k).copied().unwrap_or(false) && l > self.levels[k] as u32).then_some(l)
+    }
+
+    /// The bump map of cell k at `level`: the normals of its surface diced to that level, at
+    /// its vertices, as its tile's own would be (so what full dicing would shade there), 4 bytes
+    /// each against a tile's 16 a vertex and its blocks' bounds. Made with the tile, once:
+    /// the graph is evaluated where the texels are rather than three times for every hit
+    /// (`residual_normal`), and a hit finds its texels from where on its quad it is.
+    fn bump_map(&self, k: usize, level: u32, parallel: bool) -> Vec<[i16; 2]> {
+        ring_normals(&self.ring(k, level, parallel), 1 << level)
     }
 
     fn tile(&self, k: usize) -> &Tile {
@@ -1240,7 +1325,7 @@ impl DisplacedTerrain {
             // on a pool shared by every displaced terrain. Not from a render's threads: one
             // waiting there takes up other pixels meanwhile, which may want this same cell (see
             // `geometry::build_apart`), and the render keeps every core busy anyway.
-            if self.levels[k] >= 5 && rayon::current_thread_index().is_none()
+            if self.levels[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
                 && let Some(pool) = DICING.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
                 return pool.install(|| self.dice(k, true));
             }
@@ -1250,9 +1335,9 @@ impl DisplacedTerrain {
 
     /// The nearest hit with cell k, between t0 and t1 (multiples of the ray's direction): t, and
     /// the interpolated normal.
-    fn intersect_cell(&self, r: &Ray, k: usize, t0: f64, t1: f64, any: bool) -> Option<(f64, Vector3<f64>)> {
+    fn intersect_cell(&self, r: &Ray, k: usize, t0: f64, t1: f64, any: bool) -> Option<CellHit> {
         if ROUGHLY.with(Cell::get) {
-            return self.intersect_base(r, k, t0, t1);
+            return self.intersect_base(r, k, t0, t1).map(|(t, n)| CellHit { t, normal: n, at: None });
         }
         let coarse = COARSELY.load(std::sync::atomic::Ordering::Relaxed);
         let fresh: Arc<Tile>;
@@ -1270,17 +1355,23 @@ impl DisplacedTerrain {
         };
         let n = tile.n;
         let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);
-        let mut best: Option<(f64, Vector3<f64>)> = None;
+        let mut best: Option<CellHit> = None;
         let mut far = t1;
-        let quad = |i: usize, j: usize, far: f64| -> Option<(f64, Vector3<f64>)> {
+        // Only a kept tile's hits say where they are on it: `COARSELY`'s are passing.
+        let kept = std::ptr::eq(tile, self.tiles[k].get().map_or(std::ptr::null(), |t| t as *const Tile));
+        let quad = |i: usize, j: usize, far: f64| -> Option<CellHit> {
             let v = |a: usize, b: usize| b * (n + 1) + a;
             let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
-            let mut hit: Option<(f64, Vector3<f64>)> = None;
-            for [p, q, s] in [[a, b, c], [d, c, b]] {
+            let mut hit: Option<CellHit> = None;
+            for (lower, [p, q, s]) in [(true, [a, b, c]), (false, [d, c, b])] {
                 if let Some((t, u, w)) = intersect_triangle(r, tile.pos(p), tile.pos(q), tile.pos(s))
-                    && t >= t0 && t <= far && hit.is_none_or(|(ht, _)| t < ht) {
+                    && t >= t0 && t <= far && hit.as_ref().is_none_or(|h| t < h.t) {
                     let m = tile.normal(p) * (1. - u - w) + tile.normal(q) * u + tile.normal(s) * w;
-                    hit = Some((t, if m.norm() > 0. { m.normalize() } else { Vector3::y() }));
+                    // Where on the cell (0 to 1 each way) the hit is: its quad's grid corners
+                    // interpolated as the triangle's are.
+                    let (fi, fj) = if lower { (i as f64 + u, j as f64 + w) } else { ((i + 1) as f64 - u, (j + 1) as f64 - w) };
+                    hit = Some(CellHit { t, normal: if m.norm() > 0. { m.normalize() } else { Vector3::y() },
+                        at: kept.then(|| (fi / n as f64, fj / n as f64, n)) });
                 }
             }
             hit
@@ -1308,7 +1399,7 @@ impl DisplacedTerrain {
             if depth == 0 {
                 for (i, j) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
                     if let Some(h) = quad(i, j, far) {
-                        far = h.0;
+                        far = h.t;
                         best = Some(h);
                         if any { return best }
                     }
@@ -1333,6 +1424,31 @@ impl DisplacedTerrain {
             }
         }
         best
+    }
+
+    /// Where a ray hit cell k's diced surface and the base it was displaced from there (see
+    /// `CellHit`): the bump map's normal if the cell has one, and the base point given to
+    /// `base_under`, which shading asks for, rather than searched for.
+    fn shade_hit(&self, k: usize, x: &mut RawIntersection, at: Option<(f64, f64, usize)>) {
+        let Some((u, v, n)) = at else {
+            if self.residual.is_some() && let Some(m) = self.residual_normal(&x.point, k, &x.normal) {
+                x.normal = m;
+            }
+            return;
+        };
+        let g = &self.grid;
+        let (ix, iz) = ((k % g.nx) as f64, (k / g.nx) as f64);
+        let found = Some((g.min.0 + (ix + u) * g.cell, g.min.1 + (iz + v) * g.cell, g.cell / n as f64));
+        let p = x.point;
+        LAST_BASE.with(|c| c.set(Some(((self.id, k, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]), found))));
+        if self.residual.is_none() {
+            return;
+        }
+        match self.tiles[k].get().and_then(|t| t.bumped(u, v)) {
+            Some(m) => if m.dot(&x.normal) > 0. { x.normal = m },
+            // (A cell bumped without a map: none is made beyond `MAX_BUMP_LEVEL`.)
+            None => if let Some(m) = self.residual_normal(&p, k, &x.normal) { x.normal = m },
+        }
     }
 
     /// The nearest hit with cell k's two flat triangles through its heightmap's corners.
@@ -1440,22 +1556,44 @@ impl DisplacedTerrain {
     /// The nearest hit in [min, max) (world distances).
     fn nearest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> {
         let len = r.rd.norm();
+        let last: Cell<Option<(usize, f64, Option<(f64, f64, usize)>)>> = Cell::new(None);
         self.bvh.nearest(r, min, max, |i, best| {
             let k = self.cells[i] as usize;
             let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);
             let (t0, t1) = (min / len, best / len);
             slab(&self.cell_bounds[k], &r.ro, &inv, t0, t1)?;
-            self.intersect_cell(r, k, t0, t1, false).map(|(t, normal)| RawIntersection {
-                dist: t * len, point: r.ro + r.rd * t, normal, face: k as u32, part: 0,
+            self.intersect_cell(r, k, t0, t1, false).map(|h| {
+                let dist = h.t * len;
+                last.set(Some((k, dist, h.at)));
+                RawIntersection { dist, point: r.ro + r.rd * h.t, normal: h.normal, face: k as u32, part: 0 }
             })
         }).map(|(_, mut x)| {
-            // Only the nearest hit is bumped: the cells' candidates before it needn't be.
-            if self.residual.is_some() && !ROUGHLY.with(Cell::get)
-                && let Some(n) = self.residual_normal(&x.point, x.face as usize, &x.normal) {
-                x.normal = n;
+            // Only the nearest hit is bumped: the cells' candidates before it needn't be. (Where
+            // on its cell it is was kept with the last candidate, which it nearly always is.)
+            if !ROUGHLY.with(Cell::get) {
+                let at = last.get().filter(|&(k, d, _)| k == x.face as usize && d == x.dist).and_then(|(_, _, at)| at);
+                self.shade_hit(x.face as usize, &mut x, at);
             }
             x
         })
+    }
+}
+
+/// What the cells rays met came to, when a terrain is dropped: so a render says what its dicing
+/// cost in memory (its tiles are made as rays meet them, and kept).
+impl Drop for DisplacedTerrain {
+    fn drop(&mut self) {
+        let (mut cells, mut bytes, mut maps, mut vertices) = (0usize, 0usize, 0usize, 0usize);
+        for t in self.tiles.iter().filter_map(OnceLock::get) {
+            cells += 1;
+            bytes += t.bytes();
+            maps += t.map.len() * 4;
+            vertices += t.pos.len();
+        }
+        if cells > 0 {
+            println!("Displaced terrain: {} of {} cells diced as rays met them, {:.1} million vertices, {:.1} MB ({:.1} MB of it bump maps)",
+                cells, self.cells.len(), vertices as f64 / 1e6, bytes as f64 / 1e6, maps as f64 / 1e6);
+        }
     }
 }
 
@@ -1479,7 +1617,7 @@ impl Geometry for DisplacedTerrain {
         self.bvh.any_hit(r, min, max, |i| {
             let k = self.cells[i] as usize;
             slab(&self.cell_bounds[k], &r.ro, &inv, t0, t1).is_some()
-                && self.intersect_cell(r, k, t0, t1, true).is_some_and(|(t, _)| t < t1)
+                && self.intersect_cell(r, k, t0, t1, true).is_some_and(|h| h.t < t1)
         })
     }
 
@@ -1526,7 +1664,10 @@ impl DisplacedTerrain {
     fn flatten_within(&self, budget: u64) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         use rayon::prelude::*;
         // Bumped where it is diced coarser than its pixels: as triangles it would lose the bumps.
-        if self.diced_triangles() > budget || self.residual.as_ref().is_some_and(|r| r.coarsened) {
+        // (`RAYS_DISPLACED_LAZY=1`: never, so a terrain is diced as rays meet it whatever its
+        // size, to compare with one bumped, which is.)
+        if self.diced_triangles() > budget || self.residual.as_ref().is_some_and(|r| r.coarsened)
+            || std::env::var_os("RAYS_DISPLACED_LAZY").is_some_and(|v| v != "0") {
             return None;
         }
         let triangles = |k: usize| -> Vec<(crate::wavefront::flat::Prim, u32)> {
@@ -1990,6 +2131,34 @@ mod tests {
         assert!(restored < 0.5 * plain, "bumped {} against coarse {} (radians, summed)", restored, plain);
     }
 
+    /// A bumped cell's normals come from its bump map, made as the cell's tile would be at its
+    /// pixels' level: at the vertices of that level, the very normals full dicing gives (to
+    /// the map's 16-bit rounding); and a hit's base is where it is on its quad, the point
+    /// `search_base` would find.
+    #[test]
+    fn test_a_bump_map_is_full_dicings_normals() {
+        let g = json!({"node": "fractal", "scale": 0.5, "smallest": 0.02, "amplitude": 0.1});
+        let eye = Vector3::new(0.5, 6., 0.5);
+        let detail = |max_level: u32, bump: bool| Detail { eye: Some((eye, 0.002)), max_level, bump, ..Default::default() };
+        let (full, bumped) = (terrain(g.clone(), detail(10, false)), terrain(g, detail(2, true)));
+        let k = 4 * 8 + 4;
+        let n = 1usize << full.levels[k];
+        assert!(bumped.levels[k] == 2 && n > 4, "levels {} and {}", bumped.levels[k], full.levels[k]);
+        let mut most: f64 = 0.;
+        for (i, j) in [(1, 1), (3, n / 2), (n - 2, 5), (n / 3, n - 1)] {
+            // A vertex of the full dicing in cell (4, 4), from above.
+            let (x, z) = (i as f64 / n as f64 + 1e-9, j as f64 / n as f64 + 1e-9);
+            let (a, b) = (normal_under(&full, x, z), normal_under(&bumped, x, z));
+            most = most.max(a.dot(&b).clamp(-1., 1.).acos());
+        }
+        assert!(bumped.tiles[k].get().unwrap().map_n == n, "a map of {}", bumped.tiles[k].get().unwrap().map_n);
+        assert!(most < 1e-3, "{} radians from full dicing's", most);
+        let x = bumped.intersects(&Ray { ro: Vector3::new(0.83, 10., 0.71), rd: -Vector3::y() }).unwrap();
+        let (given, searched) = (bumped.base_under(&x.point, k).unwrap(), bumped.search_base(&x.point, k).unwrap());
+        assert!((given.0 - searched.0).abs() < 1e-9 && (given.1 - searched.1).abs() < 1e-9 && given.2 == searched.2,
+            "{:?} against {:?}", given, searched);
+    }
+
     /// On a cliff, where each cell spans several times its width of rock, the bumps restore
     /// the relief the dicing left out along the slope, not only across the grid.
     #[test]
@@ -2035,7 +2204,7 @@ mod tests {
         let g = || Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05})).unwrap();
         let levels = |eye: Vector3<f64>, parallax: Option<f64>, light: Option<Vector3<f64>>|
             DisplacedTerrain::new(flat(), g(), false, &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, light, ..Default::default() })
-                .unwrap().levels;
+                .unwrap().levels.clone();
         // From above, the cells under the camera face it.
         let above = Vector3::new(0.5, 6., 0.5);
         let centre = 4 * 8 + 4;
@@ -2065,7 +2234,7 @@ mod tests {
             {"node": "smoothstep", "from": -2, "to": 2, "input": {"node": "expr", "expr": "x", "range": [-16, 16]}}]})).unwrap();
         let eye = Vector3::new(0., 6., 0.);
         let levels = |parallax: Option<f64>| DisplacedTerrain::new(flat.clone(), g(), false,
-            &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() }).unwrap().levels;
+            &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() }).unwrap().levels.clone();
         let (full, by_parallax) = (levels(None), levels(Some(0.5)));
         // Cells as far west and east of the camera.
         let (west, east) = (32 + 4, 32 + 27);

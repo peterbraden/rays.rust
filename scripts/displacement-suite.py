@@ -6,7 +6,10 @@ differs (block RMS, which noise barely moves; brightness; and how much fine deta
 the high-pass energy against full's).
 
 The ways (`--variants`, default all):
-  full      as written: each cell diced to its pixels (max_level 8)
+  full      as written: each cell diced to its pixels (max_level 8), flattened into the
+            kernels' triangles if few enough (`FLATTEN_TRIANGLES`)
+  lazy      as full, but diced only as rays meet cells (`RAYS_DISPLACED_LAZY=1`), as a
+            bumped terrain always is: the fair comparison for the bumped ways' memory and time
   coarse    diced no finer than level 3, nothing more
   bump      diced no finer than level 3, the rest shaded as bumps
   parallax  diced as finely as outlines, parallax and shadows need, the rest as bumps
@@ -34,6 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENES = os.path.join(ROOT, "demo", "benchmarks", "displacement")
 VARIANTS = {
     "full": {},
+    "lazy": {},
     "coarse": {"max_level": 3},
     "bump": {"max_level": 3, "bump": True},
     "parallax": {"parallax": 0.5},
@@ -51,12 +55,12 @@ def variant(scene, changes):
     return s
 
 
-def render(binary, scene_path, out, args):
+def render(binary, scene_path, out, args, env=None):
     cmd = [binary, scene_path, "-o", out, "--fresh", "--samples", str(args.samples)]
     if args.width:
         cmd += ["--width", str(args.width), "--height", str(args.height)]
     t0 = time.time()
-    log = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    log = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **(env or {})})
     wall = time.time() - t0
     if log.returncode != 0:
         sys.exit(f"{scene_path} failed:\n{log.stdout[-2000:]}{log.stderr[-2000:]}")
@@ -69,7 +73,13 @@ def render(binary, scene_path, out, args):
     shaded = sum(o.get("vertices", 0) for o in run.get("objects", []) if "Displaced" in o.get("name", ""))
     diced = sum(float(m.group(1)) for m in re.finditer(r"up to ([0-9.]+) million vertices", log.stdout))
     build = sum(p["seconds"] for p in run.get("phases", []) if p["name"] == "build")
+    # What the cells rays met came to (printed as each terrain is dropped): tiles and bump maps.
+    met = [m.groups() for m in re.finditer(r"([0-9.]+) million vertices, ([0-9.]+) MB \(([0-9.]+) MB of it bump maps\)", log.stdout)]
+    tiles_mb = sum(float(m[1]) for m in met)
+    maps_mb = sum(float(m[2]) for m in met)
+    met_m = sum(float(m[0]) for m in met)
     return {"seconds": wall, "build_s": build, "peak_mb": peak / 1e6, "diced_m": diced, "host_shaded": shaded,
+            "met_m": met_m, "tiles_mb": tiles_mb, "maps_mb": maps_mb,
             "integrator": run.get("decision", {}).get("integrator", "")}
 
 
@@ -115,7 +125,7 @@ def main():
             with open(path, "w") as f:
                 json.dump(variant(scene, VARIANTS[v]), f)
             png = os.path.join(args.out, name, v + ".png")
-            stats = render(args.binary, path, png, args)
+            stats = render(args.binary, path, png, args, {"RAYS_DISPLACED_LAZY": "1"} if v == "lazy" else None)
             images[v] = load(png)
             full = images["full"]
             stats.update(scene=name, variant=v,
@@ -125,10 +135,11 @@ def main():
             rows.append(stats)
             print(f"{name:20} {v:9} {stats['seconds']:7.1f} s (build {stats['build_s']:5.1f})"
                   f" {stats['peak_mb']:7.0f} MB {stats['diced_m']:6.1f} M diced"
+                  f" (met {stats['met_m']:5.2f} M, {stats['tiles_mb']:6.1f} MB, maps {stats['maps_mb']:5.1f} MB)"
                   f"  block RMS {stats['block_rms']:5.2f}  bias {stats['bias']:+5.2f}"
                   f"  detail {stats['detail']:4.2f}  ({stats['integrator']})", flush=True)
         sheet.append([images[v] for v in variants])
-    fields = ["scene", "variant", "seconds", "build_s", "peak_mb", "diced_m", "host_shaded", "block_rms", "bias", "detail", "integrator"]
+    fields = ["scene", "variant", "seconds", "build_s", "peak_mb", "diced_m", "met_m", "tiles_mb", "maps_mb", "host_shaded", "block_rms", "bias", "detail", "integrator"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()

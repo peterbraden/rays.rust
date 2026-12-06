@@ -218,8 +218,7 @@ impl Drops {
         let w = self.width(z);
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
-        use crate::terrain::river_water::{PACKET_CONTRAST, STRAND_CONTRAST};
-        let most = (STRAND_CONTRAST + 1.) * (PACKET_CONTRAST + 1.);
+        let most = crate::terrain::river_water::FallOptics::strands_most();
         let water = (2. * most * thickness * gathered * peak).min(MOST_WATER);
         let mist = MIST * thickness * peak / 1.5;
         (1.5 * water / self.radius(z), 1.5 * mist / MIST_DROP)

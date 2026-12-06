@@ -547,6 +547,11 @@ pub const STRAND_CONTRAST: f64 = 1.;
 /// and how much of their water is at their heads (model choices, as photographs show them).
 pub const PACKET_LENGTH: f64 = 0.6;
 pub const PACKET_CONTRAST: f64 = 3.;
+/// The least water a strand and a packet's tail hold, as shares of the mean (model choices:
+/// without, a third of every packet was empty, and the broken jet was sticks with the rock
+/// between; photographs show tails streaky white, not gaps).
+const STRAND_FLOOR: f64 = 0.3;
+const PACKET_FLOOR: f64 = 0.35;
 const STRAND_RELIEF: f64 = 0.01;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
@@ -637,12 +642,17 @@ impl FallOptics {
         // Two octaves' deviation is 0.096.
         let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp());
         let u = share(n);
-        let column = (STRAND_CONTRAST + 1.) * u.powf(STRAND_CONTRAST);
+        let column = STRAND_FLOOR + (1. - STRAND_FLOOR) * (STRAND_CONTRAST + 1.) * u.powf(STRAND_CONTRAST);
         let packet = PACKET_LENGTH * (1. + z / 10.).sqrt();
         let wobble = share(self.noise.fbm(y / (3. * STRAND_WIDTH) + 4.2, z / (4. * packet) + 0.7, 1.3, 2, 0.5, 2.));
         // Heads lowest in the middle of each rope, so scalloped a few decimetres across.
         let s = (z / packet + 2. * wobble - 1.2 * rope - 0.3 * u).rem_euclid(1.);
-        column * (PACKET_CONTRAST + 1.) * s.powf(PACKET_CONTRAST)
+        column * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.) * s.powf(PACKET_CONTRAST))
+    }
+
+    /// The most `strands` can be.
+    pub fn strands_most() -> f64 {
+        (STRAND_FLOOR + (1. - STRAND_FLOOR) * (STRAND_CONTRAST + 1.)) * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.))
     }
 
     /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet
@@ -724,9 +734,12 @@ impl FallOptics {
         let z = self.fallen(p).max(0.);
         let cos = cos.abs().max(0.05);
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
-        let thickness = thickness * self.share(p, z) * self.strands(self.sideways(p), z, 0.);
+        let thickness = thickness * self.share(p, z);
+        // The strands whiten it more or less: a sheet is one body of water, so they gather its
+        // air, not its water (gathering its water, the glassy sheet split into strings).
+        let strands = self.strands(self.sideways(p), z, 0.);
         // Broken up, all of it is drops in air.
-        let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
+        let aerated = if z >= self.jet.breakup { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands).min(1.) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
         // The disturbed layer takes in air as it deepens: at first the disturbance only
         // ruffles the surfaces, so its air grows with it, to a self-aerated layer's half once
@@ -925,7 +938,7 @@ mod tests {
         let s: Vec<f64> = (0..20000).map(|k| o.strands((k % 200) as f64 * 0.0137, (k / 200) as f64 * 0.173, 0.31)).collect();
         let mean = s.iter().sum::<f64>() / s.len() as f64;
         assert!((mean - 1.).abs() < 0.08, "{}", mean);
-        assert!(s.iter().filter(|&&f| f < 0.2).count() > s.len() / 6);
+        assert!(s.iter().filter(|&&f| f < 0.5).count() > s.len() / 6);
         assert!(s.iter().filter(|&&f| f > 2.).count() > s.len() / 10);
     }
 

@@ -291,18 +291,16 @@ impl Fire {
         let across = (self.resolution / 2).next_power_of_two().max(16);
         let d = CombustionParams::campfire();
         let cell = 5.12 * self.radius / across as f64;
-        // A coarser grid resolves less of the mixing and thins the fuel-rich layers where soot
-        // forms: calibrated so that the flames are about as tall and as bright as on cells 4%
-        // of the radius (1 cm for a campfire; `flame_height`: at twice that, entrainment 11
-        // rather than 6 and soot formation 63 rather than 33 give the same light, and flames
-        // 0.27 m rather than 0.30 m tall).
+        // A coarser grid thins the fuel-rich layers where soot forms: calibrated so that the
+        // flames are as bright as on cells 4% of the radius (1 cm for a campfire;
+        // `flame_height`: at twice that, soot formation 8,870 rather than 2,660 gives the same
+        // light; the flames 0.29 m tall rather than 0.28 m).
         let coarser = cell / (0.04 * self.radius);
         CombustionParams {
             size: (across, across, across),
             cell,
             logs: campfire_logs(self.radius),
-            entrainment: d.entrainment * coarser.powf(0.87),
-            soot_formation: d.soot_formation * coarser.powf(0.93),
+            soot_formation: d.soot_formation * coarser.powf(1.74),
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
             seed: self.seed,
@@ -322,7 +320,7 @@ impl Fire {
         for s in soot.iter_mut() {
             *s /= SIMULATED_SOOT;
         }
-        let per_heat = (CHEMILUMINESCENCE * SIMULATED_HEAT * self.chemiluminescence / (4. * PI)) as f32;
+        let per_heat = (CHEMILUMINESCENCE * self.chemiluminescence / (4. * PI)) as f32;
         let glow = sim.heat_release().into_iter().map(|q| q * per_heat).collect();
         let (nx, ny, nz) = sim.params.size;
         (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow))
@@ -337,12 +335,6 @@ impl Fire {
 /// 0.8 MW/m² of heat release, a blue of a few hundred cd/m², dim beside soot's glow (a candle's
 /// is about 10⁴) as a gas flame's blue is.
 pub const CHEMILUMINESCENCE: f64 = 5e-5;
-
-/// The simulation's heat release that is a fire's: its heat per unit of fuel is set for its
-/// temperatures, and its campfire releases about 130 kW (`flow_structure`), where Heskestad's
-/// flame height, L = 0.235 Q^(2/5) - 1.02 D, makes flames 0.3 m tall on a bed 0.5 m across
-/// about 22 kW.
-const SIMULATED_HEAT: f64 = 0.2;
 
 /// The absorption of the reaction's light per unit of it, per metre per W/(m³ sr): it is
 /// emitted by a gas that hardly absorbs, but a medium's emission is σ_a L_e, so it is given

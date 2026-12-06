@@ -81,9 +81,11 @@ pub struct CombustionParams {
     /// A cell's size, m.
     pub cell: f64,
     pub logs: Vec<Log>,
-    /// How fast the burning surfaces give off fuel: the volume fraction a surface cell gains
-    /// each second.
-    pub fuel_rate: f64,
+    /// How fast the fuel's vapour leaves the flaming wood, m/s: its volume flux per area, so
+    /// the fuel given off is the same on any grid. Wood flaming gives off about 10 g/(m² s)
+    /// of volatiles (V. Babrauskas, "Ignition Handbook", 2003, for wood's mass loss rate when
+    /// burning), about 3 cm/s at 0.37 kg/m³ (their density at 1000 K).
+    pub blowing: f64,
     /// The temperature fuel leaves the wood at, K.
     pub source_temperature: f64,
     /// The share of the wood's surface flaming at any time (0 to 1), and the size of its
@@ -96,13 +98,14 @@ pub struct CombustionParams {
     pub burn_rate: f64,
     /// Oxygen per unit of fuel.
     pub stoichiometry: f64,
-    /// The temperature rise per unit of fuel burned, K.
+    /// The temperature rise per unit of fuel burned, K: 9,500 makes a stoichiometric mixture
+    /// (a fifth fuel) burn 1,900 K hotter, as wood's volatiles do in air.
     pub heat: f64,
     /// How fast hot gas radiates its heat away: per second at 1,800 K, as T³.
     pub cooling: f64,
-    /// A share of buoyancy (the rest lost to drag the grid doesn't resolve): 0.7 makes the
-    /// campfire's gas rise as McCaffrey measured fire plumes' centrelines to (about 2.6, 3.7
-    /// and 3.8 m/s at 0.15, 0.3 and 0.5 m for its ~30 kW; `flame_height` prints the rise).
+    /// A share of buoyancy: all of it for the campfire, whose gas then rises as McCaffrey
+    /// measured fire plumes' centrelines to (about 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m
+    /// for its ~30 kW; `flame_height` prints the rise and the heat released).
     pub buoyancy: f64,
     /// Vorticity confinement's strength.
     pub vorticity: f64,
@@ -110,8 +113,11 @@ pub struct CombustionParams {
     /// into the still air about the plume. None for the campfire: drag everywhere also damps
     /// the eddies, and slowed its gas to half the measured rise near the logs.
     pub drag: f64,
-    /// How fast air too fine for the grid mixes in, per second: oxygen restored and heat
-    /// diluted (entrainment into the plume).
+    /// How fast air too fine for the grid mixes in, per second: oxygen restored, fuel and heat
+    /// diluted (entrainment into the plume). It removes what it dilutes, heat and fuel, so it
+    /// is a sink the real mixing isn't (`energy_budget`): none for the campfire, whose flames
+    /// end at their height by the resolved mixing alone since its fuel is given off as fast
+    /// as wood's is (`blowing`).
     pub entrainment: f64,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
@@ -137,20 +143,20 @@ impl CombustionParams {
             size: (128, 128, 128),
             cell: 0.01,
             logs: campfire_logs(0.25),
-            fuel_rate: 10.,
+            blowing: 0.015,
             source_temperature: 1000.,
             coverage: 0.3,
             patch: 0.2,
             ignition: 650.,
             burn_rate: 60.,
             stoichiometry: 4.,
-            heat: 7000.,
+            heat: 9500.,
             cooling: 2.5,
-            buoyancy: 0.7,
+            buoyancy: 1.,
             vorticity: 2.5,
             drag: 0.,
-            entrainment: 6.,
-            soot_formation: 33.,
+            entrainment: 0.,
+            soot_formation: 2660.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
             seed: 1,
@@ -164,6 +170,35 @@ impl CombustionParams {
     pub fn extent(&self) -> Vector3<f64> {
         Vector3::new(self.size.0 as f64, self.size.1 as f64, self.size.2 as f64) * self.cell
     }
+}
+
+/// Where a simulation's heat (J, as the gas's heat capacity times its temperature's excess,
+/// `Combustion::heat_content`) and fuel (m³ of vapour) have gone, summed over its steps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Budget {
+    pub seconds: f64,
+    /// Heat: released by burning and radiated (by the mass of gas heated or cooled), brought by
+    /// the fuel's vapour, taken by the air mixed in below the grid (entrainment) and by the
+    /// sponge (the cells' content before and after), and changed by advection (the cells'
+    /// content: with the expansion and contraction of what burns and cools, which counting by
+    /// mass leaves out, and the scheme's own gains and losses).
+    pub released: f64,
+    pub injected: f64,
+    pub radiated: f64,
+    pub entrained: f64,
+    pub sponged: f64,
+    pub advected: f64,
+    /// Fuel: injected, burned, taken by entrainment, by the sponge, and changed by advection.
+    pub fuel_injected: f64,
+    pub fuel_burned: f64,
+    pub fuel_entrained: f64,
+    pub fuel_sponged: f64,
+    pub fuel_advected: f64,
+}
+
+/// The heat capacity per volume of gas at `t` (K), J/(m³ K): air's, its density as 1/T.
+fn heat_capacity(t: f64) -> f64 {
+    AIR_HEAT_CAPACITY * AMBIENT / t
 }
 
 /// How far cell `i` of `n` is into the sponge at the domain's sides (0 to 1).
@@ -209,6 +244,8 @@ pub struct Combustion {
     /// Seconds spent so far in each part of a step: advecting the velocity, the species, the
     /// texture coordinates; injecting and reacting; forces; projecting.
     pub timing: [f64; 6],
+    /// Where the heat and fuel have gone since it was made or loaded (`Budget`).
+    pub budget: Budget,
     /// The burning surfaces' cells: each cell's index and the direction out of the wood.
     sources: Vec<(usize, Vector3<f64>)>,
     noise: PerlinNoise,
@@ -232,6 +269,7 @@ impl Combustion {
             heat: centre.clone(),
             texture: (0..6).map(|_| centre.clone()).collect(),
             timing: [0.; 6],
+            budget: Budget::default(),
             soot: centre,
             sources: vec![],
             noise: PerlinNoise::with_seed(params.seed),
@@ -377,21 +415,42 @@ impl Combustion {
             clock = now;
         };
         let mut timing = self.timing;
+        let (heat0, fuel0) = (self.heat_content(), self.fuel_volume());
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
         lap(0, &mut timing);
         let traced = self.traces(&self.fuel, dt);
-        let [fuel, oxygen, heat, soot] = [&self.fuel, &self.oxygen, &self.heat, &self.soot].map(|f| self.advect_traced(f, &traced));
+        // Heat is carried as the gas's density deficit, 1 - T_a/T: gas mixing at constant
+        // pressure keeps its volume and its enthalpy, so the deficit is what mixes by volume
+        // (ρ c_p ΔT per volume is ρ_a c_p T_a times it), as interpolation mixes. Temperature
+        // itself, mixed by volume, weighs the light hot gas as much as the dense cold, and
+        // the advection's smoothing would make heat: several times the fire's own.
+        let deficit = Field { data: self.heat.data.par_iter().map(|e| { let e = e.max(0.); e / (AMBIENT + e) }).collect(), ..self.heat.clone() };
+        let [fuel, oxygen, mut heat, soot] = [&self.fuel, &self.oxygen, &deficit, &self.soot].map(|f| self.advect_traced(f, &traced));
+        heat.data.par_iter_mut().for_each(|q| *q = AMBIENT * *q / (1. - q.min(0.999)));
         lap(1, &mut timing);
         let texture = self.advect_texture(&traced, dt);
         lap(2, &mut timing);
         (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot) = (u, v, w, fuel, oxygen, heat, soot);
         self.texture = texture;
-        self.inject(dt);
-        let expansion = self.react(dt);
+        let (heat1, fuel1) = (self.heat_content(), self.fuel_volume());
+        self.budget.advected += heat1 - heat0;
+        self.budget.fuel_advected += fuel1 - fuel0;
+        let mut injected = vec![0.; self.fuel.data.len()];
+        self.inject(dt, &mut injected);
+        let (heat2, fuel2) = (self.heat_content(), self.fuel_volume());
+        self.budget.injected += heat2 - heat1;
+        self.budget.fuel_injected += fuel2 - fuel1;
+        let mut expansion = self.react(dt);
+        for (e, i) in expansion.iter_mut().zip(&injected) {
+            *e += i;
+        }
         lap(3, &mut timing);
         self.forces(dt);
+        let (heat3, fuel3) = (self.heat_content(), self.fuel_volume());
         self.sponge(dt);
-        let mut expansion = expansion;
+        self.budget.sponged += heat3 - self.heat_content();
+        self.budget.fuel_sponged += fuel3 - self.fuel_volume();
+        self.budget.seconds += dt;
         self.far_field(&mut expansion);
         lap(4, &mut timing);
         self.project(&expansion);
@@ -404,11 +463,14 @@ impl Combustion {
         self.time += dt;
     }
 
-    /// The surfaces give off fuel, hot, where they are flaming now.
-    fn inject(&mut self, dt: f64) {
+    /// The surfaces give off fuel, hot, where they are flaming now: `blowing` m/s of vapour
+    /// through each surface cell's face, mixed into the cell, the volume it adds pushed out by
+    /// the flow (added to the divergence `target`).
+    fn inject(&mut self, dt: f64, target: &mut [f64]) {
         let p = &self.params;
         let corner = self.corner();
-        let gain = 1. - (-p.fuel_rate * dt).exp();
+        // The vapour's volume per step, as a share of a cell's.
+        let gain = p.blowing * dt / p.cell;
         let source_heat = p.source_temperature - AMBIENT;
         let t = self.time;
         let flaming: Vec<f64> = self.sources.par_iter().map(|(n, _)| {
@@ -417,24 +479,17 @@ impl Combustion {
             let f = 0.5 + 0.5 * self.noise.fbm(x.x, x.y + 0.3 * t, x.z + 0.5 * t, 2, 0.5, 2.0) * 1.6;
             smoothstep(1. - p.coverage - 0.1, 1. - p.coverage + 0.1, f)
         }).collect();
-        let jet = 0.3;
-        for ((n, out), f) in self.sources.iter().zip(flaming) {
+        for ((n, _), f) in self.sources.iter().zip(flaming) {
             if f <= 0. {
                 continue;
             }
             let n = *n;
-            let add = (1. - self.fuel.data[n]) * gain * f;
-            self.fuel.data[n] += add;
-            self.oxygen.data[n] = self.oxygen.data[n].min(1. - self.fuel.data[n]);
+            let add = gain * f;
+            self.fuel.data[n] = (self.fuel.data[n] + add) / (1. + add);
+            self.oxygen.data[n] /= 1. + add;
+            self.soot.data[n] /= 1. + add;
             self.heat.data[n] = self.heat.data[n].max(source_heat * f);
-            // Volatiles leave the wood at a few decimetres a second.
-            let (i, j, k) = self.fuel.ijk(n);
-            let (nx, nz) = (self.params.size.0, self.params.size.2);
-            let push = out * (jet * f);
-            let (a, b, c) = (self.v.idx(i, j + 1, k), self.u.idx((i + 1) % nx, j, k), self.w.idx(i, j, (k + 1) % nz));
-            self.v.data[a] += push.y * gain;
-            self.u.data[b] += push.x * gain;
-            self.w.data[c] += push.z * gain;
+            target[n] += add / dt;
         }
     }
 
@@ -444,8 +499,13 @@ impl Combustion {
         let p = self.params.clone();
         let burn = 1. - (-p.burn_rate * dt).exp();
         let (fuel, oxygen, heat, soot) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data);
-        fuel.par_iter_mut().zip(oxygen.par_iter_mut()).zip(heat.par_iter_mut()).zip(soot.par_iter_mut())
-            .map(|(((f, o), e), s)| {
+        let chunk = self.params.size.0 * self.params.size.2;
+        // Each slab's divergence, and its part of the budget: heat released, radiated and
+        // entrained, fuel burned and entrained.
+        let slabs: Vec<(Vec<f64>, [f64; 5])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk))
+            .map(|(((fs, os), es), ss)| {
+            let mut sums = [0.; 5];
+            let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).map(|(((f, o), e), s)| {
                 let t = AMBIENT + *e;
                 let mut raised = 0.;
                 if t > p.ignition && *f > 0. && *o > 0. {
@@ -454,6 +514,10 @@ impl Combustion {
                     *o -= r * p.stoichiometry;
                     raised = r * p.heat;
                     *e += raised;
+                    sums[3] += r;
+                    // The heat given the gas that burned, by its mass (it then expands, its
+                    // volume carried off by the flow's divergence).
+                    sums[0] += heat_capacity(t) * raised;
                 }
                 let t = AMBIENT + *e;
                 // Soot forms in hot fuel and burns in hot oxygen.
@@ -462,18 +526,36 @@ impl Combustion {
                 // Air finer than the grid mixes in.
                 // A share of ambient air: fuel and soot diluted, oxygen restored.
                 let mixed = 1. - (-p.entrainment * dt).exp();
+                sums[4] += f.max(0.) * mixed;
                 *f *= 1. - mixed;
                 *s *= 1. - mixed;
                 *o += (1. - *o) * mixed;
                 // Radiated away, as T³ times the excess (a linearised T⁴ loss): the gas
                 // contracts as it cools.
+                let content = |e: f64| heat_capacity(AMBIENT + e.max(0.)) * e.max(0.);
                 let lost = *e * (1. - (-p.cooling * (t / 1800.).powi(3) * dt).exp());
+                sums[1] += heat_capacity(t) * lost;
                 *e -= lost;
+                let cooled = content(*e);
                 // Diluted by the air mixing in (which mixing at constant pressure leaves the
                 // volume as it was).
                 *e *= 1. - mixed;
+                sums[2] += cooled - content(*e);
                 (raised - lost) / dt / t
-            }).collect()
+            }).collect();
+            (out, sums)
+        }).collect();
+        let v = self.params.cell.powi(3);
+        let mut expansion = Vec::with_capacity(fuel.len());
+        for (out, sums) in slabs {
+            expansion.extend(out);
+            self.budget.released += sums[0] * v;
+            self.budget.radiated += sums[1] * v;
+            self.budget.entrained += sums[2] * v;
+            self.budget.fuel_burned += sums[3] * v;
+            self.budget.fuel_entrained += sums[4] * v;
+        }
+        expansion
     }
 
     /// Buoyancy and vorticity confinement.
@@ -695,6 +777,18 @@ impl Combustion {
         }
         let lo = self.corner();
         (lo, lo + self.params.extent(), [nx, ny, nz], soot, kelvin)
+    }
+
+    /// The gas's heat above ambient, J: its heat capacity per volume times its temperature's
+    /// excess, over the cells.
+    pub fn heat_content(&self) -> f64 {
+        let v = self.params.cell.powi(3);
+        self.heat.data.par_iter().map(|e| heat_capacity(AMBIENT + e.max(0.)) * e.max(0.)).sum::<f64>() * v
+    }
+
+    /// The fuel vapour, m³.
+    pub fn fuel_volume(&self) -> f64 {
+        self.fuel.data.par_iter().map(|f| f.max(0.)).sum::<f64>() * self.params.cell.powi(3)
     }
 
     /// The heat each cell's burning releases, W/m³, on the grid of `grids` (x fastest, then
@@ -1038,6 +1132,7 @@ mod tests {
         // The rise in the hot gas at 0.15, 0.3 and 0.5 m: its mean and 90th percentile (near
         // the axis), against McCaffrey's centreline 2.6, 3.7 and 3.8 m/s for a fire of ~30 kW.
         let mut rises = [(0., 0.); 3];
+        let mut power = 0.;
         for k in 0..=10 {
             match &cache {
                 Some(dir) => sim = Combustion::cached(p.clone(), 2. + 0.1 * k as f64, Some(dir)),
@@ -1052,6 +1147,7 @@ mod tests {
             let j = level.iter().position(|l| { sum += l; sum >= 0.9 * total }).unwrap_or(ny);
             heights.push((j as f64 + 0.5) * h);
             lights.push(total * h * h * h);
+            power += sim.heat_release().iter().map(|q| *q as f64).sum::<f64>() * h * h * h / 11.;
             for (r, z) in rises.iter_mut().zip([0.15, 0.3, 0.5]) {
                 let j = (z / h) as usize;
                 let mut v: Vec<f64> = (0..nx * nz).filter(|m| sim.heat.data[j * nx * nz + m] > 300.).map(|m| sim.v.data[j * nx * nz + m]).collect();
@@ -1065,8 +1161,64 @@ mod tests {
             println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
         }
         println!("mean {:.3} m, light {:.3e}", heights.iter().sum::<f64>() / heights.len() as f64, lights.iter().sum::<f64>() / lights.len() as f64);
+        println!("heat released {:.1} kW", power / 1e3);
         for (r, z) in rises.iter().zip([0.15, 0.3, 0.5]) {
             println!("rise at {:.2} m: mean {:.2} m/s, 90th percentile {:.2}", z, r.0, r.1);
+        }
+    }
+
+    /// Where the heat and fuel go: from a saved state (`RAYS_FIRE_STATE`), run on for
+    /// `RAYS_FIRE_SECONDS` (0.1 s by default), each part of the budget as a power, kW.
+    #[test]
+    #[ignore]
+    fn energy_budget() {
+        let path = std::env::var("RAYS_FIRE_STATE").unwrap();
+        let seconds: f64 = std::env::var("RAYS_FIRE_SECONDS").map_or(0.1, |s| s.parse().unwrap());
+        let mut sim = Combustion::load(overridden(), std::path::Path::new(&path)).unwrap();
+        let (heat, fuel) = (sim.heat_content(), sim.fuel_volume());
+        {
+            // Where one step's advection gains or loses heat, by height.
+            let (nx, ny, nz) = sim.params.size;
+            let dt = sim.stable_step();
+            let traced = sim.traces(&sim.heat, dt);
+            let after = sim.advect_traced(&sim.heat, &traced);
+            let plain = Field { data: (0..sim.heat.data.len()).into_par_iter().map(|n| sim.heat.sample(&traced[n].0)).collect(), ..sim.heat.clone() };
+            let divergence = sim.divergence();
+            let v = sim.params.cell.powi(3);
+            let layer = |f: &Field, j: usize| (0..nx * nz).map(|m| { let e = f.data[j * nx * nz + m].max(0.); heat_capacity(AMBIENT + e) * e }).sum::<f64>() * v;
+            let mut total = 0.;
+            for band in (0..ny).step_by(8) {
+                let gain: f64 = (band..(band + 8).min(ny)).map(|j| layer(&after, j) - layer(&sim.heat, j)).sum();
+                total += gain;
+                let simple: f64 = (band..(band + 8).min(ny)).map(|j| layer(&plain, j) - layer(&sim.heat, j)).sum();
+                let expanding: f64 = (band * nx * nz..(band + 8).min(ny) * nx * nz).map(|n| { let e = sim.heat.data[n].max(0.); divergence[n] * heat_capacity(AMBIENT + e) * e }).sum::<f64>() * v;
+                println!("  semi-Lagrangian alone {:+.1} kW; divergence times content {:+.1} kW", simple / dt / 1e3, expanding / 1e3);
+                println!("advection between {:.2} and {:.2} m: {:+.1} kW, above the ground {:+.1} kW", band as f64 * sim.params.cell, (band + 8) as f64 * sim.params.cell, gain / dt / 1e3, total / dt / 1e3);
+            }
+        }
+        sim.advance_to(sim.time + seconds);
+        let b = sim.budget;
+        let kw = |j: f64| j / b.seconds / 1e3;
+        println!("over {:.3} s: heat in the gas {:.1} kJ then {:.1} kJ", b.seconds, heat / 1e3, sim.heat_content() / 1e3);
+        println!("heat, kW: released {:.1}, brought by the fuel {:.1}; radiated {:.1}, entrained {:.1}, sponged {:.1}, advection {:+.1}",
+            kw(b.released), kw(b.injected), kw(b.radiated), kw(b.entrained), kw(b.sponged), kw(b.advected));
+        let ls = |m: f64| m / b.seconds * 1e3;
+        println!("fuel, l/s: injected {:.2}, burned {:.2}, entrained {:.2}, sponged {:.2}, advection {:+.2}; {:.2} l in the gas then {:.2}",
+            ls(b.fuel_injected), ls(b.fuel_burned), ls(b.fuel_entrained), ls(b.fuel_sponged), ls(b.fuel_advected), fuel * 1e3, sim.fuel_volume() * 1e3);
+        // The convective flux out of the top: ρ c_p ΔT v over the top face.
+        let (nx, ny, nz) = sim.params.size;
+        let h = sim.params.cell;
+        for z in [0.005, 0.015, 0.03, 0.05, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 0.96] {
+            let j = ((z / h) as usize).min(ny - 1);
+            let (mut up, mut down, mut volume) = (0., 0., 0.);
+            for m in 0..nx * nz {
+                let n = j * nx * nz + m;
+                let e = 0.5 * (sim.heat.data[n] + sim.heat.data[n.saturating_sub(nx * nz)]).max(0.);
+                let flux = heat_capacity(AMBIENT + e) * e * sim.v.data[n];
+                if flux > 0. { up += flux } else { down += flux }
+                volume += sim.v.data[n];
+            }
+            println!("through {:.2} m: heat carried up {:.1} kW, down {:.1} kW; volume {:+.3} m³/s", j as f64 * h, up * h * h / 1e3, down * h * h / 1e3, volume * h * h);
         }
     }
 
@@ -1205,7 +1357,7 @@ mod tests {
             p.vorticity = num("vorticity", p.vorticity);
             p.soot_formation = num("soot_formation", p.soot_formation);
             p.soot_oxidation = num("soot_oxidation", p.soot_oxidation);
-            p.fuel_rate = num("fuel_rate", p.fuel_rate);
+            p.blowing = num("blowing", p.blowing);
             p.coverage = num("coverage", p.coverage);
             p.cell = num("cell", p.cell);
             p.drag = num("drag", p.drag);

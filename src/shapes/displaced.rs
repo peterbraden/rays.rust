@@ -901,15 +901,16 @@ impl DisplacedTerrain {
         assert!(top < MAX_TILE_LEVEL, "a tile {} levels deep", top + 1);
         // (Uninitialised, as `bvh::Bvh`'s: only entries below `size`, all written, are read.)
         let mut stack = [std::mem::MaybeUninit::<(usize, usize, usize, f64)>::uninit(); 4 * MAX_TILE_LEVEL + 1];
-        stack[0].write((top, 0, 0, t0));
+        // Each block's box is tested as it is pushed; popped, it need only still start before
+        // the nearest hit so far (its exit is past its entry, which is past t0).
+        let Some(entry) = slab(&tile.block(top, 0), &r.ro, &inv, t0, far) else { return None };
+        stack[0].write((top, 0, 0, entry));
         let mut size = 1;
         while size > 0 {
             size -= 1;
             // SAFETY: stack[size] was written when size last rose past it.
             let (depth, bi, bj, entry) = unsafe { stack[size].assume_init() };
             if entry > far { continue }
-            let blocks = n >> (depth + 1);
-            if slab(&tile.block(depth, bj * blocks + bi), &r.ro, &inv, t0, far).is_none() { continue }
             if depth == 0 {
                 for (i, j) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
                     if let Some(h) = quad(i, j, far) {
@@ -920,7 +921,7 @@ impl DisplacedTerrain {
                 }
                 continue;
             }
-            let child_blocks = blocks * 2;
+            let child_blocks = n >> depth;
             let mut children: [(usize, usize, f64); 4] = [(0, 0, 0.); 4];
             let mut count = 0;
             for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {

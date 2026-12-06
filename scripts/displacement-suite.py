@@ -8,8 +8,8 @@ the high-pass energy against full's).
 The ways (`--variants`, default all):
   full      as written: each cell diced to its pixels (max_level 8), flattened into the
             kernels' triangles if few enough (`FLATTEN_TRIANGLES`)
-  lazy      as full, but diced only as rays meet cells (`RAYS_DISPLACED_LAZY=1`), as a
-            bumped terrain always is: the fair comparison for the bumped ways' memory and time
+  lazy      as full, but diced only as rays meet cells (`RAYS_DISPLACED_LAZY=1`), the
+            host's shape rather than the kernels' triangles
   coarse    diced no finer than level 3, nothing more
   bump      diced no finer than level 3, the rest shaded as bumps
   parallax  diced as finely as outlines, parallax and shadows need, the rest as bumps

@@ -34,7 +34,7 @@ pub const CLUMP: f64 = 1.5e-3;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
-pub const MIST: f64 = 0.005;
+pub const MIST: f64 = 0.002;
 /// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
 /// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
 pub const DROPS_SPREAD: f64 = 0.05;
@@ -136,7 +136,7 @@ impl Waterfall {
             // as a slab at a path's first vertex in it, so it is white at any depth of path. (A
             // walk scattered there scores of times; cut at a landscape's half dozen bounces, or
             // a dozen, the fall was grey, and at sixty-four, slow.)
-            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1, "diffusion": true}), 0.85);
+            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1, "diffusion": {"steps": 16}}), 0.85);
             out.push(crate::volume::create_medium(volume, scattering));
         }
         out.push(self.spray(seed));
@@ -208,9 +208,10 @@ impl Drops {
         0.5 * thickness + DROPS_SPREAD * (z - 0.8 * f.jet.breakup).max(0.)
     }
 
-    /// The mist's half width: half again the drops' and a little (a model choice; four times,
-    /// a veil metres wide hung about an 18 m fall).
-    fn mist_width(&self, z: f64) -> f64 { 1.5 * self.width(z) + 0.1 }
+    /// The mist's half width: the drops' and a little (a model choice; at four times, a veil
+    /// metres wide hung about an 18 m fall, and at half again, lit by diffusion, a glowing
+    /// skirt to the frame's corners).
+    fn mist_width(&self, z: f64) -> f64 { self.width(z) + 0.1 }
 
     /// Where `p` is: how far below the lip, across the fall, and out from the jet's path
     /// (across its direction of fall).
@@ -312,6 +313,18 @@ impl crate::volume::DensityField for Drops {
 
     fn majorant(&self) -> f64 { self.bound(0.6 * self.fall.jet.breakup) }
 
+    /// A curtain: its column across the jet's path, out to as far as its mist and billows reach.
+    /// (Measured straight up and down, as a cloud deck's, its column was the fall's whole
+    /// height, lit from above its lip.)
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> {
+        let f = &self.fall;
+        let z = f.optics.fallen(p).clamp(0., f.height);
+        let t = f.jet.time_to(z);
+        let normal = (f.along * G * t + f.up * f.jet.speed).normalize();
+        let reach = 4. * self.mist_width(z) + (LUMPS + HEADS) * self.width(z) + self.billows(z);
+        Some((normal, reach))
+    }
+
     /// Nothing far from the jet's path; near it, the most it holds at this height, for a step
     /// a part of its width.
     fn majorant_from(&self, p: &Vector3<f64>, _d: &Vector3<f64>) -> (f64, f64) {
@@ -333,5 +346,25 @@ impl crate::volume::DensityField for Drops {
         let nearest = (out.abs() - 1.5 * step - (LUMPS + HEADS) * w - self.billows(z.max(0.))).max(0.);
         let (water, mist) = self.peaks(z);
         (water * (-0.5 * (nearest / w).powi(2)).exp() + mist, step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::volume::DensityField;
+
+    #[test]
+    fn test_a_falls_slab_faces_out_from_its_cliff() {
+        // Diffused sunlight through a fall's drops is measured across the curtain: its normal
+        // leans out from the cliff, more as the jet steepens, and reaches past its mist.
+        let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.).with_turbulence(0.03, 0.);
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let water = crate::terrain::river_water::FallOptics::of_water(10., 0.5);
+        let fall = super::Waterfall::new(crate::na::Vector3::new(0., 18., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 18., jet, &frame, water, 0);
+        let drops = super::Drops::new(fall.clone());
+        let (high, _) = drops.slab(&fall.centre(5.)).unwrap();
+        let (low, reach) = drops.slab(&fall.centre(15.)).unwrap();
+        assert!(high.z > 0. && low.z > high.z && low.z > 0.9, "{} {}", high, low);
+        assert!(reach > drops.mist_width(15.), "{}", reach);
     }
 }

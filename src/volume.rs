@@ -254,6 +254,11 @@ pub trait DensityField: Sync + Send {
         (self.majorant(), f64::INFINITY)
     }
 
+    /// The slab the medium is at `p`, for `ScatteringApproximation::diffusion`, where it isn't
+    /// a horizontal deck: its normal (unit) and how far along it either way the medium can
+    /// reach from `p`. None (by default) for a deck, measured up and down (`column_depths`).
+    fn slab(&self, _p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> { None }
+
     /// The optical depths of the vertical column through `p` from height `lo` to `hi`, below
     /// `p` and above it, from `steps` jittered steps (for `ScatteringApproximation::diffusion`).
     /// Fields whose density is largely the same all the way up a column can work it out once.
@@ -382,6 +387,9 @@ impl DensityField for Sum {
     fn column_depths(&self, p: &Vector3<f64>, lo: f64, hi: f64, steps: u32) -> (f64, f64) {
         self.fields.iter().map(|f| f.column_depths(p, lo, hi, steps)).fold((0., 0.), |(b, a), (fb, fa)| (b + fb, a + fa))
     }
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> {
+        self.fields.iter().find_map(|f| f.slab(p))
+    }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> {
         self.fields.iter().find_map(|f| f.particle_radius(p))
     }
@@ -409,6 +417,7 @@ impl DensityField for Scaled {
         let (below, above) = self.field.column_depths(p, lo, hi, steps);
         (self.by * below, self.by * above)
     }
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> { self.field.slab(p) }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> { self.field.particle_radius(p) }
     fn phase_at(&self, p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> { self.field.phase_at(p) }
 }
@@ -852,7 +861,9 @@ pub struct ScatteringApproximation {
     /// whatever lies above the column's top. Later vertices of the path in such a medium skip
     /// the sun, which the first has counted; they still gather the sky, and light off the
     /// ground. Columns are measured with `diffusion` jittered steps; the medium's box sets
-    /// how far. Point and area lights (lightning in a thunderstorm) are diffused the same way,
+    /// how far. A medium that is a slab standing some other way (a waterfall's curtain,
+    /// `DensityField::slab`) has its column along its normal instead, lit on the face the sun
+    /// is over. Point and area lights (lightning in a thunderstorm) are diffused the same way,
     /// along the line to each light sample rather than a column (`diffused_gain`).
     pub diffusion: Option<u32>,
 }
@@ -1262,15 +1273,35 @@ impl VolumeMaterial {
     /// `point` from all around (`ScatteringApproximation::diffusion`).
     fn diffused_sunlight(&self, point: &Vector3<f64>, s: &Scene) -> Color {
         let sun = s.sun.as_ref().unwrap();
-        let mu = sun.direction.normalize().y;
         let steps = self.approximation.diffusion.unwrap_or(32).max(1);
+        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
+        // A slab standing some other way than a deck (a waterfall's curtain): its column along
+        // its normal, lit on whichever face the sun is over.
+        if let Some((normal, reach)) = self.field.slab(point) {
+            let toward = sun.direction.normalize();
+            let lit = if toward.dot(&normal) >= 0. { normal } else { -normal };
+            let mu = toward.dot(&lit);
+            if mu <= 0. {
+                return Color::black();
+            }
+            let step = 2. * reach / steps as f64;
+            let (mut below, mut above) = (0., 0.);
+            for k in 0..steps {
+                let t = -reach + (k as f64 + rand()) * step;
+                let tau = self.field.density(&(point + lit * t)) * step;
+                if t < 0. { below += tau } else { above += tau }
+            }
+            let radiance = diffused_radiance(mu, (below + above) * reduce, below * reduce);
+            let top = point + lit * (reach + 1e-3);
+            return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance;
+        }
+        let mu = sun.direction.normalize().y;
         if mu <= 0. {
             return Color::black();
         }
         // The optical depths of the column below the point and above it.
         let (lo, hi) = self.column;
         let (below, above) = self.field.column_depths(point, lo, hi, steps);
-        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
         let radiance = diffused_radiance(mu, (below + above) * reduce, below * reduce);
         // Sunlight arriving at the top of the column, past anything above it.
         let top = Vector3::new(point.x, hi, point.z) + sun.direction.normalize() * 1e-3;

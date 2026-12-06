@@ -125,9 +125,15 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
 - **The rest as bumps.** `"displacement_detail": {"bump": true}` shades the relief that dicing
   leaves out as bumps: where a cell is diced coarser than the camera's pixels there (by
   `max_level`, `offscreen` or `parallax`), a hit takes the normal of the surface diced to the
-  pixel there, at the point of the base it was displaced from
-  (`DisplacedTerrain::residual_normal`): the diced surface places the hit, casts its shadows and
-  draws its outline, and the normal is the relief's at the pixel. Up a slope the vertices are
+  pixel there, at the point of the base it was displaced from: the diced surface places the hit,
+  casts its shadows and draws its outline, and the normal is the relief's at the pixel. The
+  normals are precomputed: a cell bumped keeps, with its tile, a bump map of the normals its
+  surface diced to its pixels' level would have at its vertices (`Tile::map`, 4 bytes a texel
+  against a tile's 16 a vertex and its blocks' bounds; under `parallax` no finer than
+  `max_level`, as full dicing would be), and a hit reads it bilinearly from where on its quad it
+  is (`intersect_cell` reports it, so neither the bump nor shading searches the tile for where a
+  hit came from). Evaluated per hit instead (`residual_normal`, still the fallback beyond
+  `MAX_BUMP_LEVEL`), the graph three times over made bumped terrain twice as slow to render. Up a slope the vertices are
   further apart along the surface than across the grid (a metre's cell may hold twenty of
   cliff), so with `bump` the graph is diced filtered by that distance, and the bumps take over
   from it: the diced cliff then holds no octaves too fine for its vertices, aliased, and the
@@ -164,7 +170,22 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   scenes in `demo/benchmarks/displacement/` (cobbles in smooth ground under a high and a low
   sun, a skyline from eye height, a cliff face on) diced in full, coarsely, coarsely with bumps,
   and by parallax, and compares each with full dicing: time, memory, block RMS, brightness and
-  fine detail, with a contact sheet. A full-scale `landscape` takes both (in its
+  fine detail, with a contact sheet; and a `lazy` way, full dicing kept as rays meet cells
+  (`RAYS_DISPLACED_LAZY=1`) rather than flattened for the kernels, which is how a bumped
+  terrain is always diced. After a render, `displaced::diced_summary` says what the cells rays
+  met came to: vertices, memory, bump maps and time spent dicing.
+  What it buys, measured (480 x 270, 16 samples, four threads): in the suite's scenes, parallax
+  matches full dicing (block RMS 0.03 to 0.38, where coarse dicing is 0.6 to 3.2) in about the
+  same time; against full dicing flattened, its peak memory is a tenth (130 against 1300 MB in
+  the cobbles), but that is lazy dicing's saving: against lazy full dicing it saves 17% of the
+  tiles under a high sun and nothing where cobbles, skylines and cliffs need their relief.
+  On a full-scale landscape (`landscape-closeup`, the camera 4 m up) it coarsens none of the
+  cells the patches draw, all seen at grazing angles; 250 m up, one patch a little, which then
+  isn't flattened: 393 s in all against 471 s and a peak of 7.5 against 8.8 GB, from not
+  dicing and flattening that patch whole (30 s to flatten against 166 s), though its rays cost
+  the host's speed rather than the kernels' (23 s to render against 4 s, which more samples
+  would overturn). So it pays where relief is seen from above, in memory more than time, and
+  is off by default. A full-scale `landscape` takes both (in its
   own `displacement_detail`, which defaults to `{"pixels": 2, "max_level": 7}`): its graphs read
   the simulation's fields, which each patch is given only once built, so its levels are chosen
   by parallax again then (`DisplacedTerrain::with_parallax`), with the sun turned into the

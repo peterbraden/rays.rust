@@ -316,6 +316,19 @@ struct CellHit {
 /// 2^16 a side would be 4 billion vertices.
 const MAX_TILE_LEVEL: usize = 16;
 
+/// What every displaced terrain's cells came to as rays met them (`DisplacedTerrain::tile`):
+/// cells, vertices, bytes and the bump maps' bytes among them.
+static DICED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What displaced terrains' cells have come to so far as rays met them, if any were diced: so
+/// a render can say what its dicing cost in memory (tiles are made as rays meet them, and kept).
+pub fn diced_summary() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [cells, vertices, bytes, maps] = DICED.each_ref().map(|a| a.load(Relaxed));
+    (cells > 0).then(|| format!("{} cells of displaced terrain diced as rays met them: {:.2} million vertices, {:.1} MB ({:.1} MB of it bump maps)",
+        cells, vertices as f64 / 1e6, bytes as f64 / 1e6, maps as f64 / 1e6))
+}
+
 /// The finest level a cell's bump map is made at (`Tile::map`): 513 texels a side, a megabyte.
 const MAX_BUMP_LEVEL: u8 = 9;
 
@@ -987,6 +1000,12 @@ impl DisplacedTerrain {
     /// cell), filtered for that level: computed from the integers alone, so every cell that
     /// shares the point computes it identically.
     fn point(&self, gx: i64, gz: i64, level: u32) -> Vector3<f64> {
+        self.point_filtered(gx, gz, level, self.residual.is_some())
+    }
+
+    /// `point`, filtered to the vertices' spacing along the surface (`along`) or across the
+    /// grid: a bump map's points are filtered as full dicing's are, across the grid.
+    fn point_filtered(&self, gx: i64, gz: i64, level: u32, along: bool) -> Vector3<f64> {
         let g = &self.grid;
         // On a nested terrain's edge, the outer's point, as the outer computes it: half as many
         // of its cells, so the same spacing at one level finer; and beyond it too (the ring a
@@ -994,7 +1013,7 @@ impl DisplacedTerrain {
         let (ex, ez) = ((g.nx as i64) << level, (g.nz as i64) << level);
         if let Some(n) = &self.outer
             && (gx <= 0 || gz <= 0 || gx >= ex || gz >= ez) {
-            return n.outer.point(gx + (n.offset.0 << level), gz + (n.offset.1 << level), level + 1);
+            return n.outer.point_filtered(gx + (n.offset.0 << level), gz + (n.offset.1 << level), level + 1, along);
         }
         let scale = 0.5f64.powi(level as i32);
         let (x, z) = (g.min.0 + (gx as f64 * g.cell) * scale, g.min.1 + (gz as f64 * g.cell) * scale);
@@ -1011,7 +1030,7 @@ impl DisplacedTerrain {
         // aliasing into it, and the bumps (`residual_normal`) add the rest. (Without bumps it
         // keeps the grid's spacing, so detail across a cliff isn't blurred away.)
         let spacing = g.cell * scale;
-        let filter = if self.residual.is_some() { spacing * (1. + hx * hx + hz * hz).sqrt() } else { spacing };
+        let filter = if along { spacing * (1. + hx * hx + hz * hz).sqrt() } else { spacing };
         match self.moves(x, z, (y, hx, hz), filter) {
             Some([a, b, c]) => base + a + b + c,
             None => base,
@@ -1212,7 +1231,7 @@ impl DisplacedTerrain {
         let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
         let n = 1usize << level;
         let ni = n as i64;
-        let ring = self.ring(k, level, parallel);
+        let ring = self.ring(k, level, parallel, self.residual.is_some());
         let w = n + 3;
         let at = |i: usize, j: usize| ring[(j + 1) * w + i + 1];
         let mut pos = Vec::with_capacity((n + 1) * (n + 1));
@@ -1286,13 +1305,13 @@ impl DisplacedTerrain {
 
     /// Cell k's vertices at `level`, with a ring of them outside it (for normals): (2^level +
     /// 3) a side, row by row.
-    fn ring(&self, k: usize, level: u32, parallel: bool) -> Vec<Vector3<f64>> {
+    fn ring(&self, k: usize, level: u32, parallel: bool, along: bool) -> Vec<Vector3<f64>> {
         let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
         let ni = 1i64 << level;
         let w = (1usize << level) + 3;
         let ring_point = |q: usize| {
             let (i, j) = ((q % w) as i64 - 1, (q / w) as i64 - 1);
-            self.point(ix * ni + i, iz * ni + j, level)
+            self.point_filtered(ix * ni + i, iz * ni + j, level, along)
         };
         if parallel {
             use rayon::prelude::*;
@@ -1316,7 +1335,7 @@ impl DisplacedTerrain {
     /// the graph is evaluated where the texels are rather than three times for every hit
     /// (`residual_normal`), and a hit finds its texels from where on its quad it is.
     fn bump_map(&self, k: usize, level: u32, parallel: bool) -> Vec<[i16; 2]> {
-        ring_normals(&self.ring(k, level, parallel), 1 << level)
+        ring_normals(&self.ring(k, level, parallel, false), 1 << level)
     }
 
     fn tile(&self, k: usize) -> &Tile {
@@ -1325,11 +1344,19 @@ impl DisplacedTerrain {
             // on a pool shared by every displaced terrain. Not from a render's threads: one
             // waiting there takes up other pixels meanwhile, which may want this same cell (see
             // `geometry::build_apart`), and the render keeps every core busy anyway.
-            if self.levels[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
+            let tile = if self.levels[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
                 && let Some(pool) = DICING.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
-                return pool.install(|| self.dice(k, true));
-            }
-            self.dice(k, false)
+                pool.install(|| self.dice(k, true))
+            } else {
+                self.dice(k, false)
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            let [cells, vertices, bytes, maps] = &DICED;
+            cells.fetch_add(1, Relaxed);
+            vertices.fetch_add(tile.pos.len() as u64, Relaxed);
+            bytes.fetch_add(tile.bytes() as u64, Relaxed);
+            maps.fetch_add(tile.map.len() as u64 * 4, Relaxed);
+            tile
         })
     }
 
@@ -1576,24 +1603,6 @@ impl DisplacedTerrain {
             }
             x
         })
-    }
-}
-
-/// What the cells rays met came to, when a terrain is dropped: so a render says what its dicing
-/// cost in memory (its tiles are made as rays meet them, and kept).
-impl Drop for DisplacedTerrain {
-    fn drop(&mut self) {
-        let (mut cells, mut bytes, mut maps, mut vertices) = (0usize, 0usize, 0usize, 0usize);
-        for t in self.tiles.iter().filter_map(OnceLock::get) {
-            cells += 1;
-            bytes += t.bytes();
-            maps += t.map.len() * 4;
-            vertices += t.pos.len();
-        }
-        if cells > 0 {
-            println!("Displaced terrain: {} of {} cells diced as rays met them, {:.1} million vertices, {:.1} MB ({:.1} MB of it bump maps)",
-                cells, self.cells.len(), vertices as f64 / 1e6, bytes as f64 / 1e6, maps as f64 / 1e6);
-        }
     }
 }
 
@@ -2140,7 +2149,10 @@ mod tests {
         let g = json!({"node": "fractal", "scale": 0.5, "smallest": 0.02, "amplitude": 0.1});
         let eye = Vector3::new(0.5, 6., 0.5);
         let detail = |max_level: u32, bump: bool| Detail { eye: Some((eye, 0.002)), max_level, bump, ..Default::default() };
-        let (full, bumped) = (terrain(g.clone(), detail(10, false)), terrain(g, detail(2, true)));
+        // Displaced straight up, so a ray straight down meets either surface over the same
+        // point of the base.
+        let up = |d: Detail| DisplacedTerrain::new(grid(8, 8.), Graph::parse(&g).unwrap(), true, &d).unwrap();
+        let (full, bumped) = (up(detail(10, false)), up(detail(2, true)));
         let k = 4 * 8 + 4;
         let n = 1usize << full.levels[k];
         assert!(bumped.levels[k] == 2 && n > 4, "levels {} and {}", bumped.levels[k], full.levels[k]);
@@ -2204,7 +2216,7 @@ mod tests {
         let g = || Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05})).unwrap();
         let levels = |eye: Vector3<f64>, parallax: Option<f64>, light: Option<Vector3<f64>>|
             DisplacedTerrain::new(flat(), g(), false, &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, light, ..Default::default() })
-                .unwrap().levels.clone();
+                .unwrap().levels;
         // From above, the cells under the camera face it.
         let above = Vector3::new(0.5, 6., 0.5);
         let centre = 4 * 8 + 4;
@@ -2234,7 +2246,7 @@ mod tests {
             {"node": "smoothstep", "from": -2, "to": 2, "input": {"node": "expr", "expr": "x", "range": [-16, 16]}}]})).unwrap();
         let eye = Vector3::new(0., 6., 0.);
         let levels = |parallax: Option<f64>| DisplacedTerrain::new(flat.clone(), g(), false,
-            &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() }).unwrap().levels.clone();
+            &Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() }).unwrap().levels;
         let (full, by_parallax) = (levels(None), levels(Some(0.5)));
         // Cells as far west and east of the camera.
         let (west, east) = (32 + 4, 32 + 27);

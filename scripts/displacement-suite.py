@@ -73,7 +73,7 @@ def render(binary, scene_path, out, args, env=None):
     shaded = sum(o.get("vertices", 0) for o in run.get("objects", []) if "Displaced" in o.get("name", ""))
     diced = sum(float(m.group(1)) for m in re.finditer(r"up to ([0-9.]+) million vertices", log.stdout))
     build = sum(p["seconds"] for p in run.get("phases", []) if p["name"] == "build")
-    # What the cells rays met came to (printed as each terrain is dropped): tiles and bump maps.
+    # What the cells rays met came to (printed after the render): tiles and bump maps.
     met = [m.groups() for m in re.finditer(r"([0-9.]+) million vertices, ([0-9.]+) MB \(([0-9.]+) MB of it bump maps\)", log.stdout)]
     tiles_mb = sum(float(m[1]) for m in met)
     maps_mb = sum(float(m[2]) for m in met)

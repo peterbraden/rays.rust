@@ -21,15 +21,31 @@ from burning patches that wander over the wood, and reacts with the air where th
 reaction, so the flame is a sheet about the fuel, as real diffusion flames are (Nguyen, Fedkiw
 and Jensen, SIGGRAPH 2002). Soot forms in hot fuel and burns where hot air reaches it, so the
 flames' tips end raggedly; what cools first leaves as smoke. The heat lifts the gas and expands
-it; vorticity confinement keeps the eddies the grid would lose, and air too fine for the grid
-mixes in (entrainment), so the flames end at a campfire's height.
+it; vorticity confinement keeps the eddies the grid would lose.
+
+The fuel leaves the wood at a measured flux: burning wood gives off about 10 g of volatiles a
+square metre a second (Babrauskas, "Ignition Handbook"), about 3 cm/s of hot vapour; `blowing`
+is 1.5 cm/s over the patches flaming at once. That releases about 30 kW, Heskestad's power for
+flames somewhat taller than these (his 0.235 Q^0.4 - 1.02 D gives 22 kW for 0.3 m over a 0.5 m
+bed; flame heights here are where 90% of the light lies below, not his intermittency). An
+earlier version blew in fuel at a fixed rate into each cell, about 80 l/s, twenty times a
+campfire's, and needed sub-grid entrainment, weakened buoyancy and its reaction's light taken
+at a fifth to look right; none of that is left.
+
+Energy is accounted for (`energy_budget`, an ignored test: heat released, brought in with the
+fuel, radiated, removed by the sponge, and what the advection gains, with the heat carried up
+through levels of the plume). It found the plume carrying several times the heat released,
+growing with height above the flames: temperature interpolated by volume weighs light hot gas
+as much as dense cold, so the advection's smoothing made heat. Gas mixing at constant pressure
+keeps its volume and enthalpy, and the quantity that mixes by volume is the density deficit
+1 - T_a/T (ρ c_p ΔT per volume is ρ_a c_p T_a times it), so the heat is advected as that.
 
 The gas rises as fast as in measured fire plumes: McCaffrey's centreline speeds for a fire of
 about 30 kW are 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m, and the simulation's fastest tenth
 of its hot gas rises at 2.9, 4.2 and 5.3 m/s (`flame_height` prints them). Its eddies are about
 as strong as the rise (rms of the velocity in the flames about 1 m/s), with a spectrum near
 Kolmogorov's -5/3 down to eddies about 4 cells across (`turbulence_statistics`, an ignored
-test, measures a saved state). Buoyancy is 0.7 of the hot gas's full lift, with no drag: an
+test, measures a saved state). Buoyancy is the hot gas's full lift, with no drag: an
 earlier 0.4 with drag everywhere halved the rise near the logs, so that the tongues churned in
 place instead of being stretched up. The domain is periodic across the ground, so the air the
 plume lifts would have to come down again inside it, down the fire's axis (`flow_structure`
@@ -61,7 +77,7 @@ flames' edges; it can't make tongues a coarse grid never had.
 
 `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored` draws the
 simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides
-its parameters, as `{"entrainment": 4}`).
+its parameters, as `{"blowing": 0.02}`).
 
 ### Procedural
 
@@ -114,9 +130,7 @@ flame is blue: chemiluminescence, light from molecules the reaction leaves excit
 from its heat release (`Combustion::heat_release`, read from the fuel, oxygen and temperature,
 so cached states need nothing new), a share `CHEMILUMINESCENCE` of it (5·10⁻⁵: a laminar flame
 sheet a blue of a few hundred cd/m², an estimate, as measurements give the emitters'
-concentrations but not this share) in the bands' spectrum (`flame_bands`). The simulation's heat
-release is about five times a real campfire's of its flame height (130 kW against Heskestad's
-22 kW), so it is taken at a fifth (`SIMULATED_HEAT`). The light is emitted by gas that hardly
+concentrations but not this share) in the bands' spectrum (`flame_bands`). The light is emitted by gas that hardly
 absorbs; the medium's emission is σ_a L_e, so the reaction's light is given a small absorption of
 its own beside the soot's and the matching radiance (`VolumeEmission::flame`: each part's light
 by its share of the absorption, so σ_a L_e is the sum of the parts'). It is dim beside the soot,

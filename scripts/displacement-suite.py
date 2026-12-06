@@ -74,12 +74,13 @@ def render(binary, scene_path, out, args, env=None):
     diced = sum(float(m.group(1)) for m in re.finditer(r"up to ([0-9.]+) million vertices", log.stdout))
     build = sum(p["seconds"] for p in run.get("phases", []) if p["name"] == "build")
     # What the cells rays met came to (printed after the render): tiles and bump maps.
-    met = [m.groups() for m in re.finditer(r"([0-9.]+) million vertices, ([0-9.]+) MB \(([0-9.]+) MB of it bump maps\)", log.stdout)]
+    met = [m.groups() for m in re.finditer(r"([0-9.]+) million vertices, ([0-9.]+) MB \(([0-9.]+) MB of it bump maps\), in ([0-9.]+) s", log.stdout)]
     tiles_mb = sum(float(m[1]) for m in met)
     maps_mb = sum(float(m[2]) for m in met)
     met_m = sum(float(m[0]) for m in met)
+    dicing_s = sum(float(m[3]) for m in met)
     return {"seconds": wall, "build_s": build, "peak_mb": peak / 1e6, "diced_m": diced, "host_shaded": shaded,
-            "met_m": met_m, "tiles_mb": tiles_mb, "maps_mb": maps_mb,
+            "met_m": met_m, "tiles_mb": tiles_mb, "maps_mb": maps_mb, "dicing_s": dicing_s,
             "integrator": run.get("decision", {}).get("integrator", "")}
 
 
@@ -135,11 +136,11 @@ def main():
             rows.append(stats)
             print(f"{name:20} {v:9} {stats['seconds']:7.1f} s (build {stats['build_s']:5.1f})"
                   f" {stats['peak_mb']:7.0f} MB {stats['diced_m']:6.1f} M diced"
-                  f" (met {stats['met_m']:5.2f} M, {stats['tiles_mb']:6.1f} MB, maps {stats['maps_mb']:5.1f} MB)"
+                  f" (met {stats['met_m']:5.2f} M, {stats['tiles_mb']:6.1f} MB, maps {stats['maps_mb']:5.1f} MB, dicing {stats['dicing_s']:5.1f} s)"
                   f"  block RMS {stats['block_rms']:5.2f}  bias {stats['bias']:+5.2f}"
                   f"  detail {stats['detail']:4.2f}  ({stats['integrator']})", flush=True)
         sheet.append([images[v] for v in variants])
-    fields = ["scene", "variant", "seconds", "build_s", "peak_mb", "diced_m", "met_m", "tiles_mb", "maps_mb", "host_shaded", "block_rms", "bias", "detail", "integrator"]
+    fields = ["scene", "variant", "seconds", "build_s", "peak_mb", "diced_m", "met_m", "tiles_mb", "maps_mb", "dicing_s", "host_shaded", "block_rms", "bias", "detail", "integrator"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()

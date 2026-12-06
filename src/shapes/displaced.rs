@@ -317,16 +317,17 @@ struct CellHit {
 const MAX_TILE_LEVEL: usize = 16;
 
 /// What every displaced terrain's cells came to as rays met them (`DisplacedTerrain::tile`):
-/// cells, vertices, bytes and the bump maps' bytes among them.
-static DICED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// cells, vertices, bytes and the bump maps' bytes among them, and the time spent dicing them
+/// (nanoseconds, summed over threads).
+static DICED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What displaced terrains' cells have come to so far as rays met them, if any were diced: so
 /// a render can say what its dicing cost in memory (tiles are made as rays meet them, and kept).
 pub fn diced_summary() -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
-    let [cells, vertices, bytes, maps] = DICED.each_ref().map(|a| a.load(Relaxed));
-    (cells > 0).then(|| format!("{} cells of displaced terrain diced as rays met them: {:.2} million vertices, {:.1} MB ({:.1} MB of it bump maps)",
-        cells, vertices as f64 / 1e6, bytes as f64 / 1e6, maps as f64 / 1e6))
+    let [cells, vertices, bytes, maps, nanos] = DICED.each_ref().map(|a| a.load(Relaxed));
+    (cells > 0).then(|| format!("{} cells of displaced terrain diced as rays met them: {:.2} million vertices, {:.1} MB ({:.1} MB of it bump maps), in {:.1} s summed over threads",
+        cells, vertices as f64 / 1e6, bytes as f64 / 1e6, maps as f64 / 1e6, nanos as f64 / 1e9))
 }
 
 /// The finest level a cell's bump map is made at (`Tile::map`): 513 texels a side, a megabyte.
@@ -753,7 +754,10 @@ impl DisplacedTerrain {
             offscreen: c.offscreen,
             unseen: c.wanted.iter().map(|&(_, u)| u).collect(),
             short: self.levels.iter().zip(&c.wanted).map(|(&l, &(w, _))| l < w).collect(),
-            bump_levels: c.wanted.iter().map(|&(w, _)| w.min(MAX_BUMP_LEVEL)).collect(),
+            // By parallax, no finer than full dicing would be (`max_level`): what it leaves out
+            // is shaded as full dicing would shade it, not more finely at more cost. Bumped
+            // alone, `max_level` is how finely to dice, and the maps go as fine as the pixels.
+            bump_levels: c.wanted.iter().map(|&(w, _)| w.min(if parallax.is_some() { c.max_level } else { MAX_BUMP_LEVEL })).collect(),
             // As finely as a level cell is ever diced (from `min_spacing`, a power of two
             // down from the cell): no finer, or cells diced to their finest would be bumped too.
             min_spacing: cell * 0.5f64.powi(((cell / c.min_spacing).log2().floor().max(0.) as u32).min(MAX_CELL_LEVEL) as i32),
@@ -1344,6 +1348,7 @@ impl DisplacedTerrain {
             // on a pool shared by every displaced terrain. Not from a render's threads: one
             // waiting there takes up other pixels meanwhile, which may want this same cell (see
             // `geometry::build_apart`), and the render keeps every core busy anyway.
+            let start = web_time::Instant::now();
             let tile = if self.levels[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
                 && let Some(pool) = DICING.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
                 pool.install(|| self.dice(k, true))
@@ -1351,7 +1356,8 @@ impl DisplacedTerrain {
                 self.dice(k, false)
             };
             use std::sync::atomic::Ordering::Relaxed;
-            let [cells, vertices, bytes, maps] = &DICED;
+            let [cells, vertices, bytes, maps, nanos] = &DICED;
+            nanos.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
             cells.fetch_add(1, Relaxed);
             vertices.fetch_add(tile.pos.len() as u64, Relaxed);
             bytes.fetch_add(tile.bytes() as u64, Relaxed);

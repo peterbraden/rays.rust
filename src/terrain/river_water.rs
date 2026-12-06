@@ -636,7 +636,11 @@ impl FallOptics {
     pub fn strands(&self, y: f64, z: f64, out: f64) -> f64 { self.strands_in(y, z, out, self.rope(y, z)) }
 
     /// `strands`, given the rope at `y`, `z` (`Drops` has it already).
-    pub fn strands_in(&self, y: f64, z: f64, out: f64, rope: f64) -> f64 {
+    pub fn strands_in(&self, y: f64, z: f64, out: f64, rope: f64) -> f64 { self.packets(y, z, out, rope).0 }
+
+    /// `strands_in`, and how near a packet's head `y`, `z` is: s^k of its phase s, from 0 at
+    /// its tail's top to 1 at its head (`Drops` stands the heads out of the cloud).
+    pub fn packets(&self, y: f64, z: f64, out: f64, rope: f64) -> (f64, f64) {
         let long = STRAND_LENGTH * (1. + z / 10.).sqrt();
         let n = self.noise.fbm(y / STRAND_WIDTH + 11.3, z / long + 5.1, out / STRAND_WIDTH + 2.9, 2, 0.5, 2.);
         // Two octaves' deviation is 0.096.
@@ -647,7 +651,8 @@ impl FallOptics {
         let wobble = share(self.noise.fbm(y / (3. * STRAND_WIDTH) + 4.2, z / (4. * packet) + 0.7, 1.3, 2, 0.5, 2.));
         // Heads lowest in the middle of each rope, so scalloped a few decimetres across.
         let s = (z / packet + 2. * wobble - 1.2 * rope - 0.3 * u).rem_euclid(1.);
-        column * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.) * s.powf(PACKET_CONTRAST))
+        let head = s.powf(PACKET_CONTRAST);
+        (column * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.) * head), head)
     }
 
     /// The most `strands` can be.

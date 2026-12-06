@@ -17,7 +17,7 @@
 use crate::na::Vector3;
 use crate::sceneobject::SceneObject;
 use crate::terrain::hydraulics::{Jet, G};
-use crate::terrain::river_water::FallOptics;
+use crate::terrain::river_water::{FallOptics, PACKET_CONTRAST};
 use crate::math::smoothstep;
 use std::sync::Arc;
 
@@ -41,6 +41,9 @@ pub const DROPS_SPREAD: f64 = 0.03;
 /// furthest forward (a model choice: without it the cloud's face was smooth, lit evenly as a
 /// screen is).
 const LUMPS: f64 = 1.2;
+/// How far forward of their tails the packets' heads stand, as a share of the cloud's width (a
+/// model choice).
+const HEADS: f64 = 1.5;
 /// The most water a cloud of drops holds, as a volume fraction.
 const MOST_WATER: f64 = 0.6;
 
@@ -245,7 +248,7 @@ impl crate::volume::DensityField for Drops {
         if z < 0.6 * f.jet.breakup || z > f.height + 0.5 { return 0.; }
         let half = f.half(z);
         let (w, mw) = (self.width(z), self.mist_width(z));
-        if out.abs() > 4. * mw + LUMPS * w || y.abs() > half + 4. * mw { return 0. }
+        if out.abs() > 4. * mw + (LUMPS + HEADS) * w || y.abs() > half + 4. * mw { return 0. }
         // Drops only where the sheet has broken up, rope by rope.
         // (Every rope has broken by six fifths of the break-up length, `breaks_at`.)
         let broken = if z >= 1.2 * f.jet.breakup { 1. } else { smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y)) };
@@ -259,11 +262,17 @@ impl crate::volume::DensityField for Drops {
         // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
         // which keeps the discharge), spread across its path.
         // (Nothing worth the noise past four deviations.)
-        let water = if y.abs() < half && out.abs() < 4. * w {
+        let water = if y.abs() < half && out.abs() < (4. + HEADS) * w {
             let share = f.optics.share_in(p, z, || rope);
-            // The strands run through the cloud, in front and behind.
-            let strands = if share > 0. { f.optics.strands_in(y, z, 0., rope) } else { 0. };
-            (thickness * share * strands * gauss(out, w)).min(MOST_WATER)
+            if share > 0. {
+                // The strands run through the cloud, in front and behind; the packets' heads,
+                // where their water piles up, stand forward of their tails, so each is a billow
+                // lit on top and shaded under (as a sawtooth in the water alone, the heads were
+                // streaks).
+                let (strands, head) = f.optics.packets(y, z, 0., rope);
+                let out = out - HEADS * w * (head - 1. / (PACKET_CONTRAST + 1.));
+                (thickness * share * strands * gauss(out, w)).min(MOST_WATER)
+            } else { 0. }
         } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
         // its edges.
@@ -284,7 +293,7 @@ impl crate::volume::DensityField for Drops {
         if z < from - 0.1 { return (0., 0.8 * (from - z)); }
         if z > to + 0.1 { return (0., 0.8 * (z - to)); }
         let mw = self.mist_width(z.max(0.));
-        let gap = (out.abs() - 4. * mw - LUMPS * self.width(z.max(0.))).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
+        let gap = (out.abs() - 4. * mw - (LUMPS + HEADS) * self.width(z.max(0.))).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
         if gap > 0.05 { return (0., 0.8 * gap); }
         // Over a step, the most each could be: the drops' at the nearest the step comes to
         // the path (`out` changes by at most the step, and half as much again as the path's
@@ -292,7 +301,7 @@ impl crate::volume::DensityField for Drops {
         // everywhere, a ray crossed the metres of mist in millimetre steps.)
         let w = self.width(z.max(0.));
         let step = (0.3 * w).max(0.2 * out.abs()).min(0.3 * mw);
-        let nearest = (out.abs() - 1.5 * step - LUMPS * w).max(0.);
+        let nearest = (out.abs() - 1.5 * step - (LUMPS + HEADS) * w).max(0.);
         let (water, mist) = self.peaks(z);
         (water * (-0.5 * (nearest / w).powi(2)).exp() + mist, step)
     }

@@ -561,6 +561,11 @@ pub const PACKET_CONTRAST: f64 = 3.;
 const STRAND_FLOOR: f64 = 0.4;
 const PACKET_FLOOR: f64 = 0.35;
 const STRAND_RELIEF: f64 = 0.01;
+/// The sheet's striations: how far apart, metres, how much they vary its whitening either way,
+/// and how high they stand (model choices; `FallOptics::striation`).
+const STRIATION_WIDTH: f64 = 0.03;
+const STRIATION: f64 = 0.5;
+const STRIATION_RELIEF: f64 = 0.004;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
 /// much of its water is aerated, so how many bubbles (or, broken up, drops) a ray crosses, and
@@ -677,6 +682,14 @@ impl FallOptics {
         (column * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.) * head), head)
     }
 
+    /// The sheet's striations at `y` across and `z` below the lip, 0 to 1: the streamwise
+    /// streaks a fast sheet's surface is combed into, a few centimetres apart and some
+    /// decimetres long, finer than its strands (as photographs show the sheet under a lip).
+    pub fn striation(&self, y: f64, z: f64) -> f64 {
+        let n = self.noise.fbm(y / STRIATION_WIDTH + 31.1, z / (12. * STRIATION_WIDTH) + 2.3, 4.4, 2, 0.5, 2.);
+        1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp())
+    }
+
     /// The most `strands` can be.
     pub fn strands_most() -> f64 {
         (STRAND_FLOOR + (1. - STRAND_FLOOR) * (STRAND_CONTRAST + 1.)) * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.))
@@ -743,7 +756,10 @@ impl FallOptics {
         // And each strand stands out a little from its rope.
         let f = 0.2 * STRAND_WIDTH;
         let strands = STRAND_RELIEF * (self.strands(y + f, z, 0.) - self.strands(y - f, z, 0.)) / (2. * f);
-        (ropes + strands).clamp(-1.5, 1.5)
+        // And the striations, ridges a few millimetres high, catching the light.
+        let g = 0.2 * STRIATION_WIDTH;
+        let striations = STRIATION_RELIEF * (self.striation(y + g, z) - self.striation(y - g, z)) / (2. * g);
+        (ropes + strands + striations).clamp(-1.5, 1.5)
     }
 
     /// The turbulence at `p`, `z` below the lip: the fall's own, more in its ropes and less
@@ -767,7 +783,7 @@ impl FallOptics {
         // air, not its water (gathering its water, the glassy sheet split into strings), the
         // thinnest whitening a little later than the mean (with none, they stayed clear to
         // the break-up, strings again).
-        let strands = self.strands(self.sideways(p), z, 0.);
+        let strands = self.strands(self.sideways(p), z, 0.) * (1. + STRIATION * (2. * self.striation(self.sideways(p), z) - 1.));
         // Broken up, all of it is drops in air.
         let aerated = if z >= self.jet.breakup { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands.max(0.6)).min(1.) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};

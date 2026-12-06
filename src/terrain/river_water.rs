@@ -539,9 +539,13 @@ const ROPE_RELIEF: f64 = 0.06;
 /// fine eddies drawn out by its acceleration (falls' water is fibrous at this scale, seen in
 /// photographs as streaks; model choices), and how much more water the thickest of them holds
 /// than the mean (`FallOptics::strands`: k + 1 for a factor (k + 1) u^k of a uniform u).
-pub const STRAND_WIDTH: f64 = 0.04;
+pub const STRAND_WIDTH: f64 = 0.06;
 pub const STRAND_LENGTH: f64 = 1.2;
-pub const STRAND_CONTRAST: f64 = 2.;
+pub const STRAND_CONTRAST: f64 = 1.5;
+/// The packets down each strand: how far apart, metres, near the lip (drawn out further down),
+/// and how much of their water is at their heads (model choices, as photographs show them).
+pub const PACKET_LENGTH: f64 = 0.6;
+pub const PACKET_CONTRAST: f64 = 1.5;
 const STRAND_RELIEF: f64 = 0.01;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
@@ -614,16 +618,26 @@ impl FallOptics {
     }
 
     /// How the water within the ropes gathers into strands at `y` across the fall, `z` below
-    /// the lip and `out` from its middle: a factor whose mean is one, so the discharge is kept,
-    /// (k + 1) u^k for the noise's share u (`rope`'s mapping), from none between strands to
-    /// k + 1 times the mean in the thickest; drawn out longer the faster the water falls.
-    /// (Without them, the drops were a fog with holes in it: falling water is fibrous.)
+    /// the lip and `out` from its middle: a factor whose mean is one, so the discharge is kept.
+    /// Across, columns a few centimetres to decimetres wide ((k + 1) u^k for the noise's share
+    /// u, `rope`'s mapping, from none between them to k + 1 times the mean); down each, the
+    /// waves on the jet's surface steepened into packets (Ervine and Falvey's disturbances,
+    /// seen in every photograph of a fall as scalloped white heads pointing down with streaky
+    /// tails above them): a sawtooth in the fall, (k + 1) s^k of its phase s, the water piled
+    /// at each packet's head and thinning up its tail, the heads furthest down in the middle of
+    /// each column, and the packets drawn out as the water speeds up. (Without them the drops
+    /// were a fog with holes in it; with columns alone, smooth streaks.)
     pub fn strands(&self, y: f64, z: f64, out: f64) -> f64 {
         let long = STRAND_LENGTH * (1. + z / 10.).sqrt();
         let n = self.noise.fbm(y / STRAND_WIDTH + 11.3, z / long + 5.1, out / STRAND_WIDTH + 2.9, 2, 0.5, 2.);
         // Two octaves' deviation is 0.096.
-        let u = 1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp());
-        (STRAND_CONTRAST + 1.) * u.powf(STRAND_CONTRAST)
+        let share = |n: f64| 1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp());
+        let u = share(n);
+        let column = (STRAND_CONTRAST + 1.) * u.powf(STRAND_CONTRAST);
+        let packet = PACKET_LENGTH * (1. + z / 10.).sqrt();
+        let wobble = share(self.noise.fbm(y / (3. * STRAND_WIDTH) + 4.2, z / (4. * packet) + 0.7, 1.3, 2, 0.5, 2.));
+        let s = (z / packet + 2. * wobble - 0.6 * u).rem_euclid(1.);
+        column * (PACKET_CONTRAST + 1.) * s.powf(PACKET_CONTRAST)
     }
 
     /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet

@@ -25,6 +25,12 @@ use std::sync::Arc;
 /// as raindrops; Castillo and others' measurements of falling jets).
 pub const DROP: f64 = 1.5e-3;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
+/// What the jet's water is in as it breaks up: ligaments and clumps, about this radius, metres
+/// (a centimetre or so across, as photographs of breaking jets show), breaking into drops
+/// (`DROP`) over three break-up lengths more (`Drops::radius`). (As drops from the first, the
+/// cloud was a few dozen optical depths thick, opaque white throughout; in clumps it is a few,
+/// a translucent veil where its water is thinnest.)
+pub const CLUMP: f64 = 6e-3;
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
 pub const MIST: f64 = 0.005;
@@ -212,10 +218,19 @@ impl Drops {
         let w = self.width(z);
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
-        let most = crate::terrain::river_water::STRAND_CONTRAST + 1.;
+        use crate::terrain::river_water::{PACKET_CONTRAST, STRAND_CONTRAST};
+        let most = (STRAND_CONTRAST + 1.) * (PACKET_CONTRAST + 1.);
         let water = (2. * most * thickness * gathered * peak).min(MOST_WATER);
         let mist = MIST * thickness * peak / 1.5;
-        (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
+        (1.5 * water / self.radius(z), 1.5 * mist / MIST_DROP)
+    }
+
+    /// The radius of what the water is in `z` below the lip: clumps as the jet breaks up,
+    /// breaking into drops over the next three break-up lengths.
+    fn radius(&self, z: f64) -> f64 {
+        let b = self.fall.jet.breakup.max(0.5);
+        let past = ((z - 0.8 * b) / (3. * b)).clamp(0., 1.);
+        CLUMP * (DROP / CLUMP).powf(past)
     }
 
     fn bound(&self, z: f64) -> f64 {
@@ -255,7 +270,7 @@ impl crate::volume::DensityField for Drops {
         // its edges.
         let edge = 1. - smoothstep(half, half + 2. * mw, y.abs());
         let mist = MIST * thickness * gauss(out, mw) * edge * smoothstep(0., f.jet.breakup, z - f.jet.breakup);
-        (broken * (1.5 * water / DROP + 1.5 * mist / MIST_DROP)).min(self.bound(z))
+        (broken * (1.5 * water / self.radius(z) + 1.5 * mist / MIST_DROP)).min(self.bound(z))
     }
 
     fn majorant(&self) -> f64 { self.bound(0.6 * self.fall.jet.breakup) }

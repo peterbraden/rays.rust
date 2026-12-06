@@ -836,6 +836,7 @@ impl GpuRenderer {
         // (`RAYS_HOST_SHADOWS=1` traces the host's vertices' shadow rays on the host, to compare.)
         let defer = std::env::var_os("RAYS_HOST_SHADOWS").is_none();
         let shaded: Vec<(PathState, Option<usize>, f64)> = paths.par_iter().map(|p| {
+            let _tracing = crate::path::Batch::begin();
             // Its slot (`gather_host`) is its pixel's path in a lane, so that sample of the
             // pixel's.
             let (pixel, lane) = (p.state.w as usize % image, p.state.w as usize / image);

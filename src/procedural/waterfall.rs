@@ -263,7 +263,7 @@ impl crate::volume::DensityField for Drops {
         let water = if y.abs() < half && out.abs() < 4. * w {
             let share = f.optics.share_in(p, z, || rope);
             // The strands run through the cloud, in front and behind.
-            let strands = if share > 0. { f.optics.strands(y, z, 0.) } else { 0. };
+            let strands = if share > 0. { f.optics.strands_in(y, z, 0., rope) } else { 0. };
             (thickness * share * strands * gauss(out, w)).min(MOST_WATER)
         } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past

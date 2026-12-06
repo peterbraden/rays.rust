@@ -502,6 +502,9 @@ pub const AIR: f64 = 0.5;
 /// so σ = 2 π r² n = 1.5 air / r.
 pub fn bubbles_optical_depth(thickness: f64, air: f64, radius: f64) -> f64 { 1.5 * air * thickness / radius }
 
+/// How deep a jet's surface disturbance grows before it takes in air, metres: ripples smaller
+/// than this are held by surface tension (a model choice, of a centimetre or two).
+pub const AERATION_ONSET: f64 = 0.015;
 /// Brink depth over critical depth at a free overfall (Rouse).
 pub const BRINK: f64 = 0.715;
 /// Terminal speed of falling drops, m/s.
@@ -527,11 +530,14 @@ impl Jet {
 
     /// How much of the jet's thickness is aerated `z` metres below the lip, for turbulence `tu`
     /// there (the fall's own, or more or less in a streak of it): the surfaces' disturbance,
-    /// 0.38 tu over the path fallen, over the half thickness, from what was aerated at the lip.
+    /// 0.38 tu over the path fallen, over the half thickness, from what was aerated at the lip;
+    /// its first `AERATION_ONSET` only ripples the surface without taking in air, so a smooth
+    /// lip's jet falls glassy for a metre or two (as photographs of falls show: a translucent
+    /// band under the lip, then white; from the first millimetre it was white at the lip).
     pub fn aerated(&self, z: f64, tu: f64) -> f64 {
         let t = self.time_to(z);
         let (x, z, thickness, _) = self.at(t);
-        let disturbed = 0.38 * tu * x.hypot(z);
+        let disturbed = (0.38 * tu * x.hypot(z) - AERATION_ONSET).max(0.);
         (self.aerated + disturbed / (0.5 * thickness).max(1e-6)).min(1.)
     }
 

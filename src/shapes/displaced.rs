@@ -307,8 +307,28 @@ pub struct DisplacedTerrain {
     /// (radians, times `Detail::pixels`), whether each cell is out of view (and so diced
     /// `offscreen` times coarser), and the finest spacing worth evaluating.
     residual: Option<Residual>,
+    /// What choosing its cells' levels for the camera needs, kept so that they can be chosen
+    /// again by parallax once the graphs read what they will (`with_parallax`).
+    choice: Option<Choice>,
     /// Its own number (`TERRAINS`).
     id: u64,
+}
+
+/// What a terrain's cells' levels are chosen from (`DisplacedTerrain::choose`): each cell's
+/// level as the camera's pixels would have it and whether it is out of view, the levels no
+/// cell may be diced below to meet its neighbours, the camera as each copy sees it, and the
+/// detail asked for.
+struct Choice {
+    wanted: Vec<(u8, bool)>,
+    floor: Vec<u8>,
+    eyes: Vec<(Vector3<f64>, Option<View>)>,
+    pixel_angle: f64,
+    pixels: f64,
+    offscreen: f64,
+    max_level: u8,
+    min_spacing: f64,
+    light: Option<Vector3<f64>>,
+    bump: bool,
 }
 
 /// What `DisplacedTerrain::residual_normal` needs (see `Detail::bump`).
@@ -623,45 +643,75 @@ impl DisplacedTerrain {
         let max_level = detail.max_level.min(MAX_CELL_LEVEL) as u8;
         let levels: Vec<u8> = wanted.iter().zip(&floor).map(|(&(w, _), &f)| w.min(max_level).max(f)).collect();
         let tiles = (0 .. nx * nz).map(|_| OnceLock::new()).collect();
+        let choice = (!eyes.is_empty()).then(|| Choice { wanted, floor, eyes, pixel_angle, pixels: detail.pixels,
+            offscreen: detail.offscreen.max(1.), max_level, min_spacing, light: detail.light, bump: detail.bump });
         let mut terrain = DisplacedTerrain { grid, graph, vertical, lift, sideways, falloff: falloff.max(0.), range, levels, cell_bounds, tiles,
-            bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None,
+            bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None, choice,
             id: TERRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+        terrain.choose(detail.parallax);
+        terrain.report();
+        Ok(terrain)
+    }
+
+    /// Choose each cell's level from `choice`: as the camera's pixels would have it, or with
+    /// `parallax`, only as finely as outlines, parallax and shadows need (`parallax_level`); and
+    /// what the bumps need where that is coarser (`Residual`). Within `max_level` and above the
+    /// floor that keeps cells meeting their neighbours.
+    fn choose(&mut self, parallax: Option<f64>) {
+        use rayon::prelude::*;
+        let Some(c) = self.choice.take() else { return };
+        let cell = self.grid.cell;
+        self.levels = c.wanted.iter().zip(&c.floor).map(|(&(w, _), &f)| w.min(c.max_level).max(f)).collect();
         // Diced only as finely as parallax, silhouettes and shadows need, the rest as bumps.
-        if let Some(tolerance) = detail.parallax && !eyes.is_empty() {
-            let most = wanted.iter().map(|&(w, _)| w as usize).max().unwrap_or(0).min(max_level as usize);
-            let relief = terrain.relief_by_level(min_spacing, most + 1);
-            let t = &terrain;
-            terrain.levels = (0 .. nx * nz).into_par_iter().map(|k| {
-                let (w, unseen) = wanted[k];
-                let footprint = pixel_angle * if unseen { detail.offscreen.max(1.) } else { 1. };
-                (t.parallax_level(k, &eyes, footprint, tolerance, detail.light.as_ref(), &relief, w as u32) as u8)
-                    .min(max_level).max(floor[k])
+        if let Some(tolerance) = parallax {
+            let most = c.wanted.iter().map(|&(w, _)| w as usize).max().unwrap_or(0).min(c.max_level as usize);
+            let relief = self.relief_by_level(c.min_spacing, most + 1);
+            let t = &*self;
+            let levels = (0 .. c.wanted.len()).into_par_iter().map(|k| {
+                let (w, unseen) = c.wanted[k];
+                let footprint = c.pixel_angle * if unseen { c.offscreen } else { 1. };
+                (t.parallax_level(k, &c.eyes, footprint, tolerance, c.light.as_ref(), &relief, w as u32) as u8)
+                    .min(c.max_level).max(c.floor[k])
             }).collect();
+            self.levels = levels;
         }
-        if (detail.bump || detail.parallax.is_some()) && !eyes.is_empty() {
-            let t = &terrain;
-            let coarsened = t.cells.iter().any(|&k| t.levels[k as usize] < wanted[k as usize].0);
-            terrain.residual = Some(Residual {
-                eyes: eyes.iter().map(|(e, _)| *e).collect(),
-                pixel: pixel_angle * detail.pixels,
-                offscreen: detail.offscreen.max(1.),
-                unseen: wanted.iter().map(|&(_, u)| u).collect(),
-                short: t.levels.iter().zip(&wanted).map(|(&l, &(w, _))| l < w).collect(),
-                // As finely as a level cell is ever diced (from `min_spacing`, a power of two
-                // down from the cell): no finer, or cells diced to their finest would be bumped too.
-                min_spacing: cell * 0.5f64.powi(((cell / min_spacing).log2().floor().max(0.) as u32).min(MAX_CELL_LEVEL) as i32),
-                coarsened,
-            });
+        self.residual = (c.bump || parallax.is_some()).then(|| Residual {
+            eyes: c.eyes.iter().map(|(e, _)| *e).collect(),
+            pixel: c.pixel_angle * c.pixels,
+            offscreen: c.offscreen,
+            unseen: c.wanted.iter().map(|&(_, u)| u).collect(),
+            short: self.levels.iter().zip(&c.wanted).map(|(&l, &(w, _))| l < w).collect(),
+            // As finely as a level cell is ever diced (from `min_spacing`, a power of two
+            // down from the cell): no finer, or cells diced to their finest would be bumped too.
+            min_spacing: cell * 0.5f64.powi(((cell / c.min_spacing).log2().floor().max(0.) as u32).min(MAX_CELL_LEVEL) as i32),
+            coarsened: self.cells.iter().any(|&k| self.levels[k as usize] < c.wanted[k as usize].0),
+        });
+        self.choice = Some(c);
+    }
+
+    /// Choose its cells' levels again by parallax (`Detail::parallax`, pixels), now that its
+    /// graphs are evaluated where it is placed (`placed`) and read what they will
+    /// (`with_fields`): a landscape's patches are built before they are given its fields, so
+    /// the relief they would sample when built is the fieldless graph's. Its sun is `light`,
+    /// in its own frame. Nothing without a camera.
+    pub fn with_parallax(mut self, tolerance: f64, light: Option<Vector3<f64>>) -> DisplacedTerrain {
+        if let Some(c) = self.choice.as_mut() {
+            c.light = light.or(c.light);
+            self.choose(Some(tolerance));
+            self.report();
         }
-        let levels = &terrain.levels;
+        self
+    }
+
+    fn report(&self) {
+        let levels = &self.levels;
         let vertices: f64 = levels.iter().map(|&l| ((1u64 << l) as f64 + 1.).powi(2)).sum();
         println!("Displaced terrain: {} x {} cells diced to levels {} to {}, up to {:.1} million vertices if all are seen{}",
-            nx, nz, levels.iter().min().unwrap_or(&0), levels.iter().max().unwrap_or(&0), vertices / 1e6,
-            match &terrain.residual {
+            self.grid.nx, self.grid.nz, levels.iter().min().unwrap_or(&0), levels.iter().max().unwrap_or(&0), vertices / 1e6,
+            match &self.residual {
                 Some(r) if r.coarsened => ", the relief finer than that shaded as bumps",
                 _ => "",
             });
-        Ok(terrain)
     }
 
     /// How the relief varies with the level it is diced to (`ReliefByLevel`), sampled at
@@ -1548,6 +1598,32 @@ mod tests {
             .placed(Vector3::new(100., 0., 0.), Matrix3::identity())
             .with_fields(Arc::new(East));
         assert!((rise(&read, 1.5, 0.5) - crate::procedural::nubis_clouds::smoothstep(0., 200., 101.5)).abs() < 1e-6);
+    }
+
+    /// A terrain whose relief comes from its fields (a landscape's) has its levels chosen by
+    /// parallax again once it has them: built, it sees none and dices coarsely.
+    #[test]
+    fn test_parallax_is_chosen_again_with_the_fields() {
+        struct Rough;
+        impl crate::graph::Fields for Rough {
+            fn field(&self, _: crate::graph::Field, _: &Vector3<f64>) -> Option<f64> { Some(2.) }
+        }
+        let flat = || Arc::new(HeightGrid::from_heights((-4., -4.), 1., 8, 8, vec![0.; 81]));
+        let graph = || Graph::parse(&json!({"node": "multiply", "inputs": [
+            {"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05},
+            {"node": "field", "field": "sediment", "from": 0, "to": 1}]})).unwrap();
+        // Seen along the ground, where relief shows most.
+        let eye = Vector3::new(-5.5, 0.05, 0.5);
+        let detail = |parallax| Detail { eye: Some((eye, 0.002)), max_level: 10, parallax, ..Default::default() };
+        let centre = 4 * 8 + 4;
+        // The same relief without the field, its levels chosen when built.
+        let plain = Graph::parse(&json!({"node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.05})).unwrap();
+        let known = DisplacedTerrain::new(flat(), plain, false, &detail(Some(0.5))).unwrap();
+        let built = DisplacedTerrain::new(flat(), graph(), false, &detail(Some(0.5))).unwrap().with_fields(Arc::new(Rough));
+        assert_eq!(built.levels[centre], 0);
+        assert!(known.levels[centre] > 0);
+        let chosen = built.with_parallax(0.5, None);
+        assert_eq!(chosen.levels, known.levels);
     }
 
     #[test]

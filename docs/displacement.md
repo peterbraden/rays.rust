@@ -164,8 +164,11 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   scenes in `demo/benchmarks/displacement/` (cobbles in smooth ground under a high and a low
   sun, a skyline from eye height, a cliff face on) diced in full, coarsely, coarsely with bumps,
   and by parallax, and compares each with full dicing: time, memory, block RMS, brightness and
-  fine detail, with a contact sheet. A full-scale `landscape` takes `bump` but
-  not `parallax`: its graphs read the simulation's fields, which it is given only once built.
+  fine detail, with a contact sheet. A full-scale `landscape` takes both (in its
+  own `displacement_detail`, which defaults to `{"pixels": 2, "max_level": 7}`): its graphs read
+  the simulation's fields, which each patch is given only once built, so its levels are chosen
+  by parallax again then (`DisplacedTerrain::with_parallax`), with the sun turned into the
+  patch's frame.
 - **Moved and copied.** A displaced terrain inside transforms, or a named geometry placed
   several times (`{"type": "transform", "item": "cliff", ...}`), learns where each copy is
   (`SceneFile::displaced_instances` follows the scene's transforms and references, and writes

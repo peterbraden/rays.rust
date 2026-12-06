@@ -5171,6 +5171,10 @@ impl SceneFile {
                 // Its displacement is diced to the camera's pixels.
                 o["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 o["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                // For the shadows its relief casts (`displacement_detail`'s `parallax`).
+                if let Some(sun) = &sun {
+                    o["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]);
+                }
             }
             // A moon draws craters down to the camera's pixels, and orbits the scene's planet.
             if matches!(o["type"].as_str(), Some("moon") | Some("gas_giant")) {

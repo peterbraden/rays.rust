@@ -43,6 +43,11 @@ pub enum Prim {
     /// A triangle, with a normal per vertex for smooth shading if it has them. Its geometric
     /// normal follows the winding, (v1 - v0) × (v2 - v0).
     Triangle { v: [Vector3<f64>; 3], n: Option<[Vector3<f64>; 3]> },
+    /// A triangle shaded by a bump map (a displaced terrain's cell diced coarser than its
+    /// pixels): its vertices, their normals (where the map has none), where each is on its
+    /// face (0 to 1 each way), and the map, `FlatScene::bump_maps[map]` (`NO_BUMP_MAP` from the
+    /// shape, until the flattening asks it for its face's, `Geometry::bump_map`).
+    Bumped { v: [Vector3<f64>; 3], n: [Vector3<f64>; 3], uv: [[f32; 2]; 3], map: u32 },
     Sphere { center: Vector3<f64>, radius: f64 },
     /// The infinite plane y = `y`, its normal facing each ray (as `Plane`); kept out of the BVH.
     Plane { y: f64 },
@@ -65,6 +70,9 @@ pub enum Prim {
     /// (`curve::segment_hit`), here and in the kernels (`pathtrace::PRIM_CURVE`). Never a light.
     Curve { cp: [Vector3<f64>; 4], width: [f64; 2], u: [f32; 2], eps: f32, kind: u8, normals: [[f32; 3]; 2] },
 }
+
+/// `Prim::Bumped`'s map before the flattening has found it.
+pub const NO_BUMP_MAP: u32 = u32::MAX;
 
 /// A flat curve's `kind` (`Prim::Curve`): facing the ray; a cylinder's; a ribbon's.
 pub const CURVE_FLAT: u8 = 0;
@@ -247,7 +255,7 @@ fn samples_itself(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send)) -> 
 /// The area of `prims`' triangles.
 pub fn triangles_area(prims: &[(Prim, u32)]) -> f64 {
     prims.iter().map(|(p, _)| match p {
-        Prim::Triangle { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
+        Prim::Triangle { v, .. } | Prim::Bumped { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
         _ => 0.,
     }).sum()
 }
@@ -274,7 +282,7 @@ pub struct Hit {
 impl Prim {
     pub fn bounds(&self) -> BBox {
         match self {
-            Prim::Triangle { v, .. } => BBox::new(v[0].inf(&v[1]).inf(&v[2]), v[0].sup(&v[1]).sup(&v[2])),
+            Prim::Triangle { v, .. } | Prim::Bumped { v, .. } => BBox::new(v[0].inf(&v[1]).inf(&v[2]), v[0].sup(&v[1]).sup(&v[2])),
             Prim::Sphere { center, radius } => BBox::new(center - Vector3::repeat(*radius), center + Vector3::repeat(*radius)),
             Prim::Plane { .. } => BBox::new(Vector3::repeat(f64::MIN), Vector3::repeat(f64::MAX)),
             Prim::Instance { bounds, .. } => *bounds,
@@ -318,7 +326,7 @@ impl Prim {
 
     pub fn area(&self) -> f64 {
         match self {
-            Prim::Triangle { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
+            Prim::Triangle { v, .. } | Prim::Bumped { v, .. } => (v[1] - v[0]).cross(&(v[2] - v[0])).norm() / 2.,
             Prim::Sphere { radius, .. } => 4. * PI * radius * radius,
             Prim::Plane { .. } => f64::INFINITY,
             // (Never lights.)
@@ -330,6 +338,8 @@ impl Prim {
     /// and shading normals.
     pub fn intersect(&self, r: &Ray, min: f64, max: f64) -> Option<(f64, Vector3<f64>, Vector3<f64>)> {
         match self {
+            // (Its map's normal is the flattening's to give: `FlatScene::refine`.)
+            Prim::Bumped { v, n, .. } => Prim::Triangle { v: *v, n: Some(*n) }.intersect(r, min, max),
             Prim::Triangle { v, n } => {
                 // Möller and Trumbore.
                 let (e1, e2) = (v[1] - v[0], v[2] - v[0]);
@@ -424,7 +434,7 @@ impl Prim {
     /// A point uniformly distributed over the surface by area, and its geometric normal.
     pub fn sample(&self, u: [f64; 2]) -> (Vector3<f64>, Vector3<f64>) {
         match self {
-            Prim::Triangle { v, .. } => {
+            Prim::Triangle { v, .. } | Prim::Bumped { v, .. } => {
                 let su = u[0].sqrt();
                 let (b1, b2) = (1. - su, u[1] * su);
                 let p = v[0] * b1 + v[1] * b2 + v[2] * (1. - b1 - b2);
@@ -455,6 +465,15 @@ impl Prim {
                     Prim::Triangle { v: [v[0], v[2], v[1]], n: n.map(|n| [n[0], n[2], n[1]]) }
                 } else {
                     Prim::Triangle { v, n }
+                })
+            },
+            Prim::Bumped { v, n, uv, map } => {
+                let v = [point(&v[0]), point(&v[1]), point(&v[2])];
+                let n = [(normal_matrix * n[0]).normalize(), (normal_matrix * n[1]).normalize(), (normal_matrix * n[2]).normalize()];
+                Some(if linear.determinant() < 0. {
+                    Prim::Bumped { v: [v[0], v[2], v[1]], n: [n[0], n[2], n[1]], uv: [uv[0], uv[2], uv[1]], map: *map }
+                } else {
+                    Prim::Bumped { v, n, uv: *uv, map: *map }
                 })
             },
             Prim::Sphere { center, radius } => {
@@ -555,6 +574,7 @@ fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>,
     use rayon::prelude::*;
     let corners = |p: &Prim| match p {
         Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
+        Prim::Bumped { v, n, .. } => Some((*v, *n)),
         _ => None,
     };
     let at = |point: Vector3<f64>, normal: Vector3<f64>, face: u32| crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 };
@@ -656,6 +676,27 @@ pub struct FlatScene {
     pub prototype_start: Vec<u32>,
     /// The clusters the prototypes' cards stand for (`Prototype::cluster`).
     pub clusters: Vec<FlatCluster>,
+    /// The bump maps of the bumped triangles (`Prim::Bumped`).
+    pub bump_maps: Vec<crate::shapes::geometry::BumpMap>,
+}
+
+/// The bump maps a shape's bumped primitives (`Prim::Bumped`) shade by, asked of it by their
+/// faces and kept once each (by the texels and the matrix into the scene): each primitive
+/// given its map's place in `maps`, or, if the shape has none for its face, made a plain
+/// triangle with its normals.
+fn resolve_bumps<'a>(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send), prims: impl Iterator<Item = (&'a mut Prim, u32)>,
+    maps: &mut Vec<crate::shapes::geometry::BumpMap>, kept: &mut std::collections::HashMap<(usize, [u64; 9]), u32>) {
+    for (p, face) in prims {
+        let Prim::Bumped { v, n, map, .. } = p else { continue };
+        if *map != NO_BUMP_MAP { continue }
+        match g.bump_map(face) {
+            Some(b) => {
+                let key = (std::sync::Arc::as_ptr(&b.texels) as usize, std::array::from_fn(|k| b.to_world[k].to_bits()));
+                *map = *kept.entry(key).or_insert_with(|| { maps.push(b); maps.len() as u32 - 1 });
+            },
+            None => *p = Prim::Triangle { v: *v, n: Some(*n) },
+        }
+    }
 }
 
 /// A set's copies sorted into prototypes: each distinct shape's triangles with their faces,
@@ -737,6 +778,8 @@ impl FlatScene {
         let mut hosts = Vec::new();
         let mut shapes = Vec::new();
         let mut planes: Vec<(Prim, u32)> = Vec::new();
+        let mut bump_maps = Vec::new();
+        let mut kept_maps = std::collections::HashMap::new();
         let mut media = Vec::new();
         // Why each medium the host walks isn't the kernels' (`host_media`).
         let mut host_media: Vec<String> = Vec::new();
@@ -828,7 +871,10 @@ impl FlatScene {
             // a light it is tessellated, or samples itself.)
             let emits = o.medium.material_at(Vector3::zeros()).is_emitter();
             let prims = match o.geometry.flatten_faces().filter(|p| !(emits && p.iter().any(|(q, _)| q.is_analytic()))) {
-                Some(prims) => Some(prims),
+                Some(mut prims) => {
+                    resolve_bumps(&*o.geometry, prims.iter_mut().map(|(p, f)| (p, *f)), &mut bump_maps, &mut kept_maps);
+                    Some(prims)
+                },
                 // A light must be primitives, for the stages to sample by area: within a small
                 // fraction of its surface if not exactly.
                 None if o.medium.material_at(Vector3::zeros()).is_emitter() && o.medium.flat_material().is_some()
@@ -922,7 +968,8 @@ impl FlatScene {
             // ribbon): its primitives each its part's, the kernels' where that is data, else
             // the host's, which shades a hit by its part (`prim_part`).
             if o.medium.part(1).is_some() && !o.medium.material_at(Vector3::zeros()).is_emitter()
-                && let Some(tagged) = o.geometry.flatten_tagged() {
+                && let Some(mut tagged) = o.geometry.flatten_tagged() {
+                resolve_bumps(&*o.geometry, tagged.iter_mut().map(|(p, f, _)| (p, *f)), &mut bump_maps, &mut kept_maps);
                 let medium_of = |part: u32| o.medium.part(part).unwrap_or(&*o.medium);
                 let lit = tagged.iter().any(|(_, _, part)| medium_of(*part).material_at(Vector3::zeros()).is_emitter());
                 if !lit {
@@ -979,7 +1026,8 @@ impl FlatScene {
                 // Some of its parts primitives (a landscape's mesh), the kernels' to intersect,
                 // the rest its own code's (`Geometry::flatten_parts`, `intersects_rest`): unless
                 // its medium has parts, which a primitive doesn't record.
-                if o.medium.part(1).is_none() && let Some(parts) = o.geometry.flatten_parts() {
+                if o.medium.part(1).is_none() && let Some(mut parts) = o.geometry.flatten_parts() {
+                    resolve_bumps(&*o.geometry, parts.iter_mut().map(|(p, f)| (p, *f)), &mut bump_maps, &mut kept_maps);
                     if o.geometry.ocean().is_some() {
                         sea = Some((shapes.len(), index));
                     }
@@ -1006,7 +1054,7 @@ impl FlatScene {
                 Some(r) => {
                     use rayon::prelude::*;
                     prims.par_iter().map(|(p, _)| match p {
-                        Prim::Triangle { v, .. } => r.get(o.medium.region_at((v[0] + v[1] + v[2]) / 3.)).copied().flatten().unwrap_or(index),
+                        Prim::Triangle { v, .. } | Prim::Bumped { v, .. } => r.get(o.medium.region_at((v[0] + v[1] + v[2]) / 3.)).copied().flatten().unwrap_or(index),
                         _ => index,
                     }).collect()
                 },
@@ -1101,7 +1149,7 @@ impl FlatScene {
             prototype_start.push(at);
             at += p.prims.len() as u32;
         }
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters })
+        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters, bump_maps })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -1120,6 +1168,24 @@ impl FlatScene {
         let b2 = ((d11 * d2 - d12 * d1) / det).clamp(0., 1. - b1);
         let c = |k: usize| &self.covers[corners[k] as usize];
         Some(crate::material::model::Covered::interpolate([c(0), c(1), c(2)], [1. - b1 - b2, b1, b2]))
+    }
+
+    /// The normal of a bumped triangle (`Prim::Bumped`) at `point` on it, from its bump map
+    /// where it is on its face; None for any other primitive, or where the map's normal would
+    /// face away from the triangle's `geometric` side.
+    pub fn bumped(&self, p: &Prim, point: &Vector3<f64>, geometric: &Vector3<f64>) -> Option<Vector3<f64>> {
+        let Prim::Bumped { v, uv, map, .. } = p else { return None };
+        let b = self.bump_maps.get(*map as usize)?;
+        let (e1, e2, d) = (v[1] - v[0], v[2] - v[0], point - v[0]);
+        let (d11, d12, d22) = (e1.dot(&e1), e1.dot(&e2), e2.dot(&e2));
+        let det = d11 * d22 - d12 * d12;
+        if det <= 0. { return None }
+        let (d1, d2) = (d.dot(&e1), d.dot(&e2));
+        let b1 = ((d22 * d1 - d12 * d2) / det).clamp(0., 1.);
+        let b2 = ((d11 * d2 - d12 * d1) / det).clamp(0., 1. - b1);
+        let b0 = 1. - b1 - b2;
+        let at = |c: usize| uv[0][c] as f64 * b0 + uv[1][c] as f64 * b1 + uv[2][c] as f64 * b2;
+        b.normal(at(0), at(1)).filter(|n| n.dot(geometric) > 0.)
     }
 
     pub fn material(&self, prim: u32) -> &FlatMaterial {
@@ -1160,6 +1226,10 @@ impl FlatScene {
         let listed = self.prims.len() + self.planes.len();
         if (prim as usize) < listed {
             let (dist, geometric, mut shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            // A bumped triangle: its map's normal where it is hit, as the kernels' `normals`.
+            if let Some(n) = self.bumped(self.prim(prim), &(r.ro + r.rd * dist), &geometric) {
+                shading = n;
+            }
             // The sea's triangles: the waves' normal there, as its own code gives.
             if let Some((k, m)) = self.sea && self.prim_material.get(prim as usize) == Some(&m)
                 && let Some(ocean) = self.shapes[k].0.geometry.ocean() {

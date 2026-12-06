@@ -1049,7 +1049,7 @@ pub fn pack_prims(prims: &[Prim]) -> Vec<Vec4> {
 }
 
 /// (t, b1, b2, 1) for a hit within (tmin, tmax), else zero.
-fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+pub fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
     // The test's own record (`PRIM_TEST` vectors), not the whole primitive.
     let v0 = at(s.prims, PRIM_TEST * i);
     let e1 = at(s.prims, PRIM_TEST * i + 1);
@@ -1830,8 +1830,50 @@ fn ocean_normal(s: &Scene, p: Vec3) -> Vec3 {
     (up - east * w.y - north * w.z).normalize()
 }
 
+/// A triangle whose shading normal is read from a bump map (`info.w`): its corners' map
+/// coordinates in `n0.xy`, `n1.xy`, `n2.xy`, and in `n0.z` where its map is in `tables`:
+/// the map's size `m` (texels a side less one), a 3 by 3 matrix taking the map's normals
+/// to the world's, row by row, and `(m + 1)^2` texels, octahedral normals in 16 bits a
+/// coordinate; read bilinearly, as `BumpMap::normal`.
+pub const SMOOTH_BUMPED: u32 = 3;
+
+/// The normal a bump map gives a triangle's hit, or its geometric normal where the map's
+/// would face away from it.
+fn bump_normal(s: &Scene, p: &Prim, h: Vec4, g: Vec3) -> Vec3 {
+    let b0 = 1.0 - h.y - h.z;
+    let u = p.n0.x * b0 + p.n1.x * h.y + p.n2.x * h.z;
+    let v = p.n0.y * b0 + p.n1.y * h.y + p.n2.y * h.z;
+    let rec = p.n0.z.to_bits();
+    let m = at(s.tables, rec).to_bits();
+    let size = m as f32;
+    let x = (u * size).clamp(0.0, size);
+    let y = (v * size).clamp(0.0, size);
+    let a = (x as u32).min(m.max(1) - 1);
+    let b = (y as u32).min(m.max(1) - 1);
+    let (fx, fy) = (x - a as f32, y - b as f32);
+    let t = rec + 10 + b * (m + 1) + a;
+    let local = (bump_texel(s, t) * (1.0 - fx) + bump_texel(s, t + 1) * fx) * (1.0 - fy)
+        + (bump_texel(s, t + m + 1) * (1.0 - fx) + bump_texel(s, t + m + 2) * fx) * fy;
+    let n = Vec3::new(bump_row(s, rec + 1).dot(local), bump_row(s, rec + 4).dot(local), bump_row(s, rec + 7).dot(local));
+    if n.dot(n) > 0.0 && n.dot(g) > 0.0 {
+        n.normalize()
+    } else {
+        g
+    }
+}
+
+/// A bump map's texel at `i` in `tables`.
+fn bump_texel(s: &Scene, i: u32) -> Vec3 {
+    decode_octahedral(at(s.tables, i).to_bits())
+}
+
+/// A row of a bump map's matrix, from `i` in `tables`.
+fn bump_row(s: &Scene, i: u32) -> Vec3 {
+    Vec3::new(at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2))
+}
+
 /// The geometric and shading normals of a hit.
-fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
+pub fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
     let p = whole_prim(s, i);
     let kind = p.info.x;
     if kind == PRIM_TRIANGLE {
@@ -1845,6 +1887,8 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         } else if p.info.w == 2 {
             // The sea's triangles: the waves' normal where it is hit, as the march's.
             n = ocean_normal(s, ro + rd * h.x);
+        } else if p.info.w == SMOOTH_BUMPED {
+            n = bump_normal(s, &p, h, g);
         }
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);

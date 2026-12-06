@@ -142,9 +142,17 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   one scale and bumps below it: Becker and Max's smooth transition between displacement and
   bump mapping ("Smooth transitions between bump rendering algorithms", SIGGRAPH 1993), as
   production renderers do when their dicing stops short (Arnold's autobump). Shading graphs
-  (masks, rock colours) are read as finely as the bumps show the relief. A terrain bumped
-  anywhere isn't flattened for the kernels, which would lose the bumps: it stays the host's
-  shape (so the GPU leaves the scene to the CPU).
+  (masks, rock colours) are read as finely as the bumps show the relief. A bumped terrain
+  flattens for the kernels as its diced triangles, those of bumped cells carrying their
+  cell's map (`flat::Prim::Bumped`: the triangle, its corners' places on the map and the
+  map's index; `Geometry::bump_map` gives the map for a face, with the matrix taking its
+  normals to the world's, composed through transforms and groups; `FlatScene::bump_maps`,
+  shared by every triangle of a cell). The kernels keep the maps in `tables` (each its size,
+  the matrix and its texels as octahedral normals, 16 bits a coordinate) and read a hit's
+  normal from its map bilinearly at its barycentric place (`pathtrace::bump_normal`,
+  `SMOOTH_BUMPED` in a triangle's `info.w`), as the host does when it shades such a hit
+  (`FlatScene::bumped`, in `refine`): `test_the_kernels_bump_maps_are_the_hosts`. So bumps
+  cost the kernels a lookup, and a bumped terrain renders on the GPU too.
   Becker and Max take the bump as the height filtered to the pixel less the height filtered to
   the vertices, which holds only where every node of the graph fades with its filter; `cells`
   and `stones` don't, and their relief would be lost from both the geometry's levels and the
@@ -171,8 +179,8 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   sun, a skyline from eye height, a cliff face on) diced in full, coarsely, coarsely with bumps,
   and by parallax, and compares each with full dicing: time, memory, block RMS, brightness and
   fine detail, with a contact sheet; and a `lazy` way, full dicing kept as rays meet cells
-  (`RAYS_DISPLACED_LAZY=1`) rather than flattened for the kernels, which is how a bumped
-  terrain is always diced. After a render, `displaced::diced_summary` says what the cells rays
+  (`RAYS_DISPLACED_LAZY=1`, which keeps any terrain, bumped or not, the host's shape) rather
+  than flattened for the kernels. After a render, `displaced::diced_summary` says what the cells rays
   met came to: vertices, memory, bump maps and time spent dicing.
   What it buys, measured (480 x 270, 16 samples, four threads): in the suite's scenes, parallax
   matches full dicing (block RMS 0.03 to 0.38, where coarse dicing is 0.6 to 3.2) in about the

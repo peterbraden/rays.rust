@@ -237,7 +237,7 @@ struct Tile {
     /// finely as they would have it, `map_n` quads a side (`DisplacedTerrain::bump_map`), for
     /// its hits' bumps; else empty.
     map_n: usize,
-    map: Vec<[i16; 2]>,
+    map: Arc<Vec<[i16; 2]>>,
 }
 
 impl Tile {
@@ -253,17 +253,7 @@ impl Tile {
     /// The bump map's normal at (u, v) across the cell (0 to 1 each way), interpolated
     /// bilinearly between its texels; None without one.
     fn bumped(&self, u: f64, v: f64) -> Option<Vector3<f64>> {
-        if self.map_n == 0 {
-            return None;
-        }
-        let m = self.map_n;
-        let (x, y) = ((u * m as f64).clamp(0., m as f64), (v * m as f64).clamp(0., m as f64));
-        let (i, j) = ((x.floor() as usize).min(m - 1), (y.floor() as usize).min(m - 1));
-        let (fx, fy) = (x - i as f64, y - j as f64);
-        let at = |a: usize, b: usize| crate::shapes::lod::decode_normal(self.map[b * (m + 1) + a]);
-        let n = at(i, j) * ((1. - fx) * (1. - fy)) + at(i + 1, j) * (fx * (1. - fy))
-            + at(i, j + 1) * ((1. - fx) * fy) + at(i + 1, j + 1) * (fx * fy);
-        n.try_normalize(1e-12)
+        crate::shapes::geometry::BumpMap::lookup(&self.map, self.map_n, u, v)
     }
 
     /// The memory it takes, bytes.
@@ -1228,7 +1218,7 @@ impl DisplacedTerrain {
     fn dice(&self, k: usize, parallel: bool) -> Tile {
         let mut tile = self.dice_at(k, self.levels[k] as u32, parallel);
         if let Some(level) = self.bump_level(k) {
-            tile.map = self.bump_map(k, level, parallel);
+            tile.map = Arc::new(self.bump_map(k, level, parallel));
             tile.map_n = 1 << level;
         }
         tile
@@ -1308,7 +1298,7 @@ impl DisplacedTerrain {
             boxes.push(level_boxes);
             size *= 2;
         }
-        Tile { n, origin, pos, nrm, boxes, map_n: 0, map: vec![] }
+        Tile { n, origin, pos, nrm, boxes, map_n: 0, map: Arc::new(vec![]) }
     }
 
     /// Cell k's vertices at `level`, with a ring of them outside it (for normals): (2^level +
@@ -1648,6 +1638,14 @@ impl Geometry for DisplacedTerrain {
         self.undisplaced_in(p, face as usize)
     }
 
+    /// Cell `face`'s bump map (`Tile::map`), if it is bumped: its tile's, diced for it.
+    fn bump_map(&self, face: u32) -> Option<crate::shapes::geometry::BumpMap> {
+        let k = face as usize;
+        self.bump_level(k)?;
+        let tile = self.tile(k);
+        (tile.map_n > 0).then(|| crate::shapes::geometry::BumpMap { n: tile.map_n, texels: tile.map.clone(), to_world: Matrix3::identity() })
+    }
+
     fn primitives(&self) -> u64 {
         (self.cells.len() * 2) as u64
     }
@@ -1682,11 +1680,11 @@ impl DisplacedTerrain {
     /// `flatten_faces`, if within `budget` triangles.
     fn flatten_within(&self, budget: u64) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         use rayon::prelude::*;
-        // Bumped where it is diced coarser than its pixels: as triangles it would lose the bumps.
+        // Its bump maps count too, a texel at 4 bytes against a triangle's 128 in the kernels.
         // (`RAYS_DISPLACED_LAZY=1`: never, so a terrain is diced as rays meet it whatever its
-        // size, to compare with one bumped, which is.)
-        if self.diced_triangles() > budget || self.residual.as_ref().is_some_and(|r| r.coarsened)
-            || std::env::var_os("RAYS_DISPLACED_LAZY").is_some_and(|v| v != "0") {
+        // size, for comparisons.)
+        let texels: u64 = self.cells.iter().filter_map(|&k| self.bump_level(k as usize)).map(|l| ((1u64 << l) + 1).pow(2)).sum();
+        if self.diced_triangles() + texels / 32 > budget || std::env::var_os("RAYS_DISPLACED_LAZY").is_some_and(|v| v != "0") {
             return None;
         }
         let triangles = |k: usize| -> Vec<(crate::wavefront::flat::Prim, u32)> {
@@ -1700,10 +1698,15 @@ impl DisplacedTerrain {
                     let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
                     // Wound so the geometric normal points up the base's normal, as the
                     // dicing's do: (c - a) x (b - a) with x and z increasing along b and c.
+                    let uv = |x: usize| [(x % (n + 1)) as f32 / n as f32, (x / (n + 1)) as f32 / n as f32];
                     for [p, q, s] in [[a, c, b], [d, b, c]] {
-                        out.push((crate::wavefront::flat::Prim::Triangle {
-                            v: [tile.pos(p), tile.pos(q), tile.pos(s)],
-                            n: Some([normal(p), normal(q), normal(s)]),
+                        let (v, nrm) = ([tile.pos(p), tile.pos(q), tile.pos(s)], [normal(p), normal(q), normal(s)]);
+                        // Bumped where diced coarser than its pixels, by the cell's map
+                        // (`bump_map`, found by the flattening from the face).
+                        out.push((if tile.map_n > 0 {
+                            crate::wavefront::flat::Prim::Bumped { v, n: nrm, uv: [uv(p), uv(q), uv(s)], map: crate::wavefront::flat::NO_BUMP_MAP }
+                        } else {
+                            crate::wavefront::flat::Prim::Triangle { v, n: Some(nrm) }
                         }, k as u32));
                     }
                 }
@@ -1872,7 +1875,7 @@ mod tests {
             let Some(hit) = t.intersects(&r) else { continue };
             // The nearest of the triangles, by brute force.
             let nearest = prims.iter().filter_map(|(p, face)| match p {
-                crate::wavefront::flat::Prim::Triangle { v, .. } => intersect_triangle(&r, v[0], v[1], v[2]).map(|(d, _, _)| (d, *face, (v[1] - v[0]).cross(&(v[2] - v[0])).y)),
+                crate::wavefront::flat::Prim::Triangle { v, .. } | crate::wavefront::flat::Prim::Bumped { v, .. } => intersect_triangle(&r, v[0], v[1], v[2]).map(|(d, _, _)| (d, *face, (v[1] - v[0]).cross(&(v[2] - v[0])).y)),
                 _ => None,
             }).filter(|x| x.0 > 0.).min_by(|a, b| a.0.total_cmp(&b.0)).expect("the triangles are hit where the terrain is");
             assert!((nearest.0 * r.rd.norm() - hit.dist).abs() < 1e-9, "{} against {}", nearest.0 * r.rd.norm(), hit.dist);
@@ -2116,10 +2119,12 @@ mod tests {
         }
         assert!(restored < 0.3 * plain, "bumped {} against coarse {} (radians, summed)", restored, plain);
         assert!(whole < 0.05 * plain, "diced in full and bumped {} against coarse {}", whole, plain);
-        // Shading reads the graph as finely as the bumps, and the bumps keep it off the kernels.
+        // Shading reads the graph as finely as the bumps, and the coarse terrain flattens to
+        // triangles carrying its bump maps (`Prim::Bumped`), for the kernels.
         let p = bumped.intersects(&Ray { ro: Vector3::new(0.3, 10., 0.2), rd: -Vector3::y() }).unwrap();
         assert!(bumped.undisplaced(&p.point, p.face).unwrap().filter < 0.25 * bumped.grid.cell / 4.);
-        assert!(bumped.flatten().is_none());
+        let prims = bumped.flatten().unwrap();
+        assert!(prims.iter().any(|p| matches!(p, crate::wavefront::flat::Prim::Bumped { .. })));
         assert!(fine_bumped.flatten_within(u64::MAX).is_some());
     }
 

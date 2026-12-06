@@ -143,13 +143,21 @@ fn humic_absorption(l: f64) -> f64 { (-0.018 * (l - 440.)).exp() }
 pub fn optics(c: f64, humic: f64) -> (Color, Color) {
     let (c, humic) = (c.max(0.), humic.max(0.));
     let channel = |k: usize| {
-        let l = WAVELENGTHS[k];
-        let a = CLEAR[k] + c * particle_absorption(l) + humic * humic_absorption(l);
-        let bb = WATER_BACKSCATTER * (l / 500.).powf(-4.32) + c * BACKSCATTER;
-        (0.33 * bb / (a + bb), a + bb + c * SCATTER)
+        let (a, bb, b) = coefficients(c, humic, k);
+        (0.33 * bb / (a + bb), a + b)
     };
     let [r, g, b] = [channel(0), channel(1), channel(2)];
     (Color::new(r.0, g.0, b.0), Color::new(r.1, g.1, b.1))
+}
+
+/// The water's absorption, backscattering and scattering per metre in channel `k`, for
+/// suspended sediment `c` g/m³ and dissolved organic matter absorbing `humic` m⁻¹ at 440 nm
+/// (its scattering is the backscattering and the particles' forward scattering).
+pub fn coefficients(c: f64, humic: f64, k: usize) -> (f64, f64, f64) {
+    let l = WAVELENGTHS[k];
+    let a = CLEAR[k] + c * particle_absorption(l) + humic * humic_absorption(l);
+    let bb = WATER_BACKSCATTER * (l / 500.).powf(-4.32) + c * BACKSCATTER;
+    (a, bb, bb + c * SCATTER)
 }
 
 /// The ripples' mean square slope for a reach of slope `s`.
@@ -574,6 +582,12 @@ pub struct FallOptics {
     pub lip: Vector3<f64>,
     pub across: Vector3<f64>,
     pub half: f64,
+    /// The water's own optics: its absorption, per metre, in each channel, and its particles'
+    /// scattering and backscattering, per metre (`coefficients`: a river's suspended sediment
+    /// and dissolved organic matter; pure water's absorbs alone).
+    pub absorption: [f64; 3],
+    pub scattering: f64,
+    pub backscattering: f64,
 }
 
 /// The light a ray meeting a fall's water at a point meets: what its surface reflects as a
@@ -591,6 +605,14 @@ pub struct FallLight {
 }
 
 impl FallOptics {
+    /// The optics of water carrying suspended sediment `c` g/m³ and dissolved organic matter
+    /// absorbing `humic` m⁻¹ at 440 nm (`coefficients`; the particles' scattering is grey, so
+    /// its mean over the channels).
+    pub fn of_water(c: f64, humic: f64) -> ([f64; 3], f64, f64) {
+        let k = [0, 1, 2].map(|k| coefficients(c.max(0.), humic.max(0.), k));
+        (k.map(|k| k.0), k.iter().map(|k| k.2).sum::<f64>() / 3., k.iter().map(|k| k.1).sum::<f64>() / 3.)
+    }
+
     pub fn fallen(&self, p: &Vector3<f64>) -> f64 { self.top - self.frame.on_planet(p).1 }
 
     pub fn sideways(&self, p: &Vector3<f64>) -> f64 { (p - self.lip).dot(&self.across) }
@@ -755,11 +777,17 @@ impl FallOptics {
         // jet was white at its lip). It swells by the air in it; the bubbles in it scatter.
         let air = AIR * aerated;
         let bulked = aerated * thickness / (1. - air);
-        let tau = bubbles_optical_depth(bulked, air, BUBBLE) / cos;
+        let across = thickness / cos;
+        // The water's own particles scatter too: silt and clay, mostly forwards, so their
+        // reduced scattering is about twice their backscattering. (With the bubbles alone, the
+        // glassy sheet under the lip was as clear as pure water, the rock showing through it,
+        // where a river's water over its lip is its own colour.)
+        let tau = bubbles_optical_depth(bulked, air, BUBBLE) / cos + self.scattering * across;
         // Two streams through the slab (Kubelka and Munk's for a conservative scatterer, its
         // optical depth reduced by the forward peak): back R = τ' / (2 + τ'), through in all
         // 2 / (2 + τ'), of which e^-τ unscattered.
-        let reduced = (1. - BUBBLE_G) * tau;
+        let reduced_bubbles = (1. - BUBBLE_G) * 1.5 * air / BUBBLE;
+        let reduced = (1. - BUBBLE_G) * bubbles_optical_depth(bulked, air, BUBBLE) / cos + 2. * self.backscattering * across;
         let back = reduced / (2. + reduced);
         let direct = (-tau).exp();
         let on = (2. / (2. + reduced) - direct).max(0.);
@@ -769,10 +797,9 @@ impl FallOptics {
         let specular = fresnel * (1. - aerated);
         // Water's absorption along the paths: across it unscattered; diffused, some tens of
         // transport mean free paths, at most a few thicknesses.
-        let transport = BUBBLE / (1.5 * air.max(1e-3) * (1. - BUBBLE_G));
+        let transport = 1. / (reduced_bubbles + 2. * self.backscattering).max(1e-6);
         let diffused = (DIFFUSED_PATHS * transport).min(3. * (bulked + (1. - aerated) * thickness));
-        let across = thickness / cos;
-        let (tint, clear) = (WATER_ABSORPTION.map(|a| (-a * diffused).exp()), WATER_ABSORPTION.map(|a| (-a * across).exp()));
+        let (tint, clear) = (self.absorption.map(|a| (-a * diffused).exp()), self.absorption.map(|a| (-a * across).exp()));
         FallLight { specular, direct, back, on, tint, clear }
     }
 }
@@ -900,7 +927,7 @@ mod tests {
         let jet = crate::terrain::hydraulics::Jet::new(5., 20., 60.).with_turbulence(0.05, 0.);
         let optics = FallOptics {
             frame, top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
-            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 10.,
+            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 10., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
         };
         for z in [jet.breakup + 5., 55.] {
             let n = 4000;
@@ -924,7 +951,7 @@ mod tests {
             for seed in 0..seeds {
                 let o = FallOptics {
                     frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(100 + seed),
-                    lip: Vector3::zeros(), across: Vector3::x(), half: 3.,
+                    lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
                 };
                 for k in 0..n {
                     let y = -half + 2. * half * (k as f64 + 0.5) / n as f64;
@@ -941,7 +968,7 @@ mod tests {
         // strands and some in strands of twice the mean.
         let o = FallOptics {
             frame: Frame::new(0., 0., 6.371e6, 1.), top: 0., jet: crate::terrain::hydraulics::Jet::new(3.3, 6., 18.),
-            noise: crate::noise::PerlinNoise::shuffled(7), lip: Vector3::zeros(), across: Vector3::x(), half: 3.,
+            noise: crate::noise::PerlinNoise::shuffled(7), lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
         };
         let s: Vec<f64> = (0..20000).map(|k| o.strands((k % 200) as f64 * 0.0137, (k / 200) as f64 * 0.173, 0.31)).collect();
         let mean = s.iter().sum::<f64>() / s.len() as f64;
@@ -965,7 +992,7 @@ mod tests {
         let jet = crate::terrain::hydraulics::Jet::new(5., 5., 30.);
         let optics = FallOptics {
             frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
-            lip: Vector3::zeros(), across: Vector3::x(), half: 2.5,
+            lip: Vector3::zeros(), across: Vector3::x(), half: 2.5, absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
         };
         let below = |z: f64| Vector3::new(0., -z, 0.);
         // At the lip: mostly passed straight through, a little reflected, barely diffused.
@@ -983,6 +1010,13 @@ mod tests {
         // A more turbulent approach whitens it sooner.
         let rough = FallOptics { jet: jet.with_turbulence(0.25, 0.), ..optics.clone() };
         assert!(rough.light(&below(0.5), 1.).back > optics.light(&below(0.5), 1.).back);
+        // A river's own water, with silt and a tea stain, is its own colour at the lip: it
+        // sends some light back, lets less through, and tints what it sends, red over blue.
+        let (absorption, scattering, backscattering) = FallOptics::of_water(20., HUMIC);
+        let muddy = FallOptics { absorption, scattering, backscattering, ..optics.clone() };
+        let (m, c) = (muddy.light(&below(0.01), 0.5), optics.light(&below(0.01), 0.5));
+        assert!(m.back > 0.05 && m.back > 4. * c.back && m.direct < 0.5 * c.direct, "{:?} {:?}", m, c);
+        assert!(m.tint[0] > m.tint[2] && m.clear[0] > m.clear[2], "{:?}", m);
     }
 
     #[test]

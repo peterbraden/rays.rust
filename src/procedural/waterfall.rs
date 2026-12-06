@@ -64,15 +64,16 @@ pub struct Waterfall {
 
 impl Waterfall {
     /// A fall from `lip` (scene), leaving `along` (made horizontal to `up`), falling `height`
-    /// metres, its jet `jet`, its height above the planet as `frame` measures it.
-    pub fn new(lip: Vector3<f64>, along: Vector3<f64>, up: Vector3<f64>, height: f64, jet: Jet, frame: &crate::terrain::scenery::Frame, seed: u64) -> Waterfall {
+    /// metres, its jet `jet`, its height above the planet as `frame` measures it, its water's
+    /// own optics `water` (`FallOptics::of_water`).
+    pub fn new(lip: Vector3<f64>, along: Vector3<f64>, up: Vector3<f64>, height: f64, jet: Jet, frame: &crate::terrain::scenery::Frame, water: ([f64; 3], f64, f64), seed: u64) -> Waterfall {
         let up = up.normalize();
         let along = (along - up * along.dot(&up)).normalize();
         let across = up.cross(&along).normalize();
         let top = frame.on_planet(&lip).1;
         let optics = FallOptics {
             frame: frame.clone(), top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
-            lip, across, half: jet.width / 2.,
+            lip, across, half: jet.width / 2., absorption: water.0, scattering: water.1, backscattering: water.2,
         };
         Waterfall { lip, along, across, up, height, jet, optics }
     }

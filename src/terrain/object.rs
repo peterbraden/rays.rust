@@ -1283,7 +1283,9 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             let lip = frame.to_scene(&d, f.top);
             let along = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - lip;
             let up = (lip - frame.centre()).normalize();
-            let fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, seed);
+            // Its water as the river's: its silt, and the stain of the ground it drains.
+            let water = crate::terrain::river_water::FallOptics::of_water(f.node.turbidity, relief.humic(&d));
+            let fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, water, seed);
             out.extend(fall.objects(seed));
         }
     }

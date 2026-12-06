@@ -4443,8 +4443,10 @@ impl SceneFile {
     /// middle of its lip), "direction": [x, y, z] (the way the water leaves it, made level;
     /// [0, 0, 1]), "width": metres (6), "height": metres it falls to its pool (18),
     /// "discharge": m³/s (3.3), "turbulence": the approach flow's u'/V (0.03, a smooth
-    /// lip's), "aerated": share of it white as it leaves the lip (0), "seed"}`: the sheet, its
-    /// drops and mist, and the spray at its foot.
+    /// lip's), "aerated": share of it white as it leaves the lip (0), "turbidity": suspended
+    /// sediment, g/m³ (10, a river in spate a few hundred), "humic": dissolved organic matter's
+    /// absorption at 440 nm, m⁻¹ (0.5; 1.5 for a forest's tea-stained water), "seed"}`: the
+    /// sheet, its drops and mist, and the spray at its foot.
     pub fn parse_waterfall(o: &Value) -> Vec<Arc<SceneObject>> {
         let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
         let lip = SceneFile::parse_vec3_def(o, "lip", Vector3::new(0., 0., 0.));
@@ -4453,7 +4455,8 @@ impl SceneFile {
         let jet = crate::terrain::hydraulics::Jet::new(discharge, width, height)
             .with_turbulence(n("turbulence", 0.03).clamp(0.01, 0.3), n("aerated", 0.).clamp(0., 1.));
         let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
-        let fall = crate::procedural::waterfall::Waterfall::new(lip, along, Vector3::new(0., 1., 0.), height, jet, &frame, SceneFile::parse_int(&o["seed"], 0) as u64);
+        let water = crate::terrain::river_water::FallOptics::of_water(n("turbidity", 10.), n("humic", 0.5));
+        let fall = crate::procedural::waterfall::Waterfall::new(lip, along, Vector3::new(0., 1., 0.), height, jet, &frame, water, SceneFile::parse_int(&o["seed"], 0) as u64);
         fall.objects(SceneFile::parse_int(&o["seed"], 0) as u64).into_iter().map(Arc::new).collect()
     }
 

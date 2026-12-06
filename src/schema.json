@@ -8544,6 +8544,8 @@
         {"name": "discharge", "kind": "number", "default": 3.3, "doc": "The water going over it, m³/s.", "min": 0.001},
         {"name": "turbulence", "kind": "number", "default": 0.03, "doc": "The approach flow's turbulence intensity u'/V at the lip: 0.03 for water spilling smoothly from a pool, up to 0.3 for a rough, steep approach.", "min": 0.01, "max": 0.3},
         {"name": "aerated", "kind": "number", "default": 0, "doc": "The share of the jet already white as it leaves the lip.", "min": 0, "max": 1},
+        {"name": "turbidity", "kind": "number", "default": 10, "doc": "Suspended sediment in its water, g/m³: a few for a clear mountain stream, hundreds for a river in spate. Colours the water and clouds its glassy sheet.", "min": 0},
+        {"name": "humic", "kind": "number", "default": 0.5, "doc": "Dissolved organic matter's absorption at 440 nm, per metre: 1.5 for a forest's tea-stained water, under 0.1 for an alpine stream.", "min": 0},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },

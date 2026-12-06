@@ -293,8 +293,8 @@ impl Fire {
         let cell = 5.12 * self.radius / across as f64;
         // A coarser grid thins the fuel-rich layers where soot forms: calibrated so that the
         // flames are as bright as on cells 4% of the radius (1 cm for a campfire;
-        // `flame_height`: at twice that, soot formation 5,180 rather than 560 gives the same
-        // light; the flames 0.25 m tall rather than 0.23 m).
+        // `flame_height`: at twice that, soot formation 9.2 times 1 cm's gives the same
+        // light; the flames 0.25 m tall rather than 0.23 m, at a blowing of 1.5 cm/s).
         let coarser = cell / (0.04 * self.radius);
         CombustionParams {
             size: (across, across, across),

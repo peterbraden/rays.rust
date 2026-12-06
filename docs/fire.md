@@ -25,8 +25,8 @@ it; vorticity confinement keeps the eddies the grid would lose.
 
 The fuel leaves the wood at a measured flux: burning wood gives off about 10 g of volatiles a
 square metre a second (Babrauskas, "Ignition Handbook"), about 3 cm/s of hot vapour; `blowing`
-is 1.5 cm/s over the patches flaming at once. That releases about 30 kW, Heskestad's power for
-flames somewhat taller than these (his 0.235 Q^0.4 - 1.02 D gives 22 kW for 0.3 m over a 0.5 m
+is that, 3 cm/s, over the patches flaming at once. That releases about 60 kW (30 kW at half
+the flux, with flames 10% shorter), Heskestad's power for flames somewhat taller than these (his 0.235 Q^0.4 - 1.02 D gives 22 kW for 0.3 m over a 0.5 m
 bed; flame heights here are where 90% of the light lies below, not his intermittency). An
 earlier version blew in fuel at a fixed rate into each cell, about 80 l/s, twenty times a
 campfire's, and needed sub-grid entrainment, weakened buoyancy and its reaction's light taken
@@ -43,8 +43,9 @@ Now the budget closes: about 100 kW rises through the plume, the 45 kW the flame
 40 kW from the bed (the vapour leaves the wood at the embers' temperature and the embers heat
 the air over them, as burning char does; char holds about a third of wood's heat) and 30 kW the
 advection still gains near the bed, less 15 kW radiated. The soot, no longer cooled by mixing
-that made heat, glows about five times brighter, so its formation was cut by as much to keep
-the flames' light.
+that made heat, glows about five times brighter; its formation is left as it was (it is not a
+measured rate) and the scene's exposure takes the brighter fire: cutting the soot instead left
+the reaction's blue five times stronger beside it, a haze over the logs.
 
 The gas rises as fast as in measured fire plumes: McCaffrey's centreline speeds for a fire of
 about 30 kW are 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m, and the simulation's fastest tenth

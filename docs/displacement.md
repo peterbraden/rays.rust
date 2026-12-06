@@ -183,17 +183,19 @@ octave's mean in its place, so a coarsely diced distant surface doesn't alias or
   than flattened for the kernels. After a render, `displaced::diced_summary` says what the cells rays
   met came to: vertices, memory, bump maps and time spent dicing.
   What it buys, measured (480 x 270, 16 samples, four threads): in the suite's scenes, parallax
-  matches full dicing (block RMS 0.03 to 0.38, where coarse dicing is 0.6 to 3.2) in about the
-  same time; against full dicing flattened, its peak memory is a tenth (130 against 1300 MB in
-  the cobbles), but that is lazy dicing's saving: against lazy full dicing it saves 17% of the
-  tiles under a high sun and nothing where cobbles, skylines and cliffs need their relief.
-  On a full-scale landscape (`landscape-closeup`, the camera 4 m up) it coarsens none of the
-  cells the patches draw, all seen at grazing angles; 250 m up, one patch a little, which then
-  isn't flattened: 393 s in all against 471 s and a peak of 7.5 against 8.8 GB, from not
-  dicing and flattening that patch whole (30 s to flatten against 166 s), though its rays cost
-  the host's speed rather than the kernels' (23 s to render against 4 s, which more samples
-  would overturn). So it pays where relief is seen from above, in memory more than time, and
-  is off by default. A full-scale `landscape` takes both (in its
+  matches full dicing (block RMS 0.02 to 0.06, where coarse dicing is 0.6 to 3.2). Flattened
+  for the kernels, a bumped terrain renders at their speed: coarse dicing with bumps takes
+  3.8 s against full dicing's 5.5 in the cobbles (before the kernels read bump maps, as the
+  host's shape, 10.2 s), at 485 MB against 1330 MB at peak, where coarse dicing alone is
+  3.7 s and 474 MB; and parallax 4.7 s and 1090 MB under a high sun, the same as full dicing
+  where cobbles under a low sun, skylines and cliffs need their relief. Flattening dices
+  every cell, seen or not, so kept lazily as the host's shape (`RAYS_DISPLACED_LAZY=1`) a
+  terrain needs a tenth of the memory (143 MB in the cobbles) and renders slower.
+  On a full-scale landscape (`landscape-closeup`, the camera 4 m up) parallax coarsens none of
+  the cells the patches draw, all seen at grazing angles; 250 m up (8 samples), one patch a
+  little, which now flattens: it renders in 4.1 s as full dicing does (23 s as the host's
+  shape), but flattening dices the whole patch again (159 s against 30) and the peak is full
+  dicing's (8.95 against 8.84 GB). So it pays where relief is seen from above, and is off by default. A full-scale `landscape` takes both (in its
   own `displacement_detail`, which defaults to `{"pixels": 2, "max_level": 7}`): its graphs read
   the simulation's fields, which each patch is given only once built, so its levels are chosen
   by parallax again then (`DisplacedTerrain::with_parallax`), with the sun turned into the

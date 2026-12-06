@@ -31,7 +31,9 @@ pub const MIST: f64 = 0.005;
 /// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
 /// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
 pub const DROPS_SPREAD: f64 = 0.03;
-/// How far the ropes stand out of the cloud of drops, as a share of its width (a model choice).
+/// How far the ropes stand out of the cloud of drops, as a share of its width, the strongest
+/// furthest forward (a model choice: without it the cloud's face was smooth, lit evenly as a
+/// screen is).
 const LUMPS: f64 = 1.2;
 /// The most water a cloud of drops holds, as a volume fraction.
 const MOST_WATER: f64 = 0.6;
@@ -114,7 +116,7 @@ impl Waterfall {
             let drops = Drops::new(self.clone());
             let bounds = drops.bounds();
             let volume = crate::volume::Volume::new(bounds, Arc::new(drops));
-            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85}), 0.85);
+            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1}), 0.85);
             out.push(crate::volume::create_medium(volume, scattering));
         }
         out.push(self.spray(seed));
@@ -216,13 +218,6 @@ impl Drops {
         (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
     }
 
-    /// How far out of the cloud's middle the ropes stand at `y` across and `z` below the lip:
-    /// up to `LUMPS` of its width either way, the strongest furthest forward. (Without it the
-    /// cloud's face was smooth, lit evenly as a screen is.)
-    fn lumps(&self, y: f64, z: f64) -> f64 {
-        LUMPS * self.width(z) * (2. * self.fall.optics.rope(y, z) - 1.)
-    }
-
     fn bound(&self, z: f64) -> f64 {
         let (water, mist) = self.peaks(z);
         water + mist
@@ -238,19 +233,24 @@ impl crate::volume::DensityField for Drops {
         let (w, mw) = (self.width(z), self.mist_width(z));
         if out.abs() > 4. * mw + LUMPS * w || y.abs() > half + 4. * mw { return 0. }
         // Drops only where the sheet has broken up, rope by rope.
-        let broken = smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y));
+        // (Every rope has broken by six fifths of the break-up length, `breaks_at`.)
+        let broken = if z >= 1.2 * f.jet.breakup { 1. } else { smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y)) };
         if broken <= 0. { return 0.; }
         let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z));
         // Each rope stands out of the cloud by its strength, so its face is lumpy, lit on one
         // side and shaded on the other.
-        let out = out - self.lumps(y, z);
+        let rope = f.optics.rope(y, z);
+        let out = out - LUMPS * w * (2. * rope - 1.);
         let gauss = |d: f64, s: f64| (-0.5 * (d / s).powi(2)).exp() / (s * (2. * std::f64::consts::PI).sqrt());
         // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
         // which keeps the discharge), spread across its path.
-        let share = if y.abs() < half { f.optics.share(p, z) } else { 0. };
-        // The strands run through the cloud, in front and behind.
-        let strands = f.optics.strands(y, z, 0.);
-        let water = (thickness * share * strands * gauss(out, w)).min(MOST_WATER);
+        // (Nothing worth the noise past four deviations.)
+        let water = if y.abs() < half && out.abs() < 4. * w {
+            let share = f.optics.share_in(p, z, || rope);
+            // The strands run through the cloud, in front and behind.
+            let strands = if share > 0. { f.optics.strands(y, z, 0.) } else { 0. };
+            (thickness * share * strands * gauss(out, w)).min(MOST_WATER)
+        } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
         // its edges.
         let edge = 1. - smoothstep(half, half + 2. * mw, y.abs());

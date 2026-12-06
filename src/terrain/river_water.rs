@@ -505,6 +505,13 @@ pub fn curtain(z: f64, breakup: f64) -> f64 {
 /// The mean over a curtain's ropes of their water's share (`FallOptics::share`), cover^4, where
 /// it is cut at `t`: the ropes' value taken as uniform, cover = smoothstep(t - MISTY, t +
 /// MISTY, r), by the midpoint rule.
+/// How much of the curtain is water where `want` of it is and its rope is `rope`
+/// (`FallOptics::cover`).
+fn cover_of(want: f64, rope: f64) -> f64 {
+    let t = 1. - want;
+    smoothstep(t - MISTY, t + MISTY, rope)
+}
+
 pub fn rope_mean(t: f64) -> f64 {
     const N: usize = 64;
     let sum: f64 = (0..N).map(|k| smoothstep(t - MISTY, t + MISTY, (k as f64 + 0.5) / N as f64).powi(4)).sum();
@@ -629,8 +636,7 @@ impl FallOptics {
         let z = self.fallen(p);
         let want = curtain(z, self.jet.breakup) * self.edge(p, z);
         if want >= 1. { return 1.; }
-        let t = 1. - want;
-        smoothstep(t - MISTY, t + MISTY, self.rope(self.sideways(p), z))
+        cover_of(want, self.rope(self.sideways(p), z))
     }
 
     /// How much of the jet's water per unit width (its thickness, `Jet::at`, a multiple of it)
@@ -644,10 +650,15 @@ impl FallOptics {
     /// the gaps' and the frayed edges' water out, the curtain carried four fifths of the
     /// river's discharge at its lip and two fifths at its foot.)
     pub fn share(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        self.share_in(p, z, || self.rope(self.sideways(p), z))
+    }
+
+    /// `share`, given the rope at `p` when it is needed (`Drops` has it already).
+    pub fn share_in(&self, p: &Vector3<f64>, z: f64, rope: impl FnOnce() -> f64) -> f64 {
         let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z);
         let want = curtain(z, self.jet.breakup) * self.edge(p, z);
         if want >= 1. { return widening; }
-        widening * self.cover(p).powi(4) / rope_mean(1. - want)
+        widening * cover_of(want, rope()).powi(4) / rope_mean(1. - want)
     }
 
     /// How far the jet falls `y` across it before it is no longer a sheet but drops

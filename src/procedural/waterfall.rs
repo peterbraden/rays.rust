@@ -31,6 +31,8 @@ pub const MIST: f64 = 0.005;
 /// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
 /// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
 pub const DROPS_SPREAD: f64 = 0.03;
+/// How far the ropes stand out of the cloud of drops, as a share of its width (a model choice).
+const LUMPS: f64 = 1.2;
 /// The most water a cloud of drops holds, as a volume fraction.
 const MOST_WATER: f64 = 0.6;
 
@@ -214,6 +216,13 @@ impl Drops {
         (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
     }
 
+    /// How far out of the cloud's middle the ropes stand at `y` across and `z` below the lip:
+    /// up to `LUMPS` of its width either way, the strongest furthest forward. (Without it the
+    /// cloud's face was smooth, lit evenly as a screen is.)
+    fn lumps(&self, y: f64, z: f64) -> f64 {
+        LUMPS * self.width(z) * (2. * self.fall.optics.rope(y, z) - 1.)
+    }
+
     fn bound(&self, z: f64) -> f64 {
         let (water, mist) = self.peaks(z);
         water + mist
@@ -227,16 +236,20 @@ impl crate::volume::DensityField for Drops {
         if z < 0.6 * f.jet.breakup || z > f.height + 0.5 { return 0.; }
         let half = f.half(z);
         let (w, mw) = (self.width(z), self.mist_width(z));
-        if out.abs() > 4. * mw || y.abs() > half + 4. * mw { return 0. }
+        if out.abs() > 4. * mw + LUMPS * w || y.abs() > half + 4. * mw { return 0. }
         // Drops only where the sheet has broken up, rope by rope.
         let broken = smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y));
         if broken <= 0. { return 0.; }
         let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z));
+        // Each rope stands out of the cloud by its strength, so its face is lumpy, lit on one
+        // side and shaded on the other.
+        let out = out - self.lumps(y, z);
         let gauss = |d: f64, s: f64| (-0.5 * (d / s).powi(2)).exp() / (s * (2. * std::f64::consts::PI).sqrt());
         // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
         // which keeps the discharge), spread across its path.
         let share = if y.abs() < half { f.optics.share(p, z) } else { 0. };
-        let strands = f.optics.strands(y, z, out);
+        // The strands run through the cloud, in front and behind.
+        let strands = f.optics.strands(y, z, 0.);
         let water = (thickness * share * strands * gauss(out, w)).min(MOST_WATER);
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
         // its edges.
@@ -257,7 +270,7 @@ impl crate::volume::DensityField for Drops {
         if z < from - 0.1 { return (0., 0.8 * (from - z)); }
         if z > to + 0.1 { return (0., 0.8 * (z - to)); }
         let mw = self.mist_width(z.max(0.));
-        let gap = (out.abs() - 4. * mw).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
+        let gap = (out.abs() - 4. * mw - LUMPS * self.width(z.max(0.))).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
         if gap > 0.05 { return (0., 0.8 * gap); }
         // Over a step, the most each could be: the drops' at the nearest the step comes to
         // the path (`out` changes by at most the step, and half as much again as the path's
@@ -265,7 +278,7 @@ impl crate::volume::DensityField for Drops {
         // everywhere, a ray crossed the metres of mist in millimetre steps.)
         let w = self.width(z.max(0.));
         let step = (0.3 * w).max(0.2 * out.abs()).min(0.3 * mw);
-        let nearest = (out.abs() - 1.5 * step).max(0.);
+        let nearest = (out.abs() - 1.5 * step - LUMPS * w).max(0.);
         let (water, mist) = self.peaks(z);
         (water * (-0.5 * (nearest / w).powi(2)).exp() + mist, step)
     }

@@ -33,6 +33,8 @@ pub struct Grid {
     pub values: Vec<f32>,
     /// Where a file placed the grid in its own coordinates, if it did.
     pub bounds: Option<BBox>,
+    /// Interpolated by quadratic B-splines rather than trilinearly (`smooth`).
+    pub smooth: bool,
 }
 
 impl Grid {
@@ -40,7 +42,7 @@ impl Grid {
         assert!(nx > 0 && ny > 0 && nz > 0, "A grid needs at least one sample along each axis");
         assert_eq!(values.len(), nx * ny * nz, "A {}×{}×{} grid needs {} values, got {}", nx, ny, nz, nx * ny * nz, values.len());
         assert!(values.iter().all(|v| v.is_finite() && *v >= 0.), "Grid values must be finite and non-negative");
-        Grid { nx, ny, nz, values, bounds: None }
+        Grid { nx, ny, nz, values, bounds: None, smooth: false }
     }
 
     fn at(&self, x: isize, y: isize, z: isize) -> f64 {
@@ -50,10 +52,23 @@ impl Grid {
         self.values[(z as usize * self.ny + y as usize) * self.nx + x as usize] as f64
     }
 
-    /// The trilinearly interpolated value at `u` in the unit cube; zero outside it.
+    /// The same values, interpolated by quadratic B-splines: smooth (its gradient continuous)
+    /// and never beyond the samples', at 27 samples a lookup rather than 8. Trilinear
+    /// interpolation of a lone peak has level sets drawn out along the axes, so where a
+    /// steep function of the value is drawn (a blackbody's light from a temperature) a hot
+    /// cell glints as a cross; the B-spline's are round. It blurs the samples by about a cell.
+    pub fn smooth(mut self) -> Grid {
+        self.smooth = true;
+        self
+    }
+
+    /// The interpolated value at `u` in the unit cube; zero outside it.
     pub fn lookup(&self, u: &Vector3<f64>) -> f64 {
         if u.iter().any(|v| !(0. ..=1.).contains(v)) {
             return 0.;
+        }
+        if self.smooth {
+            return self.spline(u);
         }
         // Sample coordinates: sample i sits at (i + ½) / n.
         let s = Vector3::new(u.x * self.nx as f64 - 0.5, u.y * self.ny as f64 - 0.5, u.z * self.nz as f64 - 0.5);
@@ -68,13 +83,34 @@ impl Grid {
         lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z)
     }
 
+    fn spline(&self, u: &Vector3<f64>) -> f64 {
+        let s = Vector3::new(u.x * self.nx as f64 - 0.5, u.y * self.ny as f64 - 0.5, u.z * self.nz as f64 - 0.5);
+        // The nearest sample and the weights of it and its neighbours.
+        let c = s.map(|v| v.round());
+        let weights = |t: f64| [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)];
+        let (wx, wy, wz) = (weights(s.x - c.x), weights(s.y - c.y), weights(s.z - c.z));
+        let (x, y, z) = (c.x as isize - 1, c.y as isize - 1, c.z as isize - 1);
+        let mut sum = 0.;
+        for (k, wz) in wz.iter().enumerate() {
+            for (j, wy) in wy.iter().enumerate() {
+                let w = wz * wy;
+                for (i, wx) in wx.iter().enumerate() {
+                    sum += w * wx * self.at(x + i as isize, y + j as isize, z + k as isize);
+                }
+            }
+        }
+        sum
+    }
+
     /// The largest value interpolation can give anywhere in the box from `lo` to `hi` (in the
     /// unit cube): the largest of the samples whose influence reaches it (pbrt's
     /// `SampledGrid::MaxValue`).
     pub fn max_value(&self, lo: &Vector3<f64>, hi: &Vector3<f64>) -> f64 {
+        // A B-spline reaches a sample's value from a cell and a half off.
+        let reach = if self.smooth { 1 } else { 0 };
         let range = |l: f64, h: f64, n: usize| {
-            let a = ((l * n as f64 - 0.5).floor() as isize).max(0);
-            let b = ((h * n as f64 - 0.5).floor() as isize + 1).min(n as isize - 1);
+            let a = ((l * n as f64 - 0.5).floor() as isize - reach).max(0);
+            let b = ((h * n as f64 - 0.5).floor() as isize + 1 + reach).min(n as isize - 1);
             (a, b)
         };
         let (x0, x1) = range(lo.x, hi.x, self.nx);
@@ -279,6 +315,34 @@ mod tests {
         assert!((g.lookup(&Vector3::new(0., 0.5, 0.5)) - 0.5).abs() < 1e-12);
         assert_eq!(g.lookup(&Vector3::new(-0.01, 0.5, 0.5)), 0.);
         assert_eq!(g.lookup(&Vector3::new(2., 0.5, 0.5)), 0.);
+    }
+
+    #[test]
+    fn test_a_smooth_grid_is_continuous_and_bounded() {
+        let g = random_grid(7, 3).smooth();
+        let m = MajorantGrid::new(&g, 4);
+        seed_rand(4, 0);
+        for _ in 0..20_000 {
+            let u = Vector3::new(rand(), rand(), rand());
+            let d = Vector3::new(rand() - 0.5, rand() - 0.5, rand() - 0.5);
+            let (bound, length) = m.from(&u, &d);
+            for k in 0..=8 {
+                let p = u + d * (length * k as f64 / 8.);
+                assert!(g.lookup(&p) <= bound + 1e-9, "{} > {} at {:?}", g.lookup(&p), bound, p);
+            }
+            // No jumps: a step of a thousandth of a cell changes it by little.
+            let e = Vector3::new(1e-3 / 7., 0., 0.);
+            if (u + e).x <= 1. {
+                assert!((g.lookup(&(u + e)) - g.lookup(&u)).abs() < 0.02, "a jump at {:?}", u);
+            }
+        }
+        // A lone sample spreads round: as far along a diagonal as along an axis, nearly.
+        let mut v = vec![0f32; 9 * 9 * 9];
+        v[4 * 81 + 4 * 9 + 4] = 1.;
+        let g = Grid::new(9, 9, 9, v).smooth();
+        let at = |dx: f64, dy: f64| g.lookup(&Vector3::new((4.5 + dx) / 9., (4.5 + dy) / 9., 4.5 / 9.));
+        let (axis, diagonal) = (at(0.7, 0.), at(0.7 / 2f64.sqrt(), 0.7 / 2f64.sqrt()));
+        assert!((axis / diagonal - 1.).abs() < 0.25, "{} along an axis, {} along a diagonal", axis, diagonal);
     }
 
     #[test]

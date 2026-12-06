@@ -82,6 +82,12 @@ octaves below the cell's size, each by its own size, where the gas churns below 
 with the gas, renewed in turn every 0.12 s, so the detail rises with the flames. It frays the
 flames' edges; it can't make tongues a coarse grid never had.
 
+The grids are interpolated by quadratic B-splines (`Grid::smooth`), not trilinearly: a hot
+cell's light is steep in its temperature, and trilinear interpolation's level sets about a
+lone peak are drawn out along the axes, so at high resolution each hot cell glinted as a cross
+and the flames' edges followed the cells. The spline is round and smooth, softening the flames
+by about a cell; `"detail": 2` gives them back structure finer than the cells.
+
 `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored` draws the
 simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides
 its parameters, as `{"blowing": 0.02}`).

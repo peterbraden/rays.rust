@@ -444,14 +444,16 @@ impl Fire {
                 (b, n, s, k, Some(g))
             },
         };
-        let soot = Arc::new(Grid::new(n[0], n[1], n[2], soot));
-        let kelvin = Arc::new(Grid::new(n[0], n[1], n[2], kelvin));
+        // Smoothly interpolated: trilinear interpolation glints in crosses where a hot cell's
+        // light, steep in its temperature, is drawn (`Grid::smooth`).
+        let soot = Arc::new(Grid::new(n[0], n[1], n[2], soot).smooth());
+        let kelvin = Arc::new(Grid::new(n[0], n[1], n[2], kelvin).smooth());
         let soot: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));
         let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, kelvin, 1.));
         use crate::volume::emission::{Band, VolumeEmission};
         let (density, emission): (Arc<dyn DensityField>, VolumeEmission) = match glow {
             Some((m, g)) if g.iter().any(|x| *x > 0.) => {
-                let glow: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(Grid::new(m[0], m[1], m[2], g)), BAND_ABSORPTION));
+                let glow: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(Grid::new(m[0], m[1], m[2], g).smooth()), BAND_ABSORPTION));
                 let sum = crate::volume::Sum { fields: vec![soot.clone(), glow.clone()] };
                 (Arc::new(sum), VolumeEmission::flame(temperature, CUTOFF, soot, glow, Band::new(flame_bands), sun_intensity))
             },

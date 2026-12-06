@@ -528,6 +528,14 @@ const MISTY: f64 = 0.12;
 const ROPE_WIDTH: f64 = 0.3;
 const ROPE_LENGTH: f64 = 8.;
 const ROPE_RELIEF: f64 = 0.06;
+/// The strands within the ropes: a few centimetres across and a metre or so long, the jet's
+/// fine eddies drawn out by its acceleration (falls' water is fibrous at this scale, seen in
+/// photographs as streaks; model choices), and how much more water the thickest of them holds
+/// than the mean (`FallOptics::strands`: k + 1 for a factor (k + 1) u^k of a uniform u).
+pub const STRAND_WIDTH: f64 = 0.04;
+pub const STRAND_LENGTH: f64 = 1.2;
+pub const STRAND_CONTRAST: f64 = 2.;
+const STRAND_RELIEF: f64 = 0.01;
 
 /// What a fall's jet is at a point of its curtain, from its hydraulics (`hydraulics::Jet`): how
 /// much of its water is aerated, so how many bubbles (or, broken up, drops) a ray crosses, and
@@ -598,6 +606,19 @@ impl FallOptics {
         1. / (1. + (-1.7 * (n - 0.5) / 0.08).exp())
     }
 
+    /// How the water within the ropes gathers into strands at `y` across the fall, `z` below
+    /// the lip and `out` from its middle: a factor whose mean is one, so the discharge is kept,
+    /// (k + 1) u^k for the noise's share u (`rope`'s mapping), from none between strands to
+    /// k + 1 times the mean in the thickest; drawn out longer the faster the water falls.
+    /// (Without them, the drops were a fog with holes in it: falling water is fibrous.)
+    pub fn strands(&self, y: f64, z: f64, out: f64) -> f64 {
+        let long = STRAND_LENGTH * (1. + z / 10.).sqrt();
+        let n = self.noise.fbm(y / STRAND_WIDTH + 11.3, z / long + 5.1, out / STRAND_WIDTH + 2.9, 2, 0.5, 2.);
+        // Two octaves' deviation is 0.096.
+        let u = 1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp());
+        (STRAND_CONTRAST + 1.) * u.powf(STRAND_CONTRAST)
+    }
+
     /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet
     /// the water falls in its ropes (`rope`), open between them where they are below the share
     /// of the curtain that isn't water (`curtain`, `edge`); each rope thins to nothing at its
@@ -651,7 +672,11 @@ impl FallOptics {
         let y = self.sideways(p);
         let relief = ROPE_RELIEF * (0.25 + 0.75 * self.jet.aerated(z.max(0.), self.jet.turbulence));
         let e = 0.2 * ROPE_WIDTH;
-        (relief * (self.rope(y + e, z) - self.rope(y - e, z)) / (2. * e)).clamp(-1.5, 1.5)
+        let ropes = relief * (self.rope(y + e, z) - self.rope(y - e, z)) / (2. * e);
+        // And each strand stands out a little from its rope.
+        let f = 0.2 * STRAND_WIDTH;
+        let strands = STRAND_RELIEF * (self.strands(y + f, z, 0.) - self.strands(y - f, z, 0.)) / (2. * f);
+        (ropes + strands).clamp(-1.5, 1.5)
     }
 
     /// The turbulence at `p`, `z` below the lip: the fall's own, more in its ropes and less
@@ -669,7 +694,7 @@ impl FallOptics {
         let z = self.fallen(p).max(0.);
         let cos = cos.abs().max(0.05);
         let (_, _, thickness, _) = self.jet.at(self.jet.time_to(z));
-        let thickness = thickness * self.share(p, z);
+        let thickness = thickness * self.share(p, z) * self.strands(self.sideways(p), z, 0.);
         // Broken up, all of it is drops in air.
         let aerated = if z >= self.jet.breakup { 1. } else { self.jet.aerated(z, self.turbulence(p, z)) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
@@ -860,6 +885,21 @@ mod tests {
     }
 
     #[test]
+    fn test_strands_keep_the_water_and_part_it() {
+        // Their factor's mean is one, so the discharge is kept; some of the curtain is between
+        // strands and some in strands of twice the mean.
+        let o = FallOptics {
+            frame: Frame::new(0., 0., 6.371e6, 1.), top: 0., jet: crate::terrain::hydraulics::Jet::new(3.3, 6., 18.),
+            noise: crate::noise::PerlinNoise::shuffled(7), lip: Vector3::zeros(), across: Vector3::x(), half: 3.,
+        };
+        let s: Vec<f64> = (0..20000).map(|k| o.strands((k % 200) as f64 * 0.0137, (k / 200) as f64 * 0.173, 0.31)).collect();
+        let mean = s.iter().sum::<f64>() / s.len() as f64;
+        assert!((mean - 1.).abs() < 0.08, "{}", mean);
+        assert!(s.iter().filter(|&&f| f < 0.2).count() > s.len() / 6);
+        assert!(s.iter().filter(|&&f| f > 2.).count() > s.len() / 10);
+    }
+
+    #[test]
     fn test_a_curtain_is_whole_until_it_breaks_up() {
         assert_eq!(curtain(3., 8.), 1.);
         assert!(curtain(20., 8.) < 0.9 && curtain(20., 8.) > curtain(40., 8.));
@@ -882,7 +922,10 @@ mod tests {
         assert!(top.direct > 0.8 && top.back < 0.05, "{:?}", top);
         // Some metres down: white, sending back most of the light, little straight through.
         assert!(jet.breakup > 4., "{}", jet.breakup);
-        let low = optics.light(&below(4.), 1.);
+        // (In a strand: between them there is less water.)
+        let thickest = (0..40).map(|k| Vector3::new(-1. + 0.05 * k as f64, -4., 0.))
+            .max_by(|a, b| optics.strands(a.x, 4., 0.).total_cmp(&optics.strands(b.x, 4., 0.))).unwrap();
+        let low = optics.light(&thickest, 1.);
         assert!(low.direct < 1e-3 && low.back > 0.6 && low.back + low.on + low.direct > 0.99, "{:?}", low);
         // Light diffused in it is barely tinted; what crosses it clear, a little cyan.
         assert!(low.tint[0] > 0.85 && low.tint[0] < low.tint[2]);

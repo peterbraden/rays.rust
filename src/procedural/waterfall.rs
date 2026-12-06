@@ -208,7 +208,8 @@ impl Drops {
         let w = self.width(z);
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
-        let water = (2. * thickness * gathered * peak).min(MOST_WATER);
+        let most = crate::terrain::river_water::STRAND_CONTRAST + 1.;
+        let water = (2. * most * thickness * gathered * peak).min(MOST_WATER);
         let mist = MIST * thickness * peak / 1.5;
         (1.5 * water / DROP, 1.5 * mist / MIST_DROP)
     }
@@ -235,7 +236,8 @@ impl crate::volume::DensityField for Drops {
         // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
         // which keeps the discharge), spread across its path.
         let share = if y.abs() < half { f.optics.share(p, z) } else { 0. };
-        let water = (thickness * share * gauss(out, w)).min(MOST_WATER);
+        let strands = f.optics.strands(y, z, out);
+        let water = (thickness * share * strands * gauss(out, w)).min(MOST_WATER);
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
         // its edges.
         let edge = 1. - smoothstep(half, half + 2. * mw, y.abs());

@@ -3072,6 +3072,21 @@ Left, by what they would recover:
   vertices 4.20, 3.78 and 3.02 million of 4.40, the renders 10.7, 10.8 and 12.2 s (the timings
   noisy under memory pressure). Below 8 pixels too few triangles leave the host to show; at 8 to
   16 the error is a bias, which more samples don't remove. The limit stays at 2 pixels.
+- Baked only where camera rays meet it (`flat::plan_bake`, `bake_seen`: 2 x 2 rays a pixel
+  through the scene's tree once it is built, the triangles they meet and those sharing a corner;
+  `RAYS_BAKE_ALL=1` for all in view): a full-scale landscape from 250 m (aerial, 480 x 270, 8
+  samples) baked 0.95 of the 3.27 million vertices in its view, most of the rest hidden behind
+  ridges or under nearer patches: flattening 110 s against 245 (the baking 62 against 197), a
+  peak of 8.47 GB against 8.91, the render 8.1 s against 5.3, its paths' later vertices shaded at
+  their hits (151 thousand host vertices against 60). Shading every hit (`RAYS_SHADE_AT_HITS=1`):
+  flattening 42 s, the render 27.5 s.
+- But there, baked ground is far from the same picture: against shading every hit, a block RMS
+  of 11.9 levels and 6.1 brighter (baking where seen, 11.4 and 5.7, a little nearer, since its
+  paths' later vertices are shaded at their hits). Shaded at hits the rock shows its textures'
+  fine contrast and dark crevices, which baking 2 pixels apart smooths out: much more than the
+  0.0008 FLIP measured on terrain-alpine. To look into: which part of the ground's colour does it
+  (the library's natural materials by lithology, `scenery::Bare`, are the likeliest), and
+  whether the brightening is their contrast averaged in linear light or something lost.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
 

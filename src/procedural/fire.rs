@@ -366,8 +366,10 @@ pub fn flame_bands(lambda: f64) -> f64 {
 pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>));
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
-/// (`Combustion::detailed_grids`).
-const DETAIL_STRENGTH: f64 = 1.;
+/// (`Combustion::detailed_grids`): twice, so that at `"detail": 4` drawn close up the flames'
+/// edges break into wisps finer than the cells; at once, they were hardly more than the
+/// simulation's own, smoothed.
+const DETAIL_STRENGTH: f64 = 2.;
 
 /// The simulation's soot where flames are thickest, which `Fire::soot` is the volume fraction of.
 const SIMULATED_SOOT: f32 = 1.;

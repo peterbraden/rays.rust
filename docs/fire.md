@@ -90,7 +90,9 @@ by about a cell; `"detail": 2` gives them back structure finer than the cells. I
 read the simulation by the same spline (`Field::sample_smooth`): read trilinearly they kept its
 creases along every cell's faces, and close up the flames were blocks a cell across with soft
 insides, like a JPEG's. What is left close up is the simulation's own resolution: at 1600
-pixels across, a 1 cm cell is 16 of them. `"warp"` (in cells) reads the grids where noise
+pixels across, a 1 cm cell is 16 of them. `"detail": 4` (eddies displacing the flames by twice their size,
+`DETAIL_STRENGTH`) breaks their edges into wisps finer than that, at about a minute's build
+and 2.3 GB. `"warp"` (in cells) reads the grids where noise
 displaces each point, drawn out upwards and rising with the gas, for wisps below the cells,
 at about 2.5 times the render time.
 

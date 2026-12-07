@@ -173,6 +173,11 @@ pub trait Geometry: Sync{
     // others are left to the shape's own code, `intersects_rest` and `occludes_rest`, which
     // test only them: for a shape without such parts, all of it.
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { None }
+
+    // The bump map of face `face`, for its flattened primitives that are bumped
+    // (`wavefront::flat::Prim::Bumped`, a displaced terrain's cells diced coarser than their
+    // pixels): implemented by `displaced::DisplacedTerrain`, and passed on by what holds one.
+    fn bump_map(&self, _face: u32) -> Option<BumpMap> { None }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { self.intersects_range(r, min, max) }
 
     // As `flatten_faces`, or failing that triangles within a small fraction of the surface
@@ -308,6 +313,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn instances(&self) -> Option<Vec<Instanced>> { (**self).instances() }
     fn flatten_cards(&self) -> Option<crate::wavefront::flat::FlatCards> { (**self).flatten_cards() }
     fn flatten_parts(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).flatten_parts() }
+    fn bump_map(&self, face: u32) -> Option<BumpMap> { (**self).bump_map(face) }
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }
     fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { (**self).occludes_rest(r, min, max) }
@@ -315,6 +321,36 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }
     fn medium(&self) -> Option<&crate::volume::Volume> { (**self).medium() }
     fn faces_are_primitives(&self) -> bool { (**self).faces_are_primitives() }
+}
+
+/// A face's bump map (`Geometry::bump_map`): its normals on an n by n grid of quads over the
+/// face, (n + 1)^2 of them row by row (16-bit octahedral, `lod::encode_normal`), in the shape's
+/// own space, and the matrix that turns them into the scene's (a transform's normal matrix).
+#[derive(Clone, Debug)]
+pub struct BumpMap {
+    pub n: usize,
+    pub texels: std::sync::Arc<Vec<[i16; 2]>>,
+    pub to_world: crate::na::Matrix3<f64>,
+}
+
+impl BumpMap {
+    /// Its normal at (u, v) across the face (0 to 1 each way), interpolated bilinearly between
+    /// its texels, in the scene.
+    pub fn normal(&self, u: f64, v: f64) -> Option<Vector3<f64>> {
+        (self.to_world * BumpMap::lookup(&self.texels, self.n, u, v)?).try_normalize(1e-12)
+    }
+
+    /// The normal at (u, v) of the map of `texels`, `m` quads a side, in its own space.
+    pub fn lookup(texels: &[[i16; 2]], m: usize, u: f64, v: f64) -> Option<Vector3<f64>> {
+        if m == 0 { return None }
+        let (x, y) = ((u * m as f64).clamp(0., m as f64), (v * m as f64).clamp(0., m as f64));
+        let (i, j) = ((x.floor() as usize).min(m - 1), (y.floor() as usize).min(m - 1));
+        let (fx, fy) = (x - i as f64, y - j as f64);
+        let at = |a: usize, b: usize| crate::shapes::lod::decode_normal(texels[b * (m + 1) + a]);
+        let n = at(i, j) * ((1. - fx) * (1. - fy)) + at(i + 1, j) * (fx * (1. - fy))
+            + at(i, j + 1) * ((1. - fx) * fy) + at(i + 1, j + 1) * (fx * fy);
+        n.try_normalize(1e-12)
+    }
 }
 
 /// A copy of a shared shape (`Geometry::instance`): the shape, the map from its space to

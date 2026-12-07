@@ -643,12 +643,16 @@ pub fn rock_at(s: &Scene, block: u32, point: Vec3, rd: Vec3, ns: Vec3) -> (Vec3,
 }
 pub const NO_MATERIAL: u32 = u32::MAX;
 /// A ground's block: snow's albedo settled and firn (3 each), ice's white and blue (3 each),
-/// ice's refractive index, its roughness white and blue, and where the covers are (bits).
+/// ice's refractive index, its roughness white and blue, where the covers are (bits) and bare
+/// ground's diffuse roughness.
 pub const GROUND_SNOW: u32 = 0;
 pub const GROUND_ICE: u32 = 6;
 pub const GROUND_ICE_INDEX: u32 = 12;
 pub const GROUND_ICE_ROUGHNESS: u32 = 13;
 pub const GROUND_COVERS: u32 = 15;
+/// How rough bare ground's diffuse surface is (Oren and Nayar's σ, radians: the renderer's
+/// `GROUND_ROUGHNESS`), after where the covers are.
+pub const GROUND_DIFFUSE_SIGMA: u32 = 16;
 /// A vertex's cover: the bare ground's albedo (3), refractive index, roughness and coated share;
 /// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and how the
 /// bare ground's relief tilts the normal (3, `COVER_TILT`: the renderer's `Covered::tilt`).
@@ -1049,7 +1053,7 @@ pub fn pack_prims(prims: &[Prim]) -> Vec<Vec4> {
 }
 
 /// (t, b1, b2, 1) for a hit within (tmin, tmax), else zero.
-fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+pub fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
     // The test's own record (`PRIM_TEST` vectors), not the whole primitive.
     let v0 = at(s.prims, PRIM_TEST * i);
     let e1 = at(s.prims, PRIM_TEST * i + 1);
@@ -1830,8 +1834,50 @@ fn ocean_normal(s: &Scene, p: Vec3) -> Vec3 {
     (up - east * w.y - north * w.z).normalize()
 }
 
+/// A triangle whose shading normal is read from a bump map (`info.w`): its corners' map
+/// coordinates in `n0.xy`, `n1.xy`, `n2.xy`, and in `n0.z` where its map is in `tables`:
+/// the map's size `m` (texels a side less one), a 3 by 3 matrix taking the map's normals
+/// to the world's, row by row, and `(m + 1)^2` texels, octahedral normals in 16 bits a
+/// coordinate; read bilinearly, as `BumpMap::normal`.
+pub const SMOOTH_BUMPED: u32 = 3;
+
+/// The normal a bump map gives a triangle's hit, or its geometric normal where the map's
+/// would face away from it.
+fn bump_normal(s: &Scene, p: &Prim, h: Vec4, g: Vec3) -> Vec3 {
+    let b0 = 1.0 - h.y - h.z;
+    let u = p.n0.x * b0 + p.n1.x * h.y + p.n2.x * h.z;
+    let v = p.n0.y * b0 + p.n1.y * h.y + p.n2.y * h.z;
+    let rec = p.n0.z.to_bits();
+    let m = at(s.tables, rec).to_bits();
+    let size = m as f32;
+    let x = (u * size).clamp(0.0, size);
+    let y = (v * size).clamp(0.0, size);
+    let a = (x as u32).min(m.max(1) - 1);
+    let b = (y as u32).min(m.max(1) - 1);
+    let (fx, fy) = (x - a as f32, y - b as f32);
+    let t = rec + 10 + b * (m + 1) + a;
+    let local = (bump_texel(s, t) * (1.0 - fx) + bump_texel(s, t + 1) * fx) * (1.0 - fy)
+        + (bump_texel(s, t + m + 1) * (1.0 - fx) + bump_texel(s, t + m + 2) * fx) * fy;
+    let n = Vec3::new(bump_row(s, rec + 1).dot(local), bump_row(s, rec + 4).dot(local), bump_row(s, rec + 7).dot(local));
+    if n.dot(n) > 0.0 && n.dot(g) > 0.0 {
+        n.normalize()
+    } else {
+        g
+    }
+}
+
+/// A bump map's texel at `i` in `tables`.
+fn bump_texel(s: &Scene, i: u32) -> Vec3 {
+    decode_octahedral(at(s.tables, i).to_bits())
+}
+
+/// A row of a bump map's matrix, from `i` in `tables`.
+fn bump_row(s: &Scene, i: u32) -> Vec3 {
+    Vec3::new(at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2))
+}
+
 /// The geometric and shading normals of a hit.
-fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
+pub fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
     let p = whole_prim(s, i);
     let kind = p.info.x;
     if kind == PRIM_TRIANGLE {
@@ -1845,6 +1891,8 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         } else if p.info.w == 2 {
             // The sea's triangles: the waves' normal where it is hit, as the march's.
             n = ocean_normal(s, ro + rd * h.x);
+        } else if p.info.w == SMOOTH_BUMPED {
+            n = bump_normal(s, &p, h, g);
         }
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);
@@ -3111,6 +3159,9 @@ pub struct Lobe {
     pub n: Vec3,
     pub t: Vec3,
     pub b: Vec3,
+    /// A diffuse lobe's roughness: Oren and Nayar's σ in radians (`bsdf::OrenNayarBSDF`), 0
+    /// for Lambertian.
+    pub sigma: f32,
 }
 
 /// `ocean::fresnel`: the reflectance of unpolarised light from air onto water.
@@ -3145,7 +3196,7 @@ fn basis(n: Vec3) -> (Vec3, Vec3) {
 impl Lobe {
     pub fn new(kind: u32, n: Vec3) -> Lobe {
         let (t, b) = basis(n);
-        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b }
+        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b, sigma: 0.0 }
     }
 
     fn local(&self, v: Vec3) -> Vec3 {
@@ -3227,6 +3278,28 @@ impl Lobe {
         if c <= 0.0 { Vec3::ZERO } else { albedo * (c / PI) }
     }
 
+    /// Oren and Nayar's factor on a Lambertian lobe (`bsdf::OrenNayarBSDF::factor`): A + B
+    /// max(0, cos(φ_i - φ_o)) sin α tan β; 1 where `sigma` is 0.
+    fn oren_nayar(&self, wo: Vec3, wi: Vec3) -> f32 {
+        if self.sigma <= 0.0 {
+            return 1.0;
+        }
+        let s2 = self.sigma * self.sigma;
+        let a = 1.0 - s2 / (2.0 * (s2 + 0.33));
+        let b = 0.45 * s2 / (s2 + 0.09);
+        let n = self.n;
+        let (cos_i, cos_o) = (wi.dot(n).clamp(-1.0, 1.0), wo.dot(n).clamp(-1.0, 1.0));
+        let (sin_i, sin_o) = ((1.0 - cos_i * cos_i).max(0.0).sqrt(), (1.0 - cos_o * cos_o).max(0.0).sqrt());
+        let (pi, po) = (wi - n * cos_i, wo - n * cos_o);
+        let cos_phi = if sin_i > 1e-4 && sin_o > 1e-4 { (pi.dot(po) / (sin_i * sin_o)).max(0.0) } else { 0.0 };
+        let (sin_alpha, tan_beta) = if cos_i.abs() > cos_o.abs() {
+            (sin_o, sin_i / cos_i.abs().max(1e-9))
+        } else {
+            (sin_i, sin_o / cos_o.abs().max(1e-9))
+        };
+        a + b * cos_phi * sin_alpha * tan_beta
+    }
+
     fn coat_share(&self, wo: Vec3) -> f32 {
         fresnel_reflectance(wo.dot(self.n).max(0.0), 1.0 / self.ior, self.ior)
     }
@@ -3237,7 +3310,7 @@ impl Lobe {
         let c = wi.dot(self.n);
         let cos_pdf = c.max(0.0) / PI;
         if self.kind == 0 {
-            return (self.lambert_eval(self.albedo, wi), cos_pdf);
+            return (self.lambert_eval(self.albedo, wi) * self.oren_nayar(wo, wi), cos_pdf);
         }
         let (f, pdf) = self.ggx_eval_pdf(wo, wi);
         if self.kind == 1 {
@@ -3309,7 +3382,7 @@ fn coated_field(s: &Scene, covers: u32, c: UVec4, w: Vec3, k: u32) -> f32 {
 /// triangle's corners' covers by the hit's barycentric weights (`h.y`, `h.z`), and one of water,
 /// snow (Lambertian of its spherical albedo, settled or firn by its age), ice (white or blue, a
 /// rough dielectric over its body: a plastic) or bare ground (a plastic for its coated share,
-/// else Lambertian) chosen by their shares. And for bare ground, how its relief tilts the
+/// else rough diffuse, Oren and Nayar's) chosen by their shares. And for bare ground, how its relief tilts the
 /// shading normal (`COVER_TILT`; zero for the rest).
 pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u32) -> (Material, Vec3) {
     let block = g.a;
@@ -3338,6 +3411,9 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
         if rand(rng) < cover_field(s, covers, c, w, 5) {
             m.kind = MAT_PLASTIC;
             m.p = Vec4::new(coated_field(s, covers, c, w, 3), coated_field(s, covers, c, w, 4), 0.0, 0.0);
+        } else {
+            // Rough and matte (Oren and Nayar's, `p.z`), as the renderer's covered ground.
+            m.p.z = at(s.tables, block + GROUND_DIFFUSE_SIGMA);
         }
         tilt = Vec3::new(cover_field(s, covers, c, w, COVER_TILT), cover_field(s, covers, c, w, COVER_TILT + 1), cover_field(s, covers, c, w, COVER_TILT + 2));
     }
@@ -4726,6 +4802,7 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         // (Its lobe is set.)
     } else if C::SURFACE && mat.kind == MAT_DIFFUSE {
         lobe.albedo = mat.c0.xyz();
+        lobe.sigma = mat.p.z;
         // A wet rock's film of water, reflecting by water's Fresnel factor, blurred a little
         // (`Rock::scatter`): what goes into the surface is lost.
         if rock && wetness > 0.0 {

@@ -128,6 +128,10 @@ impl Geometry for Group {
         self.part(face).and_then(|(g, f)| g.uv(p, f))
     }
 
+    fn bump_map(&self, face: u32) -> Option<crate::shapes::geometry::BumpMap> {
+        self.part(face).and_then(|(g, f)| g.bump_map(f))
+    }
+
     fn undisplaced(&self, p: &Vector3<f64>, face: u32) -> Option<Undisplaced> {
         self.part(face).and_then(|(g, f)| g.undisplaced(p, f))
     }

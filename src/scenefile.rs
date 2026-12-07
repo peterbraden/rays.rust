@@ -2080,6 +2080,10 @@ impl SceneFile {
                 assert_eq!(n.len(), 16, "displacement_instances are 4 x 4 matrices, row by row");
                 Affine3::from_matrix_unchecked(Matrix4::from_row_slice(&n))
             }).collect()),
+            bump: v["bump"].as_bool().unwrap_or(false),
+            parallax: v["parallax"].as_f64(),
+            // The scene's sun, which `from_scenefile` gives the camera it hands the terrain.
+            light: camera.get("sun").map(SceneFile::parse_vec3),
         };
         let vertical = match o["displacement_direction"].as_str() {
             None | Some("normal") => false,
@@ -5145,6 +5149,8 @@ impl SceneFile {
                 g["camera"] = s.camera.clone();
                 g["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 g["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                // For the shadows its relief casts (`displacement_detail`'s `parallax`).
+                if let Some(sun) = &sun { g["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]); }
             }
         }
         let geometries = GeometryLibrary::new(named);
@@ -5165,6 +5171,10 @@ impl SceneFile {
                 // Its displacement is diced to the camera's pixels.
                 o["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 o["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                // For the shadows its relief casts (`displacement_detail`'s `parallax`).
+                if let Some(sun) = &sun {
+                    o["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]);
+                }
             }
             // A moon draws craters down to the camera's pixels, and orbits the scene's planet.
             if matches!(o["type"].as_str(), Some("moon") | Some("gas_giant")) {
@@ -5184,6 +5194,9 @@ impl SceneFile {
                 o["camera"] = s.camera.clone();
                 o["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 o["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                if displaced && let Some(sun) = &sun {
+                    o["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]);
+                }
             }
         }
         // Weather becomes its families of cloud, which know the sky's sun and the landscape.

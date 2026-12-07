@@ -1,0 +1,143 @@
+{
+ "description": "Mesas' cliffs of bedded rock seen face on, lit across them: steep cells, where bumps must be filtered and stepped along the face.",
+ "width": 480,
+ "height": 270,
+ "supersamples": 16,
+ "chunk_size": 32,
+ "samples_per_chunk": 4,
+ "max_depth": 5,
+ "output": {
+  "exposure": 0.8,
+  "tonemap": "filmic"
+ },
+ "camera": {
+  "location": [
+   -6,
+   8,
+   -40
+  ],
+  "lookat": [
+   4,
+   12,
+   0
+  ],
+  "up": [
+   0,
+   1,
+   0
+  ],
+  "angle": 0.55
+ },
+ "sun": {
+  "intensity": 1
+ },
+ "materials": {
+  "SMOOTH": {
+   "type": "lambertian",
+   "albedo": [
+    0.42,
+    0.36,
+    0.25
+   ]
+  },
+  "ROUGH": {
+   "type": "lambertian",
+   "albedo": [
+    0.55,
+    0.55,
+    0.52
+   ]
+  },
+  "GROUND": {
+   "type": "mix",
+   "materials": [
+    "SMOOTH",
+    "ROUGH"
+   ],
+   "amount": {
+    "node": "slope",
+    "from": 35,
+    "to": 50
+   }
+  }
+ },
+ "geometries": {
+  "land": {
+   "type": "terrain",
+   "heightmap": {
+    "type": "mesas",
+    "min": [
+     -60,
+     -40
+    ],
+    "max": [
+     60,
+     60
+    ],
+    "cell_size": 1,
+    "seed": 3,
+    "height": 30
+   },
+   "displacement": {
+    "node": "blend",
+    "a": {
+     "node": "fractal",
+     "scale": 0.5,
+     "smallest": 0.01,
+     "amplitude": 0.003,
+     "seed": 1
+    },
+    "b": {
+     "node": "add",
+     "inputs": [
+      {
+       "node": "strata",
+       "step": 1.5,
+       "sharpness": 0.7,
+       "amplitude": 0.25
+      },
+      {
+       "node": "fractal",
+       "style": "billow",
+       "scale": 2,
+       "smallest": 0.05,
+       "amplitude": 0.3,
+       "seed": 6
+      },
+      {
+       "node": "fractal",
+       "scale": 0.4,
+       "smallest": 0.005,
+       "amplitude": 0.03,
+       "seed": 7
+      }
+     ]
+    },
+    "mask": {
+     "node": "slope",
+     "from": 35,
+     "to": 50
+    }
+   },
+   "displacement_detail": {
+    "pixels": 1,
+    "max_level": 8
+   }
+  }
+ },
+ "objects": [
+  {
+   "type": "skysphere",
+   "sun_direction": [
+    -0.5,
+    0.7,
+    -0.6
+   ]
+  },
+  {
+   "type": "transform",
+   "item": "land",
+   "material": "GROUND"
+  }
+ ]
+}

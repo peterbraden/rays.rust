@@ -2493,6 +2493,9 @@ impl Ground {
         // Each kind's material baked once a vertex, with its tilt: it is the point's,
         // whichever evaluation of the cover chose it.
         let mut materials: [Option<(Option<Baked>, Vector3<f64>)>; Bare::COUNT] = [None; Bare::COUNT];
+        // Rock's faceting and weathering at the vertex, for whichever evaluations find rock:
+        // its facets' tilt (`rough_rock`, at full strength) and the weathering's factor.
+        let mut rocky: Option<(Vector3<f64>, f64)> = None;
         for k in 0..BAKE_SAMPLES {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
@@ -2502,13 +2505,24 @@ impl Ground {
                 None => (None, Vector3::zeros()),
             });
             let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
-            // Rock greyed, and rock and loose ground given the cover's hue, as a hit's are
-            // (`palest_rock`, `Bare::hue`, `fresh_scree`); rock's faceting and weathering are
-            // drawn where it is shaded (`LandscapeMedium::scatter_covered`).
+            // Rock greyed, weathered and lichened, and rock and loose ground given the cover's
+            // hue, as a hit's are (`palest_rock`, `weathering`, `lichen`, `Bare::hue`,
+            // `fresh_scree`), and rock broken into facets (`rough_rock`) on its material's
+            // relief: so the kernels shade it as the host does (they had none of these, and
+            // drew a mountainside's rock a third brighter and smooth).
             let rock = c.surface.rocky();
             let hue = rock_hue(c.ground, bare.albedo, c.surface.hue());
-            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface)
-                * if rock > 0. { fresh_scree(c.surface) } else { 1. };
+            let mut tilt = tilt;
+            let mut f = palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface);
+            if rock > 0. {
+                let (facets, weathering) = *rocky.get_or_insert_with(|| {
+                    let n = self.rough_rock(&i.point, &i.normal, ROUGH_ROCK_AMOUNT);
+                    (crate::material::model::tilt(&i.normal, &n), self.weathering(&i.point))
+                });
+                f *= fresh_scree(c.surface) * (1. + rock * (weathering - 1.)) * self.lichen(&i.point, bare.albedo, rock);
+                tilt += facets * rock;
+            }
+            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * f;
             crate::geometry::end_sample();
             let w = 1. / (k + 1) as f64;
             out = Covered {
@@ -2860,6 +2874,7 @@ impl Medium for LandscapeMedium {
             ice_index: crate::material::snow::ICE_REFRACTIVE_INDEX,
             ice_roughness: [g.ice[0].style.roughness.sqrt(), g.ice[1].style.roughness.sqrt()],
             water: self.water.water(),
+            diffuse_sigma: GROUND_ROUGHNESS.to_radians(),
         })
     }
 
@@ -2892,15 +2907,9 @@ impl Medium for LandscapeMedium {
                 if b.coat > 0. && rand() < b.coat {
                     crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, &bumped, s)
                 } else {
-                    // Rough and matte, as `Land::scatter` draws it: rock broken into facets and
-                    // weathered at the scale of its faces.
-                    let mut normal = bumped.normal;
-                    if c.rock > 0. {
-                        let n = g.rough_rock(&facing.point, &facing.normal, ROUGH_ROCK_AMOUNT * c.rock);
-                        if n.dot(&r.rd) < 0. { normal = n; }
-                    }
-                    let f = if c.rock > 0. { (1. + c.rock * (g.weathering(&facing.point) - 1.)) * g.lichen(&facing.point, b.albedo, c.rock) } else { 1. };
-                    let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: (b.albedo * f).as_reflectance(), normal, sigma: GROUND_ROUGHNESS.to_radians() };
+                    // Rough and matte, as `Land::scatter` draws it (rock's facets and weathering
+                    // baked, `Ground::bake`).
+                    let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: bumped.normal, sigma: GROUND_ROUGHNESS.to_radians() };
                     scatter_bsdf(&bsdf, r, &facing.point, s)
                 }
             },

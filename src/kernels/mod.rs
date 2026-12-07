@@ -655,6 +655,21 @@ impl Buffers {
                         g.n1.w = f32::from_bits(face);
                     }
                 },
+                // A bumped triangle (`pathtrace::bump_normal`): where each vertex is on its face
+                // in its normals' place, and its map (its place in `flat.bump_maps` until the
+                // tables are laid out, then its record's) in n0.z.
+                Prim::Bumped { v, uv, map, .. } => {
+                    g.v0 = v4(&(v[0] - origin), 0.); g.v1 = v4(&(v[1] - origin), 0.); g.v2 = v4(&(v[2] - origin), 0.);
+                    g.n0 = Vec4::new(uv[0][0], uv[0][1], f32::from_bits(*map), 0.);
+                    g.n1 = Vec4::new(uv[1][0], uv[1][1], 0., 0.);
+                    g.n2 = Vec4::new(uv[2][0], uv[2][1], 0., 0.);
+                    g.info.w = pathtrace::SMOOTH_BUMPED;
+                    if let Some((_, c)) = ground {
+                        (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
+                    } else {
+                        g.n1.w = f32::from_bits(face);
+                    }
+                },
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
                 Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
@@ -791,7 +806,7 @@ impl Buffers {
                 let rgb = |c: &crate::color::Color| [c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32];
                 tables.extend(rgb(&g.snow[0])); tables.extend(rgb(&g.snow[1]));
                 tables.extend(rgb(&g.ice[0])); tables.extend(rgb(&g.ice[1]));
-                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at)]);
+                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at), g.diffuse_sigma as f32]);
                 materials[*material as usize].a = block;
             }
         }
@@ -854,6 +869,24 @@ impl Buffers {
                 tables.extend((0..4).map(|c| m[(row, c)] as f32));
             }
             tables.extend(own);
+        }
+        // The bump maps of bumped triangles (`pathtrace::bump_normal`): each its quads a side,
+        // the matrix (row by row) that turns its normals into the scene's, then its texels,
+        // folded onto the octahedron, 16 bits a coordinate; and each bumped triangle given its
+        // map's record.
+        let mut bump_records = Vec::with_capacity(flat.bump_maps.len());
+        for b in &flat.bump_maps {
+            bump_records.push(tables.len() as u32);
+            tables.push(f32::from_bits(b.n as u32));
+            for row in 0 .. 3 {
+                tables.extend((0 .. 3).map(|c| b.to_world[(row, c)] as f32));
+            }
+            tables.extend(b.texels.iter().map(|t| f32::from_bits(((t[0] as u16 as u32) << 16) | t[1] as u16 as u32)));
+        }
+        if !bump_records.is_empty() {
+            for g in prims.iter_mut().filter(|g| g.info.x == pathtrace::PRIM_TRIANGLE && g.info.w == pathtrace::SMOOTH_BUMPED) {
+                g.n0.z = f32::from_bits(bump_records[g.n0.z.to_bits() as usize]);
+            }
         }
         // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
         // constituent and how many, how much light its own leaves let through and whether a ray
@@ -1665,7 +1698,7 @@ mod ground_tests {
 
     /// As `resolve`, with the tilt of the shading normal there.
     fn resolve_tilted(covers: [[f32; 14]; 3], h: Vec4, seed: u32) -> (GpuMaterial, Vec3) {
-        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(16)];
+        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(17), 0.5];
         for c in covers { tables.extend(c); }
         let mut prim = GpuPrim::zeroed();
         prim.info = UVec4::new(pathtrace::PRIM_TRIANGLE, 0, 0, 0);
@@ -1693,6 +1726,8 @@ mod ground_tests {
         let bare = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], middle, 1);
         assert_eq!(bare.kind, pathtrace::MAT_DIFFUSE);
         assert!((bare.c0.x - 0.4).abs() < 1e-6, "{:?}", bare.c0);
+        // Rough, by the ground's diffuse roughness (`GROUND_DIFFUSE_SIGMA`).
+        assert_eq!(bare.p.z, 0.5);
         // At a corner, that corner's.
         let corner = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], Vec4::new(1., 1., 0., 1.), 1);
         assert!((corner.c0.x - 0.4).abs() < 1e-6);
@@ -1704,7 +1739,7 @@ mod ground_tests {
         // All snow: Lambertian of the snow's albedo (settled, its age 0); all ice: the plastic of
         // white ice; all water: the ground's water.
         let snow = resolve([cover(0.2, 0., 1., 1., 0., 0.); 3], middle, 1);
-        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6);
+        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6 && snow.p.z == 0.);
         let ice = resolve([cover(0.2, 0., 1., 0., 1., 0.); 3], middle, 1);
         assert!(ice.kind == pathtrace::MAT_PLASTIC && (ice.c0.x - 0.3).abs() < 1e-6 && (ice.p.x - 1.31).abs() < 1e-6 && (ice.p.y - 0.1).abs() < 1e-6);
         let water = resolve([cover(0.2, 0., 1., 0., 0., 1.); 3], middle, 1);
@@ -1865,6 +1900,52 @@ mod analytic_tests {
             { "points": [[-1, -1, -0.5], [-0.3, -0.6, -0.4], [0.3, -1.2, -0.6], [1, -0.8, -0.5]], "width": 0.12, "normals": [[0, 1, 0], [0, 0.5, 1]] } ] }"#;
         let fur = r#"{ "type": "fur", "center": [0, 1.2, -1], "radius": 0.1, "count": 30, "length": 0.15, "width": [0.01, 0.004], "droop": 0.15, "curl": 0.35, "kind": "flat", "seed": 0, "material": "M" }"#;
         agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
+    }
+
+    /// A displaced terrain diced coarsely with its finer relief bumped flattens to triangles
+    /// carrying its bump maps (`Prim::Bumped`), and the kernels' normal at each hit
+    /// (`pathtrace::bump_normal`) is the host's (`FlatScene::bumped`, by `refine`).
+    #[test]
+    fn test_the_kernels_bump_maps_are_the_hosts() {
+        // (A bumped triangle is no larger than a smooth one, so no scene's primitives grow.)
+        assert!(std::mem::size_of::<Prim>() <= 160, "a primitive is {} bytes", std::mem::size_of::<Prim>());
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 64, "height": 64, "background": [0, 0, 0],
+            "camera": { "location": [0, 6, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [{ "type": "terrain", "material": "M",
+                "heightmap": { "type": "noise", "min": [-4, -4], "max": [4, 4], "cell_size": 1, "amplitude": 1, "scale": 4, "seed": 3 },
+                "displacement": { "node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.1, "seed": 1 },
+                "displacement_detail": { "pixels": 1, "max_level": 2, "bump": true } }]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let bumped = flat.prims.iter().filter(|p| matches!(p, Prim::Bumped { .. })).count();
+        assert!(bumped > 1000 && flat.shapes.is_empty() && !flat.bump_maps.is_empty(),
+            "{} bumped triangles, {} maps, {} host shapes", bumped, flat.bump_maps.len(), flat.shapes.len());
+        let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+        let shader = b.scene(None);
+        let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let mut rng = crate::geometry::Pcg32::new(7, 1);
+        let (mut hits, mut bent, mut worst) = (0, 0, 0f64);
+        for _ in 0 .. 4000 {
+            let ro = Vector3::new(0., 6., -6.);
+            let target = Vector3::new(rng.next_f64() * 6. - 3., 0., rng.next_f64() * 6. - 3.);
+            let r = Ray { ro, rd: (target - ro).normalize() };
+            let (t, prim) = pathtrace::nearest(&shader, v(r.ro), v(r.rd), 0., f32::MAX, false);
+            if prim == u32::MAX { continue }
+            let h = pathtrace::intersect_prim(&shader, prim, v(r.ro), v(r.rd), 0., f32::MAX);
+            let (_, kernels) = pathtrace::normals(&shader, prim, v(r.ro), v(r.rd), h);
+            let host = flat.refine(prim, &r, t as f64).unwrap();
+            let k = Vector3::new(kernels.x as f64, kernels.y as f64, kernels.z as f64);
+            worst = worst.max(k.dot(&host.shading).clamp(-1., 1.).acos());
+            hits += 1;
+            if host.shading.dot(&host.geometric) < 0.9999 {
+                bent += 1;
+            }
+        }
+        eprintln!("{} hits, {} bent by their maps, the kernels' normals at most {:e} rad from the host's", hits, bent, worst);
+        assert!(hits > 3000 && bent as f64 > 0.9 * hits as f64, "{} of {} hits bent", bent, hits);
+        assert!(worst < 2e-3, "the kernels' normal {} rad from the host's", worst);
     }
 }
 

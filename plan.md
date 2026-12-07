@@ -3093,6 +3093,16 @@ Left, by what they would recover:
   `GROUND_DIFFUSE_SIGMA`; `test_the_kernels_oren_nayar_is_the_renderers`): baked 2.7 from every
   hit and 1.1 darker (where seen, 2.6 and 1.0), the rest what interpolating vertices 2 pixels
   apart smooths of the rock's texture.
+- Baking where seen left the paths' later vertices on the ground no camera ray met to the host:
+  the render half as long again. Now every other triangle of the ground is baked coarsely, for
+  paths after a diffuse or glossy bounce only (`flat::COVER_COARSE` on its first corner; a sharp
+  path, from the camera or through glass or water, shades it at its hit, `pathtrace::shade`,
+  `FlatScene::covered_at`): one cover a cell of a grid `COARSE_CELL` (4) triangles' longest edges
+  wide, from one evaluation of the cover (`Medium::bake_coarse_at`, `COARSE_BAKE_SAMPLES`). On the
+  aerial landscape (same run, 480 x 270, 8 samples): 156 thousand coarse covers in 1.7 s (a cover
+  a vertex was 4.1 million in 24 s, for the same render); host vertices 257 thousand to 24, the
+  render 8.1 s to 3.5, flattening 70.6 s to 73.5, the peak 8.44 GB to 8.53; the picture the same
+  (block RMS 0.20 between them; 2.66 from shading every hit). `RAYS_COARSE_BAKE=0` for none.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
 

@@ -34,7 +34,7 @@ pub const CLUMP: f64 = 1.5e-3;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
-pub const MIST: f64 = 0.002;
+pub const MIST: f64 = 0.001;
 /// How fast the broken jet's cloud of drops widens as it falls, metres a metre (the drops'
 /// spread of speeds across it, some degrees: a model choice of Ervine and Falvey's order).
 pub const DROPS_SPREAD: f64 = 0.05;
@@ -56,7 +56,7 @@ fn gathered(f: f64) -> f64 { f.min(GATHERED) / GATHERED_MEAN }
 
 /// The billows' size, metres, and how much of the water they gather into their middles (a
 /// factor 1 - c to 1 + c across them; model choices).
-const BILLOW: f64 = 0.35;
+const BILLOW: f64 = 0.6;
 const BILLOW_CONTRAST: f64 = 0.6;
 /// How far forward of their tails the packets' heads stand, as a share of the cloud's width (a
 /// model choice).
@@ -262,8 +262,8 @@ impl Drops {
     /// The billows at `y` across, `z` below the lip and `out` from the cloud's middle: a noise
     /// about as tall as wide, its share 0 to 1 (`FallOptics::rope`'s mapping).
     fn billow(&self, y: f64, z: f64, out: f64) -> f64 {
-        let n = self.fall.optics.noise.fbm(y / BILLOW + 21.7, z / (1.5 * BILLOW) + 8.3, out / BILLOW + 0.9, 3, 0.5, 2.);
-        1. / (1. + (-1.7 * (n - 0.5) / 0.085).exp())
+        let n = self.fall.optics.noise.fbm(y / BILLOW + 21.7, z / (1.5 * BILLOW) + 8.3, out / BILLOW + 0.9, 2, 0.5, 2.);
+        1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp())
     }
 
     /// How far the billows push the cloud's face, metres, `z` below the lip: some decimetres
@@ -318,7 +318,7 @@ impl crate::volume::DensityField for Drops {
         } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
         // its edges.
-        let edge = 1. - smoothstep(half, half + 2. * mw, y.abs());
+        let edge = 1. - smoothstep(half - mw, half + mw, y.abs());
         let mist = MIST * thickness * gauss(out, mw) * edge * smoothstep(0., f.jet.breakup, z - f.jet.breakup);
         (broken * (1.5 * water / self.radius(z) + 1.5 * mist / MIST_DROP)).min(self.bound(z))
     }

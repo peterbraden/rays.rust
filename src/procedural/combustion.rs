@@ -57,6 +57,11 @@ pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
 /// Smagorinsky's constant, C_s.
 const SMAGORINSKY: f64 = 0.17;
 
+/// Conjugate gradients' most iterations for a projection with a solid fuel, and the share of
+/// the divergence it leaves (`Combustion::project_walled`).
+const WALL_ITERATIONS: usize = 30;
+const WALL_TOLERANCE: f64 = 1e-3;
+
 /// A log of fuel: a cylinder from `a` to `b`, in the fire's frame (the bed's centre at the
 /// origin, y up).
 #[derive(Clone, Debug)]
@@ -545,7 +550,6 @@ impl Combustion {
         self.far_field(&mut expansion);
         lap(4, &mut timing);
         self.project(&expansion);
-        self.walls();
         let most = self.params.max_speed;
         for f in [&mut self.u, &mut self.v, &mut self.w] {
             f.data.par_iter_mut().for_each(|x| *x = x.clamp(-most, most));
@@ -810,18 +814,23 @@ impl Combustion {
 
     /// Makes the flow's divergence `target`: subtracts the gradient of φ, where
     /// ∇²φ = ∇·u - target. Periodic in x and z (by Fourier modes), no flow through the ground,
-    /// and φ zero above the top, which lets the gas out.
+    /// and φ zero above the top, which lets the gas out. With a solid fuel, no flow through its
+    /// faces either (`project_walled`).
     fn project(&mut self, target: &[f64]) {
+        if !self.solid.is_empty() {
+            return self.project_walled(target);
+        }
+        let rhs: Vec<f64> = self.divergence().iter().zip(target).map(|(d, t)| d - t).collect();
+        let phi = self.poisson(&rhs);
+        self.subtract_gradient(&phi);
+    }
+
+    /// φ where ∇²φ = `rhs`, with the domain's boundaries (`project`) and no walls.
+    fn poisson(&self, rhs: &[f64]) -> Vec<f64> {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
         let h = self.params.cell;
-        let mut spectrum: Vec<Complex<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let du = self.u.at((i + 1) % nx, j, k) - self.u.at(i, j, k);
-            let dv = self.v.at(i, j + 1, k) - self.v.at(i, j, k);
-            let dw = self.w.at(i, j, (k + 1) % nz) - self.w.at(i, j, k);
-            Complex::new((du + dv + dw) / h - target[n], 0.)
-        }).collect();
+        let mut spectrum: Vec<Complex<f64>> = rhs.par_iter().map(|r| Complex::new(*r, 0.)).collect();
         spectrum.par_chunks_mut(slab).for_each(|s| crate::glare::fft2d(s, nx, nz, false));
         let columns: Vec<Vec<Complex<f64>>> = (0..slab).into_par_iter().map(|m| {
             let (a, b) = (m % nx, m / nx);
@@ -840,7 +849,15 @@ impl Combustion {
                 *c *= norm;
             }
         });
-        let phi = |i: usize, j: usize, k: usize| spectrum[i + nx * (k + nz * j)].re;
+        spectrum.into_iter().map(|c| c.re).collect()
+    }
+
+    /// Subtracts φ's gradient from the flow on the cells' faces.
+    fn subtract_gradient(&mut self, phi: &[f64]) {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let phi = |i: usize, j: usize, k: usize| phi[i + nx * (k + nz * j)];
         self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
             *u -= (phi(i, j, k) - phi((i + nx - 1) % nx, j, k)) / h;
@@ -858,6 +875,81 @@ impl Combustion {
             let above = if j < ny { phi(i, j, k) } else { -phi(i, ny - 1, k) };
             *v -= (above - phi(i, j - 1, k)) / h;
         });
+    }
+
+    /// ∇·(M ∇φ) at each cell outside the solid fuel, M closing the faces of its cells: the
+    /// Laplacian `project_walled` inverts (zero in the solid).
+    fn walled_laplacian(&self, phi: &[f64]) -> Vec<f64> {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let s = 1. / (self.params.cell * self.params.cell);
+        (0..phi.len()).into_par_iter().map(|n| {
+            if self.solid[n] {
+                return 0.;
+            }
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            let here = phi[n];
+            let mut sum = 0.;
+            let mut open = |m: usize| if !self.solid[m] { sum += phi[m] - here; };
+            open((i + 1) % nx + nx * (k + nz * j));
+            open((i + nx - 1) % nx + nx * (k + nz * j));
+            open(i + nx * ((k + 1) % nz + nz * j));
+            open(i + nx * ((k + nz - 1) % nz + nz * j));
+            if j > 0 {
+                open(n - slab);
+            }
+            if j + 1 < ny {
+                open(n + slab);
+            } else {
+                // φ zero on the top face: minus the top cell's above it.
+                sum -= 2. * here;
+            }
+            sum * s
+        }).collect()
+    }
+
+    /// `project` with the solid fuel's faces closed: φ where ∇·(M ∇φ) = ∇·(M u) - target
+    /// outside the fuel, by conjugate gradients preconditioned by the open domain's exact
+    /// solve (`poisson`), which differs from it only beside the fuel, so a few iterations
+    /// do. Then the flow is M (u - ∇φ): divergence-free (but for `target`) and still at
+    /// the fuel's faces.
+    fn project_walled(&mut self, target: &[f64]) {
+        self.walls();
+        let fluid = |v: &mut Vec<f64>, solid: &[bool]| v.iter_mut().zip(solid).for_each(|(x, s)| if *s { *x = 0. });
+        let dot = |a: &[f64], b: &[f64]| a.par_iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        // In -A, positive definite.
+        let mut r: Vec<f64> = self.divergence().iter().zip(target).map(|(d, t)| t - d).collect();
+        fluid(&mut r, &self.solid);
+        let scale = dot(&r, &r).sqrt();
+        let mut phi = vec![0.; r.len()];
+        if scale > 0. {
+            let precondition = |sim: &Combustion, r: &[f64]| {
+                let mut z: Vec<f64> = sim.poisson(r);
+                z.iter_mut().for_each(|x| *x = -*x);
+                fluid(&mut z, &sim.solid);
+                z
+            };
+            let mut z = precondition(self, &r);
+            let mut p = z.clone();
+            let mut rz = dot(&r, &z);
+            for _ in 0..WALL_ITERATIONS {
+                let ap: Vec<f64> = self.walled_laplacian(&p).into_iter().map(|x| -x).collect();
+                let alpha = rz / dot(&p, &ap);
+                phi.par_iter_mut().zip(&p).for_each(|(f, p)| *f += alpha * p);
+                r.par_iter_mut().zip(&ap).for_each(|(r, a)| *r -= alpha * a);
+                if dot(&r, &r).sqrt() < WALL_TOLERANCE * scale {
+                    break;
+                }
+                z = precondition(self, &r);
+                let next = dot(&r, &z);
+                let beta = next / rz;
+                rz = next;
+                p.par_iter_mut().zip(&z).for_each(|(p, z)| *p = z + beta * *p);
+            }
+        }
+        // -A φ = target - ∇·Mu: A φ = ∇·Mu - target, as `project`'s.
+        self.subtract_gradient(&phi);
+        self.walls();
     }
 
     /// The divergence at each cell's centre (for tests).

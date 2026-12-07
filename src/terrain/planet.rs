@@ -281,11 +281,16 @@ impl Planet {
 
     /// Strength of mountain building, in [0, 1].
     pub fn orogeny(&self, d: &Vector3<f64>) -> f64 {
+        self.orogeny_given(d, self.continent(d))
+    }
+
+    /// `orogeny` where the `continent` is known.
+    fn orogeny_given(&self, d: &Vector3<f64>, continent: f64) -> f64 {
         if let Some(c) = &self.crust {
-            return c.orogeny(d).clamp(0., 1.) * smoothstep(-0.1, 0.1, self.continent(d));
+            return c.orogeny(d).clamp(0., 1.) * smoothstep(-0.1, 0.1, continent);
         }
         let belt = self.belts.ridged(d, self.params.belt_frequency, 3);
-        smoothstep(0.55, 0.85, belt) * smoothstep(0., 0.12, self.continent(d))
+        smoothstep(0.55, 0.85, belt) * smoothstep(0., 0.12, continent)
     }
 
     /// Which way the mountain belts are shortened (`geology::Trend`), found when first asked.
@@ -380,8 +385,16 @@ impl Planet {
     pub fn plateau(&self, d: &Vector3<f64>) -> f64 {
         let p = &self.params;
         if p.plateau_uplift == 0. && p.plateau_height == 0. { return 0.; }
+        let continent = self.continent(d);
+        self.plateau_given(d, continent, self.orogeny_given(d, continent))
+    }
+
+    /// `plateau` where the `continent` and `orogeny` are known.
+    fn plateau_given(&self, d: &Vector3<f64>, continent: f64, orogeny: f64) -> f64 {
+        let p = &self.params;
+        if p.plateau_uplift == 0. && p.plateau_height == 0. { return 0.; }
         let field = smoothstep(0.05, 0.3, self.plateaus.fbm(d, PLATEAU_FREQUENCY, 3));
-        field * smoothstep(0.05, 0.25, self.continent(d)) * (1. - smoothstep(0.05, 0.3, self.orogeny(d)))
+        field * smoothstep(0.05, 0.25, continent) * (1. - smoothstep(0.05, 0.3, orogeny))
     }
 
     /// How stretched the continent at `d` is, 0 to 1: provinces several hundred kilometres
@@ -391,8 +404,17 @@ impl Planet {
     pub fn extension(&self, d: &Vector3<f64>) -> f64 {
         let p = &self.params;
         if p.rift_rate == 0. && p.rift_relief == 0. { return 0.; }
+        let continent = self.continent(d);
+        let orogeny = self.orogeny_given(d, continent);
+        self.extension_given(d, continent, orogeny, self.plateau_given(d, continent, orogeny))
+    }
+
+    /// `extension` where the `continent`, `orogeny` and `plateau` are known.
+    fn extension_given(&self, d: &Vector3<f64>, continent: f64, orogeny: f64, plateau: f64) -> f64 {
+        let p = &self.params;
+        if p.rift_rate == 0. && p.rift_relief == 0. { return 0.; }
         let field = smoothstep(0.1, 0.35, self.rifts.fbm(d, PLATEAU_FREQUENCY, 3));
-        field * smoothstep(0.05, 0.25, self.continent(d)) * (1. - smoothstep(0.05, 0.3, self.orogeny(d))) * (1. - self.plateau(d))
+        field * smoothstep(0.05, 0.25, continent) * (1. - smoothstep(0.05, 0.3, orogeny)) * (1. - plateau)
     }
 
     /// The fault blocks of the stretched provinces at `d`, with detail down to wavelength
@@ -518,23 +540,25 @@ impl Planet {
 
     /// `ground` for each of `finest`.
     fn grounds<const N: usize>(&self, d: &Vector3<f64>, finest: [f64; N]) -> [f64; N] {
-        let (base, land) = match &self.crust {
+        // (The continent, the belts, plateaus and rifts each found once, and given to those
+        // that depend on them.)
+        let (base, land, c) = match &self.crust {
             Some(crust) => {
                 let base = self.crust_elevation(crust, d);
-                (base, smoothstep(-100., 200., base))
+                (base, smoothstep(-100., 200., base), (base / 1000.).tanh())
             },
             None => {
                 let c = self.continent(d);
-                (if c >= 0. { 1500. * c } else { -4500. * (-6. * c).tanh() }, smoothstep(-0.02, 0.05, c))
+                (if c >= 0. { 1500. * c } else { -4500. * (-6. * c).tanh() }, smoothstep(-0.02, 0.05, c), c)
             },
         };
         let g = &self.params.geology;
-        let o = self.orogeny(d);
+        let o = self.orogeny_given(d, c);
         // The folds and fault blocks, worked out only where some detail shows them.
         let fold_fades = finest.map(|f| geology::fade(f, g.fold_wavelength));
         let folds = (o > 1e-3 && fold_fades.iter().any(|&f| f > 0.)).then(|| self.unfaded_folds(d));
-        let plateau = self.plateau(d);
-        let e = self.extension(d);
+        let plateau = self.plateau_given(d, c, o);
+        let e = self.extension_given(d, c, o, plateau);
         let rift_fades = finest.map(|f| geology::fade(f, self.params.rift_spacing));
         let blocks = (e > 1e-3 && rift_fades.iter().any(|&f| f > 0.)).then(|| self.unfaded_blocks(d));
         std::array::from_fn(|k| {

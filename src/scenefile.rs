@@ -269,6 +269,11 @@ impl GeometryLibrary {
     }
 
     /// The named geometry, built on first use.
+    /// A geometry's definition, as the scene file gives it.
+    pub fn definition(&self, name: &str) -> Option<&Value> {
+        self.defined.get(name)
+    }
+
     pub fn get(&self, name: &str) -> SharedGeometry {
         if let Some(g) = self.built.borrow().get(name) {
             return g.clone();
@@ -1454,7 +1459,7 @@ impl SceneFile {
         }
 
         if t == "fire" {
-            return Some(Arc::new(crate::procedural::fire::parse_fire(&o)));
+            return Some(Arc::new(crate::procedural::fire::parse_fire(&o, geometries)));
         }
 
         if t == "overcast" {

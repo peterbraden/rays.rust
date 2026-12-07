@@ -9,9 +9,10 @@
 //! Combustion Simulation", ACM Transactions on Graphics 41(5), 2022, for soot formed in hot fuel
 //! and oxidised where air mixes in, which gives flames their ragged tips). Here:
 //!
-//! * **Fuel.** Wood above about 600 K gives off volatiles. Cells on the logs' surfaces inject
-//!   hot fuel vapour, in patches that wander over the wood with time (`source`), as real logs
-//!   flame from spots and cracks rather than evenly.
+//! * **Fuel.** Wood above about 600 K gives off volatiles. Cells on the fuel's surfaces (a
+//!   campfire's logs, or any closed shape: `Fuel`) inject hot fuel vapour, in patches that
+//!   wander over it with time (`inject`), as real logs flame from spots and cracks rather than
+//!   evenly.
 //! * **Burning.** Fuel and oxygen react, one unit of fuel with `stoichiometry` of oxygen, at
 //!   `burn_rate` times the reactants where the gas is above `ignition`: a fast reaction, so it
 //!   happens where fuel meets air, a sheet about the fuel (a diffusion flame, as Burke and
@@ -36,6 +37,8 @@
 use crate::na::Vector3;
 use crate::noise::PerlinNoise;
 use crate::procedural::harris_cumulus::Field;
+use crate::shapes::geometry::Geometry;
+use std::sync::Arc;
 use rayon::prelude::*;
 use rustfft::num_complex::Complex;
 
@@ -74,13 +77,98 @@ impl Log {
     }
 }
 
+/// What burns: the surfaces that give off fuel's vapour.
+#[derive(Clone)]
+pub enum Fuel {
+    /// Logs, as cylinders.
+    Logs(Vec<Log>),
+    /// Any closed shape (one with an inside, `Geometry::inside`), in the scene's frame: the
+    /// fire's frame's origin at `origin` there. `key` stands for it in the cache's key (its
+    /// definition in the scene file).
+    Shape { shape: Arc<dyn Geometry + Send + Sync>, origin: Vector3<f64>, key: String },
+}
+
+impl std::fmt::Debug for Fuel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fuel::Logs(logs) => logs.fmt(f),
+            Fuel::Shape { origin, key, .. } => write!(f, "Shape({}, {:?})", key, origin),
+        }
+    }
+}
+
+impl Fuel {
+    /// Which of `field`'s cells (its grid's corner at `corner` in the fire's frame) are inside
+    /// the fuel, a wall to the gas: a shape's; none for logs, whose gas is calibrated flowing
+    /// through them (`CombustionParams::campfire`), as it does about their thin cylinders.
+    fn solid(&self, field: &Field, corner: Vector3<f64>) -> Vec<bool> {
+        match self {
+            Fuel::Logs(_) => vec![],
+            Fuel::Shape { shape, origin, .. } => (0..field.data.len()).into_par_iter()
+                .map(|n| shape.inside(&(field.position(n) + corner + origin))).collect(),
+        }
+    }
+
+    /// The burning surfaces' cells on `field`'s grid, whose corner is at `corner` in the fire's
+    /// frame: each cell's index and the direction out of the fuel. Cells just outside it, not
+    /// underneath it (vapour given off downwards would be pushed into the ground).
+    fn sources(&self, field: &Field, corner: Vector3<f64>) -> Vec<(usize, Vector3<f64>)> {
+        let h = field.h;
+        match self {
+            Fuel::Logs(logs) => (0..field.data.len()).filter_map(|n| {
+                let p = field.position(n) + corner;
+                logs.iter().find_map(|l| {
+                    let (d, out) = l.axis_offset(&p);
+                    (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out))
+                })
+            }).collect(),
+            Fuel::Shape { shape, origin, .. } => {
+                // Only cells within a cell of the shape's box can touch it.
+                let b = shape.bounds();
+                let (lo, hi) = (b.min.coords - origin - corner, b.max.coords - origin - corner);
+                let range = |a: f64, z: f64, n: usize| {
+                    let i = ((a / h - 1.5).floor().max(0.)) as usize;
+                    let j = ((z / h + 0.5).ceil().max(0.) as usize).min(n);
+                    i..j.max(i)
+                };
+                let (rx, ry, rz) = (range(lo.x, hi.x, field.sx), range(lo.y, hi.y, field.sy), range(lo.z, hi.z, field.sz));
+                let at = |i: i64, j: i64, k: i64| origin + corner + Vector3::new(i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5) * h;
+                let mut cells = vec![];
+                for j in ry {
+                    for k in rz.clone() {
+                        cells.extend(rx.clone().map(|i| (i, j, k)));
+                    }
+                }
+                cells.into_par_iter().filter_map(|(i, j, k)| {
+                    let (i, j, k) = (i as i64, j as i64, k as i64);
+                    if shape.inside(&at(i, j, k)) {
+                        return None;
+                    }
+                    // Out of the fuel: away from the neighbours inside it.
+                    let mut towards = Vector3::zeros();
+                    let mut touches = false;
+                    for (di, dj, dk) in (-1..=1).flat_map(|a| (-1..=1).flat_map(move |b| (-1..=1).map(move |c| (a, b, c)))) {
+                        if (di, dj, dk) != (0, 0, 0) && shape.inside(&at(i + di, j + dj, k + dk)) {
+                            let d = Vector3::new(di as f64, dj as f64, dk as f64);
+                            towards += d / d.norm();
+                            touches |= di.abs() + dj.abs() + dk.abs() == 1;
+                        }
+                    }
+                    let out = -towards.try_normalize(1e-9)?;
+                    (touches && out.y > -0.3).then(|| (field.idx(i as usize, j as usize, k as usize), out))
+                }).collect()
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CombustionParams {
     /// Cells in x, y and z (x and z powers of two).
     pub size: (usize, usize, usize),
     /// A cell's size, m.
     pub cell: f64,
-    pub logs: Vec<Log>,
+    pub fuel: Fuel,
     /// How fast the fuel's vapour leaves the flaming wood, m/s: its volume flux per area, so
     /// the fuel given off is the same on any grid. Wood flaming gives off about 10 g/(m² s)
     /// of volatiles (V. Babrauskas, "Ignition Handbook", 2003, for wood's mass loss rate when
@@ -142,7 +230,7 @@ impl CombustionParams {
         CombustionParams {
             size: (128, 128, 128),
             cell: 0.01,
-            logs: campfire_logs(0.25),
+            fuel: Fuel::Logs(campfire_logs(0.25)),
             blowing: 0.03,
             source_temperature: 1000.,
             coverage: 0.3,
@@ -248,6 +336,8 @@ pub struct Combustion {
     pub budget: Budget,
     /// The burning surfaces' cells: each cell's index and the direction out of the wood.
     sources: Vec<(usize, Vector3<f64>)>,
+    /// The cells inside the fuel, if it is a wall to the gas (`Fuel::solid`; empty if not).
+    solid: Vec<bool>,
     noise: PerlinNoise,
 }
 
@@ -272,19 +362,14 @@ impl Combustion {
             budget: Budget::default(),
             soot: centre,
             sources: vec![],
+            solid: vec![],
             noise: PerlinNoise::with_seed(params.seed),
             time: 0.,
             params,
         };
-        // The burning surfaces: cells just outside each log, not underneath it.
-        let corner = sim.corner();
-        sim.sources = (0..sim.fuel.data.len()).filter_map(|n| {
-            let p = sim.fuel.position(n) + corner;
-            sim.params.logs.iter().find_map(|l| {
-                let (d, out) = l.axis_offset(&p);
-                (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out))
-            })
-        }).collect();
+        // The burning surfaces.
+        sim.sources = sim.params.fuel.sources(&sim.fuel, sim.corner());
+        sim.solid = sim.params.fuel.solid(&sim.fuel, sim.corner());
         sim
     }
 
@@ -427,6 +512,12 @@ impl Combustion {
         let deficit = Field { data: self.heat.data.par_iter().map(|e| { let e = e.max(0.); e / (AMBIENT + e) }).collect(), ..self.heat.clone() };
         let [fuel, oxygen, mut heat, soot] = [&self.fuel, &self.oxygen, &deficit, &self.soot].map(|f| self.advect_traced(f, &traced));
         heat.data.par_iter_mut().for_each(|q| *q = AMBIENT * *q / (1. - q.min(0.999)));
+        let [mut fuel, mut oxygen, mut heat, mut soot] = [fuel, oxygen, heat, soot];
+        // Inside a solid fuel: no gas, the wood as hot as the vapour it gives off.
+        let wood = self.params.source_temperature - AMBIENT;
+        for (n, _) in self.solid.iter().enumerate().filter(|(_, s)| **s) {
+            (fuel.data[n], oxygen.data[n], heat.data[n], soot.data[n]) = (0., 0., wood, 0.);
+        }
         lap(1, &mut timing);
         let texture = self.advect_texture(&traced, dt);
         lap(2, &mut timing);
@@ -454,6 +545,7 @@ impl Combustion {
         self.far_field(&mut expansion);
         lap(4, &mut timing);
         self.project(&expansion);
+        self.walls();
         let most = self.params.max_speed;
         for f in [&mut self.u, &mut self.v, &mut self.w] {
             f.data.par_iter_mut().for_each(|x| *x = x.clamp(-most, most));
@@ -461,6 +553,36 @@ impl Combustion {
         lap(5, &mut timing);
         self.timing = timing;
         self.time += dt;
+    }
+
+    /// No flow into or out of a solid fuel: its cells' faces closed. The projection, by
+    /// Fourier modes, can't hold walls inside the domain; closing them after it leaves the flow
+    /// a little off divergence-free beside them, which the next step's projection takes up, and
+    /// the gas goes round the fuel rather than through it.
+    fn walls(&mut self) {
+        if self.solid.is_empty() {
+            return;
+        }
+        let (nx, ny, nz) = self.params.size;
+        let solid = |i: usize, j: usize, k: usize| self.solid[self.fuel.idx(i, j, k)];
+        let closed = |f: &mut Field, shut: &dyn Fn(usize, usize, usize) -> bool| {
+            let (sx, sy, sz) = (f.sx, f.sy, f.sz);
+            for j in 0..sy {
+                for k in 0..sz {
+                    for i in 0..sx {
+                        if shut(i, j, k) {
+                            let n = f.idx(i, j, k);
+                            f.data[n] = 0.;
+                        }
+                    }
+                }
+            }
+        };
+        // A face between cells is shut if either is solid (x and z wrap, y has the ground and
+        // the top beyond its cells).
+        closed(&mut self.u, &|i, j, k| solid(i, j, k) || solid((i + nx - 1) % nx, j, k));
+        closed(&mut self.w, &|i, j, k| solid(i, j, k) || solid(i, j, (k + nz - 1) % nz));
+        closed(&mut self.v, &|i, j, k| (j < ny && solid(i, j, k)) || (j > 0 && solid(i, j - 1, k)));
     }
 
     /// The surfaces give off fuel, hot, where they are flaming now: `blowing` m/s of vapour
@@ -1020,6 +1142,26 @@ mod tests {
     }
 
     #[test]
+    fn test_any_closed_shape_burns_from_its_surface() {
+        // A ball resting on the ground, off the domain's centre in the scene.
+        let origin = Vector3::new(3., 1., -2.);
+        let (c, r) = (origin + Vector3::new(0.1, 0.3, 0.), 0.3);
+        let shape = Arc::new(crate::shapes::sphere::Sphere::new(c, r));
+        let fuel = Fuel::Shape { shape, origin, key: "ball".into() };
+        let sim = Combustion::new(CombustionParams { fuel, ..small() });
+        assert!(sim.sources.len() > 100, "{} cells", sim.sources.len());
+        let h = sim.params.cell;
+        for (n, out) in &sim.sources {
+            let p = sim.fuel.position(*n) + sim.corner() + origin;
+            // Just outside the surface, facing out of it, and not underneath.
+            let d = (p - c).norm();
+            assert!(d >= r - 1e-9 && d < r + 2. * h, "a cell {} from the centre", d);
+            assert!(out.dot(&((p - c) / d)) > 0.9, "facing {:?} at {:?}", out, p - c);
+            assert!(out.y > -0.3);
+        }
+    }
+
+    #[test]
     fn test_projection_gives_the_divergence_asked() {
         let mut sim = Combustion::new(small());
         let noise = PerlinNoise::with_seed(3);
@@ -1064,7 +1206,7 @@ mod tests {
     /// the wind's travel since it was renewed (less, for the steps' clamping, never more).
     #[test]
     fn test_texture_coordinates_ride_with_the_gas() {
-        let p = CombustionParams { logs: vec![], wind: Vector3::new(1.5, 0., 0.), texture_period: 1., ..small() };
+        let p = CombustionParams { fuel: Fuel::Logs(vec![]), wind: Vector3::new(1.5, 0., 0.), texture_period: 1., ..small() };
         let mut sim = Combustion::new(p);
         sim.advance_to(0.3);
         // The first set was renewed at 0, the second at -0.5 (so at 0.5 next).

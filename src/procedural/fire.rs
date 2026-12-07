@@ -111,6 +111,23 @@ pub struct Fire {
     /// the flames' grids are read (`volume::grid::Warp`): detail below the cells, which hides
     /// their lattice when a fire is drawn many pixels to a cell; 0 for none.
     pub warp: f64,
+    /// What burns, if not a campfire's logs: any closed shape, in the scene's frame
+    /// (`"fuel"`). The fire is then sized and placed to it (`fitted_to`).
+    pub fuel: Option<FuelShape>,
+}
+
+/// A closed shape a fire burns from, and its definition in the scene file (for the
+/// simulation's cache).
+#[derive(Clone)]
+pub struct FuelShape {
+    pub shape: Arc<dyn crate::shapes::geometry::Geometry + Send + Sync>,
+    pub key: String,
+}
+
+impl std::fmt::Debug for FuelShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FuelShape({})", self.key)
+    }
 }
 
 /// How a fire's flames are made.
@@ -137,7 +154,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
-            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 0.,
+            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 0., fuel: None,
         }
     }
 
@@ -146,6 +163,21 @@ impl Fire {
         Fire {
             radius: 0.005, height: 0.035, tongues: 1, temperature: 1900., soot: 3e-6, turbulence: 0.06,
             resolution: 48, model: Model::Procedural, ..Fire::campfire()
+        }
+    }
+
+    /// This fire burning `fuel` instead of logs: centred under it, on its lowest point, and as
+    /// wide as a campfire whose logs span it (they reach 1.3 radii from the centre).
+    pub fn fitted_to(self, fuel: FuelShape) -> Fire {
+        let b = fuel.shape.bounds();
+        let (lo, hi) = (b.min.coords, b.max.coords);
+        let span = (hi.x - lo.x).max(hi.z - lo.z);
+        assert!(span.is_finite() && span > 0., "A fire's fuel must be a bounded shape, got bounds {:?} to {:?}", lo, hi);
+        Fire {
+            base: Vector3::new(0.5 * (lo.x + hi.x), lo.y, 0.5 * (lo.z + hi.z)),
+            radius: 0.5 * span / 1.3,
+            fuel: Some(fuel),
+            ..self
         }
     }
 
@@ -295,19 +327,29 @@ impl Fire {
 impl Fire {
     /// The simulation's parameters for this fire.
     pub fn combustion(&self) -> crate::procedural::combustion::CombustionParams {
-        use crate::procedural::combustion::{campfire_logs, CombustionParams};
+        use crate::procedural::combustion::{campfire_logs, CombustionParams, Fuel};
         let across = (self.resolution / 2).next_power_of_two().max(16);
         let d = CombustionParams::campfire();
         let cell = 5.12 * self.radius / across as f64;
+        let (fuel, up) = match &self.fuel {
+            None => (Fuel::Logs(campfire_logs(self.radius)), across),
+            Some(f) => {
+                // Tall enough for the shape and a campfire's room for flames above it.
+                let b = f.shape.bounds();
+                let tall = (b.max.y - self.base.y).max(0.);
+                (Fuel::Shape { shape: f.shape.clone(), origin: self.base, key: f.key.clone() },
+                    across + (tall / cell).ceil() as usize)
+            },
+        };
         // A coarser grid thins the fuel-rich layers where soot forms: calibrated so that the
         // flames are as bright as on cells 4% of the radius (1 cm for a campfire;
         // `flame_height`: at twice that, soot formation 9.2 times 1 cm's gives the same
         // light; the flames 0.25 m tall rather than 0.23 m, at a blowing of 1.5 cm/s).
         let coarser = cell / (0.04 * self.radius);
         CombustionParams {
-            size: (across, across, across),
+            size: (across, up, across),
             cell,
-            logs: campfire_logs(self.radius),
+            fuel,
             soot_formation: d.soot_formation * coarser.powf(3.2),
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
@@ -393,15 +435,37 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
 /// "soot", "turbulence", "resolution"}`, the style giving the rest's defaults; `sun_intensity`
 /// (set from the scene's sun) the scale it is bright on; `"light": false` not to sample it as a
 /// light.
-pub fn parse_fire(o: &serde_json::Value) -> crate::sceneobject::SceneObject {
-    fire_of(o).object(crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.))
+///
+/// `"fuel"`: a closed shape to burn instead of logs (a geometry, or the name of one in
+/// `geometries`), not drawn: the scene draws it as it likes. The fire is centred under it and
+/// sized to it, so `"position"` and `"radius"` are its; simulated only.
+pub fn parse_fire(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary) -> crate::sceneobject::SceneObject {
+    fire_in(o, geometries).object(crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.))
+}
+
+/// The fire, burning its `"fuel"` if it has one.
+fn fire_in(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary) -> Fire {
+    let fire = fire_of(o);
+    let f = &o["fuel"];
+    if f.is_null() {
+        return fire;
+    }
+    assert!(fire.model == Model::Simulated, "A fire's \"fuel\" is burned by the simulation: it can't be \"procedural\"");
+    let shape: Arc<dyn crate::shapes::geometry::Geometry + Send + Sync> = Arc::from(crate::scenefile::SceneFile::parse_geometry(f, geometries)
+        .unwrap_or_else(|| panic!("A fire's \"fuel\" must be a shape, got {}", f)));
+    // Its definition keys the cache: a named geometry's, as defined.
+    let key = match f.as_str() {
+        Some(name) => format!("{}={}", name, geometries.definition(name).map_or(String::new(), |d| d.to_string())),
+        None => f.to_string(),
+    };
+    fire.fitted_to(FuelShape { shape, key })
 }
 
 /// The logs a fire from the scene file burns on (`fuel_bed`), if it has any: a campfire's
-/// unless `"logs": false`; a candle has none.
+/// unless `"logs": false`; a candle, or a fire burning a `"fuel"`, has none.
 pub fn parse_fuel_bed(o: &serde_json::Value) -> Vec<crate::sceneobject::SceneObject> {
     let candle = o["style"].as_str() == Some("candle");
-    if !o["logs"].as_bool().unwrap_or(!candle) {
+    if !o["logs"].as_bool().unwrap_or(!candle && o["fuel"].is_null()) {
         return vec![];
     }
     let fire = fire_of(o);
@@ -439,6 +503,7 @@ fn fire_of(o: &serde_json::Value) -> Fire {
         detail: SceneFile::parse_int(&o["detail"], d.detail).clamp(1, 8),
         chemiluminescence: num("chemiluminescence", d.chemiluminescence).max(0.),
         warp: num("warp", d.warp).max(0.),
+        fuel: None,
     }
 }
 

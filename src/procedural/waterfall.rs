@@ -42,6 +42,18 @@ pub const DROPS_SPREAD: f64 = 0.05;
 /// furthest forward (a model choice: without it the cloud's face was smooth, lit evenly as a
 /// screen is).
 const LUMPS: f64 = 1.2;
+/// How much of the mean water the strands, packets and billows together gather at most, and
+/// the mean of their product so capped (`gathered`; the product's distribution's, for uniform
+/// shares, by sampling: `test_gathered_water_keeps_its_mean`). Uncapped the most was nine
+/// times the mean, met where three maxima coincide, and the walk through the drops took nine
+/// times the steps it needed; capped at three, a twentieth of the water is moved.
+const GATHERED: f64 = 3.;
+const GATHERED_MEAN: f64 = 0.949;
+
+/// The share of the mean water at a point, from the strands', packets' and billows' factors'
+/// product `f`: capped, and scaled so its mean stays one.
+fn gathered(f: f64) -> f64 { f.min(GATHERED) / GATHERED_MEAN }
+
 /// The billows' size, metres, and how much of the water they gather into their middles (a
 /// factor 1 - c to 1 + c across them; model choices).
 const BILLOW: f64 = 0.35;
@@ -233,7 +245,7 @@ impl Drops {
         let w = self.width(z);
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let gathered = 1. / crate::terrain::river_water::rope_mean(1. - crate::terrain::river_water::curtain(z, f.jet.breakup));
-        let most = crate::terrain::river_water::FallOptics::strands_most() * (1. + BILLOW_CONTRAST);
+        let most = GATHERED / GATHERED_MEAN;
         let water = (2. * most * thickness * gathered * peak).min(MOST_WATER);
         let mist = MIST * thickness * peak / 1.5;
         (1.5 * water / self.radius(z), 1.5 * mist / MIST_DROP)
@@ -301,7 +313,7 @@ impl crate::volume::DensityField for Drops {
                 let b = self.billow(y, z, out);
                 let out = out - self.billows(z) * (2. * b - 1.);
                 let clumped = 1. - BILLOW_CONTRAST + 2. * BILLOW_CONTRAST * b;
-                (thickness * share * strands * clumped * gauss(out, w)).min(MOST_WATER)
+                (thickness * share * gathered(strands * clumped) * gauss(out, w)).min(MOST_WATER)
             } else { 0. }
         } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
@@ -366,5 +378,30 @@ mod tests {
         let (low, reach) = drops.slab(&fall.centre(15.)).unwrap();
         assert!(high.z > 0. && low.z > high.z && low.z > 0.9, "{} {}", high, low);
         assert!(reach > drops.mist_width(15.), "{}", reach);
+    }
+
+    #[test]
+    fn test_gathered_water_keeps_its_mean() {
+        // The strands', packets' and billows' factors, from their noises' uniform shares, capped:
+        // the water's mean is kept, so the discharge is.
+        let fall = falling();
+        let (mut sum, n) = (0., 200_000);
+        let mut rng = 7u64;
+        let mut r = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 11) as f64 / (1u64 << 53) as f64 };
+        for _ in 0..n {
+            let (y, z) = (6. * r() - 3., 5. + 12. * r());
+            let rope = fall.optics.rope(y, z);
+            let (strands, _) = fall.optics.packets(y, z, 0., rope);
+            let b = super::Drops::new(fall.clone()).billow(y, z, 2. * r() - 1.);
+            sum += super::gathered(strands * (1. - super::BILLOW_CONTRAST + 2. * super::BILLOW_CONTRAST * b));
+        }
+        assert!((sum / n as f64 - 1.).abs() < 0.05, "{}", sum / n as f64);
+    }
+
+    fn falling() -> super::Waterfall {
+        let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.).with_turbulence(0.03, 0.);
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let water = crate::terrain::river_water::FallOptics::of_water(10., 0.5);
+        super::Waterfall::new(crate::na::Vector3::new(0., 18., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 18., jet, &frame, water, 0)
     }
 }

@@ -690,11 +690,6 @@ impl FallOptics {
         1. / (1. + (-1.7 * (n - 0.5) / 0.096).exp())
     }
 
-    /// The most `strands` can be.
-    pub fn strands_most() -> f64 {
-        (STRAND_FLOOR + (1. - STRAND_FLOOR) * (STRAND_CONTRAST + 1.)) * (PACKET_FLOOR + (1. - PACKET_FLOOR) * (PACKET_CONTRAST + 1.))
-    }
-
     /// How much water there is at `p`, as a share of the jet's thickness: in a broken-up jet
     /// the water falls in its ropes (`rope`), open between them where they are below the share
     /// of the curtain that isn't water (`curtain`, `edge`); each rope thins to nothing at its

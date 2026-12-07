@@ -186,7 +186,8 @@ impl View {
 }
 
 /// A diced cell: its (2^k + 1)^2 vertices and their normals, row by row along x, and the
-/// bounds of each block of 2^j x 2^j quads for j from 1 to k. Kept small, as every cell a ray
+/// bounds of each block of 2^j x 2^j quads for j from 1 to k, each level's in Z order (`morton`:
+/// a block's four children side by side, so a ray descending reads them together). Kept small, as every cell a ray
 /// has met is kept for the render (a finely diced terrain's tiles once filled 13 GB): positions
 /// in single precision in the terrain's own frame, as every tile and every nested terrain
 /// (`Nest`) rounds them, so that a vertex neighbours share rounds alike in each and no crack opens
@@ -212,11 +213,24 @@ impl Tile {
         crate::shapes::lod::decode_normal(self.nrm[i])
     }
 
-    /// Block `b` of depth `depth`'s bounds.
-    fn block(&self, depth: usize, b: usize) -> BBox {
-        let x = &self.boxes[depth][b];
+    /// The bounds of block (`bi`, `bj`) of depth `depth`.
+    fn block(&self, depth: usize, bi: usize, bj: usize) -> BBox {
+        let x = &self.boxes[depth][morton(bi, bj)];
         BBox::new(self.origin + Vector3::new(x[0] as f64, x[1] as f64, x[2] as f64), self.origin + Vector3::new(x[3] as f64, x[4] as f64, x[5] as f64))
     }
+}
+
+/// Where block (i, j) of a level is kept (`Tile::boxes`): the bits of i and j interleaved.
+#[inline]
+fn morton(i: usize, j: usize) -> usize {
+    let spread = |x: usize| {
+        let mut x = x & 0xffff;
+        x = (x | (x << 8)) & 0x00ff_00ff;
+        x = (x | (x << 4)) & 0x0f0f_0f0f;
+        x = (x | (x << 2)) & 0x3333_3333;
+        (x | (x << 1)) & 0x5555_5555
+    };
+    spread(i) | (spread(j) << 1)
 }
 
 /// `b` grown by what rounding a point in it to single precision may move it (`Tile`): four of
@@ -819,8 +833,10 @@ impl DisplacedTerrain {
         let mut size = 2;
         while size <= n {
             let blocks = n / size;
-            let level_boxes = (0 .. blocks * blocks).map(|b| {
-                let (bi, bj) = ((b % blocks) * size, (b / blocks) * size);
+            let mut level_boxes = vec![[0f32; 6]; blocks * blocks];
+            for (bi, bj) in (0 .. blocks * blocks).map(|b| (b % blocks, b / blocks)) {
+                level_boxes[morton(bi, bj)] = {
+                let (bi, bj) = (bi * size, bj * size);
                 let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
                 for j in bj ..= bj + size {
                     for i in bi ..= bi + size {
@@ -832,7 +848,8 @@ impl DisplacedTerrain {
                     }
                 }
                 b
-            }).collect();
+            };
+            }
             boxes.push(level_boxes);
             size *= 2;
         }
@@ -903,7 +920,7 @@ impl DisplacedTerrain {
         let mut stack = [std::mem::MaybeUninit::<(usize, usize, usize, f64)>::uninit(); 4 * MAX_TILE_LEVEL + 1];
         // Each block's box is tested as it is pushed; popped, it need only still start before
         // the nearest hit so far (its exit is past its entry, which is past t0).
-        let Some(entry) = slab(&tile.block(top, 0), &r.ro, &inv, t0, far) else { return None };
+        let Some(entry) = slab(&tile.block(top, 0, 0), &r.ro, &inv, t0, far) else { return None };
         stack[0].write((top, 0, 0, entry));
         let mut size = 1;
         while size > 0 {
@@ -921,11 +938,10 @@ impl DisplacedTerrain {
                 }
                 continue;
             }
-            let child_blocks = n >> depth;
             let mut children: [(usize, usize, f64); 4] = [(0, 0, 0.); 4];
             let mut count = 0;
             for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
-                if let Some(e) = slab(&tile.block(depth - 1, cj * child_blocks + ci), &r.ro, &inv, t0, far) {
+                if let Some(e) = slab(&tile.block(depth - 1, ci, cj), &r.ro, &inv, t0, far) {
                     children[count] = (ci, cj, e);
                     count += 1;
                 }
@@ -976,8 +992,7 @@ impl DisplacedTerrain {
         } else {
             let mut stack = vec![(tile.boxes.len() - 1, 0usize, 0usize)];
             while let Some((depth, bi, bj)) = stack.pop() {
-                let blocks = n >> (depth + 1);
-                if !contains(&tile.block(depth, bj * blocks + bi)) { continue }
+                if !contains(&tile.block(depth, bi, bj)) { continue }
                 for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {
                     if depth == 0 { quads.push((ci, cj)) } else { stack.push((depth - 1, ci, cj)) }
                 }

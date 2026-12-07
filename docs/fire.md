@@ -100,6 +100,36 @@ at about 2.5 times the render time.
 simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides
 its parameters, as `{"blowing": 0.02}`).
 
+#### Any shape as the fuel
+
+`"fuel"` makes any closed shape the fuel instead of the logs, a geometry's name or one
+written inline (`{"type": "fire", "fuel": "ball"}`, the ball drawn as an object of its own
+in char): the fire fits itself over it, its grid tall enough to hold it with the flames
+above. Its surface is found from the share of each cell inside it (by 4³ points), whose
+gradient gives each cell beside it the surface's area there and its normal, so a curved
+surface burns smoothly rather than in rings where it crosses the cells' layers
+(`Fuel::sources`).
+
+The shape is a wall to the gas, as wood is: the projection keeps the flow out of it by
+conjugate gradients, the open grid's FFT solve as its preconditioner, converging in a few
+iterations (`Combustion::project_walled`). Its surface gives off vapour as far as it is lit
+(`flame_driven`): a fifth of wood's rate before, lit by flame within 3 cm of it, and staying
+lit for two seconds after the flame has gone, as its char glows and the heat soaks into the
+wood (a burning surface's mass loss is the heat reaching it over the heat to gasify it,
+Drysdale ch. 5; on a large fuel its own radiation keeps it burning where cold air sweeps the
+flame off). So a fire spreads over a ball from its pilot to its upper half, its underside
+swept by the air it draws in, and keeps air in its flames: given off everywhere at once, the
+vapour wrapped the ball in a fuel-rich shroud that burnt to black smoke.
+
+Walls are hard on advection's bookkeeping. The cells inside the fuel were a false edge to
+interpolation, no fuel and the wood's heat, which MacCormack's correction took for gas carried
+off and put back: they are given their gas neighbours' values before each step
+(`extend_into_walls`), and within two cells of them the scalars are carried plainly. And
+MacCormack's sharper flow, carried beside the walls, made fuel too, a ball releasing twice the
+heat its fuel held by its second second: with a solid fuel the velocities are carried
+semi-Lagrangian, and a 40 cm ball then releases what it gives off, about 23 kW from 0.2 m² of
+its surface flaming at wood's 10 g/(m² s).
+
 ### Procedural
 
 After Lamorlette and Foster ("Structural Modeling of Flames for a Production Environment",

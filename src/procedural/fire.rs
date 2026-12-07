@@ -107,6 +107,10 @@ pub struct Fire {
     /// blue at the flames' base where no soot has formed yet) relative to `CHEMILUMINESCENCE`;
     /// 0 for none.
     pub chemiluminescence: f64,
+    /// How far, in the simulation's cells (the procedural model's voxels), noise displaces where
+    /// the flames' grids are read (`volume::grid::Warp`): detail below the cells, which hides
+    /// their lattice when a fire is drawn many pixels to a cell; 0 for none.
+    pub warp: f64,
 }
 
 /// How a fire's flames are made.
@@ -120,6 +124,10 @@ pub enum Model {
     Simulated,
 }
 
+/// How fast the detail below a fire's cells rises with the gas, m/s: about the flames' mean
+/// speed (docs/fire.md).
+const RISE: f64 = 2.5;
+
 /// How long a simulated fire burns before its time 0, s: long enough to settle.
 pub const SETTLE: f64 = 2.;
 
@@ -129,7 +137,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
-            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1.,
+            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 1.,
         }
     }
 
@@ -428,10 +436,36 @@ fn fire_of(o: &serde_json::Value) -> Fire {
         cache: o["cache"].as_str().map(std::path::PathBuf::from),
         detail: SceneFile::parse_int(&o["detail"], d.detail).clamp(1, 8),
         chemiluminescence: num("chemiluminescence", d.chemiluminescence).max(0.),
+        warp: num("warp", d.warp).max(0.),
     }
 }
 
 impl Fire {
+    /// Noise displacing where the flames' grids, `cells` of the simulation across `bounds`, are
+    /// read (`warp`). Even where it hardly moves a flame's sheet, a sample's light is steep in
+    /// its temperature, so a cell a little hotter than its neighbours is drawn as a soft square
+    /// a cell across; displaced by noise finer than the cells, it is drawn as a wisp. Drawn out
+    /// upwards as flames are, three times as long as wide, and rising at the flames' speed.
+    fn warp_for(&self, bounds: &BBox, cells: usize) -> Option<Arc<crate::volume::grid::Warp>> {
+        if self.warp <= 0. {
+            return None;
+        }
+        let size = bounds.max - bounds.min;
+        let cell = size.x / cells as f64;
+        // In the unit cube: a cell's displacement across, more along the flames.
+        let unit = Vector3::new(cell / size.x, cell / size.y, cell / size.z);
+        let amplitude = unit * (0.5 * self.warp);
+        let amplitude = Vector3::new(amplitude.x, 2. * amplitude.y, amplitude.z);
+        // Wavelengths of two cells across and six up.
+        let frequency = Vector3::new(0.5 / unit.x, 0.5 / (3. * unit.y), 0.5 / unit.z);
+        Some(Arc::new(crate::volume::grid::Warp {
+            noise: crate::noise::PerlinNoise::with_seed(self.seed.wrapping_add(0x5eed)),
+            amplitude,
+            frequency,
+            offset: Vector3::new(0., RISE * self.time / size.y, 0.),
+        }))
+    }
+
     /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`.
     pub fn object(&self, sun_intensity: f64) -> crate::sceneobject::SceneObject {
         let (bounds, n, soot, kelvin, glow) = match self.model {
@@ -446,14 +480,22 @@ impl Fire {
         };
         // Smoothly interpolated: trilinear interpolation glints in crosses where a hot cell's
         // light, steep in its temperature, is drawn (`Grid::smooth`).
-        let soot = Arc::new(Grid::new(n[0], n[1], n[2], soot).smooth());
-        let kelvin = Arc::new(Grid::new(n[0], n[1], n[2], kelvin).smooth());
+        let warp = self.warp_for(&bounds, glow.as_ref().map_or(n[0], |(m, _)| m[0]));
+        let grid = |n: [usize; 3], v: Vec<f32>| {
+            let g = Grid::new(n[0], n[1], n[2], v).smooth();
+            Arc::new(match &warp {
+                Some(w) => g.warped(w.clone()),
+                None => g,
+            })
+        };
+        let soot = grid(n, soot);
+        let kelvin = grid(n, kelvin);
         let soot: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));
         let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, kelvin, 1.));
         use crate::volume::emission::{Band, VolumeEmission};
         let (density, emission): (Arc<dyn DensityField>, VolumeEmission) = match glow {
             Some((m, g)) if g.iter().any(|x| *x > 0.) => {
-                let glow: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(Grid::new(m[0], m[1], m[2], g).smooth()), BAND_ABSORPTION));
+                let glow: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, grid(m, g), BAND_ABSORPTION));
                 let sum = crate::volume::Sum { fields: vec![soot.clone(), glow.clone()] };
                 (Arc::new(sum), VolumeEmission::flame(temperature, CUTOFF, soot, glow, Band::new(flame_bands), sun_intensity))
             },

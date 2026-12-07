@@ -901,7 +901,8 @@ impl Combustion {
             } else {
                 p
             };
-            (self.soot.sample(&q).max(0.) as f32, (AMBIENT + self.heat.sample(&q).max(0.)) as f32)
+            // By B-spline: trilinear reads would crease the fine grid along every cell's faces.
+            (self.soot.sample_smooth(&q).max(0.) as f32, (AMBIENT + self.heat.sample_smooth(&q).max(0.)) as f32)
         }).collect();
         let (soot, kelvin) = cells.into_iter().unzip();
         let lo = self.corner();

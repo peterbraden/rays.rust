@@ -370,6 +370,31 @@ impl Field {
     pub fn sample(&self, p: &Vector3<f64>) -> f64 {
         self.sample_bounded(p).0
     }
+
+    /// Quadratic B-spline interpolation at `p` (as `volume::grid::Grid::smooth`): its
+    /// gradient continuous, where trilinear interpolation's creases along every cell's faces
+    /// show when the field is resampled finer and drawn close up. Wrapped across x and z,
+    /// clamped up y, as `sample` is.
+    pub fn sample_smooth(&self, p: &Vector3<f64>) -> f64 {
+        let g = p / self.h - self.offset;
+        let c = g.map(|v| v.round());
+        let weights = |t: f64| [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)];
+        let (wx, wy, wz) = (weights(g.x - c.x), weights(g.y - c.y), weights(g.z - c.z));
+        let (sx, sy, sz) = (self.sx as i64, self.sy as i64, self.sz as i64);
+        let (x, y, z) = (c.x as i64 - 1, c.y as i64 - 1, c.z as i64 - 1);
+        let mut sum = 0.;
+        for (j, wy) in wy.iter().enumerate() {
+            let jj = (y + j as i64).clamp(0, sy - 1) as usize;
+            for (k, wz) in wz.iter().enumerate() {
+                let row = self.sx * ((z + k as i64).rem_euclid(sz) as usize + self.sz * jj);
+                let w = wy * wz;
+                for (i, wx) in wx.iter().enumerate() {
+                    sum += w * wx * self.data[row + (x + i as i64).rem_euclid(sx) as usize];
+                }
+            }
+        }
+        sum
+    }
 }
 
 pub struct CloudSimulation {
@@ -1529,6 +1554,32 @@ impl crate::volume::DensityField for HarrisCumulus {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_a_smooth_sample_is_exact_for_a_plane_and_wraps() {
+        let half = Vector3::new(0.5, 0.5, 0.5);
+        let mut f = Field::new(8, 8, 8, 0.1, half);
+        for n in 0..f.data.len() {
+            let p = f.position(n);
+            f.data[n] = 1. + 2. * p.y + 0.5 * (p.x * 2. * std::f64::consts::PI / 0.8).sin();
+        }
+        // Up y a quadratic B-spline reproduces a straight line, as trilinear interpolation does.
+        let g = |p: Vector3<f64>| f.sample_smooth(&p);
+        for y in [0.3, 0.37, 0.42, 0.5] {
+            let p = Vector3::new(0.25, y, 0.33);
+            let (a, b) = (g(p), g(p + Vector3::new(0., 0.1, 0.)));
+            assert!((b - a - 0.2).abs() < 1e-9, "{} {}", a, b);
+        }
+        // Periodic across x: a point and its image a grid's width over agree.
+        let p = Vector3::new(0.03, 0.4, 0.21);
+        assert!((g(p) - g(p + Vector3::new(0.8, 0., 0.8))).abs() < 1e-12);
+        // Never beyond the samples.
+        let (lo, hi) = f.data.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        for i in 0..500 {
+            let p = Vector3::new(i as f64 * 0.0137, (i as f64 * 0.0071) % 0.8, i as f64 * 0.0291);
+            assert!((lo - 1e-12..=hi + 1e-12).contains(&g(p)));
+        }
+    }
     use super::*;
 
     fn small(size: (usize, usize, usize), cell: f64) -> SimulationParams {

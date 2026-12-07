@@ -35,6 +35,54 @@ pub struct Grid {
     pub bounds: Option<BBox>,
     /// Interpolated by quadratic B-splines rather than trilinearly (`smooth`).
     pub smooth: bool,
+    /// Read where noise displaces each point to (`warped`).
+    pub warp: Option<Arc<Warp>>,
+}
+
+/// Noise displacing where a grid is read: detail below its cells, which hides their lattice
+/// (`Grid::warped`). Two octaves of Perlin noise per axis, `amplitude` and `frequency` in the
+/// unit cube's coordinates (per axis, so the detail can be drawn out along a flow), the noise
+/// read at the point less `offset` (which moves the detail through the grid, with time).
+#[derive(Clone)]
+pub struct Warp {
+    pub noise: crate::noise::PerlinNoise,
+    pub amplitude: Vector3<f64>,
+    pub frequency: Vector3<f64>,
+    pub offset: Vector3<f64>,
+}
+
+impl std::fmt::Debug for Warp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Warp").field("amplitude", &self.amplitude).field("frequency", &self.frequency).field("offset", &self.offset).finish()
+    }
+}
+
+impl Warp {
+    /// The octaves' amplitudes, relative to `amplitude`.
+    const OCTAVES: [f64; 2] = [1., 0.5];
+
+    /// The displacement at `u`.
+    pub fn at(&self, u: &Vector3<f64>) -> Vector3<f64> {
+        let q = (u - self.offset).component_mul(&self.frequency);
+        let mut d = Vector3::zeros();
+        let mut scale = 1.;
+        for a in Self::OCTAVES {
+            let s = q * scale;
+            // A channel per axis, from far apart in the noise.
+            d += Vector3::new(
+                self.noise.noise(s.x, s.y, s.z),
+                self.noise.noise(s.x + 31.7, s.y - 17.3, s.z + 53.1),
+                self.noise.noise(s.x - 47.9, s.y + 71.3, s.z - 29.9),
+            ) * a;
+            scale *= 2.03;
+        }
+        d.component_mul(&self.amplitude)
+    }
+
+    /// The most it displaces a point along each axis (Perlin noise stays within ±1).
+    pub fn reach(&self) -> Vector3<f64> {
+        self.amplitude.abs() * Self::OCTAVES.iter().sum::<f64>()
+    }
 }
 
 impl Grid {
@@ -42,7 +90,7 @@ impl Grid {
         assert!(nx > 0 && ny > 0 && nz > 0, "A grid needs at least one sample along each axis");
         assert_eq!(values.len(), nx * ny * nz, "A {}×{}×{} grid needs {} values, got {}", nx, ny, nz, nx * ny * nz, values.len());
         assert!(values.iter().all(|v| v.is_finite() && *v >= 0.), "Grid values must be finite and non-negative");
-        Grid { nx, ny, nz, values, bounds: None, smooth: false }
+        Grid { nx, ny, nz, values, bounds: None, smooth: false, warp: None }
     }
 
     fn at(&self, x: isize, y: isize, z: isize) -> f64 {
@@ -62,11 +110,28 @@ impl Grid {
         self
     }
 
+    /// The same values read where `warp` displaces each point to: detail below the cells.
+    pub fn warped(mut self, warp: Arc<Warp>) -> Grid {
+        self.warp = Some(warp);
+        self
+    }
+
     /// The interpolated value at `u` in the unit cube; zero outside it.
     pub fn lookup(&self, u: &Vector3<f64>) -> f64 {
         if u.iter().any(|v| !(0. ..=1.).contains(v)) {
             return 0.;
         }
+        let moved;
+        let u = match &self.warp {
+            Some(w) => {
+                moved = u + w.at(u);
+                if moved.iter().any(|v| !(0. ..=1.).contains(v)) {
+                    return 0.;
+                }
+                &moved
+            },
+            None => u,
+        };
         if self.smooth {
             return self.spline(u);
         }
@@ -108,6 +173,11 @@ impl Grid {
     pub fn max_value(&self, lo: &Vector3<f64>, hi: &Vector3<f64>) -> f64 {
         // A B-spline reaches a sample's value from a cell and a half off.
         let reach = if self.smooth { 1 } else { 0 };
+        // Points of the box are read as far off as the warp moves them.
+        let (lo, hi) = match &self.warp {
+            Some(w) => (&(lo - w.reach()), &(hi + w.reach())),
+            None => (lo, hi),
+        };
         let range = |l: f64, h: f64, n: usize| {
             let a = ((l * n as f64 - 0.5).floor() as isize - reach).max(0);
             let b = ((h * n as f64 - 0.5).floor() as isize + 1 + reach).min(n as isize - 1);

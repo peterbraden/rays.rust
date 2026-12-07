@@ -8866,6 +8866,7 @@
         {"name": "cache", "kind": "string", "default": null, "doc": "Simulated: a directory keeping the simulation's states, so an animation's frames each continue from the one before."},
         {"name": "detail", "kind": "integer", "default": 1, "doc": "Simulated: draw the flames this many times finer than the simulation's cells, the turbulence between synthesised (wavelet turbulence, carried with the gas).", "min": 1, "max": 8},
         {"name": "chemiluminescence", "kind": "number", "default": 1, "doc": "Simulated: the light of the reaction itself (CH and C2 bands, CO2's continuum), the blue at the flames' base where no soot has formed yet, relative to its estimated strength; 0 for none.", "min": 0},
+        {"name": "warp", "kind": "number", "default": 1, "doc": "How far, in the simulation's cells, noise displaces where the flames are read: detail below the cells, hiding their lattice close up; 0 for none.", "min": 0},
         {"name": "logs", "kind": "boolean", "default": true, "doc": "Draw the logs the flames burn from: charred where the fire reaches, glowing in their cracks, ash on top (a candle has none)."},
         {"name": "light", "kind": "boolean", "default": true, "doc": "Whether to sample it as a light."}
       ]

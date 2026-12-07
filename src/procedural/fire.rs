@@ -137,7 +137,7 @@ impl Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
             wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
-            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 1.,
+            model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 0.,
         }
     }
 

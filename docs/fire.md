@@ -86,7 +86,13 @@ The grids are interpolated by quadratic B-splines (`Grid::smooth`), not trilinea
 cell's light is steep in its temperature, and trilinear interpolation's level sets about a
 lone peak are drawn out along the axes, so at high resolution each hot cell glinted as a cross
 and the flames' edges followed the cells. The spline is round and smooth, softening the flames
-by about a cell; `"detail": 2` gives them back structure finer than the cells.
+by about a cell; `"detail": 2` gives them back structure finer than the cells. Its finer grids
+read the simulation by the same spline (`Field::sample_smooth`): read trilinearly they kept its
+creases along every cell's faces, and close up the flames were blocks a cell across with soft
+insides, like a JPEG's. What is left close up is the simulation's own resolution: at 1600
+pixels across, a 1 cm cell is 16 of them. `"warp"` (in cells) reads the grids where noise
+displaces each point, drawn out upwards and rising with the gas, for wisps below the cells,
+at about 2.5 times the render time.
 
 `RAYS_FIRE_LOOK=out.png cargo test --release look_at_the_simulation -- --ignored` draws the
 simulation from the front at several times, without rendering (`RAYS_FIRE_PARAMS` overrides

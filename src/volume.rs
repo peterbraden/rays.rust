@@ -863,7 +863,8 @@ pub struct ScatteringApproximation {
     /// ground. Columns are measured with `diffusion` jittered steps; the medium's box sets
     /// how far. A medium that is a slab standing some other way (a waterfall's curtain,
     /// `DensityField::slab`) has its column along its normal instead, lit on the face the sun
-    /// is over. Point and area lights (lightning in a thunderstorm) are diffused the same way,
+    /// is over, the point's depth under that face measured towards the sun (so its lumps are
+    /// lit on their sunward sides). Point and area lights (lightning in a thunderstorm) are diffused the same way,
     /// along the line to each light sample rather than a column (`diffused_gain`).
     pub diffusion: Option<u32>,
 }
@@ -1284,14 +1285,24 @@ impl VolumeMaterial {
             if mu <= 0. {
                 return Color::black();
             }
+            // Its whole column along its normal; and how deep the point is under the lit face
+            // along the way to the sun, as a depth along the normal, so that what stands out of
+            // the face towards the sun (a billow) is lit and what lies behind it is in its
+            // shade. (By the normal alone, every lump was lit as the slab, flat.)
             let step = 2. * reach / steps as f64;
-            let (mut below, mut above) = (0., 0.);
+            let mut column = 0.;
             for k in 0..steps {
                 let t = -reach + (k as f64 + rand()) * step;
-                let tau = self.field.density(&(point + lit * t)) * step;
-                if t < 0. { below += tau } else { above += tau }
+                column += self.field.density(&(point + lit * t)) * step;
             }
-            let radiance = diffused_radiance(mu, (below + above) * reduce, below * reduce);
+            let slant = reach / mu;
+            let step = slant / steps as f64;
+            let mut above = 0.;
+            for k in 0..steps {
+                above += self.field.density(&(point + toward * (k as f64 + rand()) * step)) * step;
+            }
+            let above = (above * mu).min(column);
+            let radiance = diffused_radiance(mu, column * reduce, (column - above) * reduce);
             let top = point + lit * (reach + 1e-3);
             return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance;
         }

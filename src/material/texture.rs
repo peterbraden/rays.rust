@@ -49,7 +49,7 @@ pub trait Medium : Sync{
     /// at its vertices where they are near enough; a landscape's ground says more.
     fn ground(&self) -> Option<crate::material::model::GroundExport> {
         let black = crate::color::Color::black();
-        Some(crate::material::model::GroundExport { snow: [black; 2], ice: [black; 2], ice_index: 1.31, ice_roughness: [1.; 2], water: None })
+        Some(crate::material::model::GroundExport { snow: [black; 2], ice: [black; 2], ice_index: 1.31, ice_roughness: [1.; 2], water: None, diffuse_sigma: 0. })
     }
     /// Shade the hit `i` from what covers it, `c`, interpolated from its triangle's vertices
     /// (`bake_at`), rather than by its material there; None to shade it by its material.

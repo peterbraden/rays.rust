@@ -806,7 +806,7 @@ impl Buffers {
                 let rgb = |c: &crate::color::Color| [c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32];
                 tables.extend(rgb(&g.snow[0])); tables.extend(rgb(&g.snow[1]));
                 tables.extend(rgb(&g.ice[0])); tables.extend(rgb(&g.ice[1]));
-                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at)]);
+                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at), g.diffuse_sigma as f32]);
                 materials[*material as usize].a = block;
             }
         }
@@ -1698,7 +1698,7 @@ mod ground_tests {
 
     /// As `resolve`, with the tilt of the shading normal there.
     fn resolve_tilted(covers: [[f32; 14]; 3], h: Vec4, seed: u32) -> (GpuMaterial, Vec3) {
-        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(16)];
+        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(17), 0.5];
         for c in covers { tables.extend(c); }
         let mut prim = GpuPrim::zeroed();
         prim.info = UVec4::new(pathtrace::PRIM_TRIANGLE, 0, 0, 0);
@@ -1726,6 +1726,8 @@ mod ground_tests {
         let bare = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], middle, 1);
         assert_eq!(bare.kind, pathtrace::MAT_DIFFUSE);
         assert!((bare.c0.x - 0.4).abs() < 1e-6, "{:?}", bare.c0);
+        // Rough, by the ground's diffuse roughness (`GROUND_DIFFUSE_SIGMA`).
+        assert_eq!(bare.p.z, 0.5);
         // At a corner, that corner's.
         let corner = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], Vec4::new(1., 1., 0., 1.), 1);
         assert!((corner.c0.x - 0.4).abs() < 1e-6);
@@ -1737,7 +1739,7 @@ mod ground_tests {
         // All snow: Lambertian of the snow's albedo (settled, its age 0); all ice: the plastic of
         // white ice; all water: the ground's water.
         let snow = resolve([cover(0.2, 0., 1., 1., 0., 0.); 3], middle, 1);
-        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6);
+        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6 && snow.p.z == 0.);
         let ice = resolve([cover(0.2, 0., 1., 0., 1., 0.); 3], middle, 1);
         assert!(ice.kind == pathtrace::MAT_PLASTIC && (ice.c0.x - 0.3).abs() < 1e-6 && (ice.p.x - 1.31).abs() < 1e-6 && (ice.p.y - 0.1).abs() < 1e-6);
         let water = resolve([cover(0.2, 0., 1., 0., 0., 1.); 3], middle, 1);

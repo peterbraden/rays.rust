@@ -3082,11 +3082,16 @@ Left, by what they would recover:
   flattening 42 s, the render 27.5 s.
 - But there, baked ground is far from the same picture: against shading every hit, a block RMS
   of 11.9 levels and 6.1 brighter (baking where seen, 11.4 and 5.7, a little nearer, since its
-  paths' later vertices are shaded at their hits). Shaded at hits the rock shows its textures'
-  fine contrast and dark crevices, which baking 2 pixels apart smooths out: much more than the
-  0.0008 FLIP measured on terrain-alpine. To look into: which part of the ground's colour does it
-  (the library's natural materials by lithology, `scenery::Bare`, are the likeliest), and
-  whether the brightening is their contrast averaged in linear light or something lost.
+  paths' later vertices are shaded at their hits). Not baking itself: the host shading the same
+  covers (`LandscapeMedium::scatter_covered`) was 2.8 from shading every hit. The kernels'
+  `ground_material` lacked what the host drew on bare rock at shading time: its weathering and
+  lichen (darker by a fifth over most rock), its facets (`rough_rock`) and Oren and Nayar's
+  roughness. Now the weathering, lichen and facets are baked into each vertex's cover
+  (`Ground::bake`: a factor on the albedo, and the facets' tilt added to the material's), and the
+  kernels' diffuse lobe takes a roughness (`pathtrace::Lobe::sigma`, the ground's
+  `GROUND_DIFFUSE_SIGMA`; `test_the_kernels_oren_nayar_is_the_renderers`): baked 2.7 from every
+  hit and 1.1 darker (where seen, 2.6 and 1.0), the rest what interpolating vertices 2 pixels
+  apart smooths of the rock's texture.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
 

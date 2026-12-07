@@ -643,12 +643,16 @@ pub fn rock_at(s: &Scene, block: u32, point: Vec3, rd: Vec3, ns: Vec3) -> (Vec3,
 }
 pub const NO_MATERIAL: u32 = u32::MAX;
 /// A ground's block: snow's albedo settled and firn (3 each), ice's white and blue (3 each),
-/// ice's refractive index, its roughness white and blue, and where the covers are (bits).
+/// ice's refractive index, its roughness white and blue, where the covers are (bits) and bare
+/// ground's diffuse roughness.
 pub const GROUND_SNOW: u32 = 0;
 pub const GROUND_ICE: u32 = 6;
 pub const GROUND_ICE_INDEX: u32 = 12;
 pub const GROUND_ICE_ROUGHNESS: u32 = 13;
 pub const GROUND_COVERS: u32 = 15;
+/// How rough bare ground's diffuse surface is (Oren and Nayar's σ, radians: the renderer's
+/// `GROUND_ROUGHNESS`), after where the covers are.
+pub const GROUND_DIFFUSE_SIGMA: u32 = 16;
 /// A vertex's cover: the bare ground's albedo (3), refractive index, roughness and coated share;
 /// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and how the
 /// bare ground's relief tilts the normal (3, `COVER_TILT`: the renderer's `Covered::tilt`).
@@ -3155,6 +3159,9 @@ pub struct Lobe {
     pub n: Vec3,
     pub t: Vec3,
     pub b: Vec3,
+    /// A diffuse lobe's roughness: Oren and Nayar's σ in radians (`bsdf::OrenNayarBSDF`), 0
+    /// for Lambertian.
+    pub sigma: f32,
 }
 
 /// `ocean::fresnel`: the reflectance of unpolarised light from air onto water.
@@ -3189,7 +3196,7 @@ fn basis(n: Vec3) -> (Vec3, Vec3) {
 impl Lobe {
     pub fn new(kind: u32, n: Vec3) -> Lobe {
         let (t, b) = basis(n);
-        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b }
+        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b, sigma: 0.0 }
     }
 
     fn local(&self, v: Vec3) -> Vec3 {
@@ -3271,6 +3278,28 @@ impl Lobe {
         if c <= 0.0 { Vec3::ZERO } else { albedo * (c / PI) }
     }
 
+    /// Oren and Nayar's factor on a Lambertian lobe (`bsdf::OrenNayarBSDF::factor`): A + B
+    /// max(0, cos(φ_i - φ_o)) sin α tan β; 1 where `sigma` is 0.
+    fn oren_nayar(&self, wo: Vec3, wi: Vec3) -> f32 {
+        if self.sigma <= 0.0 {
+            return 1.0;
+        }
+        let s2 = self.sigma * self.sigma;
+        let a = 1.0 - s2 / (2.0 * (s2 + 0.33));
+        let b = 0.45 * s2 / (s2 + 0.09);
+        let n = self.n;
+        let (cos_i, cos_o) = (wi.dot(n).clamp(-1.0, 1.0), wo.dot(n).clamp(-1.0, 1.0));
+        let (sin_i, sin_o) = ((1.0 - cos_i * cos_i).max(0.0).sqrt(), (1.0 - cos_o * cos_o).max(0.0).sqrt());
+        let (pi, po) = (wi - n * cos_i, wo - n * cos_o);
+        let cos_phi = if sin_i > 1e-4 && sin_o > 1e-4 { (pi.dot(po) / (sin_i * sin_o)).max(0.0) } else { 0.0 };
+        let (sin_alpha, tan_beta) = if cos_i.abs() > cos_o.abs() {
+            (sin_o, sin_i / cos_i.abs().max(1e-9))
+        } else {
+            (sin_i, sin_o / cos_o.abs().max(1e-9))
+        };
+        a + b * cos_phi * sin_alpha * tan_beta
+    }
+
     fn coat_share(&self, wo: Vec3) -> f32 {
         fresnel_reflectance(wo.dot(self.n).max(0.0), 1.0 / self.ior, self.ior)
     }
@@ -3281,7 +3310,7 @@ impl Lobe {
         let c = wi.dot(self.n);
         let cos_pdf = c.max(0.0) / PI;
         if self.kind == 0 {
-            return (self.lambert_eval(self.albedo, wi), cos_pdf);
+            return (self.lambert_eval(self.albedo, wi) * self.oren_nayar(wo, wi), cos_pdf);
         }
         let (f, pdf) = self.ggx_eval_pdf(wo, wi);
         if self.kind == 1 {
@@ -3353,7 +3382,7 @@ fn coated_field(s: &Scene, covers: u32, c: UVec4, w: Vec3, k: u32) -> f32 {
 /// triangle's corners' covers by the hit's barycentric weights (`h.y`, `h.z`), and one of water,
 /// snow (Lambertian of its spherical albedo, settled or firn by its age), ice (white or blue, a
 /// rough dielectric over its body: a plastic) or bare ground (a plastic for its coated share,
-/// else Lambertian) chosen by their shares. And for bare ground, how its relief tilts the
+/// else rough diffuse, Oren and Nayar's) chosen by their shares. And for bare ground, how its relief tilts the
 /// shading normal (`COVER_TILT`; zero for the rest).
 pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u32) -> (Material, Vec3) {
     let block = g.a;
@@ -3382,6 +3411,9 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
         if rand(rng) < cover_field(s, covers, c, w, 5) {
             m.kind = MAT_PLASTIC;
             m.p = Vec4::new(coated_field(s, covers, c, w, 3), coated_field(s, covers, c, w, 4), 0.0, 0.0);
+        } else {
+            // Rough and matte (Oren and Nayar's, `p.z`), as the renderer's covered ground.
+            m.p.z = at(s.tables, block + GROUND_DIFFUSE_SIGMA);
         }
         tilt = Vec3::new(cover_field(s, covers, c, w, COVER_TILT), cover_field(s, covers, c, w, COVER_TILT + 1), cover_field(s, covers, c, w, COVER_TILT + 2));
     }
@@ -4770,6 +4802,7 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         // (Its lobe is set.)
     } else if C::SURFACE && mat.kind == MAT_DIFFUSE {
         lobe.albedo = mat.c0.xyz();
+        lobe.sigma = mat.p.z;
         // A wet rock's film of water, reflecting by water's Fresnel factor, blurred a little
         // (`Rock::scatter`): what goes into the surface is lost.
         if rock && wetness > 0.0 {

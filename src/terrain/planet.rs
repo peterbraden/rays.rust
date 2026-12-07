@@ -127,28 +127,51 @@ impl Octaves {
 
     /// fBm in roughly [-1, 1].
     fn fbm(&self, p: &Vector3<f64>, frequency: f64, octaves: usize) -> f64 {
+        let [v] = self.fbms(p, frequency, [octaves]);
+        v
+    }
+
+    /// `fbm` to each of several numbers of octaves, from one pass: fewer octaves are the same
+    /// sums stopped sooner.
+    fn fbms<const N: usize>(&self, p: &Vector3<f64>, frequency: f64, octaves: [usize; N]) -> [f64; N] {
+        let octaves = octaves.map(|o| o.min(MAX_OCTAVES));
+        let mut out = [0.; N];
         let (mut sum, mut amp, mut norm) = (0., 1., 0.);
-        for k in 0..octaves.min(MAX_OCTAVES) {
+        for k in 0..octaves.iter().copied().max().unwrap_or(0) {
             sum += amp * self.octave(k, p, frequency * (1 << k) as f64);
             norm += amp;
             amp *= 0.5;
+            for (o, v) in octaves.iter().zip(out.iter_mut()) {
+                if *o == k + 1 { *v = sum / norm; }
+            }
         }
-        if norm > 0. { sum / norm } else { 0. }
+        out
     }
 
     /// Ridged multifractal (after Musgrave) in [0, 1]: sharp crests where the noise crosses zero,
     /// each octave weighted by the one before so detail gathers on the ridges.
     fn ridged(&self, p: &Vector3<f64>, frequency: f64, octaves: usize) -> f64 {
+        let [v] = self.ridgeds(p, frequency, [octaves]);
+        v
+    }
+
+    /// `ridged` to each of several numbers of octaves, from one pass, as `fbms`.
+    fn ridgeds<const N: usize>(&self, p: &Vector3<f64>, frequency: f64, octaves: [usize; N]) -> [f64; N] {
+        let octaves = octaves.map(|o| o.min(MAX_OCTAVES));
+        let mut out = [0.; N];
         let (mut sum, mut amp, mut norm, mut weight) = (0., 1., 0., 1.);
-        for k in 0..octaves.min(MAX_OCTAVES) {
+        for k in 0..octaves.iter().copied().max().unwrap_or(0) {
             let r = 1. - self.octave(k, p, frequency * (1 << k) as f64).abs();
             let r = r * r * weight;
             weight = (r * 2.).clamp(0., 1.);
             sum += amp * r;
             norm += amp;
             amp *= 0.5;
+            for (o, v) in octaves.iter().zip(out.iter_mut()) {
+                if *o == k + 1 { *v = sum / norm; }
+            }
         }
-        if norm > 0. { sum / norm } else { 0. }
+        out
     }
 }
 
@@ -561,12 +584,14 @@ impl Planet {
         let e = self.extension_given(d, c, o, plateau);
         let rift_fades = finest.map(|f| geology::fade(f, self.params.rift_spacing));
         let blocks = (e > 1e-3 && rift_fades.iter().any(|&f| f > 0.)).then(|| self.unfaded_blocks(d));
+        let hills = self.relief.fbms(d, RELIEF_FREQUENCY, finest.map(|f| self.octaves(RELIEF_FREQUENCY, f)));
+        let ridges = self.relief.ridgeds(d, RIDGE_FREQUENCY, finest.map(|f| self.octaves(RIDGE_FREQUENCY, f).max(3)));
         std::array::from_fn(|k| {
-            let hills = 150. * self.relief.fbm(d, RELIEF_FREQUENCY, self.octaves(RELIEF_FREQUENCY, finest[k])) * land;
+            let hills = 150. * hills[k] * land;
             // Ridges over a raised belt; squaring the ridged noise leaves broad lowlands between
             // sharp crests. (With a crust, its thickening already raised the belt as a whole:
             // the ridges are relief about that.)
-            let ridges = self.relief.ridged(d, RIDGE_FREQUENCY, self.octaves(RIDGE_FREQUENCY, finest[k]).max(3));
+            let ridges = ridges[k];
             let crest = match folds {
                 Some(u) if fold_fades[k] > 0. => self.faded_folds(u, o, fold_fades[k]).shape,
                 _ => 0.,

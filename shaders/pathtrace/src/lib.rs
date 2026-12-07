@@ -657,6 +657,11 @@ pub const GROUND_DIFFUSE_SIGMA: u32 = 16;
 /// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and how the
 /// bare ground's relief tilts the normal (3, `COVER_TILT`: the renderer's `Covered::tilt`).
 pub const COVER_SIZE: u32 = 14;
+/// Marks a triangle's first corner's cover (`v0.w`) as of a coarse bake (the flattening's
+/// `bake_seen`: what no camera ray met, or too large on the screen), which serves paths after a
+/// diffuse or glossy bounce only; a sharp path (`PATH_SPECULAR`: from the camera, or through
+/// glass or water) that meets one leaves it to the host, which shades it at the hit.
+pub const COVER_COARSE: u32 = 1 << 31;
 pub const COVER_TILT: u32 = 11;
 /// Water's refractive index.
 pub const WATER_INDEX: f32 = 1.333;
@@ -3388,7 +3393,7 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
     let block = g.a;
     let covers = at(s.tables, block + GROUND_COVERS).to_bits();
     let pr = whole_prim(s, prim);
-    let c = UVec4::new(pr.v0.w.to_bits(), pr.n1.w.to_bits(), pr.n2.w.to_bits(), 0);
+    let c = UVec4::new(pr.v0.w.to_bits() & !COVER_COARSE, pr.n1.w.to_bits(), pr.n2.w.to_bits(), 0);
     let w = Vec3::new(1.0 - h.y - h.z, h.y, h.z);
     let mut m = Material { kind: MAT_DIFFUSE, a: 0, b: 0, pad: 0, c0: Vec4::ZERO, c1: Vec4::ZERO, p: Vec4::ZERO };
     let water = cover_field(s, covers, c, w, 10);
@@ -4688,7 +4693,10 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         let prim = whole_prim(s, hit.prim);
         let m = resolve_material(s, prim.info.y, point);
         mat = at(s.materials, m);
-        if C::ROCK && mat.kind == MAT_GROUND {
+        if C::ROCK && mat.kind == MAT_GROUND && specular && prim.v0.w.to_bits() & COVER_COARSE != 0 {
+            // A coarse bake is for blurred paths only: a sharp one is shaded at its hit.
+            mat.kind = MAT_HOST;
+        } else if C::ROCK && mat.kind == MAT_GROUND {
             let (m, tilt) = ground_material(s, &mat, hit.prim, p.hit, &mut rng);
             mat = m;
             // Tilted by the bare ground's relief, as the renderer's `Covered::tilt` (not past

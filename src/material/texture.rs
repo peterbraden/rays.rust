@@ -42,6 +42,12 @@ pub trait Medium : Sync{
     fn bake_at(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::material::model::Covered> {
         self.material_at(i.point).bake(i, s).map(crate::material::model::Covered::bare)
     }
+    /// `bake_at` more cheaply, for paths after a diffuse or glossy bounce only, which see a
+    /// vertex's cover blurred over their wide footprint (`flat::bake_seen`'s coarse bake):
+    /// by default the same.
+    fn bake_coarse_at(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::material::model::Covered> {
+        self.bake_at(i, s)
+    }
     /// What the kernels need to shade this medium's surface from its vertices' covers
     /// (`bake_at`), if they can. By default bare all over, with no snow, ice or water, which
     /// the kernels then read only the bare parameters of (`pathtrace::ground_material`): any

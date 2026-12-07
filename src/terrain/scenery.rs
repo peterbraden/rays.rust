@@ -2479,6 +2479,11 @@ impl Ground {
 /// pixel's samples; a vertex stands for its own area, so it takes several.
 pub const BAKE_SAMPLES: u32 = 8;
 
+/// Evaluations of the cover a coarse bake takes (`Ground::bake_with`; `flat::bake_seen`): for
+/// vertices only paths after a diffuse bounce see, whose footprints blend the cover's classes
+/// over many vertices.
+pub const COARSE_BAKE_SAMPLES: u32 = 1;
+
 impl Ground {
     /// What covers the ground at the hit `i` (`Covered`), for shading at vertices: the cover
     /// averaged over `BAKE_SAMPLES` evaluations, each on a Sobol' point of its own seeded by the
@@ -2487,6 +2492,11 @@ impl Ground {
     /// there (`Covered::tilt`: the woods' crowns and lava's lobes are metres across, as far
     /// apart as the vertices or more; baked flat, the woods lost half their contrast).
     pub fn bake(&self, i: &Intersection, s: &Scene) -> crate::material::model::Covered {
+        self.bake_with(i, s, BAKE_SAMPLES)
+    }
+
+    /// `bake` from `samples` evaluations of the cover.
+    pub fn bake_with(&self, i: &Intersection, s: &Scene, samples: u32) -> crate::material::model::Covered {
         use crate::material::model::{Baked, Covered};
         let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let mut out = Covered::bare(Baked::diffuse(Color::black()));
@@ -2496,7 +2506,7 @@ impl Ground {
         // Rock's faceting and weathering at the vertex, for whichever evaluations find rock:
         // its facets' tilt (`rough_rock`, at full strength) and the weathering's factor.
         let mut rocky: Option<(Vector3<f64>, f64)> = None;
-        for k in 0..BAKE_SAMPLES {
+        for k in 0..samples {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
             let kind = c.surface.index();
@@ -2919,10 +2929,21 @@ impl Medium for LandscapeMedium {
     /// The ground's cover (`Ground::bake`), wet where a river or lake is: only for the
     /// landscape's own ground, not a scene's material in its place.
     fn bake_at(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Covered> {
+        self.bake_landscape(i, s, BAKE_SAMPLES)
+    }
+
+    fn bake_coarse_at(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Covered> {
+        self.bake_landscape(i, s, COARSE_BAKE_SAMPLES)
+    }
+}
+
+impl LandscapeMedium {
+    /// `bake_at` from `samples` evaluations of the cover (`Ground::bake_with`).
+    fn bake_landscape(&self, i: &Intersection, s: &Scene, samples: u32) -> Option<crate::material::model::Covered> {
         if !self.bakes() {
             return None;
         }
-        let mut c = self.ground.bake(i, s);
+        let mut c = self.ground.bake_with(i, s, samples);
         if self.ground.wet(&i.point) || self.ground.salt_lake(&i.point) {
             c.water = 1.;
         }

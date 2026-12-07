@@ -579,9 +579,16 @@ struct Baking {
     pending: Vec<Pending>,
 }
 
-/// The vertices of `prims`, an object's (`o`), that may be shaded at baking, once a vertex
+/// Marks a triangle's first corner (`FlatScene::prim_cover`) as of a coarse bake, for paths
+/// after a diffuse or glossy bounce only (`pathtrace::COVER_COARSE`): in `plan_bake`, one that
+/// may not be baked finely, being too large on the screen (`BAKE_PIXELS`) or out of the
+/// camera's view; after `bake_seen`, one that wasn't.
+pub const COVER_COARSE: u32 = pathtrace::COVER_COARSE;
+
+/// The vertices of `prims`, an object's (`o`), to be shaded at baking, once a vertex
 /// (`baking` gains them): each triangle's corners' indices into `baking.pending`, in order,
-/// or `NO_COVER` for one too large on the screen (`BAKE_PIXELS`) or out of the camera's view.
+/// the first marked `COVER_COARSE` for one too large on the screen (`BAKE_PIXELS`) or out of
+/// the camera's view, which may be baked only coarsely.
 /// None if its medium doesn't bake (most don't: only a landscape's ground is shaded at its
 /// vertices), found at the first vertex. Vertices are shared between triangles by their
 /// position, and each is baked with its own normal and its first triangle's face (for where it
@@ -615,12 +622,24 @@ fn plan_bake(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, pri
     // Each distinct vertex, by its position's bits.
     let mut index: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(prims.len());
+    // (`RAYS_COARSE_BAKE=0` bakes none coarsely, leaving the rest to be shaded at their hits,
+    // to compare.)
+    let coarse = std::env::var_os("RAYS_COARSE_BAKE").is_none_or(|v| v != "0");
     for (p, face) in prims {
-        let Some((v, n)) = corners(p).filter(|(v, _)| small(v)) else { out.push([NO_COVER; 3]); continue };
-        out.push(std::array::from_fn(|k| {
+        let Some((v, n)) = corners(p) else { out.push([NO_COVER; 3]); continue };
+        let fine = small(&v);
+        if !fine && !coarse {
+            out.push([NO_COVER; 3]);
+            continue;
+        }
+        let mut c: [u32; 3] = std::array::from_fn(|k| {
             let key = [v[k].x.to_bits(), v[k].y.to_bits(), v[k].z.to_bits()];
             *index.entry(key).or_insert_with(|| { baking.pending.push((object, v[k], n[k], *face)); baking.pending.len() as u32 - 1 })
-        }));
+        });
+        if !fine {
+            c[0] |= COVER_COARSE;
+        }
+        out.push(c);
     }
     Some(out)
 }
@@ -642,16 +661,25 @@ fn baking_at(o: &std::sync::Arc<crate::sceneobject::SceneObject>, point: Vector3
     crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 }
 }
 
+/// How wide the cells of a coarse bake (`bake_seen`) are, in their triangles' longest edges:
+/// each cell's vertices share one cover, which paths after a diffuse bounce see blurred.
+pub const COARSE_CELL: f64 = 4.;
+
 /// Rays a pixel `bake_seen` casts, on a grid this many a side.
 pub const BAKE_RAYS: usize = 2;
 
 /// Bakes the vertices `plan_bake` chose of the triangles camera rays meet (`BAKE_RAYS` a
 /// side a pixel through the tree over `bounded`, the whole scene's bounded primitives, so
 /// what is hidden behind a ridge or under a nearer patch is passed over), into `covers`, and
-/// points each such triangle's corners at them; every other triangle, `NO_COVER`, is shaded
-/// at its hits, as a path that reaches it there does. Most of what the camera's view holds is
-/// hidden: in a landscape seen from 250 m, a tenth of the 3.3 million vertices it held.
-/// (`RAYS_BAKE_ALL=1` bakes all it chose, as before, to compare.)
+/// points each such triangle's corners at them. Most of what the camera's view holds is
+/// hidden: in a landscape seen from 250 m, a tenth of the 3.3 million vertices it held. Every
+/// other triangle is baked coarsely (`Medium::bake_coarse_at`, its corners' fine covers where
+/// they have them, else their cells' of a grid `COARSE_CELL` triangles wide; marked
+/// `COVER_COARSE`), for paths after a diffuse or glossy bounce, whose
+/// footprints are wide: a sharp path that meets one shades it at its hit, as it does a
+/// triangle `NO_COVER`. Without these the paths' later vertices on the ground the camera
+/// doesn't see were the host's, and made the render half as long again.
+/// (`RAYS_BAKE_ALL=1` bakes all it chose finely, as before, to compare.)
 fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3], u32)], baking: Baking,
              covers: &mut Vec<crate::material::model::Covered>) {
     use rayon::prelude::*;
@@ -659,9 +687,14 @@ fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3
         return;
     }
     let began = web_time::Instant::now();
+    let fine = |c: &[u32; 3]| c[0] != NO_COVER && c[0] & COVER_COARSE == 0;
     let mut needed = vec![false; baking.pending.len()];
     if std::env::var_os("RAYS_BAKE_ALL").is_some_and(|v| v != "0") {
-        needed.fill(true);
+        for b in bounded.iter().filter(|b| fine(&b.3)) {
+            for c in b.3 {
+                needed[c as usize] = true;
+            }
+        }
     } else {
         let (w, h) = (s.image.width * BAKE_RAYS, s.image.height * BAKE_RAYS);
         let hit: Vec<u32> = (0 .. w * h).into_par_iter().filter_map(|k| {
@@ -675,8 +708,8 @@ fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3
             Some(i as u32)
         }).collect();
         for i in hit {
-            for c in bounded[i as usize].3 {
-                if c != NO_COVER {
+            if fine(&bounded[i as usize].3) {
+                for c in bounded[i as usize].3 {
                     needed[c as usize] = true;
                 }
             }
@@ -685,8 +718,8 @@ fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3
         // two along their edges, are often a fraction of one in area seen obliquely, and a
         // fifth of a pixel's other samples fell on triangles none of its rays had met.
         let met = needed.clone();
-        for b in bounded.iter() {
-            if b.3[0] != NO_COVER && b.3.iter().any(|&c| met[c as usize]) {
+        for b in bounded.iter().filter(|b| fine(&b.3)) {
+            if b.3.iter().any(|&c| met[c as usize]) {
                 for c in b.3 {
                     needed[c as usize] = true;
                 }
@@ -701,21 +734,55 @@ fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3
         place[k] = first + chosen.len() as u32;
         chosen.push(k);
     }
-    let baked: Vec<crate::material::model::Covered> = chosen.par_iter().map(|&k| {
+    let bake = |k: usize, coarse: bool| {
         let (o, point, normal, face) = baking.pending[k];
         let o = &baking.objects[o as usize];
-        o.medium.bake_at(&baking_at(o, point, normal, face), s)
+        let at = baking_at(o, point, normal, face);
+        if coarse { o.medium.bake_coarse_at(&at, s) } else { o.medium.bake_at(&at, s) }
             .unwrap_or_else(|| crate::material::model::Covered::bare(crate::material::model::Baked::diffuse(crate::color::Color::black())))
-    }).collect();
+    };
+    let baked: Vec<crate::material::model::Covered> = chosen.par_iter().map(|&k| bake(k, false)).collect();
     covers.extend(baked);
-    // A triangle is baked if all its corners are.
-    for b in bounded.iter_mut() {
-        if b.3[0] != NO_COVER {
-            let c = b.3.map(|c| place[c as usize]);
-            b.3 = if c.contains(&NO_COVER) { [NO_COVER; 3] } else { c };
+    let fine_vertices = chosen.len();
+    // A triangle is baked finely if it may be and all its corners are; else coarsely, or
+    // (`RAYS_COARSE_BAKE=0`) not at all.
+    let coarse = std::env::var_os("RAYS_COARSE_BAKE").is_none_or(|v| v != "0");
+    for b in bounded.iter_mut().filter(|b| fine(&b.3)) {
+        let c = b.3.map(|c| place[c as usize]);
+        b.3 = if !c.contains(&NO_COVER) { c } else if coarse { b.3.map(|c| c | COVER_COARSE) } else { [NO_COVER; 3] };
+    }
+    crate::report::phase(format!("flatten: {} of {} vertices shaded at baking, where camera rays meet them", fine_vertices, needed.len()), began.elapsed().as_secs_f64());
+    // The rest coarsely: each vertex of a triangle that isn't baked finely, and not baked
+    // finely already, takes the cover of the cell of a grid it is in, `COARSE_CELL` times its
+    // triangle's longest edge (to the power of two above), baked once at the first such
+    // vertex. (Marked at every corner until here; only the first's mark is kept.)
+    let began = web_time::Instant::now();
+    let first = covers.len() as u32;
+    let mut chosen = Vec::new();
+    let mut cells: std::collections::HashMap<(u32, i32, [i64; 3]), u32> = std::collections::HashMap::new();
+    for b in bounded.iter().filter(|b| b.3[0] != NO_COVER && b.3[0] & COVER_COARSE != 0) {
+        let Some((v, _)) = corners(&b.0) else { continue };
+        let edge = (v[1] - v[0]).norm().max((v[2] - v[1]).norm()).max((v[0] - v[2]).norm());
+        let level = (edge * COARSE_CELL).max(1e-9).log2().ceil() as i32;
+        let size = 2f64.powi(level);
+        for c in b.3 {
+            let k = (c & !COVER_COARSE) as usize;
+            if place[k] == NO_COVER {
+                let (object, point, _, _) = baking.pending[k];
+                let cell = (object, level, [point.x, point.y, point.z].map(|x| (x / size).floor() as i64));
+                place[k] = *cells.entry(cell).or_insert_with(|| { chosen.push(k); first + chosen.len() as u32 - 1 });
+            }
         }
     }
-    crate::report::phase(format!("flatten: {} of {} vertices shaded at baking, where camera rays meet them", chosen.len(), needed.len()), began.elapsed().as_secs_f64());
+    let baked: Vec<crate::material::model::Covered> = chosen.par_iter().map(|&k| bake(k, true)).collect();
+    covers.extend(baked);
+    for b in bounded.iter_mut().filter(|b| b.3[0] != NO_COVER && b.3[0] & COVER_COARSE != 0) {
+        let c = b.3.map(|c| place[(c & !COVER_COARSE) as usize]);
+        b.3 = [c[0] | COVER_COARSE, c[1], c[2]];
+    }
+    if !chosen.is_empty() {
+        crate::report::phase(format!("flatten: {} more covers baked coarsely, for diffuse paths", chosen.len()), began.elapsed().as_secs_f64());
+    }
 }
 
 /// The flattened scene.
@@ -1253,9 +1320,11 @@ impl FlatScene {
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
-    /// corners' baked covers, if it is shaded at its vertices.
-    pub fn covered_at(&self, prim: u32, point: &Vector3<f64>) -> Option<crate::material::model::Covered> {
-        let corners = self.prim_cover.get(prim as usize).filter(|c| c[0] != NO_COVER)?;
+    /// corners' baked covers, if it is shaded at its vertices: not for a `sharp` path (from the
+    /// camera, or through glass or water) if they are a coarse bake (`COVER_COARSE`).
+    pub fn covered_at(&self, prim: u32, point: &Vector3<f64>, sharp: bool) -> Option<crate::material::model::Covered> {
+        let corners = self.prim_cover.get(prim as usize).filter(|c| c[0] != NO_COVER && !(sharp && c[0] & COVER_COARSE != 0))?;
+        let corners = &[corners[0] & !COVER_COARSE, corners[1], corners[2]];
         let Prim::Triangle { v, .. } = &self.prims[prim as usize] else { return None };
         // Barycentric weights of the point, projected onto the triangle's plane.
         let (e1, e2, d) = (v[1] - v[0], v[2] - v[0], point - v[0]);
@@ -1465,16 +1534,24 @@ mod tests {
         let flat = FlatScene::build(&s).unwrap();
         let eye = s.camera.get_ray(0.5, 0.5, 0., 0.).ro;
         let sphere = |r: &Ray| Prim::Sphere { center: Vector3::new(-0.6, 0.9, -1.6), radius: 0.6 }.intersect(r, 0., f64::INFINITY).map(|h| h.0);
+        // Baked finely; every other triangle coarsely (`COVER_COARSE`), for diffuse paths.
+        let fine = |k: usize| flat.prim_cover[k][0] & COVER_COARSE == 0;
         let (mut baked, mut hidden, mut hidden_baked) = (0, 0, 0);
         for (k, p) in flat.prims.iter().enumerate() {
             let Prim::Triangle { v, .. } = p else { continue };
-            let covered = flat.prim_cover[k][0] != NO_COVER;
+            assert_ne!(flat.prim_cover[k][0], NO_COVER, "a triangle of the ground isn't baked even coarsely");
+            let covered = fine(k);
             baked += covered as usize;
             let centre = (v[0] + v[1] + v[2]) / 3.;
             let r = Ray { ro: eye, rd: (centre - eye).normalize() };
             if sphere(&r).is_some_and(|t| t < (centre - eye).norm()) {
                 hidden += 1;
                 hidden_baked += covered as usize;
+            }
+            // A coarse one serves diffuse paths only (`covered_at`); a sharp path shades it at
+            // its hit.
+            if !covered {
+                assert!(flat.covered_at(k as u32, &centre, true).is_none() && flat.covered_at(k as u32, &centre, false).is_some());
             }
         }
         // The pixels' own rays, at their centres (between the baking's two a side): nearly all
@@ -1493,7 +1570,7 @@ mod tests {
                 let size = (v[1] - v[0]).norm().max((v[2] - v[1]).norm()).max((v[0] - v[2]).norm());
                 if size <= BAKE_PIXELS * pixel * ((v[0] + v[1] + v[2]) / 3. - eye).norm() {
                     small += 1;
-                    missed += (flat.prim_cover[i][0] == NO_COVER) as usize;
+                    missed += !fine(i) as usize;
                 }
             }
         }
@@ -1506,7 +1583,7 @@ mod tests {
                 .map(|(dist, normal, _)| crate::intersection::RawIntersection { dist, point: r.ro + r.rd * dist, normal, face: 0, part: 0 }));
             if let Some((i, _)) = hit && let Prim::Triangle { .. } = flat.prims[i] {
                 own.0 += 1;
-                own.1 += (flat.prim_cover[i][0] == NO_COVER) as usize;
+                own.1 += !fine(i) as usize;
             }
         }
         assert!(own.0 > 1000 && own.1 == 0, "{} of the baking's {} rays met unbaked triangles", own.1, own.0);

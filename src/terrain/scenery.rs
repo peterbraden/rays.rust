@@ -952,6 +952,8 @@ impl Relief {
                     let r = |s: u32| ((h >> s) & 0xffff) as f64 / 65535.;
                     let at = c + Vector3::new(r(0), r(16), r(32));
                     let o = q - at;
+                    // (Beyond `REACH`, by more than rounding: a weight of none, found sooner.)
+                    if o.norm_squared() > REACH * REACH * (1. + 1e-12) { continue; }
                     // A Gaussian falling to nothing at `REACH`, so that no point counts that
                     // isn't among these cells: points come in and out of them as q crosses a
                     // cell's face, and taken from the 3 x 3 x 3 cells about q, a Gaussian's tail

@@ -328,13 +328,13 @@ impl crate::volume::DensityField for Drops {
     /// A curtain: its column across the jet's path, out to as far as its mist and billows reach.
     /// (Measured straight up and down, as a cloud deck's, its column was the fall's whole
     /// height, lit from above its lip.)
-    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> {
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> {
         let f = &self.fall;
         let z = f.optics.fallen(p).clamp(0., f.height);
         let t = f.jet.time_to(z);
         let normal = (f.along * G * t + f.up * f.jet.speed).normalize();
         let reach = 4. * self.mist_width(z) + (LUMPS + HEADS) * self.width(z) + self.billows(z);
-        Some((normal, reach))
+        Some((normal, reach, BILLOW))
     }
 
     /// Nothing far from the jet's path; near it, the most it holds at this height, for a step
@@ -374,8 +374,8 @@ mod tests {
         let water = crate::terrain::river_water::FallOptics::of_water(10., 0.5);
         let fall = super::Waterfall::new(crate::na::Vector3::new(0., 18., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 18., jet, &frame, water, 0);
         let drops = super::Drops::new(fall.clone());
-        let (high, _) = drops.slab(&fall.centre(5.)).unwrap();
-        let (low, reach) = drops.slab(&fall.centre(15.)).unwrap();
+        let (high, _, _) = drops.slab(&fall.centre(5.)).unwrap();
+        let (low, reach, _) = drops.slab(&fall.centre(15.)).unwrap();
         assert!(high.z > 0. && low.z > high.z && low.z > 0.9, "{} {}", high, low);
         assert!(reach > drops.mist_width(15.), "{}", reach);
     }

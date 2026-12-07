@@ -255,9 +255,11 @@ pub trait DensityField: Sync + Send {
     }
 
     /// The slab the medium is at `p`, for `ScatteringApproximation::diffusion`, where it isn't
-    /// a horizontal deck: its normal (unit) and how far along it either way the medium can
-    /// reach from `p`. None (by default) for a deck, measured up and down (`column_depths`).
-    fn slab(&self, _p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> { None }
+    /// a horizontal deck: its normal (unit), how far along it either way the medium can reach
+    /// from `p`, and the size of the lumps on its face, metres (over which its surface is
+    /// found from the density's gradient). None (by default) for a deck, measured up and down
+    /// (`column_depths`).
+    fn slab(&self, _p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> { None }
 
     /// The optical depths of the vertical column through `p` from height `lo` to `hi`, below
     /// `p` and above it, from `steps` jittered steps (for `ScatteringApproximation::diffusion`).
@@ -387,7 +389,7 @@ impl DensityField for Sum {
     fn column_depths(&self, p: &Vector3<f64>, lo: f64, hi: f64, steps: u32) -> (f64, f64) {
         self.fields.iter().map(|f| f.column_depths(p, lo, hi, steps)).fold((0., 0.), |(b, a), (fb, fa)| (b + fb, a + fa))
     }
-    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> {
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> {
         self.fields.iter().find_map(|f| f.slab(p))
     }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> {
@@ -417,7 +419,7 @@ impl DensityField for Scaled {
         let (below, above) = self.field.column_depths(p, lo, hi, steps);
         (self.by * below, self.by * above)
     }
-    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64)> { self.field.slab(p) }
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> { self.field.slab(p) }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> { self.field.particle_radius(p) }
     fn phase_at(&self, p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> { self.field.phase_at(p) }
 }
@@ -1278,13 +1280,23 @@ impl VolumeMaterial {
         let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
         // A slab standing some other way than a deck (a waterfall's curtain): its column along
         // its normal, lit on whichever face the sun is over.
-        if let Some((normal, reach)) = self.field.slab(point) {
+        if let Some((normal, reach, lumps)) = self.field.slab(point) {
             let toward = sun.direction.normalize();
             let lit = if toward.dot(&normal) >= 0. { normal } else { -normal };
-            let mu = toward.dot(&lit);
-            if mu <= 0. {
+            if toward.dot(&lit) <= 0. {
                 return Color::black();
             }
+            // The sunlight injected through the face goes as the cosine of the sun to it: to
+            // the lump's own face, out of the density's gradient over the lumps' size (blended
+            // with the slab's, as a lump's sides still gather light diffused round from its
+            // top), not the slab's, so a lump facing the sun is bright and its sides and
+            // underside dimmer, as a cumulus' are. (By the slab's, every lump was lit alike:
+            // its face, by the diffusion solution, about as bright at any depth near it.)
+            let h = 0.5 * lumps;
+            let at = |e: Vector3<f64>| self.field.density(&(point + e * h)) - self.field.density(&(point - e * h));
+            let g = Vector3::new(at(Vector3::x()), at(Vector3::y()), at(Vector3::z()));
+            let face = if g.norm() > 1e-9 { (lit * 0.4 - g.normalize() * 0.6).normalize() } else { lit };
+            let mu = toward.dot(&face).max(0.15 * toward.dot(&lit));
             // Its whole column along its normal; and how deep the point is under the lit face
             // along the way to the sun, as a depth along the normal, so that what stands out of
             // the face towards the sun (a billow) is lit and what lies behind it is in its
@@ -1295,13 +1307,13 @@ impl VolumeMaterial {
                 let t = -reach + (k as f64 + rand()) * step;
                 column += self.field.density(&(point + lit * t)) * step;
             }
-            let slant = reach / mu;
+            let slant = reach / toward.dot(&lit);
             let step = slant / steps as f64;
             let mut above = 0.;
             for k in 0..steps {
                 above += self.field.density(&(point + toward * (k as f64 + rand()) * step)) * step;
             }
-            let above = (above * mu).min(column);
+            let above = (above * toward.dot(&lit)).min(column);
             let radiance = diffused_radiance(mu, column * reduce, (column - above) * reduce);
             let top = point + lit * (reach + 1e-3);
             return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance;

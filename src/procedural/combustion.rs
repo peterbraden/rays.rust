@@ -394,6 +394,11 @@ pub struct Combustion {
     sources: Vec<(usize, Vector3<f64>, f64)>,
     /// The cells inside the fuel, if it is a wall to the gas (`Fuel::solid`; empty if not).
     solid: Vec<bool>,
+    /// The solid cells beside the gas, each with its open neighbours across a face: given the
+    /// mean of theirs before advection (`Combustion::extend_into_walls`).
+    rim: Vec<(usize, Vec<usize>)>,
+    /// The cells within two of the solid (`Combustion::advect_traced`; empty if none).
+    near_wall: Vec<bool>,
     noise: PerlinNoise,
 }
 
@@ -419,6 +424,8 @@ impl Combustion {
             soot: centre,
             sources: vec![],
             solid: vec![],
+            rim: vec![],
+            near_wall: vec![],
             noise: PerlinNoise::with_seed(params.seed),
             time: 0.,
             params,
@@ -426,7 +433,45 @@ impl Combustion {
         // The burning surfaces.
         sim.sources = sim.params.fuel.sources(&sim.fuel, sim.corner());
         sim.solid = sim.params.fuel.solid(&sim.fuel, sim.corner());
+        let field = &sim.fuel;
+        let solid = &sim.solid;
+        sim.rim = (0..solid.len()).filter(|&n| solid[n]).filter_map(|n| {
+            let (i, j, k) = field.ijk(n);
+            let open: Vec<usize> = [(1, 0, 0), (nx - 1, 0, 0), (0, 0, 1), (0, 0, nz - 1)].iter()
+                .map(|(a, _, c)| field.idx((i + a) % nx, j, (k + c) % nz))
+                .chain((j > 0).then(|| field.idx(i, j - 1, k)))
+                .chain((j + 1 < ny).then(|| field.idx(i, j + 1, k)))
+                .filter(|m| !solid[*m]).collect();
+            (!open.is_empty()).then_some((n, open))
+        }).collect();
+        if !solid.is_empty() {
+            let (si, sj, sk) = (nx as i64, ny as i64, nz as i64);
+            sim.near_wall = (0..solid.len()).into_par_iter().map(|n| {
+                let (i, j, k) = field.ijk(n);
+                (-2..=2i64).any(|b| (j as i64 + b) >= 0 && (j as i64 + b) < sj && (-2..=2i64).any(|a| (-2..=2i64).any(|c| {
+                    solid[field.idx(((i as i64 + a).rem_euclid(si)) as usize, (j as i64 + b) as usize, ((k as i64 + c).rem_euclid(sk)) as usize)]
+                })))
+            }).collect();
+        }
         sim
+    }
+
+    /// Gives the solid cells beside the gas the mean of their open neighbours' fuel, oxygen,
+    /// heat and soot, so advection's interpolation near a wall reads the gas's own values: the
+    /// solid's (no fuel, the wood's heat) were a false edge, which MacCormack's correction,
+    /// tracing back into it, took for gas carried off and put back, making fuel and heat. They
+    /// are set to the solid's own again after. Near the walls the correction is left out
+    /// altogether (`near_wall`): even reading the gas's own values there, it made fuel three
+    /// to four times what a ball gave off, where plain semi-Lagrangian advection keeps the
+    /// fuel's mass to a tenth or so.
+    fn extend_into_walls(&mut self) {
+        let (fuel, oxygen, heat, soot) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data);
+        for (n, open) in &self.rim {
+            let k = 1. / open.len() as f64;
+            for f in [&mut *fuel, &mut *oxygen, &mut *heat, &mut *soot] {
+                f[*n] = open.iter().map(|m| f[*m]).sum::<f64>() * k;
+            }
+        }
     }
 
     /// The domain's corner in the fire's frame: the grid's origin.
@@ -469,7 +514,11 @@ impl Combustion {
             }
             let back = forward.sample(&self.trace(&f.position(n), -dt));
             let (lo, hi) = bounds[n];
-            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+            *out = if self.near_wall.get(n) == Some(&true) {
+                forward.data[n]
+            } else {
+                (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi)
+            };
         });
         result
     }
@@ -495,7 +544,11 @@ impl Combustion {
         result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
             let back = forward.sample(&traced[n].1);
             let (lo, hi) = bounds[n];
-            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+            *out = if self.near_wall.get(n) == Some(&true) {
+                forward.data[n]
+            } else {
+                (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi)
+            };
         });
         result
     }
@@ -557,6 +610,7 @@ impl Combustion {
         };
         let mut timing = self.timing;
         let (heat0, fuel0) = (self.heat_content(), self.fuel_volume());
+        self.extend_into_walls();
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
         lap(0, &mut timing);
         let traced = self.traces(&self.fuel, dt);
@@ -676,7 +730,9 @@ impl Combustion {
             self.fuel.data[n] = (self.fuel.data[n] + add) / (1. + add);
             self.oxygen.data[n] /= 1. + add;
             self.soot.data[n] /= 1. + add;
-            self.heat.data[n] = self.heat.data[n].max(source_heat * f.min(1.));
+            // A shape's surface gives off its vapour at its own temperature however slowly;
+            // the logs' patches cool as they stop flaming.
+            self.heat.data[n] = self.heat.data[n].max(if driven { source_heat } else { source_heat * f });
             target[n] += add / dt;
         }
     }

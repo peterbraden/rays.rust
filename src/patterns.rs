@@ -479,6 +479,12 @@ impl Bombing {
                             let w = self.width * half;
                             let corners = 5 + (rng.uniform() * 4.) as usize;
                             let turn = rng.uniform();
+                            if across.abs() >= w {
+                                // Off the stone's breadth: its corners and tilt drawn past
+                                // unseen, so the cell's later sprites take the same numbers.
+                                for _ in 0 .. 2 * corners + 1 { rng.next(); }
+                                continue;
+                            }
                             let mut at = [(0f64, 0f64); STONE_CORNERS];
                             for (k, c) in at.iter_mut().enumerate().take(corners) {
                                 let a = 2. * PI * (k as f64 + turn + 0.35 * (rng.uniform() - 0.5)) / corners as f64;
@@ -488,9 +494,6 @@ impl Bombing {
                             let tilt = 2. * PI * rng.uniform();
                             let (ts, tc) = tilt.sin_cos();
                             facet = (0.5 + 0.5 * (along * tc / half + across * ts / w.max(1e-12))).clamp(0., 1.);
-                            if across.abs() >= w {
-                                continue;
-                            }
                             // Inside a convex polygon, the distance to its outline is the least
                             // distance to its edges' lines.
                             let mut d = f64::INFINITY;

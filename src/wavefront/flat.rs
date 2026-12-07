@@ -567,28 +567,33 @@ pub const NO_COVER: u32 = u32::MAX;
 /// (snow, rock bands: a mean FLIP of 0.02 on terrain-alpine), and are shaded at their hits.
 pub const BAKE_PIXELS: f64 = 2.;
 
-/// The covers of the vertices of `prims`, an object's (`o`), baked once a vertex (`covers`
-/// gains them): each triangle's corners' indices into `covers`, in order, or `NO_COVER` for one
-/// too large on the screen (`BAKE_PIXELS`). None if its medium doesn't bake (most don't: only a
-/// landscape's ground is shaded at its vertices), found at the first vertex. Vertices are
-/// shared between triangles by their position, and each is baked with its own normal and its
-/// first triangle's face (for where it was displaced from).
-fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, prims: &[(Prim, u32)],
-                 covers: &mut Vec<crate::material::model::Covered>) -> Option<Vec<[u32; 3]>> {
-    use rayon::prelude::*;
-    let corners = |p: &Prim| match p {
-        Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
-        Prim::Bumped { v, n, .. } => Some((*v, n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)))),
-        _ => None,
-    };
-    let at = |point: Vector3<f64>, normal: Vector3<f64>, face: u32| crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 };
+/// A vertex a landscape's ground may be shaded at (`plan_bake`): which of the baking objects
+/// it is of (`Baking::objects`), its position and normal, and its first triangle's face.
+type Pending = (u32, Vector3<f64>, Vector3<f64>, u32);
+
+/// The vertices the flattening may bake (`plan_bake`), baked once the scene's tree is built
+/// and only where camera rays meet them (`bake_seen`).
+#[derive(Default)]
+struct Baking {
+    objects: Vec<std::sync::Arc<crate::sceneobject::SceneObject>>,
+    pending: Vec<Pending>,
+}
+
+/// The vertices of `prims`, an object's (`o`), that may be shaded at baking, once a vertex
+/// (`baking` gains them): each triangle's corners' indices into `baking.pending`, in order,
+/// or `NO_COVER` for one too large on the screen (`BAKE_PIXELS`) or out of the camera's view.
+/// None if its medium doesn't bake (most don't: only a landscape's ground is shaded at its
+/// vertices), found at the first vertex. Vertices are shared between triangles by their
+/// position, and each is baked with its own normal and its first triangle's face (for where it
+/// was displaced from).
+fn plan_bake(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>, prims: &[(Prim, u32)],
+             baking: &mut Baking) -> Option<Vec<[u32; 3]>> {
     // (`RAYS_SHADE_AT_HITS=1` shades every hit by its material, to compare.)
     if std::env::var_os("RAYS_SHADE_AT_HITS").is_some() {
         return None;
     }
     let (v, n) = prims.iter().find_map(|(p, _)| corners(p))?;
-    o.medium.bake_at(&at(v[0], n[0], prims[0].1), s)?;
-    let began = web_time::Instant::now();
+    o.medium.bake_at(&baking_at(o, v[0], n[0], prims[0].1), s)?;
     // The camera's position and the angle a pixel subtends, at the image's middle.
     // (`Camera::get_ray` takes the image's coordinates from 0 to 1: in pixels, the two rays
     // were far off the image, the angle between them many pixels', and nearly every triangle
@@ -605,23 +610,112 @@ fn bake_vertices(s: &Scene, o: &std::sync::Arc<crate::sceneobject::SceneObject>,
         let distance = (centre - eye).norm();
         size <= BAKE_PIXELS * pixel * distance && seen.as_ref().is_none_or(|f| f.holds(&centre, size))
     };
+    let object = baking.objects.len() as u32;
+    baking.objects.push(o.clone());
     // Each distinct vertex, by its position's bits.
     let mut index: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
-    let mut unique: Vec<(Vector3<f64>, Vector3<f64>, u32)> = Vec::new();
     let mut out = Vec::with_capacity(prims.len());
     for (p, face) in prims {
         let Some((v, n)) = corners(p).filter(|(v, _)| small(v)) else { out.push([NO_COVER; 3]); continue };
         out.push(std::array::from_fn(|k| {
             let key = [v[k].x.to_bits(), v[k].y.to_bits(), v[k].z.to_bits()];
-            *index.entry(key).or_insert_with(|| { unique.push((v[k], n[k], *face)); (covers.len() + unique.len() - 1) as u32 })
+            *index.entry(key).or_insert_with(|| { baking.pending.push((object, v[k], n[k], *face)); baking.pending.len() as u32 - 1 })
         }));
     }
-    let baked: Vec<crate::material::model::Covered> = unique.par_iter()
-        .map(|&(point, normal, face)| o.medium.bake_at(&at(point, normal, face), s).unwrap_or_else(|| crate::material::model::Covered::bare(crate::material::model::Baked::diffuse(crate::color::Color::black()))))
-        .collect();
-    crate::report::phase(format!("flatten: {} vertices shaded at baking", baked.len()), began.elapsed().as_secs_f64());
-    covers.extend(baked);
     Some(out)
+}
+
+/// A triangle's corners and their normals.
+type Corners = ([Vector3<f64>; 3], [Vector3<f64>; 3]);
+
+/// A triangle's corners and their normals, for baking.
+fn corners(p: &Prim) -> Option<Corners> {
+    match p {
+        Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
+        Prim::Bumped { v, n, .. } => Some((*v, n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)))),
+        _ => None,
+    }
+}
+
+/// A vertex of `o`'s as a hit, for its medium to bake.
+fn baking_at(o: &std::sync::Arc<crate::sceneobject::SceneObject>, point: Vector3<f64>, normal: Vector3<f64>, face: u32) -> crate::intersection::Intersection<'_> {
+    crate::intersection::Intersection { dist: 1., point, normal, face, object: o, part: 0 }
+}
+
+/// Rays a pixel `bake_seen` casts, on a grid this many a side.
+pub const BAKE_RAYS: usize = 2;
+
+/// Bakes the vertices `plan_bake` chose of the triangles camera rays meet (`BAKE_RAYS` a
+/// side a pixel through the tree over `bounded`, the whole scene's bounded primitives, so
+/// what is hidden behind a ridge or under a nearer patch is passed over), into `covers`, and
+/// points each such triangle's corners at them; every other triangle, `NO_COVER`, is shaded
+/// at its hits, as a path that reaches it there does. Most of what the camera's view holds is
+/// hidden: in a landscape seen from 250 m, a tenth of the 3.3 million vertices it held.
+/// (`RAYS_BAKE_ALL=1` bakes all it chose, as before, to compare.)
+fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3], u32)], baking: Baking,
+             covers: &mut Vec<crate::material::model::Covered>) {
+    use rayon::prelude::*;
+    if baking.pending.is_empty() {
+        return;
+    }
+    let began = web_time::Instant::now();
+    let mut needed = vec![false; baking.pending.len()];
+    if std::env::var_os("RAYS_BAKE_ALL").is_some_and(|v| v != "0") {
+        needed.fill(true);
+    } else {
+        let (w, h) = (s.image.width * BAKE_RAYS, s.image.height * BAKE_RAYS);
+        let hit: Vec<u32> = (0 .. w * h).into_par_iter().filter_map(|k| {
+            // (Through the lens at a point of the ray's own, so which triangles are baked
+            // doesn't depend on the threads' order.)
+            crate::geometry::seed_rand(k as u64, 0x6261_6b65);
+            let r = s.camera.get_ray((k % w) as f64 / w as f64 + 0.5 / w as f64, (k / w) as f64 / h as f64 + 0.5 / h as f64, 0., 0.);
+            let r = Ray { ro: r.ro, rd: r.rd.normalize() };
+            let (i, _) = bvh.nearest(&r, 0., f64::INFINITY, |i, best| bounded[i].0.intersect(&r, 0., best)
+                .map(|(dist, normal, _)| crate::intersection::RawIntersection { dist, point: r.ro + r.rd * dist, normal, face: 0, part: 0 }))?;
+            Some(i as u32)
+        }).collect();
+        for i in hit {
+            for c in bounded[i as usize].3 {
+                if c != NO_COVER {
+                    needed[c as usize] = true;
+                }
+            }
+        }
+        // And the triangles about them, sharing a corner: a landscape's triangles, a pixel or
+        // two along their edges, are often a fraction of one in area seen obliquely, and a
+        // fifth of a pixel's other samples fell on triangles none of its rays had met.
+        let met = needed.clone();
+        for b in bounded.iter() {
+            if b.3[0] != NO_COVER && b.3.iter().any(|&c| met[c as usize]) {
+                for c in b.3 {
+                    needed[c as usize] = true;
+                }
+            }
+        }
+    }
+    // Each needed vertex's place in `covers`.
+    let first = covers.len() as u32;
+    let mut place = vec![NO_COVER; needed.len()];
+    let mut chosen = Vec::new();
+    for (k, _) in needed.iter().enumerate().filter(|(_, n)| **n) {
+        place[k] = first + chosen.len() as u32;
+        chosen.push(k);
+    }
+    let baked: Vec<crate::material::model::Covered> = chosen.par_iter().map(|&k| {
+        let (o, point, normal, face) = baking.pending[k];
+        let o = &baking.objects[o as usize];
+        o.medium.bake_at(&baking_at(o, point, normal, face), s)
+            .unwrap_or_else(|| crate::material::model::Covered::bare(crate::material::model::Baked::diffuse(crate::color::Color::black())))
+    }).collect();
+    covers.extend(baked);
+    // A triangle is baked if all its corners are.
+    for b in bounded.iter_mut() {
+        if b.3[0] != NO_COVER {
+            let c = b.3.map(|c| place[c as usize]);
+            b.3 = if c.contains(&NO_COVER) { [NO_COVER; 3] } else { c };
+        }
+    }
+    crate::report::phase(format!("flatten: {} of {} vertices shaded at baking, where camera rays meet them", chosen.len(), needed.len()), began.elapsed().as_secs_f64());
 }
 
 /// The flattened scene.
@@ -779,6 +873,7 @@ impl FlatScene {
         let mut bounded: Vec<(Prim, u32, u32, [u32; 3], u32)> = Vec::new();
         let mut sea: Option<(usize, u32)> = None;
         let mut covers: Vec<crate::material::model::Covered> = Vec::new();
+        let mut baking = Baking::default();
         let mut hosts = Vec::new();
         let mut shapes = Vec::new();
         let mut planes: Vec<(Prim, u32)> = Vec::new();
@@ -1052,7 +1147,7 @@ impl FlatScene {
             // A material its own code shades, at vertices if its medium bakes (a landscape's
             // ground); not if every region is data.
             let baked = (matches!(materials[index as usize], FlatMaterial::Host { .. }) && regions.as_ref().is_none_or(|r| r.iter().any(Option::is_none)))
-                .then(|| bake_vertices(s, o, &prims, &mut covers)).flatten();
+                .then(|| plan_bake(s, o, &prims, &mut baking)).flatten();
             // (Each triangle's region found in parallel: a lookup in the pebbles' grid each.)
             let region_of: Vec<u32> = match &regions {
                 Some(r) => {
@@ -1097,8 +1192,9 @@ impl FlatScene {
             }
         }
         let began = web_time::Instant::now();
-        let (bvh, bounded) = BinaryBvh::build(bounded, |(p, _, _, _, _)| p.bounds());
+        let (bvh, mut bounded) = BinaryBvh::build(bounded, |(p, _, _, _, _)| p.bounds());
         crate::report::phase(format!("flatten: the tree over {} primitives", bounded.len()), began.elapsed().as_secs_f64());
+        bake_seen(s, &bvh, &mut bounded, baking, &mut covers);
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
         let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
         let prim_part = if bounded.iter().any(|b| b.4 != 0) { bounded.iter().map(|b| b.4).collect() } else { Vec::new() };
@@ -1348,6 +1444,76 @@ mod tests {
     use crate::geometry::{rand, seed_rand};
     use crate::scenefile::SceneFile;
     use crate::shapes::geometry::Geometry;
+
+    /// Ground shaded at its vertices is baked only where camera rays meet it (`bake_seen`):
+    /// every triangle the baking's rays reach is baked, and nearly every one other rays through
+    /// the pixels reach (by the triangles about those met), while those a sphere hides, though
+    /// in the camera's view and small on its screen, are left to be shaded at their hits.
+    #[test]
+    fn test_ground_is_baked_only_where_the_camera_sees_it() {
+        let s = SceneFile::from_string(r#"{
+            "width": 32, "height": 32, "background": [0, 0, 0],
+            "camera": { "location": [0, 3, -4], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.6, "aperture": 0 },
+            "materials": { "A": { "type": "lambertian", "albedo": [0.8, 0.8, 0.8] },
+                           "B": { "type": "lambertian", "albedo": [0.2, 0.2, 0.2] },
+                           "M": { "type": "surface_layers", "layers": [ { "material": "A" }, { "material": "B", "mask": 0.5 } ] } },
+            "objects": [
+                { "type": "terrain", "material": "M",
+                  "heightmap": { "type": "noise", "min": [-2, -2], "max": [2, 2], "cell_size": 0.05, "amplitude": 0.2, "scale": 2, "seed": 3 } },
+                { "type": "sphere", "location": [-0.6, 0.9, -1.6], "radius": 0.6, "material": "A" } ]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let eye = s.camera.get_ray(0.5, 0.5, 0., 0.).ro;
+        let sphere = |r: &Ray| Prim::Sphere { center: Vector3::new(-0.6, 0.9, -1.6), radius: 0.6 }.intersect(r, 0., f64::INFINITY).map(|h| h.0);
+        let (mut baked, mut hidden, mut hidden_baked) = (0, 0, 0);
+        for (k, p) in flat.prims.iter().enumerate() {
+            let Prim::Triangle { v, .. } = p else { continue };
+            let covered = flat.prim_cover[k][0] != NO_COVER;
+            baked += covered as usize;
+            let centre = (v[0] + v[1] + v[2]) / 3.;
+            let r = Ray { ro: eye, rd: (centre - eye).normalize() };
+            if sphere(&r).is_some_and(|t| t < (centre - eye).norm()) {
+                hidden += 1;
+                hidden_baked += covered as usize;
+            }
+        }
+        // The pixels' own rays, at their centres (between the baking's two a side): nearly all
+        // meet a baked triangle, or the sphere, or nothing; a triangle no baking ray met is
+        // shaded at its hits.
+        let (a, b) = (s.camera.get_ray(0.5, 0.5, 0., 0.), s.camera.get_ray(0.5 + 1. / 32., 0.5, 0., 0.));
+        let pixel = a.rd.normalize().angle(&b.rd.normalize());
+        let (mut small, mut missed) = (0, 0);
+        for k in 0 .. 32 * 32 {
+            let r = s.camera.get_ray((k % 32) as f64 / 32. + 1. / 64., (k / 32) as f64 / 32. + 1. / 64., 0., 0.);
+            let r = Ray { ro: r.ro, rd: r.rd.normalize() };
+            let hit = flat.bvh.nearest(&r, 0., f64::INFINITY, |i, best| flat.prims[i].intersect(&r, 0., best)
+                .map(|(dist, normal, _)| crate::intersection::RawIntersection { dist, point: r.ro + r.rd * dist, normal, face: 0, part: 0 }));
+            // (Of those small enough on the screen to be baked at all, `BAKE_PIXELS`.)
+            if let Some((i, _)) = hit && let Prim::Triangle { v, .. } = flat.prims[i] {
+                let size = (v[1] - v[0]).norm().max((v[2] - v[1]).norm()).max((v[0] - v[2]).norm());
+                if size <= BAKE_PIXELS * pixel * ((v[0] + v[1] + v[2]) / 3. - eye).norm() {
+                    small += 1;
+                    missed += (flat.prim_cover[i][0] == NO_COVER) as usize;
+                }
+            }
+        }
+        // The baking's own rays all meet baked triangles.
+        let mut own = (0, 0);
+        for k in 0 .. 64 * 64 {
+            let r = s.camera.get_ray((k % 64) as f64 / 64. + 1. / 128., (k / 64) as f64 / 64. + 1. / 128., 0., 0.);
+            let r = Ray { ro: r.ro, rd: r.rd.normalize() };
+            let hit = flat.bvh.nearest(&r, 0., f64::INFINITY, |i, best| flat.prims[i].intersect(&r, 0., best)
+                .map(|(dist, normal, _)| crate::intersection::RawIntersection { dist, point: r.ro + r.rd * dist, normal, face: 0, part: 0 }));
+            if let Some((i, _)) = hit && let Prim::Triangle { .. } = flat.prims[i] {
+                own.0 += 1;
+                own.1 += (flat.prim_cover[i][0] == NO_COVER) as usize;
+            }
+        }
+        assert!(own.0 > 1000 && own.1 == 0, "{} of the baking's {} rays met unbaked triangles", own.1, own.0);
+        assert!(baked > 1000 && hidden > 300 && hidden_baked * 10 < hidden && small > 300 && missed * 50 < small,
+            "{} triangles baked; {} hidden by the sphere, {} of them baked; of {} pixels on small triangles, {} unbaked", baked, hidden, hidden_baked, small, missed);
+        eprintln!("{} triangles baked; {} hidden by the sphere, {} of them baked; of {} pixels on small triangles, {} unbaked", baked, hidden, hidden_baked, small, missed);
+    }
 
     fn random_ray() -> Ray {
         let ro = Vector3::new(rand() * 8. - 4., rand() * 8. - 4., rand() * 8. - 4.);

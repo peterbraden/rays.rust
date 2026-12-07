@@ -62,6 +62,27 @@ const SMAGORINSKY: f64 = 0.17;
 const WALL_ITERATIONS: usize = 30;
 const WALL_TOLERANCE: f64 = 1e-3;
 
+/// How far from a solid fuel's surface the flame's heat is looked for, in cells: about a
+/// flame's standoff from a burning surface (a few millimetres in a boundary layer).
+const FLAME_STANDOFF: usize = 3;
+/// The share of a solid fuel's surface given off with no flame near (a pilot, which lights it),
+/// and the flame's temperature at which it is given off in full, K.
+const FLAME_PILOT: f64 = 0.2;
+const FLAME_FULL: f64 = 1600.;
+
+/// How fast a solid fuel's surface gives off vapour, as a share of `blowing`, with gas at `t`
+/// (K) near it: as fast as the flame heats it (a burning surface's mass loss is its heat flux
+/// over the heat to gasify it, Spalding's B number; D. Drysdale, "An Introduction to Fire
+/// Dynamics", 2011, ch. 5), the flux there as the flame's excess over the surface's
+/// temperature. So where the surface's own vapour smothers it, too rich to burn, it slows,
+/// and where flames lap it, it speeds: the fire spreads over it, and keeps air in its flames,
+/// where giving off fuel everywhere wrapped a ball in a fuel-rich shroud that made smoke.
+/// `patches` vary it over the surface, flaring.
+fn flame_driven(patches: f64, t: f64, surface: f64) -> f64 {
+    let heated = ((t - surface) / (FLAME_FULL - surface)).clamp(0., 1.);
+    (0.5 + patches) * (FLAME_PILOT + (1. - FLAME_PILOT) * heated) / 1.5
+}
+
 /// A log of fuel: a cylinder from `a` to `b`, in the fire's frame (the bed's centre at the
 /// origin, y up).
 #[derive(Clone, Debug)]
@@ -115,52 +136,81 @@ impl Fuel {
     }
 
     /// The burning surfaces' cells on `field`'s grid, whose corner is at `corner` in the fire's
-    /// frame: each cell's index and the direction out of the fuel. Cells just outside it, not
-    /// underneath it (vapour given off downwards would be pushed into the ground).
-    fn sources(&self, field: &Field, corner: Vector3<f64>) -> Vec<(usize, Vector3<f64>)> {
+    /// frame: each cell's index, the direction out of the fuel, and the surface's area in it
+    /// in cells' faces. Cells just outside it, not underneath it (vapour given off downwards
+    /// would be pushed into the ground).
+    ///
+    /// A shape's surface is found from the share of each cell inside it (by 4³ points), whose
+    /// gradient is the surface's area per volume and its normal, smooth as the shape is: a
+    /// cell counted whole or not at all, by whether its neighbours are inside, gives the
+    /// surface in steps, rings of flame where a curved surface crosses the cells' layers. The
+    /// area is shared among the cells outside (whose gas burns), so it adds up to the shape's.
+    fn sources(&self, field: &Field, corner: Vector3<f64>) -> Vec<(usize, Vector3<f64>, f64)> {
         let h = field.h;
         match self {
             Fuel::Logs(logs) => (0..field.data.len()).filter_map(|n| {
                 let p = field.position(n) + corner;
                 logs.iter().find_map(|l| {
                     let (d, out) = l.axis_offset(&p);
-                    (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out))
+                    (d >= l.radius - 0.5 * h && d < l.radius + h && out.y > -0.3).then_some((n, out, 1.))
                 })
             }).collect(),
             Fuel::Shape { shape, origin, .. } => {
-                // Only cells within a cell of the shape's box can touch it.
+                // Only cells within two of the shape's box can be near it.
                 let b = shape.bounds();
                 let (lo, hi) = (b.min.coords - origin - corner, b.max.coords - origin - corner);
                 let range = |a: f64, z: f64, n: usize| {
-                    let i = ((a / h - 1.5).floor().max(0.)) as usize;
-                    let j = ((z / h + 0.5).ceil().max(0.) as usize).min(n);
+                    let i = ((a / h - 2.5).floor().max(0.)) as usize;
+                    let j = ((z / h + 2.5).ceil().max(0.) as usize).min(n);
                     i..j.max(i)
                 };
                 let (rx, ry, rz) = (range(lo.x, hi.x, field.sx), range(lo.y, hi.y, field.sy), range(lo.z, hi.z, field.sz));
-                let at = |i: i64, j: i64, k: i64| origin + corner + Vector3::new(i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5) * h;
-                let mut cells = vec![];
-                for j in ry {
-                    for k in rz.clone() {
-                        cells.extend(rx.clone().map(|i| (i, j, k)));
-                    }
+                let (nx, ny, nz) = (rx.len(), ry.len(), rz.len());
+                if nx < 3 || ny < 3 || nz < 3 {
+                    return vec![];
                 }
-                cells.into_par_iter().filter_map(|(i, j, k)| {
-                    let (i, j, k) = (i as i64, j as i64, k as i64);
-                    if shape.inside(&at(i, j, k)) {
+                let local = |m: usize| (m % nx, (m / nx) % ny, m / (nx * ny));
+                let cell = |a: usize, b: usize, c: usize| origin + corner + Vector3::new((rx.start + a) as f64, (ry.start + b) as f64, (rz.start + c) as f64) * h;
+                const S: usize = 4;
+                let share: Vec<f64> = (0..nx * ny * nz).into_par_iter().map(|m| {
+                    let (a, b, c) = local(m);
+                    let base = cell(a, b, c);
+                    let mut inside = 0;
+                    for s in 0..S * S * S {
+                        let q = Vector3::new((s % S) as f64 + 0.5, ((s / S) % S) as f64 + 0.5, (s / (S * S)) as f64 + 0.5) / S as f64;
+                        inside += shape.inside(&(base + q * h)) as usize;
+                    }
+                    inside as f64 / (S * S * S) as f64
+                }).collect();
+                let at = |a: usize, b: usize, c: usize| share[a + nx * (b + ny * c)];
+                // Each cell's gradient of the share (per cell), and whether its gas is outside.
+                let cells: Vec<(usize, Vector3<f64>, bool)> = (0..nx * ny * nz).into_par_iter().filter_map(|m| {
+                    let (a, b, c) = local(m);
+                    if a == 0 || b == 0 || c == 0 || a + 1 == nx || b + 1 == ny || c + 1 == nz {
                         return None;
                     }
-                    // Out of the fuel: away from the neighbours inside it.
-                    let mut towards = Vector3::zeros();
-                    let mut touches = false;
-                    for (di, dj, dk) in (-1..=1).flat_map(|a| (-1..=1).flat_map(move |b| (-1..=1).map(move |c| (a, b, c)))) {
-                        if (di, dj, dk) != (0, 0, 0) && shape.inside(&at(i + di, j + dj, k + dk)) {
-                            let d = Vector3::new(di as f64, dj as f64, dk as f64);
-                            towards += d / d.norm();
-                            touches |= di.abs() + dj.abs() + dk.abs() == 1;
-                        }
+                    // Sobel's: central differences averaged across, for a normal steady
+                    // where the surface only just reaches the cell.
+                    let mut g = Vector3::zeros();
+                    for (e, f) in (0..3).flat_map(|e| (0..3).map(move |f| (e, f))) {
+                        let w = [1., 2., 1.][e] * [1., 2., 1.][f] / 32.;
+                        g += w * Vector3::new(
+                            at(a + 1, b + e - 1, c + f - 1) - at(a - 1, b + e - 1, c + f - 1),
+                            at(a + e - 1, b + 1, c + f - 1) - at(a + e - 1, b - 1, c + f - 1),
+                            at(a + e - 1, b + f - 1, c + 1) - at(a + e - 1, b + f - 1, c - 1));
                     }
-                    let out = -towards.try_normalize(1e-9)?;
-                    (touches && out.y > -0.3).then(|| (field.idx(i as usize, j as usize, k as usize), out))
+                    let open = !shape.inside(&(cell(a, b, c) + Vector3::repeat(0.5 * h)));
+                    (g.norm() > 1e-9).then(|| (field.idx(rx.start + a, ry.start + b, rz.start + c), g, open))
+                }).collect();
+                // The area in faces, all of it given to the open cells.
+                let area: f64 = cells.iter().map(|(_, g, _)| g.norm()).sum();
+                let open: f64 = cells.iter().filter(|c| c.2).map(|(_, g, _)| g.norm()).sum();
+                if open <= 0. {
+                    return vec![];
+                }
+                cells.into_iter().filter(|c| c.2).filter_map(|(n, g, _)| {
+                    let out = -g / g.norm();
+                    (out.y > -0.3).then(|| (n, out, g.norm() * area / open))
                 }).collect()
             },
         }
@@ -339,8 +389,9 @@ pub struct Combustion {
     pub timing: [f64; 6],
     /// Where the heat and fuel have gone since it was made or loaded (`Budget`).
     pub budget: Budget,
-    /// The burning surfaces' cells: each cell's index and the direction out of the wood.
-    sources: Vec<(usize, Vector3<f64>)>,
+    /// The burning surfaces' cells: each cell's index, the direction out of the fuel and the
+    /// surface's area in it, in cells' faces (`Fuel::sources`).
+    sources: Vec<(usize, Vector3<f64>, f64)>,
     /// The cells inside the fuel, if it is a wall to the gas (`Fuel::solid`; empty if not).
     solid: Vec<bool>,
     noise: PerlinNoise,
@@ -592,6 +643,9 @@ impl Combustion {
     /// The surfaces give off fuel, hot, where they are flaming now: `blowing` m/s of vapour
     /// through each surface cell's face, mixed into the cell, the volume it adds pushed out by
     /// the flow (added to the divergence `target`).
+    ///
+    /// A shape's surface gives it off as fast as the flame heats it (`flame_driven`), the
+    /// logs' where their patches flame.
     fn inject(&mut self, dt: f64, target: &mut [f64]) {
         let p = &self.params;
         let corner = self.corner();
@@ -599,22 +653,30 @@ impl Combustion {
         let gain = p.blowing * dt / p.cell;
         let source_heat = p.source_temperature - AMBIENT;
         let t = self.time;
-        let flaming: Vec<f64> = self.sources.par_iter().map(|(n, _)| {
-            let x = (self.fuel.position(*n) + corner) / p.patch;
+        let driven = matches!(p.fuel, Fuel::Shape { .. });
+        let flaming: Vec<f64> = self.sources.par_iter().map(|(n, out, _)| {
+            let at = self.fuel.position(*n);
+            let x = (at + corner) / p.patch;
             // Patches wandering over the wood, and flaring.
             let f = 0.5 + 0.5 * self.noise.fbm(x.x, x.y + 0.3 * t, x.z + 0.5 * t, 2, 0.5, 2.0) * 1.6;
-            smoothstep(1. - p.coverage - 0.1, 1. - p.coverage + 0.1, f)
+            let patches = smoothstep(1. - p.coverage - 0.1, 1. - p.coverage + 0.1, f);
+            if !driven {
+                return patches;
+            }
+            // The flame's heat reaching the surface: the hottest gas within a few cells of it.
+            let near = (1..=FLAME_STANDOFF).map(|k| self.heat.sample(&(at + out * (k as f64 * p.cell)))).fold(0., f64::max);
+            flame_driven(patches, AMBIENT + near, p.source_temperature)
         }).collect();
-        for ((n, _), f) in self.sources.iter().zip(flaming) {
+        for ((n, _, area), f) in self.sources.iter().zip(flaming) {
             if f <= 0. {
                 continue;
             }
             let n = *n;
-            let add = gain * f;
+            let add = gain * f * area;
             self.fuel.data[n] = (self.fuel.data[n] + add) / (1. + add);
             self.oxygen.data[n] /= 1. + add;
             self.soot.data[n] /= 1. + add;
-            self.heat.data[n] = self.heat.data[n].max(source_heat * f);
+            self.heat.data[n] = self.heat.data[n].max(source_heat * f.min(1.));
             target[n] += add / dt;
         }
     }
@@ -1243,12 +1305,19 @@ mod tests {
         let sim = Combustion::new(CombustionParams { fuel, ..small() });
         assert!(sim.sources.len() > 100, "{} cells", sim.sources.len());
         let h = sim.params.cell;
-        for (n, out) in &sim.sources {
+        // The areas add up to the ball's, less its underside (normals below -0.3: 35% of it).
+        let area: f64 = sim.sources.iter().map(|s| s.2).sum::<f64>() * h * h;
+        let expected = 0.65 * 4. * std::f64::consts::PI * r * r;
+        assert!((area / expected - 1.).abs() < 0.15, "{} m² of {}", area, expected);
+        for (n, out, weight) in &sim.sources {
             let p = sim.fuel.position(*n) + sim.corner() + origin;
             // Just outside the surface, facing out of it, and not underneath.
             let d = (p - c).norm();
-            assert!(d >= r - 1e-9 && d < r + 2. * h, "a cell {} from the centre", d);
-            assert!(out.dot(&((p - c) / d)) > 0.9, "facing {:?} at {:?}", out, p - c);
+            assert!(d >= r - 1e-9 && d < r + 2.5 * h, "a cell {} from the centre", d);
+            // On this coarse grid (7.5 cells to the radius) the cells the surface only grazes
+            // face it roughly.
+            let facing = if *weight > 0.2 { 0.95 } else { 0.8 };
+            assert!(out.dot(&((p - c) / d)) > facing, "facing {:?} at {:?}, weight {}", out, p - c, weight);
             assert!(out.y > -0.3);
         }
     }

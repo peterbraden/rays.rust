@@ -1291,12 +1291,14 @@ impl VolumeMaterial {
             // with the slab's, as a lump's sides still gather light diffused round from its
             // top), not the slab's, so a lump facing the sun is bright and its sides and
             // underside dimmer, as a cumulus' are. (By the slab's, every lump was lit alike:
-            // its face, by the diffusion solution, about as bright at any depth near it.)
-            let h = 0.5 * lumps;
+            // its face, by the diffusion solution, about as bright at any depth near it. Over
+            // half the lumps' size, and more the lump's than the slab's, its finest structure
+            // was shaded too, dark pockets like cobbles.)
+            let h = lumps;
             let at = |e: Vector3<f64>| self.field.density(&(point + e * h)) - self.field.density(&(point - e * h));
             let g = Vector3::new(at(Vector3::x()), at(Vector3::y()), at(Vector3::z()));
-            let face = if g.norm() > 1e-9 { (lit * 0.4 - g.normalize() * 0.6).normalize() } else { lit };
-            let mu = toward.dot(&face).max(0.15 * toward.dot(&lit));
+            let face = if g.norm() > 1e-9 { (lit * 0.5 - g.normalize() * 0.5).normalize() } else { lit };
+            let mu = toward.dot(&face).max(0.25 * toward.dot(&lit));
             // Its whole column along its normal; and how deep the point is under the lit face
             // along the way to the sun, as a depth along the normal, so that what stands out of
             // the face towards the sun (a billow) is lit and what lies behind it is in its

@@ -140,7 +140,10 @@ pub struct Layout {
 
 impl Layout {
     /// The layout of `flat`, laid out as `buffers` (`Buffers::build`).
-    pub fn new(flat: &FlatScene, buffers: Buffers) -> Layout {
+    pub fn new(flat: &FlatScene, mut buffers: Buffers) -> Layout {
+        // The records unpacked are the GPU's set-up's; on the CPU, packed, they'd be a third
+        // copy of every primitive (1.1 GB of a landscape's ten million).
+        buffers.prim_records = Vec::new();
         let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
         let bounds = |k: usize| flat.shapes[k].0.geometry.bounds();
         let bounded = |b: &crate::shapes::bbox::BBox| (b.min.coords - b.max.coords).iter().all(|d| d.is_finite() && *d <= 0.);

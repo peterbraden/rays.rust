@@ -3105,6 +3105,16 @@ Left, by what they would recover:
   (block RMS 0.20 between them; 2.66 from shading every hit). `RAYS_COARSE_BAKE=0` for none.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
+- Where the memory goes (aerial landscape, 9.85 million primitives; sizes from the
+  structures): the flat scene's f64 `Prim`s 1.58 GB, its tree 0.66, materials, faces, emitters
+  and covers 0.58; the kernels' packed primitives 1.27, their records unpacked 1.10 (for the
+  GPU's set-up; built by `collect` then grown, so reserved twice over, though the unwritten half
+  was never resident) and their nodes 0.75. On the CPU the records and the flat tree are dropped
+  once the buffers are built (`Layout::new`, `BinaryBvh::release` in `main.rs`), and the records
+  are sized before they are filled: the render's footprint 8.22 GB to 6.42, the picture the
+  same bit for bit. The peak (8.47 GB, while the buffers are built: the flat scene, the records
+  and the packed copy at once) is unchanged; next, the records packed as they are made, and the
+  f64 `Prim`s (the host's refinement of hits) dropped for the packed ones where f32 will do.
 
 ## 21. Host vertices' shadow rays traced on the device
 

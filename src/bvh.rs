@@ -196,6 +196,12 @@ fn surface_area(b: &BBox) -> f64 {
 }
 
 impl BinaryBvh {
+    /// Free the nodes once a copy of them is all that is traversed (the kernels' on the CPU,
+    /// `kernels::Buffers`); the tree is then empty.
+    pub fn release(&mut self) {
+        self.nodes = Vec::new();
+    }
+
     /// The nodes as data, for uploading to a GPU (`gpu`): each node's bounds, then for a leaf
     /// the index of its first item and how many, for an interior node the index of its second
     /// child (the first follows it) and 0.

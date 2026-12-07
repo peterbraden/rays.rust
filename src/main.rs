@@ -547,6 +547,10 @@ fn main() {
     if flat.is_some() && !on_gpu {
         lap(&mut run, "kernel buffers", buffers_start);
     }
+    // The kernels traverse their own copy of the tree; nothing builds buffers from it again.
+    if let (Some(f), Some(_)) = (flat.as_mut(), buffers.as_ref()) {
+        f.bvh.release();
+    }
     if !on_gpu && buffers.is_none() {
         eprintln!("Nothing can render this scene");
         std::process::exit(1);

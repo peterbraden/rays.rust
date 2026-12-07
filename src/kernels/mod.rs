@@ -482,7 +482,8 @@ pub(crate) fn gpu_nodes(exported: &[(crate::shapes::bbox::BBox, u32, u32)]) -> R
 /// The shader's inputs, built on the CPU (`Buffers::build`).
 pub struct Buffers {
     pub params: Params,
-    /// The primitives as the shader reads them (`pathtrace::pack_prims`), and as records.
+    /// The primitives as the shader reads them (`pathtrace::pack_prims`), and as records, for the
+    /// GPU's set-up (emptied on the CPU, `Layout::new`).
     pub prims: Vec<pathtrace::glam::Vec4>,
     pub prim_records: Vec<GpuPrim>,
     pub nodes: Vec<GpuNode>,
@@ -692,9 +693,12 @@ impl Buffers {
             }
             g
         };
-        let mut prims: Vec<GpuPrim> = flat.prims.par_iter().enumerate().map(|(i, p)| {
+        // Sized for all that follows, so the planes, shapes and prototypes don't double it.
+        let all = flat.prims.len() + flat.planes.len() + flat.shapes.len() + flat.prototypes.iter().map(|p| p.prims.len()).sum::<usize>() + 1;
+        let mut prims: Vec<GpuPrim> = Vec::with_capacity(all);
+        prims.par_extend(flat.prims.par_iter().enumerate().map(|(i, p)| {
             to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
-        }).collect();
+        }));
         // The sea's triangles take their normal from the waves (`pathtrace::normals`).
         if let Some((_, m)) = flat.sea {
             for (i, g) in prims.iter_mut().enumerate() {

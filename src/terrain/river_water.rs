@@ -622,15 +622,21 @@ impl FallOptics {
 
     pub fn sideways(&self, p: &Vector3<f64>) -> f64 { (p - self.lip).dot(&self.across) }
 
-    /// How much of the curtain at `p`, `z` below the lip, is water for being near its edges: all
-    /// of it in the middle half of its width, thinning to none at its edge, the line between
-    /// wandering with noise down the fall (a model choice: a fall's edges fray into strands and
-    /// drops; cut straight, it was a band like a spillway's).
+    /// How much of the curtain at `p`, `z` below the lip, is water for being near its edges:
+    /// all of it across the lip, the water leaving it whole from bank to bank; then fraying as
+    /// it falls, by its break-up length all of it in the middle half of its width, thinning to
+    /// none at its edge, the line between wandering with noise down the fall (a model choice: a
+    /// fall's edges fray into strands and drops; cut straight, it was a band like a
+    /// spillway's; frayed from the lip, the sheet under it was open at its sides, as no water
+    /// leaving a lip is).
     fn edge(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let half = self.half + crate::terrain::rivers::SPREAD * z;
         let y = self.sideways(p);
+        let frayed = smoothstep(0., self.jet.breakup, z);
+        if frayed <= 0. { return 1.; }
         let wander = self.noise.fbm(y.signum() * 2.3 + 0.7, z / 5., 0.41, 3, 0.5, 2.) - 0.5;
-        1. - smoothstep(0.5, 1., y.abs() / half.max(0.1) + 0.5 * wander)
+        let from = 1. - 0.5 * frayed;
+        1. - smoothstep(from, 1. + 0.5 * (1. - frayed), y.abs() / half.max(0.1) + 0.5 * wander * frayed)
     }
 
     /// The ropes the water falls in at `p`, 0 (between them) to 1 (in one's core), about
@@ -815,6 +821,18 @@ impl FallOptics {
     }
 }
 
+/// How far light crossing a fall's glassy sheet is turned by its ripples, radians (a standard
+/// deviation either way; `FallingWater`).
+const RIPPLE_REFRACTION: f64 = 0.1;
+
+/// Two independent standard normal numbers (Box and Muller).
+fn gaussian_pair() -> (f64, f64) {
+    let (u, v) = (rand().max(1e-12), rand());
+    let r = (-2. * u.ln()).sqrt();
+    let a = std::f64::consts::TAU * v;
+    (r * a.cos(), r * a.sin())
+}
+
 /// A waterfall's falling water, as its hydraulics make it (`FallOptics`): a ray that misses
 /// its drops passes on; one that meets its water is reflected by its surface, or passes
 /// straight through, or is diffused back or on through it by its bubbles, translucent as a
@@ -847,7 +865,18 @@ impl MaterialModel for FallingWater {
         }
         // (The rest, 1 - specular, shared as the slab shares it.)
         if u < l.specular + (1. - l.specular) * l.direct {
-            return on(Color::new(l.clear[0], l.clear[1], l.clear[2]).as_reflectance());
+            // Through it unscattered, but refracted by its rippled, striated surfaces, a tenth
+            // of a radian or so either way (water's (n - 1) of slopes of a tenth to a third, at
+            // each face), so what is behind is seen smeared, as through any falling water. (Passed
+            // straight on, the rock showed sharp through the glassy sheet, as gaps in it.)
+            let d = r.rd.normalize();
+            let a = if d.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() };
+            let (e1, e2) = (d.cross(&a).normalize(), d.cross(&d.cross(&a)).normalize());
+            let (g1, g2) = gaussian_pair();
+            let rd = (d + (e1 * g1 + e2 * g2) * RIPPLE_REFRACTION).normalize();
+            let ro = p + rd * 2. * crate::material::functions::surface_offset(intersection, s);
+            let attenuate = Color::new(l.clear[0], l.clear[1], l.clear[2]).as_reflectance();
+            return ScatteredRay { emit: Color::black(), attenuate, light_sampling: crate::material::model::LightSampling::None, ray: Some(Ray { ro, rd }) };
         }
         // Diffused: back from its near side or on from its far side, by the shares of the
         // light the slab scatters.
@@ -971,6 +1000,27 @@ mod tests {
             }
             assert!((flux / 3.3 - 1.).abs() < 0.1, "{} {}", z, flux);
         }
+    }
+
+    #[test]
+    fn test_a_fall_leaves_its_lip_whole_from_bank_to_bank() {
+        // Under the lip there is water all the way across, to its very edges; its edges fray
+        // only as it falls.
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.).with_turbulence(0.03, 0.);
+        let o = FallOptics {
+            frame, top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(5),
+            lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+        };
+        for k in 0..=60 {
+            let y = -2.99 + 5.98 * k as f64 / 60.;
+            for z in [0.01, 0.1, 0.3] {
+                let p = Vector3::new(y, -z, 0.);
+                assert!(o.water(&p) && o.cover(&p) > 0.99, "{} {} {}", y, z, o.cover(&p));
+            }
+        }
+        let frayed = (0..60).filter(|&k| !o.water(&Vector3::new(-3.1 + 0.1 * k as f64, -3. * jet.breakup, 0.))).count();
+        assert!(frayed > 0);
     }
 
     #[test]

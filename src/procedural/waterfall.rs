@@ -41,14 +41,16 @@ pub const DROPS_SPREAD: f64 = 0.05;
 /// How far the ropes stand out of the cloud of drops, as a share of its width, the strongest
 /// furthest forward (a model choice: without it the cloud's face was smooth, lit evenly as a
 /// screen is).
-const LUMPS: f64 = 1.2;
+const LUMPS: f64 = 0.4;
+/// How strongly the broken jet's water keeps to the sheet's strands (`FallOptics::packets`).
+const STRANDS_BROKEN: f64 = 0.5;
 /// How much of the mean water the strands, packets and billows together gather at most, and
 /// the mean of their product so capped (`gathered`; the product's distribution's, for uniform
 /// shares, by sampling: `test_gathered_water_keeps_its_mean`). Uncapped the most was nine
 /// times the mean, met where three maxima coincide, and the walk through the drops took nine
 /// times the steps it needed; capped at three, a twentieth of the water is moved.
 const GATHERED: f64 = 3.;
-const GATHERED_MEAN: f64 = 0.949;
+const GATHERED_MEAN: f64 = 0.991;
 
 /// The share of the mean water at a point, from the strands', packets' and billows' factors'
 /// product `f`: capped, and scaled so its mean stays one.
@@ -57,7 +59,7 @@ fn gathered(f: f64) -> f64 { f.min(GATHERED) / GATHERED_MEAN }
 /// The billows' size, metres, and how much of the water they gather into their middles (a
 /// factor 1 - c to 1 + c across them; model choices).
 const BILLOW: f64 = 0.6;
-const BILLOW_CONTRAST: f64 = 0.6;
+const BILLOW_CONTRAST: f64 = 0.8;
 /// How far forward of their tails the packets' heads stand, as a share of the cloud's width (a
 /// model choice).
 const HEADS: f64 = 1.5;
@@ -268,7 +270,7 @@ impl Drops {
 
     /// How far the billows push the cloud's face, metres, `z` below the lip: some decimetres
     /// from where it breaks, more as it thickens.
-    fn billows(&self, z: f64) -> f64 { 0.6 * (0.15 + self.width(z)) }
+    fn billows(&self, z: f64) -> f64 { 0.9 * (0.15 + self.width(z)) }
 
     fn bound(&self, z: f64) -> f64 {
         let (water, mist) = self.peaks(z);
@@ -305,6 +307,10 @@ impl crate::volume::DensityField for Drops {
                 // lit on top and shaded under (as a sawtooth in the water alone, the heads were
                 // streaks).
                 let (strands, head) = f.optics.packets(y, z, 0., rope);
+                // Half as strong as on the sheet: broken, the water heaps in billows more than it
+                // runs in strands (at full strength, with the ropes standing out of it, it was
+                // ropy where photographs show it heaped).
+                let strands = 1. + STRANDS_BROKEN * (strands - 1.);
                 let out = out - HEADS * w * (head - 1. / (PACKET_CONTRAST + 1.));
                 // And billows: the water gathered into rounded clumps of many sizes, pushing the
                 // cloud's face in and out, so it is fluffy, not only streaked (by streaks alone,
@@ -392,6 +398,7 @@ mod tests {
             let (y, z) = (6. * r() - 3., 5. + 12. * r());
             let rope = fall.optics.rope(y, z);
             let (strands, _) = fall.optics.packets(y, z, 0., rope);
+            let strands = 1. + super::STRANDS_BROKEN * (strands - 1.);
             let b = super::Drops::new(fall.clone()).billow(y, z, 2. * r() - 1.);
             sum += super::gathered(strands * (1. - super::BILLOW_CONTRAST + 2. * super::BILLOW_CONTRAST * b));
         }

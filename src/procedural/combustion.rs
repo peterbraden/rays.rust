@@ -62,25 +62,38 @@ const SMAGORINSKY: f64 = 0.17;
 const WALL_ITERATIONS: usize = 30;
 const WALL_TOLERANCE: f64 = 1e-3;
 
-/// How far from a solid fuel's surface the flame's heat is looked for, in cells: about a
-/// flame's standoff from a burning surface (a few millimetres in a boundary layer).
-const FLAME_STANDOFF: usize = 3;
-/// The share of a solid fuel's surface given off with no flame near (a pilot, which lights it),
-/// and the flame's temperature at which it is given off in full, K.
+/// How far from a solid fuel's surface the flame's heat is looked for, m. A flame stands a few
+/// millimetres off a burning surface, in its boundary layer, finer than the grid: on the grid
+/// the flame sheet lies where the vapour has mixed with enough air, centimetres out.
+const FLAME_REACH: f64 = 0.03;
+/// The share of a solid fuel's surface given off before it is lit (a pilot, which lights it),
+/// the flame's temperature that lights it in full, K, and how long a lit surface stays lit
+/// with no flame against it, s (its char glowing, its heat soaked into the wood).
 const FLAME_PILOT: f64 = 0.2;
 const FLAME_FULL: f64 = 1600.;
+const STAYS_LIT: f64 = 2.;
 
-/// How fast a solid fuel's surface gives off vapour, as a share of `blowing`, with gas at `t`
-/// (K) near it: as fast as the flame heats it (a burning surface's mass loss is its heat flux
-/// over the heat to gasify it, Spalding's B number; D. Drysdale, "An Introduction to Fire
-/// Dynamics", 2011, ch. 5), the flux there as the flame's excess over the surface's
-/// temperature. So where the surface's own vapour smothers it, too rich to burn, it slows,
-/// and where flames lap it, it speeds: the fire spreads over it, and keeps air in its flames,
-/// where giving off fuel everywhere wrapped a ball in a fuel-rich shroud that made smoke.
-/// `patches` vary it over the surface, flaring.
-fn flame_driven(patches: f64, t: f64, surface: f64) -> f64 {
+/// How far alight a solid fuel's surface is (0 to 1), `lit` before a step of `dt` with gas at
+/// `t` (K) within `flame_reach` of it, at `surface` K itself: lit by flame against it, by the
+/// flame's excess over the surface's temperature, and staying lit for `STAYS_LIT` once the
+/// flame has gone, held up by its own glowing char and the heat in the wood.
+fn lit(lit: f64, dt: f64, t: f64, surface: f64) -> f64 {
     let heated = ((t - surface) / (FLAME_FULL - surface)).clamp(0., 1.);
-    (0.5 + patches) * (FLAME_PILOT + (1. - FLAME_PILOT) * heated) / 1.5
+    (lit * (-dt / STAYS_LIT).exp()).max(heated)
+}
+
+/// How fast a solid fuel's surface gives off vapour, as a share of `blowing`, as far as it is
+/// `lit`: a surface flaming in full gives off wood's own rate (`blowing`), one not yet lit a
+/// pilot's share of it. A burning surface's mass loss is the heat flux into it over the heat to
+/// gasify it (Spalding's B number; D. Drysdale, "An Introduction to Fire Dynamics", 2011, ch.
+/// 5): from the flame, and on a large fuel from its radiation and its own glowing char, which
+/// keep it burning where cold air sweeps the flame off it, as flames leave a ball's sides and
+/// underside. So the fire spreads over the surface from where it is lit, and keeps air in its
+/// flames, where giving off fuel everywhere at once wrapped a ball in a fuel-rich shroud that
+/// made smoke. `patches` vary it over the surface, flaring, about a mean of one: their mean
+/// is about the share flaming, `coverage`.
+fn flame_driven(patches: f64, coverage: f64, lit: f64) -> f64 {
+    (0.5 + patches) * (FLAME_PILOT + (1. - FLAME_PILOT) * lit) / (0.5 + coverage)
 }
 
 /// A log of fuel: a cylinder from `a` to `b`, in the fire's frame (the bed's centre at the
@@ -397,6 +410,8 @@ pub struct Combustion {
     /// The solid cells beside the gas, each with its open neighbours across a face: given the
     /// mean of theirs before advection (`Combustion::extend_into_walls`).
     rim: Vec<(usize, Vec<usize>)>,
+    /// How far alight each of a shape's burning surfaces' cells is (`lit`; empty for logs).
+    lit: Vec<f64>,
     /// The cells within two of the solid (`Combustion::advect_traced`; empty if none).
     near_wall: Vec<bool>,
     noise: PerlinNoise,
@@ -425,6 +440,7 @@ impl Combustion {
             sources: vec![],
             solid: vec![],
             rim: vec![],
+            lit: vec![],
             near_wall: vec![],
             noise: PerlinNoise::with_seed(params.seed),
             time: 0.,
@@ -433,6 +449,9 @@ impl Combustion {
         // The burning surfaces.
         sim.sources = sim.params.fuel.sources(&sim.fuel, sim.corner());
         sim.solid = sim.params.fuel.solid(&sim.fuel, sim.corner());
+        if matches!(sim.params.fuel, Fuel::Shape { .. }) {
+            sim.lit = vec![0.; sim.sources.len()];
+        }
         let field = &sim.fuel;
         let solid = &sim.solid;
         sim.rim = (0..solid.len()).filter(|&n| solid[n]).filter_map(|n| {
@@ -507,6 +526,11 @@ impl Combustion {
             *out = value;
             *b = (lo, hi);
         });
+        // With a solid fuel the velocities are carried plainly, semi-Lagrangian: MacCormack's
+        // sharper flow, its vortices too fine for the cell-centred traces the scalars follow,
+        // made fuel there (a burning ball released twice the heat its fuel held, by 2 s; with
+        // the velocities carried plainly it released what it held).
+        let plain = !self.solid.is_empty();
         let mut result = forward.clone();
         result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
             if fixed(n) {
@@ -514,7 +538,7 @@ impl Combustion {
             }
             let back = forward.sample(&self.trace(&f.position(n), -dt));
             let (lo, hi) = bounds[n];
-            *out = if self.near_wall.get(n) == Some(&true) {
+            *out = if self.near_wall.get(n) == Some(&true) || plain {
                 forward.data[n]
             } else {
                 (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi)
@@ -708,19 +732,25 @@ impl Combustion {
         let source_heat = p.source_temperature - AMBIENT;
         let t = self.time;
         let driven = matches!(p.fuel, Fuel::Shape { .. });
-        let flaming: Vec<f64> = self.sources.par_iter().map(|(n, out, _)| {
+        let flaming: Vec<(f64, f64)> = self.sources.par_iter().enumerate().map(|(m, (n, out, _))| {
             let at = self.fuel.position(*n);
             let x = (at + corner) / p.patch;
             // Patches wandering over the wood, and flaring.
             let f = 0.5 + 0.5 * self.noise.fbm(x.x, x.y + 0.3 * t, x.z + 0.5 * t, 2, 0.5, 2.0) * 1.6;
             let patches = smoothstep(1. - p.coverage - 0.1, 1. - p.coverage + 0.1, f);
             if !driven {
-                return patches;
+                return (patches, 0.);
             }
-            // The flame's heat reaching the surface: the hottest gas within a few cells of it.
-            let near = (1..=FLAME_STANDOFF).map(|k| self.heat.sample(&(at + out * (k as f64 * p.cell)))).fold(0., f64::max);
-            flame_driven(patches, AMBIENT + near, p.source_temperature)
+            // The flame's heat reaching the surface: the hottest gas within its reach.
+            let steps = (FLAME_REACH / p.cell).ceil().max(1.) as usize;
+            let near = (1..=steps).map(|k| self.heat.sample(&(at + out * (k as f64 * p.cell)))).fold(0., f64::max);
+            let alight = lit(self.lit[m], dt, AMBIENT + near, p.source_temperature);
+            (flame_driven(patches, p.coverage, alight), alight)
         }).collect();
+        if driven {
+            self.lit = flaming.iter().map(|f| f.1).collect();
+        }
+        let flaming = flaming.into_iter().map(|f| f.0);
         for ((n, _, area), f) in self.sources.iter().zip(flaming) {
             if f <= 0. {
                 continue;
@@ -1248,6 +1278,9 @@ impl Combustion {
                 bytes.extend_from_slice(&(*x as f32).to_le_bytes());
             }
         }
+        for x in &self.lit {
+            bytes.extend_from_slice(&(*x as f32).to_le_bytes());
+        }
         let tmp = path.with_extension("partial");
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, path)
@@ -1256,7 +1289,7 @@ impl Combustion {
     fn load(params: CombustionParams, path: &std::path::Path) -> std::io::Result<Combustion> {
         let mut sim = Combustion::new(params);
         let bytes = std::fs::read(path)?;
-        let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].into_iter().chain(sim.texture.iter()).map(|f| f.data.len()).sum();
+        let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].into_iter().chain(sim.texture.iter()).map(|f| f.data.len()).sum::<usize>() + sim.lit.len();
         if bytes.len() != 8 + 4 * cells {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
         }
@@ -1266,6 +1299,9 @@ impl Combustion {
             for x in f.data.iter_mut() {
                 *x = words.next().unwrap();
             }
+        }
+        for x in sim.lit.iter_mut() {
+            *x = words.next().unwrap();
         }
         Ok(sim)
     }

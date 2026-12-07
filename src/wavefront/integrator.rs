@@ -408,6 +408,7 @@ impl<'a> Kernels<'a> {
     // (Never inlined: a profiler collects inside it, `--toggle-collect=*Kernels*batch*`.)
     #[inline(never)]
     fn batch<M: pathtrace::Media>(&self, wanted: &[(u32, u32, u32)]) -> (Vec<(u32, Color, u64)>, f64, Stats) {
+        let _tracing = crate::path::Batch::begin();
         if self.flat.all_host {
             return self.batch_host(wanted);
         }

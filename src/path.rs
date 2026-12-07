@@ -15,11 +15,10 @@
 //! The kernels' record stays the truth for what it holds: on the GPU a path takes bounces on
 //! the device between the host's visits, which change it.
 //!
-//! Where this is going (plan.md section 15, step 3): the hand-offs between one vertex and the
-//! next (`HANDOFFS`) become values the integrator carries, as the kernels' record already
-//! carries them. The probes' shares have: a medium's vertex returns them with its ray
-//! (`LightSampling::Probed`), and the integrator lends them to the vertex the ray reaches while
-//! it shades it (`arriving`), where they were found by matching the ray exactly before.
+//! Nothing passes from one vertex to the next through a thread-local: what a vertex sends the
+//! next (the probes' shares, whether it sampled the lights) the integrator carries with the
+//! ray, as the kernels' record does, and lends to the next vertex only while shading it
+//! (`arriving`, `LENT_TO_A_VERTEX`).
 
 use crate::geometry::Pcg32;
 use std::cell::Cell;
@@ -108,22 +107,46 @@ impl HostOnly {
     }
 }
 
-thread_local! {
-    /// What the vertex being shaded was sent by the one its ray left (`arriving`): its share
-    /// of the sunlight it gathers, and a sea's of the sun's glitter.
-    static ARRIVING: Cell<(f64, f64)> = const { Cell::new((1., 1.)) };
+/// What the vertex being shaded is told of the one its ray left, which the integrator carries
+/// with the ray (in `trace`, as its `prior`; in the kernels, in the path's record) and lends
+/// to the vertex while shading it (`arriving`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arriving {
+    /// Its share of the sunlight it gathers, and a sea's of the sun's glitter, against the
+    /// probes the vertex the ray left sent (`LightSampling::Probed`).
+    pub sun_share: f64,
+    pub glint_share: f64,
+    /// Whether the vertex the ray left sampled the scene's point lights, which count glowing
+    /// lava's light (`terrain::eruption::ActiveLava::lights`): not a camera ray, a specular
+    /// bounce, or one that sampled only distant lights.
+    pub lights_sampled: bool,
 }
 
-/// Run `f`, the shading of a vertex reached by a ray that left a vertex which sampled the
-/// lights as `prior` (the integrator's, carried with the ray): with that vertex's probes'
-/// shares (`LightSampling::Probed`) lent to it. Elsewhere, and for any other `prior`, a
-/// vertex takes all of its sunlight and glitter.
-pub fn arriving<R>(prior: crate::material::model::LightSampling, f: impl FnOnce() -> R) -> R {
-    let shares = match prior {
-        crate::material::model::LightSampling::Probed { sun_share, glint_share } => (sun_share, glint_share),
-        _ => (1., 1.),
-    };
-    let was = ARRIVING.with(|a| a.replace(shares));
+impl Arriving {
+    /// A ray from a vertex that sent no probes and sampled no lights (a camera's).
+    pub const NONE: Arriving = Arriving { sun_share: 1., glint_share: 1., lights_sampled: false };
+
+    /// A ray from a vertex that sampled the lights as `prior`.
+    pub fn after(prior: crate::material::model::LightSampling) -> Arriving {
+        use crate::material::model::LightSampling;
+        let (sun_share, glint_share) = match prior {
+            LightSampling::Probed { sun_share, glint_share } => (sun_share, glint_share),
+            _ => (1., 1.),
+        };
+        let lights_sampled = matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. });
+        Arriving { sun_share, glint_share, lights_sampled }
+    }
+}
+
+thread_local! {
+    /// What the vertex being shaded is told of the one its ray left (`arriving`).
+    static ARRIVING: Cell<Arriving> = const { Cell::new(Arriving::NONE) };
+}
+
+/// Run `f`, the shading of a vertex, told `what` of the vertex its ray left. Elsewhere a vertex
+/// is told `Arriving::NONE`: all of its sunlight and glitter, no lights sampled.
+pub fn arriving<R>(what: Arriving, f: impl FnOnce() -> R) -> R {
+    let was = ARRIVING.with(|a| a.replace(what));
     let r = f();
     ARRIVING.with(|a| a.set(was));
     r
@@ -132,13 +155,18 @@ pub fn arriving<R>(prior: crate::material::model::LightSampling, f: impl FnOnce(
 /// The share of the sunlight a vertex in a medium gathers, against the probe the vertex its
 /// ray left sent (`VolumeMaterial::sun_probe`).
 pub fn sun_share() -> f64 {
-    ARRIVING.with(|a| a.get().0)
+    ARRIVING.with(|a| a.get().sun_share)
 }
 
 /// The share of the sun's glitter a sea counts, against the glitter probe the vertex its ray
 /// left sent (`VolumeMaterial::glitter_probe`).
 pub fn glint_share() -> f64 {
-    ARRIVING.with(|a| a.get().1)
+    ARRIVING.with(|a| a.get().glint_share)
+}
+
+/// Whether the vertex the ray being shaded left sampled the point lights (`Arriving`).
+pub fn lights_sampled() -> bool {
+    ARRIVING.with(|a| a.get().lights_sampled)
 }
 
 thread_local! {
@@ -189,18 +217,16 @@ pub const PATH_STATE: &[(&str, &str)] = &[
     ("src/material/ggx.rs", "PATH_SCATTERED"),
 ];
 
-/// Thread-locals that hand something from one vertex to the next, or from the integrator to
-/// the vertex it is shading, not yet in `State`: to become values the integrator carries.
-pub const HANDOFFS: &[(&str, &str)] = &[
-    ("src/shapes/leaving.rs", "FROM"),
-    ("src/material/functions.rs", "DEFERRED"),
-    ("src/terrain/eruption.rs", "LIGHTS_SAMPLED"),
-];
-
-/// Thread-locals that the integrator sets for the vertex it is shading from what it carries
-/// with the path, and clears after: to become arguments of the shading.
+/// Thread-locals that the integrator sets from what it carries with the path for one vertex's
+/// shading or one ray's tracing, and restores after (`with`-style), so nothing passes through
+/// them from one vertex to the next: what the vertex is told of the one before (`arriving`),
+/// the vertex the rays traced leave (`shapes::leaving::with`), and where a vertex's kept shadow
+/// rays go (`material::functions::deferring`). To become arguments where the code they pass
+/// through can take them (into `shaders/shared`, which can't hold thread-locals).
 pub const LENT_TO_A_VERTEX: &[(&str, &str)] = &[
     ("src/path.rs", "ARRIVING"),
+    ("src/shapes/leaving.rs", "FROM"),
+    ("src/material/functions.rs", "DEFERRED"),
 ];
 
 /// Thread-locals that aren't a path's: settings scoped to a call (`with`-style), caches and
@@ -209,6 +235,7 @@ pub const NOT_PATH_STATE: &[(&str, &str)] = &[
     ("src/volume.rs", "NO_PROBES"),
     ("src/scene.rs", "WITHOUT_LIGHT_BVH"),
     ("src/shapes/displaced.rs", "ROUGHLY"),
+    ("src/shapes/displaced.rs", "LAST_BASE"),
     ("src/scenefile.rs", "KEEP_OBJECTS"),
     ("src/scenefile.rs", "KEPT_OBJECTS"),
     ("src/procedural/cauliflower.rs", "FRONT_TREES"),
@@ -272,13 +299,13 @@ mod tests {
 
     #[test]
     fn test_every_thread_local_is_accounted_for() {
-        let listed: Vec<(String, String)> = PATH_STATE.iter().chain(HANDOFFS).chain(LENT_TO_A_VERTEX).chain(NOT_PATH_STATE)
+        let listed: Vec<(String, String)> = PATH_STATE.iter().chain(LENT_TO_A_VERTEX).chain(NOT_PATH_STATE)
             .map(|(f, n)| (f.to_string(), n.to_string())).collect();
         let found = thread_locals();
         let unlisted: Vec<_> = found.iter().filter(|t| !listed.contains(t)).collect();
         assert!(unlisted.is_empty(),
                 "thread-locals not accounted for in src/path.rs: {:?}. A path's state belongs in \
-                 `path::State` (and `PATH_STATE`); anything else in `HANDOFFS`, `LENT_TO_A_VERTEX` or `NOT_PATH_STATE`, \
+                 `path::State` (and `PATH_STATE`); anything else in `LENT_TO_A_VERTEX` or `NOT_PATH_STATE`, \
                  with a reason", unlisted);
         let gone: Vec<_> = listed.iter().filter(|t| !found.contains(t)).collect();
         assert!(gone.is_empty(), "listed in src/path.rs but no longer thread-locals: {:?}", gone);

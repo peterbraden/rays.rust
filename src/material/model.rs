@@ -189,7 +189,7 @@ pub trait MaterialModel: Sync{
     /// Whether `scatter`'s `emit` is always the light returned by `functions`' direct lighting
     /// (`direct_lighting`, `scatter_bsdf`), or nothing, unscaled: then the sun's and the sky's
     /// shadow rays can be kept and traced later, the light they bring taken back if blocked
-    /// (`functions::defer`). Not for a material that scales or builds its emit from such light
+    /// (`functions::deferring`). Not for a material that scales or builds its emit from such light
     /// (noise, layered, leaf, subsurface), which would take back the wrong amount.
     fn direct_emit(&self) -> bool { false }
 

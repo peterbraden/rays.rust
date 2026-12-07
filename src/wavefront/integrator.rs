@@ -761,24 +761,20 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     crate::volume::resume_path(p.volume.0, p.volume.1, p.scattered);
     crate::volume::set_diffused(p.diffused);
     crate::volume::at_vertex();
-    // (Whether the vertex the ray left counted the point lights, as `trace::trace_sample`.)
-    crate::terrain::eruption::set_lights_sampled(!p.specular && !p.directional);
     crate::geometry::begin_sampler(crate::sampler::SampleState::Sobol(p.sampler.clone()));
+    // Shaded told whether the vertex the ray left counted the point lights, as
+    // `trace::trace_sample` (`path::Arriving`; the host's vertices send no probes).
+    let arriving = crate::path::Arriving { lights_sampled: !p.specular && !p.directional, ..crate::path::Arriving::NONE };
     // Shaded from its vertices' covers if it has them (a landscape's ground), else by its material.
-    let mut deferred = Vec::new();
-    let from_covers = covered.and_then(|c| o.medium.scatter_covered(&p.ray, &shaded, c, s));
-    let interaction = match from_covers {
-        Some(x) => x,
-        None => {
-            let material = medium.material_at(hit.point);
-            if defer && material.direct_emit() {
-                crate::material::functions::defer();
+    let (interaction, mut deferred) = crate::path::arriving(arriving, || {
+        match covered.and_then(|c| o.medium.scatter_covered(&p.ray, &shaded, c, s)) {
+            Some(x) => (x, Vec::new()),
+            None => {
+                let material = medium.material_at(hit.point);
+                crate::material::functions::deferring(defer && material.direct_emit(), || material.scatter(&p.ray, &shaded, s))
             }
-            let x = material.scatter(&p.ray, &shaded, s);
-            deferred = crate::material::functions::take_deferred();
-            x
         }
-    };
+    });
     for d in &mut deferred {
         d.light = p.beta * d.light;
     }
@@ -833,7 +829,7 @@ pub struct HostVertex {
     pub diffused: bool,
     pub done: bool,
     /// Whether to keep its sun's and sky's shadow rays for the device to trace, where its
-    /// material allows (`functions::defer`); and after it, those kept, their light times the
+    /// material allows (`functions::deferring`); and after it, those kept, their light times the
     /// throughput, already in `l` unshadowed, also if the path ended here.
     pub defer: bool,
     pub deferred: Vec<crate::material::functions::Deferred>,

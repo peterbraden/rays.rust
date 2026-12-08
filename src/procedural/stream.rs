@@ -496,9 +496,12 @@ impl Bed {
         // The water enters over the middle four fifths of the channel's width.
         let rows: Vec<usize> = (0..nz).filter(|&j| (min.1 + (j as f64 + 0.5) * cell).abs() < 0.4 * r.width).collect();
         for &j in &rows { water.inflow[j] = discharge / (rows.len() as f64 * cell); }
-        // Long enough for the water to cross the reach three times at its mean speed.
+        // From near steady (its pools full, the flow over them), for long enough for the
+        // water to cross the reach twice at its mean speed.
+        let q = discharge / (rows.len() as f64 * cell);
+        water.start_near_steady(q, r.slope, |_, j| rows.contains(&j));
         let speed = ferguson_speed(ferguson_depth(discharge / r.width, r.slope, r.d84()), r.slope, r.d84()).max(0.3);
-        let until = 3. * self.length / speed + 10.;
+        let until = 2. * self.length / speed + 10.;
         let started = web_time::Instant::now();
         water.run(until);
         println!("Stream: {:.2} m³/s settled over {:.0} s in {} by {} cells of {:.0} mm in {:.1} s; {:.2} m³/s leaving",
@@ -786,17 +789,17 @@ mod measure {
         }).collect();
         let mut w = crate::procedural::shallow_water::ShallowWater::new(corners, nx, nz, cell, 0.03);
         w.inflow_slope = Some(r.slope);
-        for j in 0..nz { if (-half + (j as f64 + 0.5) * cell).abs() < 0.4 * r.width { w.inflow[j] = 0.9 / (0.8 * r.width); } }
-        let t = web_time::Instant::now();
-        let mut steps = 0;
-        for second in 0..20 {
-            let s0 = steps;
-            while w.time < (second + 1) as f64 { w.step(1.); steps += 1; }
-            let fastest = (0..nz).flat_map(|j| (0..nx).map(move |i| (i, j))).map(|(i, j)| { let (u, v) = w.velocity(i, j); ((u * u + v * v).sqrt(), w.depth(i, j)) })
-                .fold((0., 0.), |a, b| if b.0 > a.0 { b } else { a });
-            println!("t {} steps {} fastest {:.2} m/s at depth {:.4}, {:.1} ms a step", second + 1, steps - s0, fastest.0, fastest.1,
-                t.elapsed().as_secs_f64() * 1e3 / steps as f64);
-        }
+        let rows: Vec<usize> = (0..nz).filter(|&j| (-half + (j as f64 + 0.5) * cell).abs() < 0.4 * r.width).collect();
+        for &j in &rows { w.inflow[j] = 0.9 / (rows.len() as f64 * cell); }
+        w.start_near_steady(0.9 / (rows.len() as f64 * cell), r.slope, |_, j| rows.contains(&j));
+        let bad = w.state.iter().position(|s| s.iter().any(|v| !v.is_finite()));
+        println!("start: first non-finite {:?}", bad);
         println!("{} by {} cells", nx, nz);
+        let t = web_time::Instant::now();
+        for second in [10., 30., 60., 90.] {
+            w.run(second);
+            println!("t {} ({:.0} s): discharge along {:?}, volume {:.2}", second, t.elapsed().as_secs_f64(),
+                (0..nx).step_by(30).map(|i| (w.discharge(i) * 100.).round() / 100.).collect::<Vec<_>>(), w.volume());
+        }
     }
 }

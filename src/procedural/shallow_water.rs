@@ -85,10 +85,16 @@ fn minmod(a: f64, b: f64, c: f64) -> f64 {
     else { 0. }
 }
 
+/// Depths below which the velocity is desingularised (metres): films thinner than this move
+/// slower than their momentum over their depth (as their friction would hold them anyway).
+/// (At 0.1 mm, the reconstruction's thin films at the stones' edges ran at hundreds of metres a
+/// second, and the steps were a hundredth of what the flow itself needs.)
+const FILM: f64 = 5e-3;
+
 /// Velocity from momentum and depth, desingularised (Kurganov and Petrova's (2.17)).
 fn speed(h: f64, m: f64) -> f64 {
     let h4 = h.powi(4);
-    std::f64::consts::SQRT_2 * h * m / (h4 + h4.max(DRY.powi(4))).sqrt()
+    std::f64::consts::SQRT_2 * h * m / (h4 + h4.max(FILM.powi(4))).sqrt()
 }
 
 /// The one-sided values of a cell's state at its faces: west, east, south, north.
@@ -133,6 +139,48 @@ impl ShallowWater {
         for (s, &b) in self.state.iter_mut().zip(&self.centre) { *s = [level.max(b), 0., 0.]; }
     }
 
+    /// Start from near steady flow of `q` m²/s down x over the cells where `channel` is true:
+    /// every hollow filled to where it spills (Priority-Flood, draining across the downstream
+    /// edge), and in the channel the depth that discharge flows at uniformly on `slope` over
+    /// that, moving downstream; so a run settles in a few crossings rather than filling every pool from dry.
+    pub fn start_near_steady(&mut self, q: f64, slope: f64, channel: impl Fn(usize, usize) -> bool) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let (nx, nz) = (self.nx, self.nz);
+        // Levels as integers of micrometres, for the heap's order.
+        let key = |h: f64| (h * 1e6).round() as i64;
+        let mut filled = vec![f64::NAN; nx * nz];
+        let mut heap = BinaryHeap::new();
+        for j in 0..nz {
+            let k = j * nx + nx - 1;
+            filled[k] = self.centre[k];
+            heap.push(Reverse((key(filled[k]), k)));
+        }
+        while let Some(Reverse((_, k))) = heap.pop() {
+            let (i, j) = (k % nx, k / nx);
+            for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
+                if a >= nx || b >= nz { continue; }
+                let n = b * nx + a;
+                if !filled[n].is_nan() { continue; }
+                filled[n] = self.centre[n].max(filled[k]);
+                heap.push(Reverse((key(filled[n]), n)));
+            }
+        }
+        let depth = (q * self.manning / slope.max(1e-3).sqrt()).powf(0.6);
+        for j in 0..nz {
+            for i in 0..nx {
+                let k = j * nx + i;
+                if !channel(i, j) {
+                    self.state[k] = [filled[k], 0., 0.];
+                    continue;
+                }
+                let w = filled[k] + depth;
+                let h = w - self.centre[k];
+                self.state[k] = [w, q * (h / depth).min(1.), 0.];
+            }
+        }
+    }
+
     /// The water's volume, m³.
     pub fn volume(&self) -> f64 {
         self.state.iter().zip(&self.centre).map(|(s, b)| s[0] - b).sum::<f64>() * self.cell * self.cell
@@ -150,14 +198,22 @@ impl ShallowWater {
         let (nx, nz) = (self.nx, self.nz);
         (0..nz).into_par_iter().flat_map_iter(|j| (0..nx).map(move |i| (i, j))).map(|(i, j)| {
             let k = j * nx + i;
-            let q = u[k];
             let mut f = Faces::default();
             // A dry neighbour standing above this cell's water is a wall at its level: its
             // surface (its bed) is no slope of the water's (else still water against a stone
             // would be pushed at it).
-            let level = |n: usize| {
+            // The surface, and the velocities (not the momenta: a face whose depth is clamped
+            // to almost nothing kept its momentum, and their quotient ran at tens of metres a
+            // second; a velocity limited between its neighbours' can't).
+            let primitive = |n: usize| {
                 let o = u[n];
-                if q[0] - self.centre[k] >= DRY && o[0] - self.centre[n] < DRY && o[0] > q[0] { q } else { o }
+                let h = (o[0] - self.centre[n]).max(0.);
+                [o[0], speed(h, o[1]), speed(h, o[2])]
+            };
+            let q = primitive(k);
+            let level = |n: usize| {
+                let o = primitive(n);
+                if q[0] - self.centre[k] >= DRY && u[n][0] - self.centre[n] < DRY && o[0] > q[0] { q } else { o }
             };
             for v in 0..3 {
                 let sx = if i == 0 || i == nx - 1 { 0. } else {
@@ -193,6 +249,13 @@ impl ShallowWater {
             let (mut w2, mut w3) = (f.w[2][0], f.w[3][0]);
             fix(&mut w2, &mut w3, self.fz(i, j), self.fz(i, j + 1));
             f.w[2][0] = w2; f.w[3][0] = w3;
+            // Each face's momenta its depth times its velocities.
+            let beds = [self.fx(i, j), self.fx(i + 1, j), self.fz(i, j), self.fz(i, j + 1)];
+            for (face, b) in f.w.iter_mut().zip(beds) {
+                let h = (face[0] - b).max(0.);
+                face[1] *= h;
+                face[2] *= h;
+            }
             f
         }).collect()
     }
@@ -269,7 +332,11 @@ impl ShallowWater {
             let b = self.fx(i, j);
             if i == 0 {
                 let inside = faces[j * nx].w[0];
-                ShallowWater::flux(self.inflow_state(j, inside), inside, b, 1)
+                let (mut f, a) = ShallowWater::flux(self.inflow_state(j, inside), inside, b, 1);
+                // Exactly the discharge given (the scheme's flux from the inflow's state into a
+                // deep pool carried a fifth less).
+                if self.inflow[j] > 0. { f[0] = self.inflow[j]; }
+                (f, a)
             } else if i == nx {
                 // Leaving freely: the outside as the inside.
                 let inside = faces[j * nx + nx - 1].w[1];
@@ -422,8 +489,9 @@ mod tests {
         let normal = (q * n / s.sqrt()).powf(0.6);
         let h = sw.depth(nx / 2, 1);
         assert!((h / normal - 1.).abs() < 0.02, "{} {}", h, normal);
-        // Steady: as much leaves as enters.
-        assert!((sw.discharge(nx - 1) / (q * nz as f64 * dx) - 1.).abs() < 0.01);
+        // Steady: as much leaves as enters (measured within the edges, whose cells' flat
+        // reconstruction reads their momentum a little low).
+        assert!((sw.discharge(nx - 5) / (q * nz as f64 * dx) - 1.).abs() < 0.01, "{}", sw.discharge(nx - 5) / (q * nz as f64 * dx));
     }
 
     #[test]

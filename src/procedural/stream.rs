@@ -478,6 +478,28 @@ pub struct Flow {
     /// water has fallen free, m along its path (`falls`).
     pub sheet: Vec<f64>,
     pub fallen: Vec<f64>,
+    /// The jet each cell's water is in, where it is falling free or flying over the pool
+    /// below (`jets`).
+    pub jets: Vec<Option<Nappe>>,
+}
+
+/// A sheet of water leaving a crest: where it left it (x, z in the reach's frame) and at what
+/// level, its speed and heading then (a unit vector in x, z).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nappe {
+    pub origin: (f64, f64),
+    pub crest: f64,
+    pub speed: f64,
+    pub heading: (f64, f64),
+}
+
+impl Nappe {
+    /// The height of its upper surface over (x, z): falling from the crest as a projectile
+    /// launched level at its speed, `crest - g s² / 2V²`, s how far out along its heading.
+    pub fn height(&self, x: f64, z: f64) -> f64 {
+        let s = ((x - self.origin.0) * self.heading.0 + (z - self.origin.1) * self.heading.1).max(0.);
+        self.crest - G * s * s / (2. * self.speed.max(0.05).powi(2))
+    }
 }
 
 /// The finer grains' share of the median that sets the friction the solver's grid doesn't
@@ -536,7 +558,7 @@ impl Bed {
             if let Some(path) = &path { keep(path, &water.state.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()); }
         }
         let tu = crate::terrain::hydraulics::approach_turbulence(r.depth, r.slope, ferguson_speed(r.depth, r.slope, r.d84()));
-        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![], turbulence: tu, sheet: vec![], fallen: vec![] };
+        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![], turbulence: tu, sheet: vec![], fallen: vec![], jets: vec![] };
         flow.aerate();
         let falling = flow.sheet.iter().filter(|a| **a > 0.).count();
         let wet = (0..nx * nz).filter(|&k| flow.water.depth(k % nx, k / nx) > 1e-3).count();
@@ -668,6 +690,66 @@ impl Flow {
             aerated * AIR * depth[k]
         }).collect();
         self.fallen = fallen;
+        self.jets = self.nappes(&fall);
+    }
+
+    /// The jets leaving the crests: the shallow water equations, which hold the flow's
+    /// pressure hydrostatic, lay a sheet falling over a step down the step's face, where a real
+    /// one leaves the crest and flies clear of it, with air behind. Each cell where the water
+    /// falls (`fall` positive) takes the jet of the cell its water comes from most (by the flux
+    /// through the face between), or, where that one isn't in a jet, launches one from it: from
+    /// its centre, at its level and speed, along its flow. Cells of the pool below take the jet
+    /// on while it is still above their water: it flies over before it plunges in.
+    fn nappes(&self, fall: &[f64]) -> Vec<Option<Nappe>> {
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
+        let n = nx * nz;
+        let depth: Vec<f64> = (0..n).map(|k| w.depth(k % nx, k / nx)).collect();
+        let vel: Vec<(f64, f64)> = (0..n).map(|k| w.velocity(k % nx, k / nx)).collect();
+        let centre = |k: usize| (self.min.0 + ((k % nx) as f64 + 0.5) * cell, self.min.1 + ((k / nx) as f64 + 0.5) * cell);
+        // The neighbour each cell's water comes from most, if any comes in.
+        let source: Vec<Option<usize>> = (0..n).map(|k| {
+            let (i, j) = (k % nx, k / nx);
+            let mut best: Option<(usize, f64)> = None;
+            let mut consider = |m: usize, inward: f64| {
+                let flux = inward * depth[m];
+                if flux > 0. && depth[m] > 1e-3 && best.is_none_or(|b| flux > b.1) { best = Some((m, flux)); }
+            };
+            if i > 0 { consider(k - 1, vel[k - 1].0); }
+            if i + 1 < nx { consider(k + 1, -vel[k + 1].0); }
+            if j > 0 { consider(k - nx, vel[k - nx].1); }
+            if j + 1 < nz { consider(k + nx, -vel[k + nx].1); }
+            best.map(|b| b.0)
+        }).collect();
+        let mut jets: Vec<Option<Nappe>> = vec![None; n];
+        for _ in 0..4 * nx.max(nz) {
+            let next: Vec<Option<Nappe>> = (0..n).map(|k| {
+                let m = source[k]?;
+                if fall[k] > 0. {
+                    return Some(jets[m].unwrap_or_else(|| {
+                        let (u, v) = vel[m];
+                        let speed = u.hypot(v);
+                        Nappe { origin: centre(m), crest: w.state[m][0], speed, heading: if speed > 1e-6 { (u / speed, v / speed) } else { (1., 0.) } }
+                    }));
+                }
+                let jet = jets[m]?;
+                let (x, z) = centre(k);
+                (depth[k] > 1e-3 && jet.height(x, z) > w.state[k][0]).then_some(jet)
+            }).collect();
+            if next == jets { break; }
+            jets = next;
+        }
+        jets
+    }
+
+    /// The jet over (x, z) in the reach's frame, if water is flying there: its cell's.
+    pub fn nappe_at(&self, x: f64, z: f64) -> Option<Nappe> {
+        let w = &self.water;
+        if self.jets.is_empty() { return None; }
+        let i = ((x - self.min.0) / w.cell).floor();
+        let j = ((z - self.min.1) / w.cell).floor();
+        if i < 0. || j < 0. || i >= w.nx as f64 || j >= w.nz as f64 { return None; }
+        self.jets[j as usize * w.nx + i as usize]
     }
 
     /// The air the flow takes in and carries. Where rapid flow slows back below critical (the
@@ -767,29 +849,47 @@ impl Flow {
         0.75 * reduced / (1. + 0.75 * reduced)
     }
 
-    /// The water's surface as a mesh in the reach's frame mapped by `frame`: each grid corner
-    /// at the mean level of the wet cells about it, dipping just under the bed where all are
-    /// dry, so the water meets the stones it laps against; over the cells with water.
+    /// The water's surface as a mesh in the reach's frame mapped by `frame`, over the cells
+    /// with water, each cut into quads about `FINE` m across: its level between the grid's
+    /// corners, each at the mean level of the wet cells about it (dipping just under the bed
+    /// where all are dry, so the water meets the stones it laps against), raised where a jet
+    /// flies over it to the jet's surface (`Nappe::height`).
     pub fn surface(&self, frame: &crate::na::Affine3<f64>) -> crate::shapes::mesh::IndexedMesh {
         let w = &self.water;
         let (nx, nz, cell) = (w.nx, w.nz, w.cell);
         let wet = |i: usize, j: usize| w.depth(i, j) > 1e-3;
-        let positions = (0..(nz + 1) * (nx + 1)).map(|k| {
+        let corners: Vec<f64> = (0..(nz + 1) * (nx + 1)).map(|k| {
             let (i, j) = (k % (nx + 1), k / (nx + 1));
             let (mut sum, mut n) = (0., 0);
             for (a, b) in [(i.wrapping_sub(1), j.wrapping_sub(1)), (i, j.wrapping_sub(1)), (i.wrapping_sub(1), j), (i, j)] {
                 if a < nx && b < nz && wet(a, b) { sum += w.state[b * nx + a][0]; n += 1; }
             }
-            let y = if n > 0 { sum / n as f64 } else { w.corner(i, j) - 0.02 };
-            frame.transform_point(&crate::na::Point3::new(self.min.0 + i as f64 * cell, y, self.min.1 + j as f64 * cell)).coords
+            if n > 0 { sum / n as f64 } else { w.corner(i, j) - 0.02 }
+        }).collect();
+        let m = (cell / FINE).ceil().max(1.) as usize;
+        let (fx, fz) = (nx * m + 1, nz * m + 1);
+        let fine = cell / m as f64;
+        let positions = (0..fx * fz).map(|k| {
+            let (a, b) = (k % fx, k / fx);
+            let (i, j) = ((a / m).min(nx - 1), (b / m).min(nz - 1));
+            let (s, t) = ((a - i * m) as f64 / m as f64, (b - j * m) as f64 / m as f64);
+            let c = |di: usize, dj: usize| corners[(j + dj) * (nx + 1) + i + di];
+            let mut y = (c(0, 0) * (1. - s) + c(1, 0) * s) * (1. - t) + (c(0, 1) * (1. - s) + c(1, 1) * s) * t;
+            let (x, z) = (self.min.0 + a as f64 * fine, self.min.1 + b as f64 * fine);
+            if let Some(jet) = self.jets.get(j * nx + i).copied().flatten() { y = y.max(jet.height(x, z)); }
+            frame.transform_point(&crate::na::Point3::new(x, y, z)).coords
         }).collect();
         let mut triangles = vec![];
         for j in 0..nz {
             for i in 0..nx {
                 if !wet(i, j) { continue; }
-                let k = j * (nx + 1) + i;
-                triangles.push([k, k + 1, k + nx + 2]);
-                triangles.push([k, k + nx + 2, k + nx + 1]);
+                for b in j * m..(j + 1) * m {
+                    for a in i * m..(i + 1) * m {
+                        let k = b * fx + a;
+                        triangles.push([k, k + 1, k + fx + 1]);
+                        triangles.push([k, k + fx + 1, k + fx]);
+                    }
+                }
             }
         }
         crate::shapes::mesh::IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }
@@ -915,6 +1015,10 @@ impl crate::material::model::MaterialModel for StreamWater {
         self.water(&intersection.point).sun_glint(r, intersection, s)
     }
 }
+
+/// How far apart the water surface's vertices are, m: fine enough to draw a jet's curve and
+/// the stones' wakes.
+const FINE: f64 = 0.025;
 
 /// How many distinct stone shapes a bed's stones are copies of.
 const SHAPES: usize = 12;
@@ -1042,7 +1146,7 @@ mod tests {
         let froude: Vec<f64> = (0..nx).map(|i| { let h = water.depth(i, 0); water.velocity(i, 0).0 / (G * h).sqrt() }).collect();
         let jump = (80..260).find(|&i| froude[i] > 1. && froude[i + 1] <= 1.).unwrap();
         let fr1 = froude[jump - 8];
-        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![], turbulence: 0.05, sheet: vec![], fallen: vec![] };
+        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![], turbulence: 0.05, sheet: vec![], fallen: vec![], jets: vec![] };
         flow.aerate();
         let taken: f64 = (80..260).map(|i| flow.entrained[i]).sum::<f64>() / (0.3 * dx);
         assert!((taken / jump_entrainment(fr1) - 1.).abs() < 0.2, "{} {} {}", taken, jump_entrainment(fr1), fr1);

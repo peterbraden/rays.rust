@@ -89,6 +89,22 @@ use crate::shapes::triangle::{SmoothTriangle, Triangle};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Which view of the scene rays meet: frame `k` of the camera path that what is seen at a
+/// level of detail was built for (the camera's `"views"`: a forest's trees, `forest::Stand`,
+/// and a displaced terrain's cells, `shapes::displaced`), or the last of its views where it
+/// has fewer. Shared by everything, so a frame is one view throughout; change it only between
+/// frames, as rays rendering meanwhile would see the scene change under them.
+pub fn show_view(k: usize) {
+    VIEW.store(k, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The view `show_view` chose.
+pub fn current_view() -> usize {
+    VIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The most constituents a card keeps: a cluster of more is stood for by this many
 /// representatives (`represent`).
 pub const MAX_CONSTITUENTS: usize = 16;

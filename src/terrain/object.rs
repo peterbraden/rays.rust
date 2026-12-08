@@ -1705,7 +1705,11 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
     let coarse = |c: f64| (c / reach).round() * reach;
     let local = Local::under(frame, coarse(tx), coarse(tz));
     let (m, e) = (local.to_local(&middle), local.to_local(&end_at));
-    let reach = reach + (e.x - m.x).hypot(e.z - m.z);
+    let views = camera["views"].as_array().map_or(0f64, |a| a.iter().map(|v| {
+        let v = local.to_local(&SceneFile::parse_vec3(v));
+        (v.x - m.x).hypot(v.z - m.z)
+    }).fold(0., f64::max));
+    let reach = reach + (e.x - m.x).hypot(e.z - m.z).max(views);
     // Patches k = 0 (finest) to n - 1: cells finest * 2^k, half-widths cells / 2 of them; a
     // single patch is cut to the reach.
     let half = |k: usize| (cells / 2) as f64 * finest * (1u64 << k) as f64;
@@ -1722,6 +1726,10 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
     po["camera"]["lookat"] = json(local.to_local(&SceneFile::parse_vec3_def(camera, "lookat", middle)));
     po["camera"]["location"] = json(local.to_local(&middle));
     po["camera"]["up"] = json(local.axes.transpose() * SceneFile::parse_vec3_def(camera, "up", Vector3::y()));
+    // A preview's camera path (`"views"`), each eye in the frame too.
+    if let Some(views) = camera["views"].as_array() {
+        po["camera"]["views"] = Value::Array(views.iter().map(|v| json(local.to_local(&SceneFile::parse_vec3(v)))).collect());
+    }
     let mut matrix = crate::na::Matrix4::identity();
     matrix.fixed_view_mut::<3, 3>(0, 0).copy_from(&local.axes);
     matrix.fixed_view_mut::<3, 1>(0, 3).copy_from(&local.origin);

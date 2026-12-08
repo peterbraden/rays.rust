@@ -382,6 +382,10 @@ struct RaycastArgs {
     ///Frames a second of a .gif or .mp4
     #[arg(long, default_value_t = 12)]
     fps: usize,
+
+    ///Dice displaced terrain for each frame as a render would, rather than seeing its heightmap's cells (slower)
+    #[arg(long)]
+    diced: bool,
 }
 
 /// `rays raycast`: build the scene once, then raycast it from each camera of the path.
@@ -396,7 +400,8 @@ fn raycast(a: RaycastArgs) {
         .unwrap_or_else(|_| doc["camera"].clone());
     let path = raycaster::camera_path(&camera, a.frames, a.orbit, a.dolly);
     if a.frames > 1 {
-        // Every frame's eye, so forests build the levels each needs (`forest::Lod::eyes`).
+        // Every frame's eye, so forests build the levels each needs (`forest::Lod::eyes`) and
+        // displaced terrain chooses its dicing for each (`displaced::Detail::views`).
         doc["camera"]["views"] = path.iter().map(|c| c["location"].clone()).collect();
     }
     forest_cache(&mut doc, &a.scene);
@@ -414,11 +419,11 @@ fn raycast(a: RaycastArgs) {
     } else if joined {
         fail(format!("{}: a single frame is written as a .png", output));
     }
-    let rc = Raycaster::new(shading);
+    let rc = Raycaster { diced: a.diced, ..Raycaster::new(shading) };
     let mut total = 0.;
     for (k, cam) in path.iter().enumerate() {
         scene.camera = scenefile::SceneFile::parse_camera(cam.clone(), cols as u32, rows as u32);
-        rays::procedural::forest::show_view(k);
+        rays::shapes::lod::show_view(k);
         let t = Instant::now();
         let frame = raycaster::render_frame(&rc, &scene, cols, rows);
         let secs = t.elapsed().as_secs_f64();

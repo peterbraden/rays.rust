@@ -94,6 +94,19 @@ frames see the nearest trees in full) and 12 s once its trees were kept in the f
 (`.forest-cache` beside the scene, by default, 1.9 GB for this path), then 0.45 s a frame at
 480 by 270 on four cores.
 
+Displaced terrain (`"displacement"` on a `terrain`, and a full-scale landscape's patches) does
+the same: given the camera's `"views"`, it chooses each cell's dicing level and bumps for every
+frame (`displaced::Detail::views`), and in `lod` shading each cell is coloured by how many
+halvings coarser than its finest spacing it is diced for the frame shown (red the finest), so
+nested patches, whose cells differ in size, compare. The raycaster sees the ground at its
+heightmap's cells as ever, which is enough to show the levels; `--diced` dices it for each frame
+as a render would (tiles shared between frames that dice a cell and its neighbours alike), at a
+render's cost: for `displaced-terrain` at 480 by 270, 2 s a frame seen by its cells, and 2 to 4
+minutes diced (millions of vertices up the cliffs):
+
+    cargo run --release -- raycast demo/scenes/displaced-terrain.json --width 480 --height 270 \
+        --shading lod --frames 24 --dolly 0.2 --orbit 40 -o terrain-lod.gif
+
 ## A test: a forest from the air
 
 [`demo/scenes/forest-aerial.json`](../demo/scenes/forest-aerial.json): 243,016 trees of 14

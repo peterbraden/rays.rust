@@ -245,6 +245,11 @@ impl Geometry for Transform {
         self.item.intersects_range(&o, min * k, max * k).map(|i| self.to_world(r, i))
     }
 
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> {
+        let (o, k) = self.to_object_scaled(r);
+        self.item.level_of_detail(&o, min * k, max * k)
+    }
+
     fn occludes(&self, r: &Ray, min: f64, max: f64) -> bool {
         let (o, k) = self.to_object_scaled(r);
         self.item.occludes(&o, min * k, max * k)

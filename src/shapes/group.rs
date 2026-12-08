@@ -85,6 +85,13 @@ impl Geometry for Group {
         self.parts.iter().any(|p| p.occludes(r, min, max))
     }
 
+    /// The level of the part hit first.
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> {
+        let x = self.intersects_range(r, min, max)?;
+        let (part, _) = self.part(x.face)?;
+        part.level_of_detail(r, min, x.dist * (1. + 1e-9) + 1e-9)
+    }
+
     /// Every part, if every part flattens: each primitive with its part's face, and the part
     /// in the face's top bits, as `nearest` numbers hits.
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {

@@ -158,12 +158,16 @@ pub struct Detail {
     /// The direction towards the scene's sun, if it has one, for the shadows that relief
     /// casts (`parallax`).
     pub light: Option<Vector3<f64>>,
+    /// Along a camera path (an animation's frames, the camera's `"views"`): each frame's eye
+    /// and what it sees, the first usually the camera's. Each cell is diced for each frame as
+    /// for the camera, one view of the terrain a frame (`lod::show_view`). Empty for one camera.
+    pub views: Vec<(Vector3<f64>, Option<View>)>,
 }
 
 impl Default for Detail {
     fn default() -> Detail {
         Detail { eye: None, pixels: 1., max_level: 8, min_spacing: None, level: 4, view: None, offscreen: 1., instances: vec![],
-            bump: false, parallax: None, light: None }
+            bump: false, parallax: None, light: None, views: vec![] }
     }
 }
 
@@ -375,6 +379,40 @@ pub struct DisplacedTerrain {
     choice: Option<Choice>,
     /// Its own number (`TERRAINS`).
     id: u64,
+    /// Along a camera path (`Detail::views`), each frame's levels and bumps, and what they were
+    /// chosen from; empty for one camera, whose are `levels` and `residual`.
+    by_view: Vec<(Vec<u8>, Option<Residual>)>,
+    choices: Vec<Choice>,
+    /// Along a camera path, each cell's tiles, by the levels they were diced for
+    /// (`tile_key`): the cell's and its neighbours', which its edges follow, and its bump map's.
+    /// Frames that dice a cell alike share its tile.
+    shared: Vec<std::sync::Mutex<SharedTiles>>,
+}
+
+/// A cell's tiles diced along a camera path, by what they depend on.
+type SharedTiles = Vec<(TileKey, Arc<Tile>)>;
+
+/// An eye the terrain is diced for, and what it sees.
+type Eye = (Vector3<f64>, Option<View>);
+
+/// What a cell's tile depends on in a view: its level and its eight neighbours' (255 for none),
+/// then its bump map's level (255 for none).
+type TileKey = [u8; 10];
+
+/// A cell's tile: kept in the terrain's own cells, or shared among the views of a camera path.
+enum TileRef<'a> {
+    Kept(&'a Tile),
+    Shared(Arc<Tile>),
+}
+
+impl std::ops::Deref for TileRef<'_> {
+    type Target = Tile;
+    fn deref(&self) -> &Tile {
+        match self {
+            TileRef::Kept(t) => t,
+            TileRef::Shared(t) => t,
+        }
+    }
 }
 
 /// What a terrain's cells' levels are chosen from (`DisplacedTerrain::choose`): each cell's
@@ -620,18 +658,19 @@ impl DisplacedTerrain {
         // The camera as each copy of the terrain sees it, in the terrain's own frame (the
         // angle between pixels is the same there, under a uniform scale).
         let pixel_angle = detail.eye.map_or(0., |(_, a)| a);
-        let eyes: Vec<(Vector3<f64>, Option<View>)> = match detail.eye {
+        let eyes_from = |eye: Option<Vector3<f64>>, view: &Option<View>| -> Vec<(Vector3<f64>, Option<View>)> { match eye {
             None => vec![],
-            Some((eye, _)) if detail.instances.is_empty() => vec![(eye, detail.view.clone())],
-            Some((eye, _)) => detail.instances.iter().filter_map(|t| {
+            Some(eye) if detail.instances.is_empty() => vec![(eye, view.clone())],
+            Some(eye) => detail.instances.iter().filter_map(|t| {
                 let to_frame = t.try_inverse()?;
                 Some((to_frame.transform_point(&crate::na::Point3::from(eye)).coords,
-                    detail.view.as_ref().and_then(|v| v.through(&to_frame))))
+                    view.as_ref().and_then(|v| v.through(&to_frame))))
             }).collect(),
-        };
+        } };
+        let eyes = eyes_from(detail.eye.map(|(e, _)| e), &detail.view);
         // Each cell's level as the camera's pixels would have it (no finer than the finest
         // spacing), and whether every copy of it is out of view.
-        let wanted: Vec<(u8, bool)> = cell_bounds.par_iter().enumerate().map(|(k, b)| {
+        let wanted_from = |eyes: &[(Vector3<f64>, Option<View>)]| -> Vec<(u8, bool)> { cell_bounds.par_iter().enumerate().map(|(k, b)| {
             let (lo, hi) = grid.smooth_range(k % nx, k / nx);
             let extent = cell.max(hi - lo);
             let finest = (extent / min_spacing).log2().floor().max(0.) as u32;
@@ -648,7 +687,14 @@ impl DisplacedTerrain {
                 ((extent / footprint).log2().ceil().max(0.) as u32, unseen)
             }).fold((0, true), |(l, u), (l2, u2)| (l.max(l2), u && u2));
             (level.min(finest).min(MAX_CELL_LEVEL) as u8, unseen)
-        }).collect();
+        }).collect() };
+        let wanted = wanted_from(&eyes);
+        // Along a camera path, each frame's eyes and wanted levels.
+        let path: Vec<(Vec<Eye>, Vec<(u8, bool)>)> = if detail.views.len() > 1 && detail.eye.is_some() {
+            detail.views.iter().map(|(eye, view)| { let e = eyes_from(Some(*eye), view); let w = wanted_from(&e); (e, w) }).collect()
+        } else {
+            vec![]
+        };
         // Levels no cell may be diced below, so that it meets what is beside it.
         let mut floor = vec![0u8; nx * nz];
         let mut cell_bounds = cell_bounds;
@@ -665,7 +711,7 @@ impl DisplacedTerrain {
         // its edges follow theirs), and bounds allowing for the outer's points there.
         if let Some(n) = &outer {
             let o = &n.outer;
-            let across = |ix: i64, iz: i64| o.level((ix + n.offset.0).div_euclid(2) as isize, (iz + n.offset.1).div_euclid(2) as isize)
+            let across = |ix: i64, iz: i64| o.level_in(0, (ix + n.offset.0).div_euclid(2) as isize, (iz + n.offset.1).div_euclid(2) as isize)
                 .map_or(0, |l| l.saturating_sub(1)) as u8;
             // How far the two bases part along the edge, and the edge cells' base (`nested_base`)
             // from their own grid's, sampled at quarter cells.
@@ -702,6 +748,31 @@ impl DisplacedTerrain {
                 }
             }
         }
+        // Along a camera path, each frame's floor: the hole's, and the outer's levels in that
+        // frame along the edge.
+        let floors: Vec<Vec<u8>> = (0 .. path.len()).map(|v| {
+            let mut f: Vec<u8> = floor.clone();
+            if let Some(n) = &outer {
+                let o = &n.outer;
+                let across = |ix: i64, iz: i64| o.level_in(v, (ix + n.offset.0).div_euclid(2) as isize, (iz + n.offset.1).div_euclid(2) as isize)
+                    .map_or(0, |l| l.saturating_sub(1)) as u8;
+                for iz in 0 .. nz as i64 {
+                    for ix in 0 .. nx as i64 {
+                        if ix > 0 && iz > 0 && ix < nx as i64 - 1 && iz < nz as i64 - 1 { continue; }
+                        let k = (iz as usize) * nx + ix as usize;
+                        for di in -1 ..= 1 {
+                            for dj in -1 ..= 1 {
+                                let (i, j) = (ix + di, iz + dj);
+                                if i < 0 || j < 0 || i >= nx as i64 || j >= nz as i64 {
+                                    f[k] = f[k].max(across(i, j));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            f
+        }).collect();
         let cell_bounds: Vec<BBox> = cell_bounds.iter().map(rounding_margin).collect();
         let (bvh, cells) = Bvh::build((0 .. (nx * nz) as u32).filter(|&k| !in_hole(k as usize % nx, k as usize / nx)).collect(),
             |&k| cell_bounds[k as usize]);
@@ -709,14 +780,55 @@ impl DisplacedTerrain {
         let max_level = detail.max_level.min(MAX_CELL_LEVEL) as u8;
         let levels: Vec<u8> = wanted.iter().zip(&floor).map(|(&(w, _), &f)| w.min(max_level).max(f)).collect();
         let tiles = (0 .. nx * nz).map(|_| OnceLock::new()).collect();
-        let choice = (!eyes.is_empty()).then(|| Choice { wanted, floor, eyes, pixel_angle, pixels: detail.pixels,
-            offscreen: detail.offscreen.max(1.), max_level, min_spacing, light: detail.light, bump: detail.bump });
+        let choose_from = |wanted, floor, eyes| Choice { wanted, floor, eyes, pixel_angle, pixels: detail.pixels,
+            offscreen: detail.offscreen.max(1.), max_level, min_spacing, light: detail.light, bump: detail.bump };
+        let choice = (!eyes.is_empty()).then(|| choose_from(wanted, floor, eyes));
+        let choices: Vec<Choice> = path.into_iter().zip(floors).map(|((e, w), f)| choose_from(w, f, e)).collect();
+        let shared = if choices.is_empty() { vec![] } else { (0 .. nx * nz).map(|_| Default::default()).collect() };
         let mut terrain = DisplacedTerrain { grid, graph, vertical, lift, sideways, falloff: falloff.max(0.), range, levels, cell_bounds, tiles,
             bvh, cells, bounds, place: None, fields: None, hole, outer, residual: None, choice,
-            id: TERRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+            id: TERRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), by_view: vec![], choices, shared };
         terrain.choose(detail.parallax);
+        terrain.choose_views(detail.parallax);
         terrain.report();
         Ok(terrain)
+    }
+
+    /// Choose each view's levels and bumps (`choose`) along a camera path (`Detail::views`).
+    fn choose_views(&mut self, parallax: Option<f64>) {
+        if self.choices.is_empty() { return; }
+        // `choose` works on `choice`, `levels` and `residual`: each view's in turn, then the camera's back.
+        let (own_choice, own_levels, own_residual) = (self.choice.take(), std::mem::take(&mut self.levels), self.residual.take());
+        self.by_view.clear();
+        let choices = std::mem::take(&mut self.choices);
+        let mut by_view = vec![];
+        for c in choices {
+            self.choice = Some(c);
+            self.choose(parallax);
+            by_view.push((std::mem::take(&mut self.levels), self.residual.take()));
+            self.choices.push(self.choice.take().unwrap());
+        }
+        (self.choice, self.levels, self.residual) = (own_choice, own_levels, own_residual);
+        self.by_view = by_view;
+    }
+
+    /// Its cells' levels in the view rays meet (`lod::show_view`).
+    fn levels(&self) -> &[u8] {
+        self.view_levels(crate::shapes::lod::current_view())
+    }
+
+    fn view_levels(&self, v: usize) -> &[u8] {
+        if self.by_view.is_empty() { &self.levels } else { &self.by_view[v.min(self.by_view.len() - 1)].0 }
+    }
+
+    /// What its bumps need in the view rays meet.
+    fn residual(&self) -> Option<&Residual> {
+        if self.by_view.is_empty() { self.residual.as_ref() } else { self.by_view[crate::shapes::lod::current_view().min(self.by_view.len() - 1)].1.as_ref() }
+    }
+
+    /// How many views it has along a camera path (`Detail::views`); 1 for one camera.
+    pub fn views(&self) -> usize {
+        self.by_view.len().max(1)
     }
 
     /// Choose each cell's level from `choice`: as the camera's pixels would have it, or with
@@ -768,6 +880,8 @@ impl DisplacedTerrain {
         if let Some(c) = self.choice.as_mut() {
             c.light = light.or(c.light);
             self.choose(Some(tolerance));
+            for c in &mut self.choices { c.light = light.or(c.light); }
+            self.choose_views(Some(tolerance));
             self.report();
         }
         self
@@ -983,14 +1097,19 @@ impl DisplacedTerrain {
     /// Cell (ix, iz)'s level; for one across a nested terrain's edge, the level in its own cells
     /// that the outer's cell there is diced to; None for none (off the grid, or in its hole).
     fn level(&self, ix: isize, iz: isize) -> Option<u32> {
+        self.level_in(crate::shapes::lod::current_view(), ix, iz)
+    }
+
+    /// `level` in view `v` of a camera path.
+    fn level_in(&self, v: usize, ix: isize, iz: isize) -> Option<u32> {
         let (nx, nz) = (self.grid.nx as isize, self.grid.nz as isize);
         if ix >= 0 && iz >= 0 && ix < nx && iz < nz {
             let in_hole = self.hole.is_some_and(|(x0, x1, z0, z1)|
                 ix as usize >= x0 && (ix as usize) < x1 && iz as usize >= z0 && (iz as usize) < z1);
-            return (!in_hole).then(|| self.levels[(iz * nx + ix) as usize] as u32);
+            return (!in_hole).then(|| self.view_levels(v)[(iz * nx + ix) as usize] as u32);
         }
         let n = self.outer.as_ref()?;
-        let l = n.outer.level((ix as i64 + n.offset.0).div_euclid(2) as isize, (iz as i64 + n.offset.1).div_euclid(2) as isize)?;
+        let l = n.outer.level_in(v, (ix as i64 + n.offset.0).div_euclid(2) as isize, (iz as i64 + n.offset.1).div_euclid(2) as isize)?;
         Some(l.saturating_sub(1))
     }
 
@@ -998,7 +1117,7 @@ impl DisplacedTerrain {
     /// cell), filtered for that level: computed from the integers alone, so every cell that
     /// shares the point computes it identically.
     fn point(&self, gx: i64, gz: i64, level: u32) -> Vector3<f64> {
-        self.point_filtered(gx, gz, level, self.residual.is_some())
+        self.point_filtered(gx, gz, level, self.residual().is_some())
     }
 
     /// `point`, filtered to the vertices' spacing along the surface (`along`) or across the
@@ -1082,7 +1201,7 @@ impl DisplacedTerrain {
     /// cell is out of view), as the levels are chosen, but at the point rather than the
     /// cell's nearest; no finer than the finest spacing. None without a camera or `bump`.
     fn fine_filter(&self, p: &Vector3<f64>, k: usize) -> Option<f64> {
-        let r = self.residual.as_ref()?;
+        let r = self.residual()?;
         let near = r.eyes.iter().map(|e| (p - e).norm()).fold(f64::INFINITY, f64::min);
         let unseen = r.unseen.get(k).copied().unwrap_or(false);
         near.is_finite().then(|| (near * r.pixel * if unseen { r.offscreen } else { 1. }).max(r.min_spacing))
@@ -1108,7 +1227,7 @@ impl DisplacedTerrain {
     fn residual_normal(&self, p: &Vector3<f64>, k: usize, n: &Vector3<f64>) -> Option<Vector3<f64>> {
         // Only cells diced short of their pixels: the rest show all the camera can see, and
         // most hits are on them, so they shouldn't pay for finding where they came from.
-        if !self.residual.as_ref()?.short.get(k).copied().unwrap_or(false) {
+        if !self.residual()?.short.get(k).copied().unwrap_or(false) {
             return None;
         }
         let fine = self.fine_filter(p, k)?;
@@ -1216,7 +1335,7 @@ impl DisplacedTerrain {
     }
 
     fn dice(&self, k: usize, parallel: bool) -> Tile {
-        let mut tile = self.dice_at(k, self.levels[k] as u32, parallel);
+        let mut tile = self.dice_at(k, self.levels()[k] as u32, parallel);
         if let Some(level) = self.bump_level(k) {
             tile.map = Arc::new(self.bump_map(k, level, parallel));
             tile.map_n = 1 << level;
@@ -1229,7 +1348,7 @@ impl DisplacedTerrain {
         let (ix, iz) = ((k % self.grid.nx) as i64, (k / self.grid.nx) as i64);
         let n = 1usize << level;
         let ni = n as i64;
-        let ring = self.ring(k, level, parallel, self.residual.is_some());
+        let ring = self.ring(k, level, parallel, self.residual().is_some());
         let w = n + 3;
         let at = |i: usize, j: usize| ring[(j + 1) * w + i + 1];
         let mut pos = Vec::with_capacity((n + 1) * (n + 1));
@@ -1322,9 +1441,9 @@ impl DisplacedTerrain {
     /// The level of cell k's bump map, if it has one: where it is diced coarser than its
     /// pixels (`Residual::short`) and bumped.
     fn bump_level(&self, k: usize) -> Option<u32> {
-        let r = self.residual.as_ref()?;
+        let r = self.residual()?;
         let l = *r.bump_levels.get(k)? as u32;
-        (r.short.get(k).copied().unwrap_or(false) && l > self.levels[k] as u32).then_some(l)
+        (r.short.get(k).copied().unwrap_or(false) && l > self.levels()[k] as u32).then_some(l)
     }
 
     /// The bump map of cell k at `level`: the normals of its surface diced to that level, at
@@ -1336,14 +1455,46 @@ impl DisplacedTerrain {
         ring_normals(&self.ring(k, level, parallel, false), 1 << level)
     }
 
-    fn tile(&self, k: usize) -> &Tile {
-        self.tiles[k].get_or_init(|| {
+    /// What cell k's tile depends on in the view rays meet (`TileKey`).
+    fn tile_key(&self, k: usize) -> TileKey {
+        let (ix, iz) = ((k % self.grid.nx) as isize, (k / self.grid.nx) as isize);
+        let mut key = [255u8; 10];
+        for (i, (dx, dz)) in (-1 ..= 1).flat_map(|dz| (-1 ..= 1).map(move |dx| (dx, dz))).enumerate() {
+            key[i] = self.level(ix + dx, iz + dz).map_or(255, |l| l as u8);
+        }
+        key[9] = self.bump_level(k).map_or(255, |l| l as u8);
+        key
+    }
+
+    fn tile(&self, k: usize) -> TileRef<'_> {
+        if self.by_view.is_empty() {
+            return TileRef::Kept(self.kept_tile(k));
+        }
+        // Along a camera path: the tile this view's levels make, shared with every view that
+        // makes the same. (The cell's lock is held while it is diced, so it is diced once.)
+        let key = self.tile_key(k);
+        let mut tiles = self.shared[k].lock().unwrap();
+        if let Some((_, t)) = tiles.iter().find(|(key2, _)| *key2 == key) {
+            return TileRef::Shared(t.clone());
+        }
+        let t = Arc::new(self.diced(k));
+        tiles.push((key, t.clone()));
+        TileRef::Shared(t)
+    }
+
+    fn kept_tile(&self, k: usize) -> &Tile {
+        self.tiles[k].get_or_init(|| self.diced(k))
+    }
+
+    /// Cell k diced for the view rays meet, counted in `DICED`.
+    fn diced(&self, k: usize) -> Tile {
+        {
             // Asked from outside a thread pool (placing a forest, say), a large cell is diced
             // on a pool shared by every displaced terrain. Not from a render's threads: one
             // waiting there takes up other pixels meanwhile, which may want this same cell (see
             // `geometry::build_apart`), and the render keeps every core busy anyway.
             let start = web_time::Instant::now();
-            let tile = if self.levels[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
+            let tile = if self.levels()[k].max(self.bump_level(k).unwrap_or(0) as u8) >= 5 && rayon::current_thread_index().is_none()
                 && let Some(pool) = DICING.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
                 pool.install(|| self.dice(k, true))
             } else {
@@ -1357,7 +1508,7 @@ impl DisplacedTerrain {
             bytes.fetch_add(tile.bytes() as u64, Relaxed);
             maps.fetch_add(tile.map.len() as u64 * 4, Relaxed);
             tile
-        })
+        }
     }
 
     /// The nearest hit with cell k, between t0 and t1 (multiples of the ray's direction): t, and
@@ -1367,16 +1518,15 @@ impl DisplacedTerrain {
             return self.intersect_base(r, k, t0, t1).map(|(t, n)| CellHit { t, normal: n, at: None });
         }
         let coarse = COARSELY.load(std::sync::atomic::Ordering::Relaxed);
-        let fresh: Arc<Tile>;
-        let tile = if coarse > 0 && (self.levels[k] as u32) >= coarse && self.tiles[k].get().is_none() {
+        let tile = if coarse > 0 && (self.levels()[k] as u32) >= coarse && self.tiles[k].get().is_none() {
             let key = (self as *const DisplacedTerrain as usize, k);
             let kept = COARSE_TILES.lock().unwrap().get(&key).cloned();
-            fresh = kept.unwrap_or_else(|| {
+            let fresh = kept.unwrap_or_else(|| {
                 let t = Arc::new(self.dice_at(k, coarse - 1, false));
                 COARSE_TILES.lock().unwrap().insert(key, t.clone());
                 t
             });
-            &*fresh
+            TileRef::Shared(fresh)
         } else {
             self.tile(k)
         };
@@ -1385,7 +1535,7 @@ impl DisplacedTerrain {
         let mut best: Option<CellHit> = None;
         let mut far = t1;
         // Only a kept tile's hits say where they are on it: `COARSELY`'s are passing.
-        let kept = std::ptr::eq(tile, self.tiles[k].get().map_or(std::ptr::null(), |t| t as *const Tile));
+        let kept = std::ptr::eq(&*tile as *const Tile, self.tiles[k].get().map_or(std::ptr::null(), |t| t as *const Tile));
         let quad = |i: usize, j: usize, far: f64| -> Option<CellHit> {
             let v = |a: usize, b: usize| b * (n + 1) + a;
             let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
@@ -1459,7 +1609,7 @@ impl DisplacedTerrain {
     /// `base_under`, which shading asks for, rather than searched for.
     fn shade_hit(&self, k: usize, x: &mut RawIntersection, at: Option<OnCell>) {
         let Some((u, v, n)) = at else {
-            if self.residual.is_some() && let Some(m) = self.residual_normal(&x.point, k, &x.normal) {
+            if self.residual().is_some() && let Some(m) = self.residual_normal(&x.point, k, &x.normal) {
                 x.normal = m;
             }
             return;
@@ -1469,7 +1619,7 @@ impl DisplacedTerrain {
         let found = Some((g.min.0 + (ix + u) * g.cell, g.min.1 + (iz + v) * g.cell, g.cell / n as f64));
         let p = x.point;
         LAST_BASE.with(|c| c.set(Some(((self.id, k, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]), found))));
-        if self.residual.is_none() {
+        if self.residual().is_none() {
             return;
         }
         match self.tiles[k].get().and_then(|t| t.bumped(u, v)) {
@@ -1620,6 +1770,16 @@ impl Geometry for DisplacedTerrain {
         self.nearest(r, min, max)
     }
 
+    /// How much coarser than its finest (`min_spacing`) the cell hit is diced for the view
+    /// shown (`lod::show_view`), in halvings of its vertex spacing: comparable between nested
+    /// patches, whose cells differ in size.
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> {
+        let k = self.nearest(r, min, max)?.face as usize;
+        let finest = self.choice.as_ref().map_or(0., |c| c.min_spacing);
+        let spacing = self.grid.cell * 0.5f64.powi(self.levels()[k] as i32);
+        Some(if finest > 0. { (spacing / finest).log2().round().max(0.) as usize } else { 0 })
+    }
+
     fn occludes(&self, r: &Ray, min: f64, max: f64) -> bool {
         let len = r.rd.norm();
         let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);
@@ -1675,7 +1835,7 @@ pub const FLATTEN_TRIANGLES: u64 = 6_000_000;
 impl DisplacedTerrain {
     /// The triangles it would dice to, over every cell.
     pub fn diced_triangles(&self) -> u64 {
-        self.cells.iter().map(|&k| 2u64 << (2 * self.levels[k as usize] as u64)).sum()
+        self.cells.iter().map(|&k| 2u64 << (2 * self.levels()[k as usize] as u64)).sum()
     }
 
     /// `flatten_faces`, if within `budget` triangles.
@@ -2086,6 +2246,21 @@ mod tests {
         let (ahead, behind) = (4 * 8 + 6, 4 * 8 + 1);
         assert_eq!(seen.levels[ahead], culled.levels[ahead]);
         assert_eq!(seen.levels[behind], culled.levels[behind] + 2);
+    }
+
+    /// Along a camera path (`Detail::views`), each view's levels are those a terrain diced for
+    /// that eye alone has, and the scene's own camera's are kept for one without views.
+    #[test]
+    fn test_each_view_is_diced_as_its_own_camera() {
+        let g = json!({"node": "fractal", "scale": 0.5, "smallest": 0.02, "amplitude": 0.05});
+        let (near, far) = (Vector3::new(-3.5, 0.5, -3.5), Vector3::new(-20., 6., -20.));
+        let alone = |eye| terrain(g.clone(), Detail { eye: Some((eye, 0.002)), max_level: 10, ..Default::default() });
+        let path = terrain(g.clone(), Detail { eye: Some((near, 0.002)), max_level: 10,
+            views: vec![(near, None), (far, None)], ..Default::default() });
+        assert_eq!(path.views(), 2);
+        assert_eq!(path.view_levels(0), alone(near).levels.as_slice());
+        assert_eq!(path.view_levels(1), alone(far).levels.as_slice());
+        assert_ne!(path.view_levels(0), path.view_levels(1));
     }
 
     /// The normal of the surface under (x, z), straight down.

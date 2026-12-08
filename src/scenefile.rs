@@ -2080,8 +2080,19 @@ impl SceneFile {
             (SceneFile::parse_vec3(&camera["location"]), camera["angle"].as_f64().unwrap_or(0.5).tan() / height)
         });
         let view = eye.and(SceneFile::parse_view(camera));
+        // The camera's path, when a preview renders frames along one (`"views"`): each frame's
+        // eye and view, so the terrain dices a set of levels for each.
+        let views = match (eye, camera["views"].as_array()) {
+            (Some(_), Some(locations)) => locations.iter().map(|l| {
+                let mut at = camera.clone();
+                at["location"] = l.clone();
+                (SceneFile::parse_vec3(l), SceneFile::parse_view(&at))
+            }).collect(),
+            _ => vec![],
+        };
         let detail = Detail {
             eye,
+            views,
             pixels: SceneFile::parse_number(&v["pixels"], 1.),
             max_level: SceneFile::parse_int(&v["max_level"], 8) as u32,
             min_spacing: v["min_spacing"].as_f64(),

@@ -75,11 +75,14 @@ impl Shading {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Raycaster {
     pub shading: Shading,
+    /// Dice displaced terrain for the view as a render would (slower, and building more of
+    /// the scene as it looks), rather than seeing its heightmap's cells (`seen_roughly`).
+    pub diced: bool,
 }
 
 impl Raycaster {
     pub fn new(shading: Shading) -> Raycaster {
-        Raycaster { shading }
+        Raycaster { shading, diced: false }
     }
 
     /// The scene's camera ray through pixel (x, y) of an image `cols` by `rows` pixels, row 0
@@ -94,7 +97,7 @@ impl Raycaster {
 
     /// The colour seen along one ray.
     pub fn cast(&self, r: &Ray, scene: &Scene) -> Color {
-        seen_roughly(|| self.shade(r, scene))
+        self.seen(|| self.shade(r, scene))
     }
 
     /// `cast`, within `seen_roughly`.
@@ -117,7 +120,7 @@ impl Raycaster {
     /// Render rows `y0 .. y1` of an image `cols` by `rows` pixels, three `f32`s a pixel into
     /// `out`, which holds `(y1 - y0) * cols * 3` values.
     pub fn render_rows(&self, scene: &Scene, cols: usize, rows: usize, y0: usize, y1: usize, out: &mut [f32]) {
-        seen_roughly(|| {
+        self.seen(|| {
             let mut sky = SkyLattice::new(scene, cols, rows);
             for (row, y) in (y0 .. y1.min(rows)).enumerate() {
                 for x in 0 .. cols {
@@ -130,6 +133,11 @@ impl Raycaster {
                 }
             }
         })
+    }
+
+    /// Run `f` seeing the scene roughly (`seen_roughly`) unless `diced`.
+    fn seen<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.diced { f() } else { seen_roughly(f) }
     }
 
     /// The object seen at pixel (x, y) of the scene's own image, from the top left: its index

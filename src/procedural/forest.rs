@@ -287,14 +287,8 @@ struct View {
     primitives: u64,
 }
 
-/// The view of every forest that rays meet: frame `k` of the camera path they were built for
-/// (`Lod::eyes`), or the last where there are fewer. Only between frames: rays rendering
-/// meanwhile would see trees change under them.
-pub fn show_view(k: usize) {
-    VIEW.store(k, std::sync::atomic::Ordering::Relaxed);
-}
-
-static VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The view of every forest (and displaced terrain) that rays meet: `shapes::lod::show_view`.
+pub use crate::shapes::lod::show_view;
 
 impl Stand {
     pub fn new(models: Vec<Model>, trees: Vec<Placed>) -> Stand {
@@ -329,7 +323,7 @@ impl Stand {
     }
 
     fn view(&self) -> &View {
-        &self.views[VIEW.load(std::sync::atomic::Ordering::Relaxed).min(self.views.len() - 1)]
+        &self.views[crate::shapes::lod::current_view().min(self.views.len() - 1)]
     }
 
     /// How many views it has (`show_view`).

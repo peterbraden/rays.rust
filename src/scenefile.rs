@@ -956,6 +956,8 @@ impl SceneFile {
                 SceneFile::parse_cottage(&obj, materials)
             } else if obj["type"] == "waterfall" {
                 SceneFile::parse_waterfall(&obj)
+            } else if obj["type"] == "stream" {
+                SceneFile::parse_stream(&obj, materials, media)
             } else if obj["type"] == "forest" {
                 SceneFile::parse_forest(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
             } else if obj["type"] == "grass" && (obj.get("where").is_some() || matches!(obj["heightmap"].as_str(), Some("landscape" | "surface"))) {
@@ -4458,6 +4460,32 @@ impl SceneFile {
         let water = crate::terrain::river_water::FallOptics::of_water(n("turbidity", 10.), n("humic", 0.5));
         let fall = crate::procedural::waterfall::Waterfall::new(lip, along, Vector3::new(0., 1., 0.), height, jet, &frame, water, SceneFile::parse_int(&o["seed"], 0) as u64);
         fall.objects(SceneFile::parse_int(&o["seed"], 0) as u64).into_iter().map(Arc::new).collect()
+    }
+
+    /// A steep rocky stream's reach (`procedural::stream`): `{"type": "stream", "start": [x, y,
+    /// z] (where its bed's crest line starts), "direction": [dx, dy, dz] (downstream, made
+    /// level), "slope": 0.08, "bankfull": 3 (the flood that shapes it, m³/s), "length": 30,
+    /// "seed": 0}`, its ground `"ground_material"` (river gravel) and its stones
+    /// `"stone_material"` (granite).
+    pub fn parse_stream(o: &Value, materials: &Map<String, Value>, media: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
+        use crate::procedural::stream::{Bed, Reach};
+        let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let seed = SceneFile::parse_int(&o["seed"], 0) as u64;
+        let reach = Reach::new(n("bankfull", 3.).max(1e-3), n("slope", 0.08).clamp(0.005, 0.4));
+        let bed = Bed::new(reach, n("length", 30.).clamp(1., 500.), seed);
+        println!("Stream: {:.1} m wide, {:.2} m deep in flood, D50 {:.0} mm, D84 {:.0} mm, {} steps, {} stones",
+            bed.reach.width, bed.reach.depth, 1e3 * bed.reach.d50, 1e3 * bed.reach.d84(), bed.steps.len(), bed.stones.len());
+        let frame = Bed::frame(SceneFile::parse_vec3_def(o, "start", Vector3::zeros()), SceneFile::parse_vec3_def(o, "direction", Vector3::new(0., 0., 1.)));
+        let of = |key: &str, default: Value| -> Box<dyn Medium + Sync + Send> {
+            let m = o.get(key).cloned().unwrap_or(default);
+            SceneFile::parse_object_medium(&serde_json::json!({"material": m}), materials, media)
+        };
+        let ground = of("ground_material", serde_json::json!({"type": "library", "name": "river_gravel"}));
+        let stones: Box<dyn Medium + Sync + Send> = match o.get("stone_material") {
+            Some(m) => SceneFile::parse_object_medium(&serde_json::json!({"material": m}), materials, media),
+            None => Box::new(Solid { m: Box::new(Rock::new(RockStyle::preset("granite"), 1., seed)) }),
+        };
+        bed.objects(frame, ground, stones, seed).into_iter().map(Arc::new).collect()
     }
 
     pub fn parse_cottage(o: &Value, materials: &Map<String, Value>) -> Vec<Arc<SceneObject>> {

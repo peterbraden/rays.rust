@@ -1,0 +1,647 @@
+//! A steep rocky stream close up: its bed, from the flow that shapes it.
+//!
+//! A mountain stream's bed is what its floods leave. Its grains are as coarse as a bankfull
+//! flood can just move, so the size follows from the flood's depth and the slope; its
+//! largest stones, which floods move least, lock together across the channel as steps; the
+//! water pouring over each step scours a pool below it; and between the steps the rest of the
+//! grains lie part buried, overlapping and tilted by the flow that left them. Montgomery and
+//! Buffington (1997) named the forms this takes by slope: plane beds below about 3%, then
+//! step-pools, and above about 6.5% cascades, where the steps no longer span the channel and the
+//! water tumbles over and around jammed boulders.
+//!
+//! ## Grains
+//!
+//! A grain moves once the flow's shear stress exceeds its weight's resistance, as a Shields
+//! number τ* = τ / ((ρ_s - ρ) g D) passes a critical value. On steep beds that value rises with
+//! slope, the grains standing in shallow flow among others as big (Lamb, Dietrich and Venditti
+//! 2008: τ*_c = 0.15 S^0.25), and a channel's bankfull flood carries its median grain at a
+//! little above it (Parker et al. 2007's 0.0489 against a critical value of about 0.035 on
+//! gentle gravel beds: `BANKFULL_EXCESS`). So D50 = h S / (Δ 1.4 τ*_c(S)), h the bankfull depth.
+//! The depth is found by Ferguson's flow resistance (2007), which holds from deep flow over
+//! gravel to flow shallower than its boulders:
+//!
+//! ```text
+//! V / u* = a1 a2 (h / D84) / √(a1² + a2² (h / D84)^(5/3)),  a1 = 6.5, a2 = 2.5,  u* = √(g h S)
+//! ```
+//!
+//! and the width by Parker et al.'s relation for gravel rivers (`hydraulics::parker_width`), each
+//! depending on the others, so iterated. Mountain streams' beds are poorly sorted: the surface
+//! is taken as lognormal by area (as a pebble count samples it), its deviation 1.4 φ units
+//! (`SORTING`, in natural logarithms), so D84 is 2.6 times D50.
+//!
+//! ## Steps and pools
+//!
+//! Steps are lines of the largest stones (keystones, from the coarsest sixth of the bed) across
+//! the channel, and their heights H and spacings L adjust until the flow's resistance is
+//! greatest, which Abrahams, Li and Atkinson (1995) found at 1 ≤ (H / L) / S ≤ 2 in flumes and
+//! field steps alike: here L = H / (c S), c from 1.2 to 1.8, so the steps fall half again as
+//! far as the channel does between them and the treads below them are near level. Each step's
+//! crest bows downstream, and in cascades (steeper than 6.5%) spans less of the channel, down to
+//! two fifths at 15%: ribs of boulders rather than steps.
+//!
+//! Below each step the water plunges and scours a pool to the depth a plunging jet reaches in
+//! a bed of the stream's grains, by Mason and Arumugam's formula for scour below falls (1985),
+//! for the bankfull flow over the step's height:
+//!
+//! ```text
+//! D_s + h = K q^x H^y h^0.15 / (g^0.3 D^0.1),  K = 6.42 - 3.10 H^0.1,  x = 0.6 - H / 300,
+//!                                              y = 0.15 + H / 200
+//! ```
+//!
+//! (D_s the scour below the bed, h the tailwater's depth; metres). That is the scour of long
+//! floods in uniform grains; armoured beds of boulders hold their pools shallower, so it is
+//! kept to one and a half steps' height (a model choice, near field pools' depths).
+//!
+//! ## Stones
+//!
+//! The visible grains are placed largest first, each where it fits without overlapping those
+//! already down (dart throwing), until they cover `COVER` of the bed; sizes drawn from the
+//! surface's distribution by number, which is by area over size squared. Each is a flattened
+//! ellipsoid of a stream's cobbles and boulders (axes in the ratios 1 : 0.75 : 0.55, its middle
+//! axis the size a sieve or count measures), its long axis mostly across the flow, tilted to dip
+//! upstream (imbrication, 10 to 30 degrees, as floods leave them stacked like shingles), and
+//! buried by a third to a half. Keystones are blockier and stand proud of the tread below.
+//!
+//! ## References
+//!
+//! - D. R. Montgomery, J. M. Buffington, "Channel-reach morphology in mountain drainage
+//!   basins", GSA Bulletin 109(5), 1997.
+//! - M. P. Lamb, W. E. Dietrich, J. G. Venditti, "Is the critical Shields stress for incipient
+//!   sediment motion dependent on channel-bed slope?", JGR Earth Surface 113, F02008, 2008.
+//! - R. I. Ferguson, "Flow resistance equations for gravel- and boulder-bed streams", Water
+//!   Resources Research 43, W05427, 2007.
+//! - G. Parker, P. R. Wilcock, C. Paola, W. E. Dietrich, J. Pitlick, "Physical basis for
+//!   quasi-universal relations describing bankfull hydraulic geometry of single-thread gravel
+//!   bed rivers", JGR Earth Surface 112, F04005, 2007.
+//! - A. D. Abrahams, G. Li, J. F. Atkinson, "Step-pool streams: adjustment to maximum flow
+//!   resistance", Water Resources Research 31(10), 1995.
+//! - P. J. Mason, K. Arumugam, "Free jet scour below dams and flip buckets", J. Hydraulic
+//!   Engineering 111(2), 1985.
+//!
+//! (Coefficients from memory and secondary sources; to verify against the papers.)
+
+use crate::geometry::Pcg32;
+use crate::na::Vector3;
+use crate::noise::SeededNoise;
+use crate::terrain::hydraulics::{parker_width, G};
+use crate::math::smoothstep;
+
+/// Submerged specific gravity of the bed's stones.
+const DELTA: f64 = 1.65;
+/// How far a gravel bed's bankfull Shields number exceeds its critical one (Parker et al.'s
+/// 0.0489 over about 0.035).
+const BANKFULL_EXCESS: f64 = 1.4;
+/// The surface grains' deviation, in the natural logarithm of their size: 1.4 φ units, as
+/// steep streams' poorly sorted beds are.
+pub const SORTING: f64 = 1.4 * std::f64::consts::LN_2;
+/// Ferguson's coefficients.
+const A1: f64 = 6.5;
+const A2: f64 = 2.5;
+/// How much of the bed the stones drawn cover, the rest finer gravel between them.
+pub const COVER: f64 = 0.65;
+/// The smallest stone drawn, as a share of the median (finer grains are the ground's texture).
+const SMALLEST: f64 = 0.3;
+/// The share of the bed by area in stones coarser than the coarsest drawn: they are left out.
+const COARSEST: f64 = 0.985;
+/// A stone's axes: long, middle (its size) and short, over the middle.
+const LONG: f64 = 1. / 0.75;
+const SHORT: f64 = 0.55 / 0.75;
+
+/// The critical Shields number on a bed of slope `slope` (Lamb et al. 2008).
+pub fn critical_shields(slope: f64) -> f64 { 0.15 * slope.max(1e-4).powf(0.25) }
+
+/// Ferguson's mean speed (m/s) of flow `depth` deep down `slope` over a bed whose 84th
+/// percentile grain is `d84`.
+pub fn ferguson_speed(depth: f64, slope: f64, d84: f64) -> f64 {
+    if depth <= 0. { return 0.; }
+    let r = depth / d84;
+    let ratio = A1 * A2 * r / (A1 * A1 + A2 * A2 * r.powf(5. / 3.)).sqrt();
+    ratio * (G * depth * slope).sqrt()
+}
+
+/// The depth (m) at which `q` m²/s flows, per unit width, by Ferguson's resistance.
+pub fn ferguson_depth(q: f64, slope: f64, d84: f64) -> f64 {
+    if q <= 0. { return 0.; }
+    let (mut lo, mut hi) = (1e-6f64.ln(), 1e3f64.ln());
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let h = mid.exp();
+        if h * ferguson_speed(h, slope, d84) < q { lo = mid } else { hi = mid }
+    }
+    (0.5 * (lo + hi)).exp()
+}
+
+/// The standard normal's cumulative distribution.
+fn normal_cdf(x: f64) -> f64 { 0.5 * (1. + shared::sea::erf(x / std::f64::consts::SQRT_2)) }
+
+/// The standard normal's quantile, by bisection (only for a few values).
+fn normal_quantile(p: f64) -> f64 {
+    let (mut lo, mut hi) = (-8., 8.);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if normal_cdf(mid) < p { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// A stream reach's flood and the bed it leaves.
+#[derive(Clone, Debug)]
+pub struct Reach {
+    /// The bed's slope.
+    pub slope: f64,
+    /// Bankfull discharge, m³/s.
+    pub bankfull: f64,
+    /// Bankfull width and depth, m.
+    pub width: f64,
+    pub depth: f64,
+    /// The surface's median grain, m.
+    pub d50: f64,
+}
+
+impl Reach {
+    /// The reach whose bankfull flood is `bankfull` m³/s down `slope`.
+    pub fn new(bankfull: f64, slope: f64) -> Reach {
+        let slope = slope.clamp(1e-3, 0.5);
+        let mut d50 = 0.05;
+        let (mut width, mut depth) = (1., 0.1);
+        for _ in 0..12 {
+            width = parker_width(bankfull, d50);
+            depth = ferguson_depth(bankfull / width, slope, d50 * SORTING.exp());
+            d50 = depth * slope / (DELTA * BANKFULL_EXCESS * critical_shields(slope));
+        }
+        Reach { slope, bankfull, width, depth, d50 }
+    }
+
+    /// The grain of which a share `p` of the bed (by area) is finer.
+    pub fn grain(&self, p: f64) -> f64 { self.d50 * (SORTING * normal_quantile(p)).exp() }
+
+    pub fn d84(&self) -> f64 { self.grain(0.84) }
+
+    /// The coarsest stone drawn: the bed's 98.5th percentile, at most a third of the width.
+    pub fn coarsest(&self) -> f64 { self.grain(COARSEST).min(self.width / 3.) }
+
+    /// How much of the channel a step spans: all of it in a step-pool reach, less in cascades.
+    fn span(&self) -> f64 { 1. - 0.6 * smoothstep(0.065, 0.15, self.slope) }
+
+    /// Whether the reach has steps at all: not on plane beds.
+    pub fn stepped(&self) -> bool { self.slope > 0.03 }
+}
+
+/// A step across the channel.
+#[derive(Clone, Debug)]
+pub struct Step {
+    /// Where its crest crosses the channel's centre, m downstream.
+    pub x: f64,
+    /// How far its crest bows downstream at the centre, m.
+    pub bow: f64,
+    /// Its crest's elevation and its height over the tread below, m.
+    pub crest: f64,
+    pub height: f64,
+    /// The pool's scour below the tread, and where its deepest point is downstream of the crest.
+    pub scour: f64,
+    pub landing: f64,
+    /// The stretch across the channel it spans, m from the centre.
+    pub from: f64,
+    pub to: f64,
+}
+
+/// A stone on the bed, in the reach's frame (x downstream, y up, z across).
+#[derive(Clone, Debug)]
+pub struct Stone {
+    pub centre: Vector3<f64>,
+    /// Semi-axes: along its long axis, up, and across it.
+    pub axes: Vector3<f64>,
+    /// Its long axis's heading from the flow, and its dip upstream, radians.
+    pub yaw: f64,
+    pub dip: f64,
+    pub key: bool,
+}
+
+impl Stone {
+    /// Its size: its middle axis.
+    pub fn size(&self) -> f64 { 2. * self.axes.z.min(self.axes.x) }
+
+    /// Its radius in plan, for keeping stones apart.
+    fn footprint(&self) -> f64 { (self.axes.x * self.axes.z).sqrt() }
+
+    /// The height of its top over (x, z), if it is over that point: its ellipsoid's, untilted.
+    fn top(&self, x: f64, z: f64) -> Option<f64> {
+        let (dx, dz) = (x - self.centre.x, z - self.centre.z);
+        let (c, s) = (self.yaw.cos(), self.yaw.sin());
+        let (u, v) = ((dx * c + dz * s) / self.axes.x, (-dx * s + dz * c) / self.axes.z);
+        let r = u * u + v * v;
+        (r < 1.).then(|| self.centre.y + self.axes.y * (1. - r).sqrt())
+    }
+}
+
+/// A reach's bed: its ground, its steps and its stones, on a grid in its own frame.
+pub struct Bed {
+    pub reach: Reach,
+    pub length: f64,
+    pub steps: Vec<Step>,
+    pub stones: Vec<Stone>,
+    /// The grid: its corner (x, z), its cell, and its size in cells.
+    pub min: (f64, f64),
+    pub cell: f64,
+    pub nx: usize,
+    pub nz: usize,
+    /// The ground under the stones, and the bed with them, at each grid point, row by row
+    /// along x.
+    pub ground: Vec<f64>,
+    pub surface: Vec<f64>,
+}
+
+/// How far each bank reaches out from the channel's edge, in widths.
+const BANKS: f64 = 0.6;
+
+impl Bed {
+    /// The bed of `reach` over `length` m, seeded by `seed`.
+    pub fn new(reach: Reach, length: f64, seed: u64) -> Bed {
+        let mut rng = Pcg32::new(seed, 0x57e9);
+        let steps = if reach.stepped() { Bed::lay_steps(&reach, length, &mut rng) } else { vec![] };
+        let half = reach.width / 2. * (1. + 2. * BANKS);
+        let cell = (reach.d50 / 4.).clamp(0.02, 0.1);
+        let (nx, nz) = ((length / cell).ceil() as usize, (2. * half / cell).ceil() as usize);
+        let min = (0., -half);
+        let mut bed = Bed { reach, length, steps, stones: vec![], min, cell, nx, nz, ground: vec![], surface: vec![] };
+        let noise = SeededNoise::new(seed ^ 0xbed);
+        bed.ground = (0..(nz + 1) * (nx + 1)).map(|k| {
+            let (x, z) = bed.point(k);
+            bed.ground_at(x, z, &noise)
+        }).collect();
+        bed.strew(&mut rng);
+        bed.surface = bed.ground.clone();
+        for s in &bed.stones {
+            let r = s.axes.x.max(s.axes.z);
+            let (i0, i1) = (((s.centre.x - r - min.0) / cell).floor().max(0.) as usize, (((s.centre.x + r - min.0) / cell).ceil() as usize).min(nx));
+            let (j0, j1) = (((s.centre.z - r - min.1) / cell).floor().max(0.) as usize, (((s.centre.z + r - min.1) / cell).ceil() as usize).min(nz));
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let k = j * (nx + 1) + i;
+                    let (x, z) = bed.point(k);
+                    if let Some(t) = s.top(x, z) && t > bed.surface[k] { bed.surface[k] = t; }
+                }
+            }
+        }
+        bed
+    }
+
+    /// Grid point `k`'s (x, z).
+    pub fn point(&self, k: usize) -> (f64, f64) {
+        let (i, j) = (k % (self.nx + 1), k / (self.nx + 1));
+        (self.min.0 + i as f64 * self.cell, self.min.1 + j as f64 * self.cell)
+    }
+
+    /// The steps down `length` m: each a line of keystones, its height their protrusion, its
+    /// spacing by Abrahams et al.'s steepness, its pool scoured by the flood over it.
+    fn lay_steps(reach: &Reach, length: f64, rng: &mut Pcg32) -> Vec<Step> {
+        let mut steps = vec![];
+        let span = reach.span() * reach.width;
+        // From a step's length upstream of the reach to one beyond it, so the reach's ends lie
+        // within a step's run.
+        let mut x = -rng.next_f64() * 4. * reach.d84() / (1.5 * reach.slope);
+        let mut crest = -reach.slope * x;
+        while x < length + 2. * reach.width {
+            let key = reach.grain(0.84 + 0.14 * rng.next_f64()).min(reach.coarsest());
+            let height = 0.8 * key;
+            let c = 1.2 + 0.6 * rng.next_f64();
+            let spacing = height / (c * reach.slope);
+            // Mason and Arumugam's scour for the bankfull flow over the step, below the tread.
+            let q = reach.bankfull / reach.width;
+            let tail = reach.depth;
+            let k = 6.42 - 3.10 * height.powf(0.1);
+            let below = k * q.powf(0.6 - height / 300.) * height.powf(0.15 + height / 200.) * tail.powf(0.15)
+                / (G.powf(0.3) * reach.d50.powf(0.1));
+            let scour = (below - tail).clamp(0., 1.5 * height);
+            let middle = (rng.next_f64() - 0.5) * (reach.width - span);
+            steps.push(Step {
+                x, bow: rng.next_f64() * 0.25 * reach.width, crest, height, scour,
+                landing: 0.5 * height + (2. * height * reach.depth).sqrt(),
+                from: middle - span / 2., to: middle + span / 2.,
+            });
+            x += spacing;
+            crest -= reach.slope * spacing;
+        }
+        steps
+    }
+
+    /// Where step `s`'s crest crosses (_, z).
+    fn crest_x(&self, s: &Step, z: f64) -> f64 {
+        let u = (2. * z / self.reach.width).clamp(-1., 1.);
+        s.x + s.bow * (1. - u * u)
+    }
+
+    /// How much of step `s` there is at z: 1 within its span, falling to none just beyond.
+    fn spanned(&self, s: &Step, z: f64) -> f64 {
+        let m = 0.3 * self.reach.d84();
+        smoothstep(s.from - m, s.from + m, z) * (1. - smoothstep(s.to - m, s.to + m, z))
+    }
+
+    /// The long profile at z across, x down: the steps' treads, pools and the sediment banked
+    /// behind each, where a step spans; the mean slope elsewhere.
+    fn profile(&self, x: f64, z: f64) -> f64 {
+        let mean_height = self.steps.iter().map(|s| s.height).sum::<f64>() / self.steps.len().max(1) as f64;
+        let mean = -self.reach.slope * x - 0.6 * mean_height;
+        let k = self.steps.iter().rposition(|s| self.crest_x(s, z) <= x);
+        let Some(k) = k else { return mean };
+        let Some(next) = self.steps.get(k + 1) else { return mean };
+        let s = &self.steps[k];
+        let (x0, x1) = (self.crest_x(s, z), self.crest_x(next, z));
+        let t = (x - x0) / (x1 - x0).max(1e-9);
+        let tread = s.crest - s.height;
+        let behind = next.crest - 0.3 * next.height;
+        let pool = s.scour * (-((x - x0 - s.height - s.landing) / (0.6 * s.landing + 0.3 * self.reach.width)).powi(2)).exp();
+        let rise = smoothstep(0.35, 1., t);
+        // The riser: from the sediment banked behind the crest down to the tread, under the
+        // keystones, which stand on it.
+        let banked = s.crest - 0.3 * s.height;
+        let riser = smoothstep(x0, x0 + s.height, x);
+        let stepped = banked + (tread + (behind - tread) * rise - banked) * riser - pool;
+        // Where a step doesn't span, the ground keeps the mean line, joined over the margin:
+        // the step below near its crest, the next one near its own.
+        let w = self.spanned(s, z) * (1. - rise) + self.spanned(next, z) * rise;
+        mean + (stepped - mean) * w
+    }
+
+    /// The ground at (x, z): the profile, the channel's section and its banks, and a little
+    /// roughness of finer grains.
+    fn ground_at(&self, x: f64, z: f64, noise: &SeededNoise) -> f64 {
+        let r = &self.reach;
+        let edge = z.abs() - r.width / 2.;
+        let relief = self.steps.iter().map(|s| s.height).fold(0., f64::max);
+        let bank = (r.depth + 0.5 * relief) * smoothstep(-0.3 * r.width / 2., 0.2 * r.width / 2., edge)
+            + 0.5 * (edge - 0.2 * r.width / 2.).max(0.);
+        let rough = 0.3 * r.d50 * noise.fbm(Vector3::new(x, 0., z) / (2. * r.d50), 3)
+            + 0.3 * r.depth * noise.fbm(Vector3::new(x, 5., z) / r.width, 3) * smoothstep(0., r.width / 2., edge);
+        self.profile(x, z) + bank + rough
+    }
+
+    /// The ground's height at (x, z), between grid points.
+    pub fn ground_height(&self, x: f64, z: f64) -> f64 { self.sample(&self.ground, x, z) }
+
+    /// The bed's height, its stones included, at (x, z).
+    pub fn surface_height(&self, x: f64, z: f64) -> f64 { self.sample(&self.surface, x, z) }
+
+    fn sample(&self, h: &[f64], x: f64, z: f64) -> f64 {
+        let fx = ((x - self.min.0) / self.cell).clamp(0., self.nx as f64 - 1e-9);
+        let fz = ((z - self.min.1) / self.cell).clamp(0., self.nz as f64 - 1e-9);
+        let (i, j) = (fx.floor() as usize, fz.floor() as usize);
+        let (u, v) = (fx - i as f64, fz - j as f64);
+        let at = |i: usize, j: usize| h[j * (self.nx + 1) + i];
+        (at(i, j) * (1. - u) + at(i + 1, j) * u) * (1. - v) + (at(i, j + 1) * (1. - u) + at(i + 1, j + 1) * u) * v
+    }
+
+    /// The stones: each step's keystones, then the bed's grains largest first, until they cover
+    /// `COVER` of it.
+    fn strew(&mut self, rng: &mut Pcg32) {
+        let r = self.reach.clone();
+        let mut stones: Vec<Stone> = vec![];
+        let mut hash = Hash::new(r.coarsest().max(0.2));
+        // Keystones, edge to edge along each crest within its span, with chutes between.
+        for s in self.steps.clone() {
+            let mut z = s.from;
+            while z < s.to {
+                let size = r.grain(0.84 + 0.14 * rng.next_f64()).min(r.coarsest());
+                let (b, a) = (size / 2., size / 2. * (1. + 0.2 * rng.next_f64()));
+                let c = size / 2. * (0.7 + 0.2 * rng.next_f64());
+                let mid = (z + a).min(s.to);
+                let top = s.crest + (rng.next_f64() - 0.5) * 0.3 * size;
+                let x = self.crest_x(&s, mid) + 0.4 * b;
+                if x > -a && x < self.length + a {
+                    let stone = Stone { centre: Vector3::new(x, top - c, mid), axes: Vector3::new(b, c, a),
+                        yaw: (rng.next_f64() - 0.5) * 0.4, dip: 0., key: true };
+                    hash.add(stones.len(), &stone);
+                    stones.push(stone);
+                }
+                z += 2. * a + rng.next_f64() * 0.25 * size;
+            }
+        }
+        // The rest by number: drawn from the surface's distribution by area, kept with chance
+        // (smallest / size)², so by area over size squared; sorted largest first.
+        let smallest = SMALLEST * r.d50;
+        let (lo, hi) = (((smallest / r.d50).ln() / SORTING), ((r.coarsest() / r.d50).ln() / SORTING));
+        let share = normal_cdf(hi) - normal_cdf(lo);
+        let width = r.width * (1. + 2. * BANKS);
+        let area = self.length * width;
+        let mut sizes = vec![];
+        let (mut covered, want) = (0., COVER * share * area);
+        while covered < want {
+            // Box and Muller.
+            let (u1, u2) = (rng.next_f64().max(1e-12), rng.next_f64());
+            let n = (-2. * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            if n < lo || n > hi { continue; }
+            let size = r.d50 * (SORTING * n).exp();
+            if rng.next_f64() > (smallest / size).powi(2) { continue; }
+            covered += std::f64::consts::PI * (size / 2.).powi(2) * LONG;
+            sizes.push(size);
+        }
+        sizes.sort_by(|a, b| b.total_cmp(a));
+        for size in sizes {
+            for _ in 0..24 {
+                let x = rng.next_f64() * self.length;
+                let z = (rng.next_f64() - 0.5) * width;
+                let b = size / 2. * (0.9 + 0.2 * rng.next_f64());
+                let a = b * LONG * (0.85 + 0.3 * rng.next_f64());
+                let c = b * SHORT * (0.8 + 0.4 * rng.next_f64());
+                // Long axes mostly across the flow, within forty degrees of it.
+                let yaw = std::f64::consts::FRAC_PI_2 + (rng.next_f64() - 0.5) * 1.4;
+                let probe = Stone { centre: Vector3::new(x, 0., z), axes: Vector3::new(a, c, b), yaw, dip: 0., key: false };
+                if hash.clear(&stones, &probe) {
+                    let ground = self.ground_height(x, z);
+                    let buried = 0.33 + 0.17 * rng.next_f64();
+                    let stone = Stone { centre: Vector3::new(x, ground + c * (1. - 2. * buried), z),
+                        dip: (10. + 20. * rng.next_f64()).to_radians(), ..probe };
+                    hash.add(stones.len(), &stone);
+                    stones.push(stone);
+                    break;
+                }
+            }
+        }
+        self.stones = stones;
+    }
+}
+
+/// How many distinct stone shapes a bed's stones are copies of.
+const SHAPES: usize = 12;
+
+impl Bed {
+    /// The map from the reach's frame to the world's: x down `direction` (made level) from
+    /// `start`, y up.
+    pub fn frame(start: Vector3<f64>, direction: Vector3<f64>) -> crate::na::Affine3<f64> {
+        let d = Vector3::new(direction.x, 0., direction.z).try_normalize(1e-9).unwrap_or(Vector3::z());
+        let across = d.cross(&Vector3::y());
+        let m = crate::na::Matrix4::new(
+            d.x, 0., across.x, start.x,
+            d.y, 1., across.y, start.y,
+            d.z, 0., across.z, start.z,
+            0., 0., 0., 1.);
+        crate::na::Affine3::from_matrix_unchecked(m)
+    }
+
+    /// The bed as objects: its ground (`ground`), and its stones, copies of a dozen seeded
+    /// shapes, as `stones` (keystones and the rest alike), placed by `frame`.
+    pub fn objects(&self, frame: crate::na::Affine3<f64>, ground: Box<dyn crate::material::texture::Medium + Sync + Send>,
+                   stones: Box<dyn crate::material::texture::Medium + Sync + Send>, seed: u64) -> Vec<crate::sceneobject::SceneObject> {
+        use crate::procedural::forest::{PartOf, PartsMaterial};
+        use crate::shapes::geometry::Geometry;
+        use crate::shapes::transform::Transform;
+        use crate::na::{Matrix4, Rotation3};
+        let grid = crate::procedural::heightmap::HeightGrid::from_heights(self.min, self.cell, self.nx, self.nz, self.ground.clone());
+        let terrain = crate::procedural::heightmap::Terrain { grid: std::sync::Arc::new(grid) };
+        let mut out = vec![crate::sceneobject::SceneObject {
+            geometry: Box::new(Transform::new(std::sync::Arc::new(terrain) as std::sync::Arc<dyn Geometry + Sync + Send>, frame)),
+            medium: ground,
+        }];
+        // Shapes of unit semi-axes, rounded by the water: a few broken faces worn smooth.
+        let shapes: Vec<std::sync::Arc<dyn Geometry + Sync + Send>> = (0..SHAPES).map(|k| {
+            let mut shape = crate::procedural::rock::RockShape::boulder(1., 0.25, seed.wrapping_mul(77).wrapping_add(k as u64));
+            shape.axes = Vector3::new(1., 1., 1.);
+            shape.roughness = 0.05;
+            shape.detail = 4;
+            std::sync::Arc::new(crate::shapes::mesh::SmoothMesh::from_indexed(&[shape.mesh()])) as std::sync::Arc<dyn Geometry + Sync + Send>
+        }).collect();
+        let copies: Vec<std::sync::Arc<PartOf<Transform>>> = self.stones.iter().enumerate().map(|(k, s)| {
+            // Its long axis turned from the flow by its yaw; turned across the flow, its middle
+            // axis points upstream, and tipping it down about the long axis dips it upstream.
+            let turn = Rotation3::from_axis_angle(&Vector3::y_axis(), -s.yaw);
+            let dip = Rotation3::from_axis_angle(&Vector3::x_axis(), s.dip);
+            let m = frame.matrix() * crate::na::Translation3::from(s.centre).to_homogeneous()
+                * (turn * dip).to_homogeneous() * Matrix4::new_nonuniform_scaling(&s.axes);
+            let item = Transform::new(shapes[k % SHAPES].clone(), crate::na::Affine3::from_matrix_unchecked(m));
+            std::sync::Arc::new(PartOf { item, part: 0 })
+        }).collect();
+        if !copies.is_empty() {
+            out.push(crate::sceneobject::SceneObject {
+                geometry: Box::new(crate::shapes::geometry_set::GeometrySet::new(&copies)),
+                medium: Box::new(crate::material::texture::Solid { m: Box::new(PartsMaterial { parts: vec![stones] }) }),
+            });
+        }
+        out
+    }
+}
+
+/// Stones by where they are, to keep new ones from overlapping them.
+struct Hash {
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    largest: f64,
+}
+
+impl Hash {
+    fn new(cell: f64) -> Hash { Hash { cell, cells: Default::default(), largest: 0. } }
+
+    fn key(&self, x: f64, z: f64) -> (i64, i64) { ((x / self.cell).floor() as i64, (z / self.cell).floor() as i64) }
+
+    fn add(&mut self, i: usize, s: &Stone) {
+        let k = self.key(s.centre.x, s.centre.z);
+        self.cells.entry(k).or_default().push(i);
+        self.largest = self.largest.max(s.axes.x.max(s.axes.z));
+    }
+
+    /// Whether `s` lies clear of every stone, allowing them to nestle a fifth into each other.
+    fn clear(&self, stones: &[Stone], s: &Stone) -> bool {
+        let reach = s.axes.x.max(s.axes.z) + self.largest;
+        let (i0, j0) = self.key(s.centre.x - reach, s.centre.z - reach);
+        let (i1, j1) = self.key(s.centre.x + reach, s.centre.z + reach);
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                for &k in self.cells.get(&(i, j)).map_or(&[][..], |v| &v[..]) {
+                    let o = &stones[k];
+                    let d = ((o.centre.x - s.centre.x).powi(2) + (o.centre.z - s.centre.z).powi(2)).sqrt();
+                    if d < 0.8 * (o.footprint() + s.footprint()) { return false; }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn print_reaches() {
+        for s in [0.02, 0.04, 0.06, 0.1, 0.15] {
+            let r = Reach::new(3., s);
+            let bed = Bed::new(r.clone(), 30., 1);
+            println!("S {} W {:.2} h {:.2} D50 {:.3} D84 {:.3} max {:.2} steps {} heights {:?} scour {:?} stones {}", s, r.width, r.depth, r.d50, r.d84(), r.coarsest(),
+                bed.steps.len(), bed.steps.iter().map(|s| (s.height * 100.).round() / 100.).collect::<Vec<_>>(),
+                bed.steps.iter().map(|s| (s.scour * 100.).round() / 100.).collect::<Vec<_>>(), bed.stones.len());
+        }
+    }
+
+    #[test]
+    fn test_ferguson_keeps_continuity_and_its_limits() {
+        let (s, d84) = (0.05, 0.3);
+        for q in [0.05, 0.3, 2.] {
+            let h = ferguson_depth(q, s, d84);
+            assert!((h * ferguson_speed(h, s, d84) / q - 1.).abs() < 1e-6);
+        }
+        // Deep flow: V / u* → a1 (h / D84)^(1/6); shallow: a2 h / D84.
+        let u = |h: f64| (G * h * s).sqrt();
+        let deep = 100. * d84;
+        assert!((ferguson_speed(deep, s, d84) / u(deep) / (A1 * 100f64.powf(1. / 6.)) - 1.).abs() < 0.02);
+        let shallow = 0.01 * d84;
+        assert!((ferguson_speed(shallow, s, d84) / u(shallow) / (A2 * 0.01) - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_steep_streams_are_coarse_by_lambs_threshold() {
+        assert!((critical_shields(0.01) - 0.15 * 0.01f64.powf(0.25)).abs() < 1e-12);
+        let r = Reach::new(3., 0.05);
+        // A small mountain stream: a few metres wide, half a metre deep in flood, cobbles.
+        assert!(r.width > 3. && r.width < 10., "{:?}", r);
+        assert!(r.depth > 0.2 && r.depth < 0.8, "{:?}", r);
+        assert!(r.d50 > 0.05 && r.d50 < 0.3, "{:?}", r);
+        // The flood just moves its median grain.
+        let shields = r.depth * r.slope / (DELTA * r.d50);
+        assert!((shields / (BANKFULL_EXCESS * critical_shields(r.slope)) - 1.).abs() < 0.01);
+        // Steeper, coarser.
+        assert!(Reach::new(3., 0.12).d50 > r.d50);
+    }
+
+    #[test]
+    fn test_steps_keep_to_maximum_resistance() {
+        let r = Reach::new(3., 0.05);
+        let bed = Bed::new(r.clone(), 60., 1);
+        assert!(bed.steps.len() > 4);
+        for w in bed.steps.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            let spacing = b.x - a.x;
+            let c = a.height / spacing / r.slope;
+            assert!((1.2..=1.8).contains(&c), "{}", c);
+            // The crests fall at the channel's slope.
+            assert!(((a.crest - b.crest) / spacing - r.slope).abs() < 1e-9);
+            // Spacing about a channel width, as steps are found (Grant et al.: one to four).
+            assert!(spacing > 0.3 * r.width && spacing < 4. * r.width, "{} {}", spacing, r.width);
+        }
+        // Each pool below its tread, no deeper than the step's height and a half.
+        assert!(bed.steps.iter().all(|s| s.scour > 0. && s.scour <= 1.5 * s.height));
+        // Plane beds have none.
+        assert!(Bed::new(Reach::new(3., 0.02), 20., 1).steps.is_empty());
+    }
+
+    #[test]
+    fn test_the_stones_cover_the_bed_with_its_grains() {
+        let r = Reach::new(3., 0.05);
+        let bed = Bed::new(r.clone(), 20., 2);
+        let area = bed.length * r.width * (1. + 2. * BANKS);
+        let covered: f64 = bed.stones.iter().filter(|s| !s.key)
+            .map(|s| std::f64::consts::PI * s.axes.x * s.axes.z).sum();
+        let (lo, hi) = (((SMALLEST).ln() / SORTING), ((r.coarsest() / r.d50).ln() / SORTING));
+        let want = COVER * (normal_cdf(hi) - normal_cdf(lo)) * area;
+        assert!(covered > 0.7 * want && covered < 1.1 * want, "{} {}", covered, want);
+        // By area, their median near the bed's (those drawn are its coarser part).
+        let mut by_area: Vec<(f64, f64)> = bed.stones.iter().filter(|s| !s.key)
+            .map(|s| (s.size(), s.axes.x * s.axes.z)).collect();
+        by_area.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total: f64 = by_area.iter().map(|s| s.1).sum();
+        let mut sum = 0.;
+        let median = by_area.iter().find(|s| { sum += s.1; sum > total / 2. }).unwrap().0;
+        assert!(median > 0.8 * r.d50 && median < 2.5 * r.d50, "{} {}", median, r.d50);
+        // The keystones stand proud of the bed.
+        assert!(bed.stones.iter().any(|s| s.key));
+    }
+}

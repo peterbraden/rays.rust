@@ -151,6 +151,7 @@ pub mod procedural {
     pub mod iceberg;
     pub mod breaker;
     pub mod waterfall;
+    pub mod stream;
     pub mod wave_tank;
     pub mod building;
     pub mod nubis_clouds;

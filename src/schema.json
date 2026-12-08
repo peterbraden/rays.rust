@@ -8549,6 +8549,22 @@
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },
+    "stream": {
+      "label": "Stream",
+      "group": "Water",
+      "doc": "A steep rocky stream's reach from the flood that shapes it: its grains as coarse as the bankfull flood can move on its slope, steps of the largest stones spaced for the most resistance with pools scoured below them (step-pools; ribs of boulders in cascades steeper than 6.5%), and the rest of its stones part buried and tilted upstream.",
+      "example": {"type": "stream", "start": [0, 0, 0], "direction": [0, 0, 1], "slope": 0.08, "bankfull": 3, "length": 30},
+      "fields": [
+        {"name": "start", "kind": "vec3", "default": [0, 0, 0], "doc": "Where its bed starts, at the channel's middle."},
+        {"name": "direction", "kind": "vec3", "default": [0, 0, 1], "doc": "Downstream (made level)."},
+        {"name": "slope", "kind": "number", "default": 0.08, "doc": "The bed's mean slope: under 0.03 a plane bed, to 0.065 step-pools, steeper cascades.", "min": 0.005, "max": 0.4},
+        {"name": "bankfull", "kind": "number", "default": 3, "doc": "The flood that shapes it, m³/s: its width, depth and grains follow.", "min": 0.001},
+        {"name": "length", "kind": "number", "default": 30, "doc": "How far it runs, m.", "min": 1, "max": 500},
+        {"name": "ground_material", "kind": "material", "default": null, "doc": "The finer bed between its stones and its banks (river gravel)."},
+        {"name": "stone_material", "kind": "material", "default": null, "doc": "Its stones (granite)."},
+        {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
+      ]
+    },
     "cottage": {
       "label": "Cottage",
       "group": "Buildings",

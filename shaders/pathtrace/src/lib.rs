@@ -3705,6 +3705,13 @@ pub const PATH_DEFERRED: u32 = 1 << 25;
 /// vertices, in crevices, are the costliest of all to trace on the host.
 pub const PATH_SHADOWS_ONLY: u32 = 1 << 26;
 
+/// With `PATH_SUN_SHARED`: the shares were sent by a vertex the host shaded, whose probes
+/// (traced there by the renderer's own code, `VolumeMaterial::sun_probe`) find any vertex the
+/// path's ray might, the host's too; so the host's next vertex takes them as well. Without it
+/// the shares are a kernel's, whose probes count only the kernels' media and water
+/// (`probe_sunlight`, `probe_glitter`), so a vertex the host shades takes all of its light.
+pub const PATH_HOST_PROBED: u32 = 1 << 27;
+
 /// `pack_distance`'s code for no bound.
 pub const DISTANCE_UNBOUNDED: u32 = 0xffff;
 
@@ -4426,11 +4433,11 @@ fn send_probe(s: &Scene, medium: u32, peak: f32, rd: Vec3, wi: Vec3, rng: &mut u
 }
 
 /// Two shares in [0, 1] as one float that holds them to a part in 4095 each.
-fn pack_shares(a: f32, b: f32) -> f32 {
+pub fn pack_shares(a: f32, b: f32) -> f32 {
     (a.clamp(0.0, 1.0) * 4095.0 + 0.5).floor() * 4096.0 + (b.clamp(0.0, 1.0) * 4095.0 + 0.5).floor()
 }
 
-fn unpack_shares(packed: f32) -> (f32, f32) {
+pub fn unpack_shares(packed: f32) -> (f32, f32) {
     let a = (packed / 4096.0).floor();
     (a / 4095.0, (packed - a * 4096.0) / 4095.0)
 }
@@ -4644,7 +4651,7 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
     // The share of the sun's light at this vertex that isn't a probe's (`send_probe`).
     // and of its glitter on the sea that isn't a glitter probe's.
     let (sun_share, glint_share) = if p.state.y & PATH_SUN_SHARED != 0 { unpack_shares(prev_pdf) } else { (1.0, 1.0) };
-    let flags_p = p.state.y & !PATH_SUN_SHARED;
+    let flags_p = p.state.y & !(PATH_SUN_SHARED | PATH_HOST_PROBED);
     let specular = flags_p & PATH_SPECULAR != 0;
     let counted = flags_p & PATH_LIGHTS_COUNTED != 0;
     let (mut q0, q1) = (SkyQuery::NONE, SkyQuery::NONE);
@@ -4728,8 +4735,10 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         }
     }
     if mat.kind == MAT_HOST {
-        // Stopped here for the host, with the hit and the haze before it.
-        let (mut parked, a, b) = finish(p, ro, rd, beta, l, rays, rng, flags_p | PATH_HOST, prev_pdf, depth, q0, q1);
+        // Stopped here for the host, with the hit and the haze before it, and the shares of
+        // its light the last vertex's probes left it (`PATH_HOST_PROBED`), in `prev_pdf`.
+        let shared = p.state.y & (PATH_SUN_SHARED | PATH_HOST_PROBED);
+        let (mut parked, a, b) = finish(p, ro, rd, beta, l, rays, rng, flags_p | shared | PATH_HOST, prev_pdf, depth, q0, q1);
         parked.state.z = hit.prim;
         parked.hit = p.hit;
         return (parked, a, b);

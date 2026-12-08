@@ -89,6 +89,8 @@ struct Path {
     volume: (u32, f64),
     /// `HostVertex::diffused`.
     diffused: bool,
+    /// `HostVertex::shares`.
+    shares: (f64, f64),
 }
 
 impl Path {
@@ -764,7 +766,7 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     crate::geometry::begin_sampler(crate::sampler::SampleState::Sobol(p.sampler.clone()));
     // Shaded told whether the vertex the ray left counted the point lights, as
     // `trace::trace_sample` (`path::Arriving`; the host's vertices send no probes).
-    let arriving = crate::path::Arriving { lights_sampled: !p.specular && !p.directional, ..crate::path::Arriving::NONE };
+    let arriving = crate::path::Arriving { sun_share: p.shares.0, glint_share: p.shares.1, lights_sampled: !p.specular && !p.directional };
     // Shaded from its vertices' covers if it has them (a landscape's ground), else by its material.
     let (interaction, mut deferred) = crate::path::arriving(arriving, || {
         match covered.and_then(|c| o.medium.scatter_covered(&p.ray, &shaded, c, s)) {
@@ -799,9 +801,13 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     // What the next vertex counts of a light it finds (`trace::light_weight`).
     (p.specular, p.lights_counted, p.prev_pdf) = match interaction.light_sampling {
         LightSampling::None => (true, false, 0.),
-        // (A host vertex sends no probes, `volume::without_probes`, so no shares to carry.)
         LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => (false, true, 0.),
         LightSampling::MIS { bsdf_pdf } => (false, false, bsdf_pdf),
+    };
+    // And of the sunlight and glitter it gathers, what isn't the probes' this vertex sent.
+    p.shares = match interaction.light_sampling {
+        LightSampling::Probed { sun_share, glint_share } => (sun_share, glint_share),
+        _ => (1., 1.),
     };
     p.directional = interaction.light_sampling == LightSampling::Directional;
     p.ray = Ray { ro: ray.ro, rd: ray.rd.normalize() };
@@ -821,6 +827,10 @@ pub struct HostVertex {
     pub lights_counted: bool,
     pub directional: bool,
     pub prev_pdf: f64,
+    /// The shares of the sunlight and the sea's glitter its vertex takes, against the probes
+    /// the last vertex sent (`kernels::host::shares`); and after it, those this vertex sent
+    /// (`LightSampling::Probed`), (1, 1) for none.
+    pub shares: (f64, f64),
     pub scattered: bool,
     /// How many times the path has scattered in media, and the factor that left on their
     /// densities for its segments (`volume::resume_path`); (0, 1) before any.
@@ -882,14 +892,14 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
         scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
-        diffused: v.diffused,
+        diffused: v.diffused, shares: v.shares,
     };
     let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
-    // (Its next vertex may be the kernels', which wouldn't take a probe's share of its
-    // sunlight: `volume::without_probes`.)
+    // (Its probes' shares go to its next vertex, the kernels' or the host's, with the path:
+    // `kernels::host::shade`.)
     // (And it chooses lights as they do: `scene::without_light_bvh`; unless every vertex is
     // the host's, which counts the lights it hits by the scene's own choice.)
-    let mut bounce = || crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point, v.specular)).flatten().as_ref(), v.defer));
+    let mut bounce = || host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point, v.specular)).flatten().as_ref(), v.defer);
     let mut deferred = if flat.all_host { bounce() } else { crate::scene::without_light_bvh(bounce) };
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
@@ -900,7 +910,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
         }
     }
     *v = HostVertex {
-        ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, prev_pdf: p.prev_pdf,
+        ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, prev_pdf: p.prev_pdf, shares: p.shares,
         scattered: p.scattered, done: p.done, volume: p.volume, diffused: p.diffused, defer: v.defer, deferred,
     };
 }
@@ -1349,6 +1359,48 @@ pub mod tests {
                     assert!((a[t][ch] - b[t][ch]).abs() < 0.05 * b[t][ch] + 1e-3, "{}: tile {} channel {}: wavefront {} vs path {}", medium, t, ch, a[t][ch], b[t][ch]);
                 }
             }
+        }
+    }
+
+    /// Sun probes sent beside media the host walks: a sunlit cloud the kernels walk and one the
+    /// host does (filling a sphere), side by side, each probing vertex's shares taken by the
+    /// next vertex, the kernels' or the host's (`kernels::host::shares`). The picture is the
+    /// one without probes, and less noisy.
+    #[test]
+    fn test_sun_probes_beside_media_the_host_walks_are_unbiased_and_less_noisy() {
+        let pass_means = |(kp, hp): (bool, bool), n: usize| {  // (the kernels' cloud's probes, the host's)
+            let s = SceneFile::from_string(format!(r#"{{
+                "width": 12, "height": 8, "background": [0, 0, 0], "max_depth": 200, "shadow_bias": 0.0001,
+                "sun": {{ "direction": [1, 0.3, -0.2], "intensity": 1 }},
+                "camera": {{ "location": [0, 0, -4], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.7 }},
+                "objects": [
+                    {{ "type": "volume", "min": [-1.6, -0.8, -0.8], "max": [0, 0.8, 0.8], "density": 3, "g": 0.85,
+                       "albedo": [0.98, 0.98, 0.98], "sun_probes": {kp} }},
+                    {{ "type": "volume", "shape": {{ "type": "sphere", "location": [0.8, 0, 0], "radius": 0.8 }}, "density": 3, "g": 0.85,
+                       "albedo": [0.98, 0.98, 0.98], "sun_probes": {hp} }}
+                ]
+            }}"#, kp = kp, hp = hp));
+            let flat = FlatScene::build(&s).unwrap();
+            assert_eq!(flat.media.len(), 1);
+            assert!(flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic()));
+            let kernels = Kernels::new(&s, &flat).unwrap();
+            (0..n).map(|k| {
+                let (img, _, _) = kernels.pass(k);
+                img.iter().map(|c| c.rgb.x).sum::<f64>() / img.len() as f64
+            }).collect::<Vec<f64>>()
+        };
+        let stats = |v: &[f64]| {
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            (mean, (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt())
+        };
+        let n = 400;
+        let (without, without_sd) = stats(&pass_means((false, false), n));
+        // Each cloud's probes alone (the host's taken by its vertices and the kernels'), and both.
+        for probes in [(true, false), (false, true), (true, true)] {
+            let (with, with_sd) = stats(&pass_means(probes, n));
+            let se = (with_sd.powi(2) / n as f64 + without_sd.powi(2) / n as f64).sqrt();
+            assert!((with - without).abs() < 4. * se, "{:?}: {} vs {} (se {})", probes, with, without, se);
+            assert!(with_sd < without_sd, "{:?}: sd {} vs {}", probes, with_sd, without_sd);
         }
     }
 

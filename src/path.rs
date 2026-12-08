@@ -235,6 +235,7 @@ pub const NOT_PATH_STATE: &[(&str, &str)] = &[
     ("src/scene.rs", "WITHOUT_LIGHT_BVH"),
     ("src/shapes/displaced.rs", "ROUGHLY"),
     ("src/shapes/displaced.rs", "LAST_BASE"),
+    ("src/patterns.rs", "SCANS"),
     ("src/scenefile.rs", "KEEP_OBJECTS"),
     ("src/scenefile.rs", "KEPT_OBJECTS"),
     ("src/procedural/cauliflower.rs", "FRONT_TREES"),

@@ -37,6 +37,38 @@ use crate::scene::Scene;
 use crate::shapes::bbox::BBox;
 use std::f64::consts::PI;
 
+/// The bounded primitives read from the kernels' packed buffer (`FlatScene::share_prims`):
+/// its triangles, and the others (`Prim::Sphere`'s radius, a bumped triangle's map, the
+/// analytic shapes' records are kept elsewhere there) as they were.
+pub struct SharedPrims {
+    count: usize,
+    packed: std::sync::Arc<Vec<pathtrace::glam::Vec4>>,
+    origin: Vector3<f64>,
+    others: std::collections::HashMap<u32, Prim>,
+}
+
+impl SharedPrims {
+    /// Primitive `i` (bounded): a triangle from its records (`pathtrace::pack_prim`: its first
+    /// vertex in the test's, the others and its normals in its shading's, in the kernels' frame
+    /// about `origin`; smooth if its `info.w`, in n0.w, is 1, or 2 for the sea's with normals).
+    fn prim(&self, i: u32) -> Prim {
+        if let Some(p) = self.others.get(&i) {
+            return *p;
+        }
+        let (test, shading) = (pathtrace::PRIM_TEST as usize, pathtrace::PRIM_SHADING as usize);
+        // (Every primitive's test record, then every one's shading record: the planes', the
+        // shapes' and the prototypes' too.)
+        let all = self.packed.len() / (test + shading);
+        let t = &self.packed[i as usize * test..];
+        let sh = &self.packed[all * test + i as usize * shading..];
+        let at = |v: pathtrace::glam::Vec4| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
+        let v = [at(t[0]) + self.origin, at(sh[0]) + self.origin, at(sh[1]) + self.origin];
+        let n = [at(sh[2]), at(sh[3]), at(sh[4])];
+        let smooth = sh[2].w == 1. || (sh[2].w == 2. && n[0] != Vector3::zeros());
+        Prim::Triangle { v, n: smooth.then_some(n) }
+    }
+}
+
 /// A primitive shape.
 #[derive(Clone, Copy, Debug)]
 pub enum Prim {
@@ -787,8 +819,12 @@ fn bake_seen(s: &Scene, bvh: &BinaryBvh, bounded: &mut [(Prim, u32, u32, [u32; 3
 
 /// The flattened scene.
 pub struct FlatScene {
-    /// Bounded primitives, in the BVH's order, with their materials.
+    /// Bounded primitives, in the BVH's order, with their materials. Empty once they are
+    /// shared with the kernels' packed buffer (`share_prims`): read them by `prim`, count
+    /// them by `prim_count`.
     pub prims: Vec<Prim>,
+    /// The primitives as the kernels hold them, once `prims` is given up for them.
+    pub shared: Option<SharedPrims>,
     pub prim_material: Vec<u32>,
     pub bvh: BinaryBvh,
     /// Unbounded primitives (planes), and their materials.
@@ -1260,7 +1296,12 @@ impl FlatScene {
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
         let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
         let prim_part = if bounded.iter().any(|b| b.4 != 0) { bounded.iter().map(|b| b.4).collect() } else { Vec::new() };
-        let (prims, prim_material): (Vec<Prim>, Vec<u32>) = bounded.into_iter().map(|(p, m, _, _, _)| (p, m)).unzip();
+        // (The primitives taken out of `bounded` in its own allocation, std's collect in place,
+        // not beside it: a landscape's are 1.6 GB, which an `unzip` held twice for a moment.)
+        let prim_material: Vec<u32> = bounded.iter().map(|b| b.1).collect();
+        let mut prims: Vec<Prim> = bounded.into_iter().map(|(p, _, _, _, _)| p).collect();
+        // (Its allocation is the tuples' size: give back the rest.)
+        prims.shrink_to_fit();
         // Emitters, by power: luminance times area (times two if two-sided).
         let mut emitters = Vec::new();
         let mut powers = Vec::new();
@@ -1311,7 +1352,7 @@ impl FlatScene {
             prototype_start.push(at);
             at += p.prims.len() as u32;
         }
-        Ok(FlatScene { prims, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters, bump_maps })
+        Ok(FlatScene { prims, shared: None, prim_material, bvh, planes, materials, emitters, emitter_choice, emitter_index, sky, shapes, sea, hosts, prim_face, prim_part, covers, prim_cover, media, host_emitters, all_host, prototypes, instances, prototype_start, clusters, bump_maps })
     }
 
     /// What covers the ground at `point` on bounded primitive `prim`, interpolated from its
@@ -1320,7 +1361,7 @@ impl FlatScene {
     pub fn covered_at(&self, prim: u32, point: &Vector3<f64>, sharp: bool) -> Option<crate::material::model::Covered> {
         let corners = self.prim_cover.get(prim as usize).filter(|c| c[0] != NO_COVER && !(sharp && c[0] & COVER_COARSE != 0))?;
         let corners = &[corners[0] & !COVER_COARSE, corners[1], corners[2]];
-        let Prim::Triangle { v, .. } = &self.prims[prim as usize] else { return None };
+        let Prim::Triangle { v, .. } = self.prim(prim) else { return None };
         // Barycentric weights of the point, projected onto the triangle's plane.
         let (e1, e2, d) = (v[1] - v[0], v[2] - v[0], point - v[0]);
         let (d11, d12, d22, d1, d2) = (e1.dot(&e1), e1.dot(&e2), e2.dot(&e2), d.dot(&e1), d.dot(&e2));
@@ -1387,11 +1428,12 @@ impl FlatScene {
             let face = (prototype.faces[local] & copy.keep) | copy.add;
             return Some(Hit { dist, point: r.ro + r.rd * dist, geometric: out(geometric).normalize(), shading: out(shading).normalize(), prim, face, part: 0 });
         }
-        let listed = self.prims.len() + self.planes.len();
+        let listed = self.prim_count() + self.planes.len();
         if (prim as usize) < listed {
-            let (dist, geometric, mut shading) = self.prim(prim).intersect(r, 0., f64::INFINITY)?;
+            let own = self.prim(prim);
+            let (dist, geometric, mut shading) = own.intersect(r, 0., f64::INFINITY)?;
             // A bumped triangle: its map's normal where it is hit, as the kernels' `normals`.
-            if let Some(n) = self.bumped(self.prim(prim), &(r.ro + r.rd * dist), &geometric) {
+            if let Some(n) = self.bumped(&own, &(r.ro + r.rd * dist), &geometric) {
                 shading = n;
             }
             // The sea's triangles: the waves' normal there, as its own code gives.
@@ -1422,12 +1464,12 @@ impl FlatScene {
     pub fn light_pdf(&self, prim: u32, org: &Vector3<f64>, y: &Vector3<f64>, n: &Vector3<f64>) -> f64 {
         let Some(Some(e)) = self.emitter_index.get(prim as usize) else { return 0. };
         let chosen = self.emitter_choice.probability(*e as usize);
-        let listed = self.prims.len() + self.planes.len();
+        let listed = self.prim_count() + self.planes.len();
         if prim as usize >= listed {
             // A light the host samples, by its own density (`Geometry::pdf_from`).
             return chosen * self.shapes[prim as usize - listed].0.geometry.pdf_from(org, y, n);
         }
-        let own = match &self.prims[prim as usize] {
+        let own = match &self.prim(prim) {
             Prim::Sphere { center, radius } => {
                 let v = |a: &Vector3<f64>| pathtrace::glam::Vec3::new(a.x as f32, a.y as f32, a.z as f32);
                 pathtrace::sphere_pdf(v(&(center - org)), *radius as f32, pathtrace::glam::Vec3::ZERO, v(&(y - org)), v(n)) as f64
@@ -1444,7 +1486,7 @@ impl FlatScene {
 
     /// The shape (its place in `shapes`) a hit's primitive is, if it is one.
     pub fn shape_of(&self, prim: u32) -> Option<usize> {
-        (prim as usize).checked_sub(self.prims.len() + self.planes.len()).filter(|&k| k < self.shapes.len())
+        (prim as usize).checked_sub(self.prim_count() + self.planes.len()).filter(|&k| k < self.shapes.len())
     }
 
     /// The prototype a hit's primitive is a triangle of, and its place among them, if it is one.
@@ -1475,9 +1517,32 @@ impl FlatScene {
     }
 
     /// A primitive by a hit's index: bounded, or after those a plane.
-    pub fn prim(&self, prim: u32) -> &Prim {
-        let n = self.prims.len();
-        if (prim as usize) < n { &self.prims[prim as usize] } else { &self.planes[prim as usize - n].0 }
+    pub fn prim(&self, prim: u32) -> Prim {
+        let n = self.prim_count();
+        if (prim as usize) >= n {
+            return self.planes[prim as usize - n].0;
+        }
+        match &self.shared {
+            Some(shared) => shared.prim(prim),
+            None => self.prims[prim as usize],
+        }
+    }
+
+    /// How many bounded primitives there are (`prims`, or as many as were shared).
+    pub fn prim_count(&self) -> usize {
+        self.shared.as_ref().map_or(self.prims.len(), |s| s.count)
+    }
+
+    /// Give up `prims` for the kernels' packed buffer of them (`kernels::Buffers::prims`, laid
+    /// out about `origin`), which the host then reads its triangles from: in single precision
+    /// about the camera, as the kernels found them, rather than a second copy in double (a
+    /// landscape's ten million are 1.6 GB). The few other primitives are kept as they were.
+    pub fn share_prims(&mut self, packed: std::sync::Arc<Vec<pathtrace::glam::Vec4>>, origin: Vector3<f64>) {
+        let count = self.prims.len();
+        let others = self.prims.iter().enumerate().filter(|(_, p)| !matches!(p, Prim::Triangle { .. }))
+            .map(|(i, p)| (i as u32, *p)).collect();
+        self.shared = Some(SharedPrims { count, packed, origin, others });
+        self.prims = Vec::new();
     }
 
     /// A primitive's place among its object's (0 for a plane, or where no material needs it).
@@ -1490,7 +1555,7 @@ impl FlatScene {
             let prototype = &self.prototypes[p];
             return &self.materials[prototype.materials.get(local).copied().unwrap_or(prototype.material) as usize];
         }
-        let n = self.prims.len() as u32;
+        let n = self.prim_count() as u32;
         let planes = self.planes.len() as u32;
         if prim < n {
             self.material(prim)

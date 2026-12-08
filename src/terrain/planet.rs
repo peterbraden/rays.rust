@@ -127,28 +127,51 @@ impl Octaves {
 
     /// fBm in roughly [-1, 1].
     fn fbm(&self, p: &Vector3<f64>, frequency: f64, octaves: usize) -> f64 {
+        let [v] = self.fbms(p, frequency, [octaves]);
+        v
+    }
+
+    /// `fbm` to each of several numbers of octaves, from one pass: fewer octaves are the same
+    /// sums stopped sooner.
+    fn fbms<const N: usize>(&self, p: &Vector3<f64>, frequency: f64, octaves: [usize; N]) -> [f64; N] {
+        let octaves = octaves.map(|o| o.min(MAX_OCTAVES));
+        let mut out = [0.; N];
         let (mut sum, mut amp, mut norm) = (0., 1., 0.);
-        for k in 0..octaves.min(MAX_OCTAVES) {
+        for k in 0..octaves.iter().copied().max().unwrap_or(0) {
             sum += amp * self.octave(k, p, frequency * (1 << k) as f64);
             norm += amp;
             amp *= 0.5;
+            for (o, v) in octaves.iter().zip(out.iter_mut()) {
+                if *o == k + 1 { *v = sum / norm; }
+            }
         }
-        if norm > 0. { sum / norm } else { 0. }
+        out
     }
 
     /// Ridged multifractal (after Musgrave) in [0, 1]: sharp crests where the noise crosses zero,
     /// each octave weighted by the one before so detail gathers on the ridges.
     fn ridged(&self, p: &Vector3<f64>, frequency: f64, octaves: usize) -> f64 {
+        let [v] = self.ridgeds(p, frequency, [octaves]);
+        v
+    }
+
+    /// `ridged` to each of several numbers of octaves, from one pass, as `fbms`.
+    fn ridgeds<const N: usize>(&self, p: &Vector3<f64>, frequency: f64, octaves: [usize; N]) -> [f64; N] {
+        let octaves = octaves.map(|o| o.min(MAX_OCTAVES));
+        let mut out = [0.; N];
         let (mut sum, mut amp, mut norm, mut weight) = (0., 1., 0., 1.);
-        for k in 0..octaves.min(MAX_OCTAVES) {
+        for k in 0..octaves.iter().copied().max().unwrap_or(0) {
             let r = 1. - self.octave(k, p, frequency * (1 << k) as f64).abs();
             let r = r * r * weight;
             weight = (r * 2.).clamp(0., 1.);
             sum += amp * r;
             norm += amp;
             amp *= 0.5;
+            for (o, v) in octaves.iter().zip(out.iter_mut()) {
+                if *o == k + 1 { *v = sum / norm; }
+            }
         }
-        if norm > 0. { sum / norm } else { 0. }
+        out
     }
 }
 
@@ -281,11 +304,16 @@ impl Planet {
 
     /// Strength of mountain building, in [0, 1].
     pub fn orogeny(&self, d: &Vector3<f64>) -> f64 {
+        self.orogeny_given(d, self.continent(d))
+    }
+
+    /// `orogeny` where the `continent` is known.
+    fn orogeny_given(&self, d: &Vector3<f64>, continent: f64) -> f64 {
         if let Some(c) = &self.crust {
-            return c.orogeny(d).clamp(0., 1.) * smoothstep(-0.1, 0.1, self.continent(d));
+            return c.orogeny(d).clamp(0., 1.) * smoothstep(-0.1, 0.1, continent);
         }
         let belt = self.belts.ridged(d, self.params.belt_frequency, 3);
-        smoothstep(0.55, 0.85, belt) * smoothstep(0., 0.12, self.continent(d))
+        smoothstep(0.55, 0.85, belt) * smoothstep(0., 0.12, continent)
     }
 
     /// Which way the mountain belts are shortened (`geology::Trend`), found when first asked.
@@ -298,10 +326,14 @@ impl Planet {
     /// the strata, metres (`fold`), how far thrusts offset the strata, metres (`thrust`), and
     /// how fractured the rock is (`fracture`).
     fn belt_folds(&self, d: &Vector3<f64>, orogeny: f64, finest: f64) -> geology::Fold {
+        let fade = geology::fade(finest, self.params.geology.fold_wavelength);
+        if orogeny <= 1e-3 || fade <= 0. { return geology::Fold { shape: 0., thrust: 0., fracture: 0. }; }
+        self.faded_folds(self.unfaded_folds(d), orogeny, fade)
+    }
+
+    /// `belt_folds` without its fade with the detail resolved: the folds and their plunge.
+    fn unfaded_folds(&self, d: &Vector3<f64>) -> (geology::Fold, f64) {
         let g = &self.params.geology;
-        let none = geology::Fold { shape: 0., thrust: 0., fracture: 0. };
-        let fade = geology::fade(finest, g.fold_wavelength);
-        if orogeny <= 1e-3 || fade <= 0. { return none; }
         let trend = self.trend();
         let across = trend.shortening(d);
         // Leaning towards the foreland: upright at the belt's centre, where it is fanned.
@@ -309,6 +341,12 @@ impl Planet {
         let f = geology::fold(self.params.seed, &(d * self.params.radius), &across, g.fold_wavelength, lean);
         // Folds rise and fall along their axes over a few wavelengths: periclines.
         let plunge = smoothstep(-0.35, 0.35, self.plunges.fbm(d, self.params.radius / (5. * g.fold_wavelength), 2));
+        (f, plunge)
+    }
+
+    /// `belt_folds` from `unfaded_folds`, the belts' strength and the fade.
+    fn faded_folds(&self, (f, plunge): (geology::Fold, f64), orogeny: f64, fade: f64) -> geology::Fold {
+        let g = &self.params.geology;
         geology::Fold {
             shape: orogeny * fade * (0.25 + 0.75 * plunge) * f.shape,
             thrust: g.thrust_throw * orogeny * fade * f.thrust,
@@ -370,8 +408,16 @@ impl Planet {
     pub fn plateau(&self, d: &Vector3<f64>) -> f64 {
         let p = &self.params;
         if p.plateau_uplift == 0. && p.plateau_height == 0. { return 0.; }
+        let continent = self.continent(d);
+        self.plateau_given(d, continent, self.orogeny_given(d, continent))
+    }
+
+    /// `plateau` where the `continent` and `orogeny` are known.
+    fn plateau_given(&self, d: &Vector3<f64>, continent: f64, orogeny: f64) -> f64 {
+        let p = &self.params;
+        if p.plateau_uplift == 0. && p.plateau_height == 0. { return 0.; }
         let field = smoothstep(0.05, 0.3, self.plateaus.fbm(d, PLATEAU_FREQUENCY, 3));
-        field * smoothstep(0.05, 0.25, self.continent(d)) * (1. - smoothstep(0.05, 0.3, self.orogeny(d)))
+        field * smoothstep(0.05, 0.25, continent) * (1. - smoothstep(0.05, 0.3, orogeny))
     }
 
     /// How stretched the continent at `d` is, 0 to 1: provinces several hundred kilometres
@@ -381,8 +427,17 @@ impl Planet {
     pub fn extension(&self, d: &Vector3<f64>) -> f64 {
         let p = &self.params;
         if p.rift_rate == 0. && p.rift_relief == 0. { return 0.; }
+        let continent = self.continent(d);
+        let orogeny = self.orogeny_given(d, continent);
+        self.extension_given(d, continent, orogeny, self.plateau_given(d, continent, orogeny))
+    }
+
+    /// `extension` where the `continent`, `orogeny` and `plateau` are known.
+    fn extension_given(&self, d: &Vector3<f64>, continent: f64, orogeny: f64, plateau: f64) -> f64 {
+        let p = &self.params;
+        if p.rift_rate == 0. && p.rift_relief == 0. { return 0.; }
         let field = smoothstep(0.1, 0.35, self.rifts.fbm(d, PLATEAU_FREQUENCY, 3));
-        field * smoothstep(0.05, 0.25, self.continent(d)) * (1. - smoothstep(0.05, 0.3, self.orogeny(d))) * (1. - self.plateau(d))
+        field * smoothstep(0.05, 0.25, continent) * (1. - smoothstep(0.05, 0.3, orogeny)) * (1. - plateau)
     }
 
     /// The fault blocks of the stretched provinces at `d`, with detail down to wavelength
@@ -394,11 +449,16 @@ impl Planet {
     /// time zero, from the basins' floors at the regional level, and the blocks keep slipping
     /// by `offset`, their crests rising and their basins sinking.
     pub fn fault_blocks(&self, d: &Vector3<f64>, finest: f64) -> geology::Blocks {
-        let p = &self.params;
-        let none = geology::Blocks { offset: 0., lift: 0., fracture: 0. };
         let e = self.extension(d);
-        let fade = geology::fade(finest, p.rift_spacing);
-        if e <= 1e-3 || fade <= 0. { return none; }
+        let fade = geology::fade(finest, self.params.rift_spacing);
+        if e <= 1e-3 || fade <= 0. { return geology::Blocks { offset: 0., lift: 0., fracture: 0. }; }
+        Planet::faded_blocks(e, self.unfaded_blocks(d), fade)
+    }
+
+    /// `fault_blocks` without its fade with the detail resolved: the province's extension `e`
+    /// there, the blocks and how strongly the segment is faulted.
+    fn unfaded_blocks(&self, d: &Vector3<f64>) -> (geology::Blocks, f64) {
+        let p = &self.params;
         // The direction of extension, turning over hundreds of kilometres.
         let east = Vector3::y().cross(d);
         let east = if east.norm() < 1e-9 { Vector3::x() } else { east.normalize() };
@@ -413,7 +473,11 @@ impl Planet {
         let w = p.radius / p.rift_spacing;
         let warp = Vector3::new(self.rifts.octave(5, d, w), self.rifts.octave(6, d, w), self.rifts.octave(7, d, w)) * (0.2 * p.rift_spacing);
         let segment = smoothstep(-0.3, 0.2, self.rifts.fbm(d, w / 4., 2));
-        let b = geology::fault_blocks(p.seed, &(d * p.radius + warp), &across, p.rift_spacing, polarity);
+        (geology::fault_blocks(p.seed, &(d * p.radius + warp), &across, p.rift_spacing, polarity), segment)
+    }
+
+    /// `fault_blocks` from its province's extension `e`, `unfaded_blocks` and its `fade`.
+    fn faded_blocks(e: f64, (b, segment): (geology::Blocks, f64), fade: f64) -> geology::Blocks {
         let lift = e * fade * segment;
         geology::Blocks { offset: lift * b.offset, lift, fracture: e.min(1.) * fade * segment * b.fracture }
     }
@@ -485,35 +549,63 @@ impl Planet {
         if body > 0. { (e - ground).max(0.) } else { 0. }
     }
 
+    /// Elevations above sea level at time zero at `d`, as `elevation` gives them, for each of
+    /// `finest`: the parts of the ground that don't depend on the detail resolved found once.
+    pub fn elevations<const N: usize>(&self, d: &Vector3<f64>, finest: [f64; N]) -> [f64; N] {
+        self.grounds(d, finest).map(|ground| self.shields().elevation(d, ground).0)
+    }
+
     /// The elevation without the hotspots' volcanoes.
     fn ground(&self, d: &Vector3<f64>, finest: f64) -> f64 {
-        if let Some(crust) = &self.crust {
-            let base = self.crust_elevation(crust, d);
-            let land = smoothstep(-100., 200., base);
-            let hills = 150. * self.relief.fbm(d, RELIEF_FREQUENCY, self.octaves(RELIEF_FREQUENCY, finest)) * land;
-            // The crust's thickening already raised the belt as a whole: the ridges are relief
-            // about that.
-            let ridges = self.relief.ridged(d, RIDGE_FREQUENCY, self.octaves(RIDGE_FREQUENCY, finest).max(3));
-            let o = self.orogeny(d);
-            let crest = self.belt_folds(d, o, finest).shape;
-            let fold = self.params.geology.fold_amplitude * crest;
-            let mountains = self.params.mountain_height * o * (ridges * ridges - 0.2) * self.fold_emphasis(crest);
-            return base + hills + mountains + self.params.geology.fold_relief * fold + self.params.plateau_height * self.plateau(d)
-                + self.params.rift_relief * self.fault_blocks(d, finest).height();
-        }
-        let c = self.continent(d);
-        let base = if c >= 0. { 1500. * c } else { -4500. * (-6. * c).tanh() };
-        let land = smoothstep(-0.02, 0.05, c);
-        let hills = 150. * self.relief.fbm(d, RELIEF_FREQUENCY, self.octaves(RELIEF_FREQUENCY, finest)) * land;
-        // Ridges over a raised belt; squaring the ridged noise leaves broad lowlands between
-        // sharp crests.
-        let ridges = self.relief.ridged(d, RIDGE_FREQUENCY, self.octaves(RIDGE_FREQUENCY, finest).max(3));
-        let o = self.orogeny(d);
-        let crest = self.belt_folds(d, o, finest).shape;
-        let fold = self.params.geology.fold_amplitude * crest;
-        let mountains = self.params.mountain_height * o * (0.2 + ridges * ridges) * self.fold_emphasis(crest);
-        base + hills + mountains + self.params.geology.fold_relief * fold + self.params.plateau_height * self.plateau(d)
-            + self.params.rift_relief * self.fault_blocks(d, finest).height()
+        let [ground] = self.grounds(d, [finest]);
+        ground
+    }
+
+    /// `ground` for each of `finest`.
+    fn grounds<const N: usize>(&self, d: &Vector3<f64>, finest: [f64; N]) -> [f64; N] {
+        // (The continent, the belts, plateaus and rifts each found once, and given to those
+        // that depend on them.)
+        let (base, land, c) = match &self.crust {
+            Some(crust) => {
+                let base = self.crust_elevation(crust, d);
+                (base, smoothstep(-100., 200., base), (base / 1000.).tanh())
+            },
+            None => {
+                let c = self.continent(d);
+                (if c >= 0. { 1500. * c } else { -4500. * (-6. * c).tanh() }, smoothstep(-0.02, 0.05, c), c)
+            },
+        };
+        let g = &self.params.geology;
+        let o = self.orogeny_given(d, c);
+        // The folds and fault blocks, worked out only where some detail shows them.
+        let fold_fades = finest.map(|f| geology::fade(f, g.fold_wavelength));
+        let folds = (o > 1e-3 && fold_fades.iter().any(|&f| f > 0.)).then(|| self.unfaded_folds(d));
+        let plateau = self.plateau_given(d, c, o);
+        let e = self.extension_given(d, c, o, plateau);
+        let rift_fades = finest.map(|f| geology::fade(f, self.params.rift_spacing));
+        let blocks = (e > 1e-3 && rift_fades.iter().any(|&f| f > 0.)).then(|| self.unfaded_blocks(d));
+        let hills = self.relief.fbms(d, RELIEF_FREQUENCY, finest.map(|f| self.octaves(RELIEF_FREQUENCY, f)));
+        let ridges = self.relief.ridgeds(d, RIDGE_FREQUENCY, finest.map(|f| self.octaves(RIDGE_FREQUENCY, f).max(3)));
+        std::array::from_fn(|k| {
+            let hills = 150. * hills[k] * land;
+            // Ridges over a raised belt; squaring the ridged noise leaves broad lowlands between
+            // sharp crests. (With a crust, its thickening already raised the belt as a whole:
+            // the ridges are relief about that.)
+            let ridges = ridges[k];
+            let crest = match folds {
+                Some(u) if fold_fades[k] > 0. => self.faded_folds(u, o, fold_fades[k]).shape,
+                _ => 0.,
+            };
+            let fold = g.fold_amplitude * crest;
+            let ridged = if self.crust.is_some() { ridges * ridges - 0.2 } else { 0.2 + ridges * ridges };
+            let mountains = self.params.mountain_height * o * ridged * self.fold_emphasis(crest);
+            let rift = match blocks {
+                Some(u) if rift_fades[k] > 0. => Planet::faded_blocks(e, u, rift_fades[k]),
+                _ => geology::Blocks { offset: 0., lift: 0., fracture: 0. },
+            };
+            base + hills + mountains + g.fold_relief * fold + self.params.plateau_height * plateau
+                + self.params.rift_relief * rift.height()
+        })
     }
 
     /// How much the ridges are raised where the folds' shape is `crest`: the ranges stand on

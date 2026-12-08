@@ -392,6 +392,23 @@ pub enum SpriteShape {
     Stone,
 }
 
+/// What `Bombing::scan` finds at a point: the cover, and the topmost sprite there.
+type Scan = (f64, Option<(f64, f64, f64, f64, f64, f64)>);
+
+/// How many points' scans each thread remembers: a material's dozen layers of sprites, each
+/// read for several outputs, would push a layer out of four before its last output came.
+const SCAN_CACHE: usize = 16;
+
+struct Scans {
+    entries: [([u64; 10], Scan); SCAN_CACHE],
+    next: usize,
+}
+
+thread_local! {
+    // (Keys of NaN bits match no point a scan is asked for.)
+    static SCANS: std::cell::RefCell<Scans> = const { std::cell::RefCell::new(Scans { entries: [([u64::MAX; 10], (0., None)); SCAN_CACHE], next: 0 }) };
+}
+
 /// The most corners a `SpriteShape::Stone` has.
 const STONE_CORNERS: usize = 8;
 
@@ -443,6 +460,44 @@ impl Bombing {
     /// As `eval`, scattered by another seed: the sprites a surface facing another way shows
     /// (`graph`'s bombing node projects them along the axis nearest the surface's normal).
     pub fn eval_seeded(&self, x: f64, z: f64, filter: f64, seed: u64) -> f64 {
+        let (cover, top) = self.scan_cached(x, z, filter, seed);
+        let soft = 0.5 * filter;
+        match self.output {
+            BombingOutput::Mask => cover,
+            BombingOutput::Id => top.map_or(0., |(_, id, ..)| id),
+            BombingOutput::Vein => top.map_or(0., |(_, _, _, across, w, _)| {
+                let rib = (0.06 * w).max(soft);
+                1. - smoothstep(0., rib, across.abs())
+            }),
+            BombingOutput::Height => top.map_or(0., |(layer, _, d, _, w, _)| (0.5 + 0.5 * layer) * (d / (0.3 * w)).min(1.).sqrt()),
+            BombingOutput::Edge => top.map_or(0., |(_, _, d, _, w, _)| 1. - smoothstep(0., (0.2 * w).max(soft), d)),
+            BombingOutput::Facet => top.map_or(0.5, |(.., f)| f),
+        }
+    }
+
+    /// `scan`, remembered for the last few points: a material reads the same sprites' several
+    /// outputs (mask, id, facet, edge, height) at each point, each a node of its own, and
+    /// only `output` differs between them, so all but the first are looked up.
+    fn scan_cached(&self, x: f64, z: f64, filter: f64, seed: u64) -> Scan {
+        let shape = match self.shape { SpriteShape::Leaf => 0, SpriteShape::Disc => 1, SpriteShape::Stone => 2 };
+        let key = [x.to_bits(), z.to_bits(), filter.to_bits(), seed, self.cell.to_bits(), self.size.0.to_bits(),
+            self.size.1.to_bits(), self.width.to_bits(), self.density.to_bits(), shape];
+        SCANS.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some((_, scan)) = c.entries.iter().find(|(k, _)| *k == key) {
+                return *scan;
+            }
+            let scan = self.scan(x, z, filter, seed);
+            let next = c.next;
+            c.entries[next] = (key, scan);
+            c.next = (next + 1) % SCAN_CACHE;
+            scan
+        })
+    }
+
+    /// How much of the point the sprites cover, and the topmost covering it: (layer, id, d,
+    /// across, half width, facet).
+    fn scan(&self, x: f64, z: f64, filter: f64, seed: u64) -> Scan {
         let (gx, gz) = (x / self.cell, z / self.cell);
         let (ci, cj) = (gx.floor() as i64, gz.floor() as i64);
         // How many cells away a sprite's centre can be and still reach the point.
@@ -463,7 +518,15 @@ impl Bombing {
                     let (along, across) = (dx * c + dz * s, -dx * s + dz * c);
                     let half = 0.5 * length;
                     let t = along / half;
-                    if t.abs() >= 1. {
+                    // A stone's numbers are drawn after the leaf's and disc's, so those are
+                    // unchanged; its corners and tilt only where the point is within it, else
+                    // drawn past unseen, so the cell's later sprites take the same numbers
+                    // wherever the point is.
+                    let stone = (self.shape == SpriteShape::Stone).then(|| (5 + (rng.uniform() * 4.) as usize, rng.uniform()));
+                    if t.abs() >= 1. || stone.is_some_and(|_| across.abs() >= self.width * half) {
+                        if let Some((corners, _)) = stone {
+                            for _ in 0 .. 2 * corners + 1 { rng.next(); }
+                        }
                         continue;
                     }
                     let mut facet = 0.5;
@@ -475,10 +538,8 @@ impl Bombing {
                             (w, w - across.abs())
                         },
                         SpriteShape::Stone => {
-                            // Drawn after the leaf's and disc's numbers, so those are unchanged.
                             let w = self.width * half;
-                            let corners = 5 + (rng.uniform() * 4.) as usize;
-                            let turn = rng.uniform();
+                            let (corners, turn) = stone.unwrap();
                             let mut at = [(0f64, 0f64); STONE_CORNERS];
                             for (k, c) in at.iter_mut().enumerate().take(corners) {
                                 let a = 2. * PI * (k as f64 + turn + 0.35 * (rng.uniform() - 0.5)) / corners as f64;
@@ -488,9 +549,6 @@ impl Bombing {
                             let tilt = 2. * PI * rng.uniform();
                             let (ts, tc) = tilt.sin_cos();
                             facet = (0.5 + 0.5 * (along * tc / half + across * ts / w.max(1e-12))).clamp(0., 1.);
-                            if across.abs() >= w {
-                                continue;
-                            }
                             // Inside a convex polygon, the distance to its outline is the least
                             // distance to its edges' lines.
                             let mut d = f64::INFINITY;
@@ -511,17 +569,7 @@ impl Bombing {
                 }
             }
         }
-        match self.output {
-            BombingOutput::Mask => cover,
-            BombingOutput::Id => top.map_or(0., |(_, id, ..)| id),
-            BombingOutput::Vein => top.map_or(0., |(_, _, _, across, w, _)| {
-                let rib = (0.06 * w).max(soft);
-                1. - smoothstep(0., rib, across.abs())
-            }),
-            BombingOutput::Height => top.map_or(0., |(layer, _, d, _, w, _)| (0.5 + 0.5 * layer) * (d / (0.3 * w)).min(1.).sqrt()),
-            BombingOutput::Edge => top.map_or(0., |(_, _, d, _, w, _)| 1. - smoothstep(0., (0.2 * w).max(soft), d)),
-            BombingOutput::Facet => top.map_or(0.5, |(.., f)| f),
-        }
+        (cover, top)
     }
 
     /// The finest detail: the narrowest sprite's width.

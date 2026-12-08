@@ -119,6 +119,42 @@ const PARALLEL_BUILD: usize = 4096;
 /// `items` in the order `order` gives (a permutation of their indices), moved in parallel.
 fn permuted<T: Send + Sync>(items: Vec<T>, order: &[usize]) -> Vec<T> {
     assert_eq!(items.len(), order.len());
+    if items.len() * std::mem::size_of::<T>() < IN_PLACE_BYTES {
+        return permuted_copy(items, order);
+    }
+    permuted_in_place(items, order)
+}
+
+/// Items larger than this in all are permuted in place (`permuted_in_place`), sequentially;
+/// smaller, into a copy, in parallel.
+const IN_PLACE_BYTES: usize = 256 << 20;
+
+/// `permuted` in place, cycle by cycle, so the items are never held twice (a landscape's ten
+/// million primitives are nearly 2 GB; 2 s slower for them than the copy): along a cycle,
+/// position j takes the item at `order[j]`, and the one it held moves on to that position,
+/// until the cycle closes.
+fn permuted_in_place<T>(mut items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut done = vec![0u64; items.len().div_ceil(64)];
+    for k in 0 .. items.len() {
+        if done[k / 64] >> (k % 64) & 1 != 0 {
+            continue;
+        }
+        let mut j = k;
+        loop {
+            done[j / 64] |= 1 << (j % 64);
+            let from = order[j];
+            if from == k {
+                break;
+            }
+            items.swap(j, from);
+            j = from;
+        }
+    }
+    items
+}
+
+/// `permuted` into a new `Vec`, in parallel.
+fn permuted_copy<T: Send + Sync>(items: Vec<T>, order: &[usize]) -> Vec<T> {
     struct Source<T>(*const T);
     // (Read from several threads, each item once.)
     unsafe impl<T: Send> Sync for Source<T> {}
@@ -196,6 +232,26 @@ fn surface_area(b: &BBox) -> f64 {
 }
 
 impl BinaryBvh {
+    /// Free the nodes once a copy of them is all that is traversed (the kernels' on the CPU,
+    /// `kernels::Buffers`); the tree is then empty.
+    pub fn release(&mut self) {
+        self.nodes = Vec::new();
+    }
+
+    /// How many nodes; and one as `export` gives it, without copying the rest.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn node(&self, i: usize) -> (BBox, u32, u32) {
+        let n = &self.nodes[i];
+        (n.bounds, n.offset, n.count)
+    }
+
     /// The nodes as data, for uploading to a GPU (`gpu`): each node's bounds, then for a leaf
     /// the index of its first item and how many, for an interior node the index of its second
     /// child (the first follows it) and 0.
@@ -212,6 +268,7 @@ impl BinaryBvh {
         let mut nodes = if items.is_empty() { Vec::new() } else { BinaryBvh::build_parallel(&bounds, &centroids, &mut order) };
         // Kept for the whole render, and grown by pushing: give back the slack.
         nodes.shrink_to_fit();
+        drop((bounds, centroids));
 
         (BinaryBvh { nodes }, permuted(items, &order))
     }
@@ -1068,6 +1125,23 @@ mod tests {
             Vector3::new(rng.random_range(-10.0..10.), rng.random_range(-10.0..10.), rng.random_range(-10.0..10.)),
             rng.random_range(0.05..1.5),
         )).collect()
+    }
+
+    /// Items permuted in place are where the order says, each once (owned, so a double read
+    /// or a lost item would show).
+    #[test]
+    fn test_permuted_puts_each_item_where_the_order_says() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for n in [0, 1, 2, 63, 64, 65, 1000] {
+            let mut order: Vec<usize> = (0 .. n).collect();
+            for i in (1 .. n).rev() {
+                order.swap(i, rng.random_range(0 ..= i));
+            }
+            let items: Vec<String> = (0 .. n).map(|i| i.to_string()).collect();
+            let expected: Vec<String> = order.iter().map(|&i| items[i].clone()).collect();
+            assert_eq!(permuted_in_place(items.clone(), &order), expected);
+            assert_eq!(permuted_copy(items, &order), expected);
+        }
     }
 
     fn random_ray(rng: &mut StdRng) -> Ray {

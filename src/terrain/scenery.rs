@@ -782,6 +782,9 @@ impl Relief {
     fn splined(&self, d: &Vector3<f64>) -> f64 {
         let mut rest = 1.;
         let mut h = 0.;
+        // The planet's relief down to twice the finest spacing, found with the first layer to
+        // want it (`Planet::elevations`) and kept for the others.
+        let mut fine = None;
         for l in self.layers.iter() {
             let w = l.weight(d) * rest;
             if w > 0. {
@@ -790,15 +793,22 @@ impl Relief {
                     // Relief between twice this layer's spacing and twice the finest's: none on
                     // a closed basin's level floor (as the finest has none there).
                     let floor = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
-                    let relief = self.planet.elevation(d, 2. * self.finest) - self.planet.elevation(d, 2. * l.spacing);
-                    v += relief * (1. - smoothstep(0.02, 0.2, floor));
+                    let (f, coarse) = match fine {
+                        Some(f) => (f, self.planet.elevation(d, 2. * l.spacing)),
+                        None => {
+                            let [f, coarse] = self.planet.elevations(d, [2. * self.finest, 2. * l.spacing]);
+                            fine = Some(f);
+                            (f, coarse)
+                        },
+                    };
+                    v += (f - coarse) * (1. - smoothstep(0.02, 0.2, floor));
                 }
                 h += w * v;
                 rest -= w;
             }
             if rest <= 1e-12 { return h; }
         }
-        h + rest * self.planet.elevation(d, 2. * self.finest)
+        h + rest * fine.unwrap_or_else(|| self.planet.elevation(d, 2. * self.finest))
     }
 
     /// Two directions perpendicular to `d` and each other.

@@ -3105,6 +3105,47 @@ Left, by what they would recover:
   (block RMS 0.20 between them; 2.66 from shading every hit). `RAYS_COARSE_BAKE=0` for none.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
+- Where the memory goes (aerial landscape, 9.85 million primitives; sizes from the
+  structures): the flat scene's f64 `Prim`s 1.58 GB, its tree 0.66, materials, faces, emitters
+  and covers 0.58; the kernels' packed primitives 1.27, their records unpacked 1.10 (for the
+  GPU's set-up; built by `collect` then grown, so reserved twice over, though the unwritten half
+  was never resident) and their nodes 0.75. On the CPU the records and the flat tree are dropped
+  once the buffers are built (`Layout::new`, `BinaryBvh::release` in `main.rs`), and the records
+  are sized before they are filled: the render's footprint 8.22 GB to 6.42, the picture the
+  same bit for bit. The peak (8.47 GB, while the buffers are built: the flat scene, the records
+  and the packed copy at once) was unchanged, so the primitives are now packed as they are made
+  (`pathtrace::pack_prim`, the sea's and bump maps' later changes made in the packed buffer) and
+  the records are unpacked from them only for the GPU's set-up (`Buffers::records`,
+  `pathtrace::unpack_prims`, exact: packing them again gives the buffer bit for bit): the
+  buffers' phase 7.82 GB to 6.77, the peak 8.47 to 7.83, the picture the same. Resident
+  memory sampled twice a second then showed the peak to be two spikes: the flat tree's build,
+  whose reordering of the primitives (184 bytes each, with their materials, faces and covers)
+  collected them into a copy (`bvh::permuted`), 5.2 GB to 7.6 for a second; and the kernels'
+  buffers, converting a copy of the flat tree. Items over 256 MB in all are now permuted in
+  place, cycle by cycle (`permuted_in_place`; the tree's phase 4.1 s to 6.0, sequential and
+  reading at random), the bounds and centroids freed first, and the kernels' nodes read from
+  the tree node by node (`gpu_nodes_by`, `BinaryBvh::node`): the peak 7.83 GB to 6.78-6.90, the
+  picture the same. The report's peak is the kernel's high-water mark (`VmHWM`), which caught
+  what sampling every half second missed: following it every 50 ms put the rest at the end of
+  flattening, where the primitives were unzipped from their tuples into a new `Vec` beside
+  them; now they are collected in the tuples' own allocation (std's in-place collect) and it
+  is shrunk. And glibc kept the dicing's freed memory, 0.6 GB, until `malloc_trim`, which the
+  command line now calls after flattening and after the buffers (`release_free_memory`). The
+  peak 6.88 GB to 6.37, the render's footprint 6.40 to 6.03; the peak is now the landscape's
+  dicing and the buffers, about even. In all, 8.54 GB to 6.37.
+- The f64 `Prim`s were the largest copy left (1.58 GB), read during the render only for the
+  host's refinement of hits, covers and lights' densities. On the CPU they are now given up
+  once the buffers are built (`FlatScene::share_prims`): the host reads triangles from the
+  kernels' packed buffer, shared by an `Arc` (`Buffers::prims`), in single precision about the
+  camera, as the kernels found them (`SharedPrims::prim`); the other primitives (spheres, bumped
+  triangles, instances, analytic shapes, whose exact data isn't all there) are kept as they
+  were, 986 of the landscape's 9.85 million. `FlatScene::prim` and `prim_count` read whichever
+  is held. The render's footprint 6.03 GB to 4.43, the peak unchanged (it is before);
+  `test_shared_primitives_render_the_same_picture` (a host-shaded terrain and box 3 km from
+  the world's origin under an area light: 2e-4 of 23 thousand apart), and at 1 sample a pixel
+  the landscape's picture differs in 8 of 130 thousand pixels; with every ground hit the
+  host's (`RAYS_SHADE_AT_HITS=1`, 4 samples) a mean FLIP of 0.0005 (RMSE 0.00013) from the f64
+  primitives'.
 
 ## 21. Host vertices' shadow rays traced on the device
 

@@ -1044,17 +1044,37 @@ fn whole_prim(s: &Scene, i: u32) -> Prim {
 /// vertices as the shader's f32, so the test computes what it did from the vertices.
 #[cfg(not(target_arch = "spirv"))]
 pub fn pack_prims(prims: &[Prim]) -> Vec<Vec4> {
-    let mut packed = Vec::with_capacity(prims.len() * (PRIM_TEST + PRIM_SHADING) as usize);
-    for p in prims {
-        let triangle = p.info.x == PRIM_TRIANGLE;
-        let e1 = if triangle { p.v1.xyz() - p.v0.xyz() } else { Vec3::ZERO };
-        let e2 = if triangle { p.v2.xyz() - p.v0.xyz() } else { Vec3::ZERO };
-        packed.extend([p.v0, e1.extend(p.info.x as f32), e2.extend(0.0)]);
-    }
-    for p in prims {
-        packed.extend([p.v1.xyz().extend(p.info.y as f32), p.v2.xyz().extend(p.info.z as f32), p.n0.xyz().extend(p.info.w as f32), p.n1, p.n2]);
+    let count = prims.len();
+    let mut packed = vec![Vec4::ZERO; count * (PRIM_TEST + PRIM_SHADING) as usize];
+    let (test, shading) = packed.split_at_mut(count * PRIM_TEST as usize);
+    for ((t, sh), p) in test.chunks_mut(PRIM_TEST as usize).zip(shading.chunks_mut(PRIM_SHADING as usize)).zip(prims) {
+        pack_prim(p, t, sh);
     }
     packed
+}
+
+/// One primitive's two records (`pack_prims`), written into its places: `test` its
+/// `PRIM_TEST` vectors, `shading` its `PRIM_SHADING`.
+#[cfg(not(target_arch = "spirv"))]
+pub fn pack_prim(p: &Prim, test: &mut [Vec4], shading: &mut [Vec4]) {
+    let triangle = p.info.x == PRIM_TRIANGLE;
+    let e1 = if triangle { p.v1.xyz() - p.v0.xyz() } else { Vec3::ZERO };
+    let e2 = if triangle { p.v2.xyz() - p.v0.xyz() } else { Vec3::ZERO };
+    test.copy_from_slice(&[p.v0, e1.extend(p.info.x as f32), e2.extend(0.0)]);
+    shading.copy_from_slice(&[p.v1.xyz().extend(p.info.y as f32), p.v2.xyz().extend(p.info.z as f32), p.n0.xyz().extend(p.info.w as f32), p.n1, p.n2]);
+}
+
+/// The records `pack_prims` packed, whole again: exactly, as their v1.w, v2.w and n0.w,
+/// which the packing doesn't keep, are always zero, and their indices are under
+/// `MAX_PACKED_INDEX`.
+#[cfg(not(target_arch = "spirv"))]
+pub fn unpack_prims(packed: &[Vec4]) -> Vec<Prim> {
+    let count = packed.len() / (PRIM_TEST + PRIM_SHADING) as usize;
+    let (test, shading) = packed.split_at(count * PRIM_TEST as usize);
+    test.chunks(PRIM_TEST as usize).zip(shading.chunks(PRIM_SHADING as usize)).map(|(t, s)| Prim {
+        v0: t[0], v1: s[0].xyz().extend(0.0), v2: s[1].xyz().extend(0.0), n0: s[2].xyz().extend(0.0), n1: s[3], n2: s[4],
+        info: UVec4::new(t[1].w as u32, s[0].w as u32, s[1].w as u32, s[2].w as u32),
+    }).collect()
 }
 
 /// (t, b1, b2, 1) for a hit within (tmin, tmax), else zero.
@@ -3691,7 +3711,7 @@ pub const PATH_MEDIA: u32 = 0xffff << PATH_MEDIUM_SHIFT;
 /// media's proven bounds from here on (`shared::media::delta_track_weighted`).
 pub const PATH_PROVEN: u32 = 1 << 24;
 /// Its last vertex, shaded on the host, left the shadow rays of its light from the sun and the
-/// sky for its next round to trace (the renderer's `functions::defer`): in `hit`, two of them,
+/// sky for its next round to trace (the renderer's `functions::deferring`): in `hit`, two of them,
 /// each a direction (`pack_direction`) and the light to take from the path if it is blocked
 /// (`pack_light`; none if 0, and `DEFERRED_SUN` for a ray along the sun's direction exactly,
 /// `Params::sun_dir`, its direction then unread), traced from the path's origin as a

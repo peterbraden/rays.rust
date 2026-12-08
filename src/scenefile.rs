@@ -4493,7 +4493,9 @@ impl SceneFile {
         if flow > 0. {
             let flow = Arc::new(bed.flow_cached(flow * bed.reach.bankfull, o["cache"].as_str().map(|dir| (dir, seed))));
             let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
-            let water = crate::procedural::stream::StreamWater::new(flow, frame.inverse(), body, attenuation, seed);
+            let waves = crate::procedural::stream::LeeWaves::new(&bed, &flow);
+            println!("Stream: {} stones raise standing waves", waves.len());
+            let water = crate::procedural::stream::StreamWater::new(flow, waves, frame.inverse(), body, attenuation, seed);
             let mesh = water.surface(&frame);
             let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;
             out.push(Arc::new(SceneObject {

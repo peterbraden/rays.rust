@@ -570,10 +570,10 @@ impl Bed {
             100. * flow.sheet.iter().filter(|a| **a > 1e-4).count() as f64 / falling.max(1) as f64,
             flow.fallen.iter().cloned().fold(0., f64::max));
         let heave: Vec<f64> = (0..nx * nz).filter(|&k| flow.water.depth(k % nx, k / nx) > 1e-3)
-            .map(|k| (flow.energy[k] / G).min(0.5 * flow.water.depth(k % nx, k / nx))).collect();
+            .map(|k| flow.energy[k] / G).collect();
         let mut sorted = heave.clone();
         sorted.sort_by(f64::total_cmp);
-        println!("Stream: turbulent heave {:.0} mm on the median, {:.0} mm at the 95th percentile",
+        println!("Stream: turbulence lifting the surface by k / g {:.0} mm on the median, {:.0} mm at the 95th percentile",
             1e3 * sorted.get(sorted.len() / 2).copied().unwrap_or(0.), 1e3 * sorted.get(sorted.len() * 95 / 100).copied().unwrap_or(0.));
         flow
     }
@@ -934,8 +934,9 @@ impl Flow {
     /// corners, each at the mean level of the wet cells about it (dipping just under the bed
     /// where all are dry, so the water meets the stones it laps against), raised where a jet
     /// flies over it to the jet's surface (`Nappe::height`), and heaved by its turbulence
-    /// (`heave`) in the shape `relief` gives (of unit deviation), its eddies `size` m across.
-    pub fn surface(&self, frame: &crate::na::Affine3<f64>, relief: &(dyn Fn(f64, f64) -> f64 + Sync), size: f64) -> crate::shapes::mesh::IndexedMesh {
+    /// (`heave`) in the shape `relief` gives (of unit deviation), its eddies `size` m across, and
+    /// with the standing `waves`.
+    pub fn surface(&self, frame: &crate::na::Affine3<f64>, relief: &(dyn Fn(f64, f64) -> f64 + Sync), size: f64, waves: &(dyn Fn(f64, f64) -> f64 + Sync)) -> crate::shapes::mesh::IndexedMesh {
         let w = &self.water;
         let (nx, nz, cell) = (w.nx, w.nz, w.cell);
         let wet = |i: usize, j: usize| w.depth(i, j) > 1e-3;
@@ -958,7 +959,7 @@ impl Flow {
             let mut y = (c(0, 0) * (1. - s) + c(1, 0) * s) * (1. - t) + (c(0, 1) * (1. - s) + c(1, 1) * s) * t;
             let (x, z) = (self.min.0 + a as f64 * fine, self.min.1 + b as f64 * fine);
             if let Some(jet) = self.jets.get(j * nx + i).copied().flatten() { y = y.max(jet.height(x, z)); }
-            y += self.heave(x, z, size) * relief(x, z);
+            y += self.heave(x, z, size) * relief(x, z) + waves(x, z);
             frame.transform_point(&crate::na::Point3::new(x, y, z)).coords
         }).collect();
         let mut triangles = vec![];
@@ -998,6 +999,136 @@ impl Flow {
     }
 }
 
+/// The lee waves standing behind stones in tranquil water. The shallow water equations hold
+/// the pressure hydrostatic, so their waves don't disperse: in rapid flow they draw the V of
+/// shocks off each stone themselves (the Mach angle, sin β = 1 / Fr), but in tranquil flow the
+/// waves that stand behind an obstacle are those whose speed against the current matches it,
+/// at the stationary wavelength (`river_water::stationary_wavelength`), which only dispersion
+/// gives. Each stone whose top is near the surface in tranquil water is a source of them:
+///
+/// - their height at the stone, linear theory's response of the surface over a bump of the
+///   stone's height a in flow of Froude number F, a F² / (1 - F²), no more than a, nor than a
+///   third of the depth;
+/// - spreading behind it in a wake whose half angle is Kelvin's 19.47° in deep water, widening
+///   towards 90° as the flow nears critical (Havelock), the crests across the flow, their
+///   height falling as the square root of the distance as the wake widens;
+/// - and damped by the turbulence (`Flow::energy`) as an eddy viscosity, ν = 0.09 √k h (the
+///   k-ε model's, with ε = k^(3/2) / h), which takes a wave's energy at 2 ν κ² (Lamb), while
+///   the current carries it away from the stone at U - c_g: over (U - c_g) / (2 ν κ²) metres.
+///   In churned pools that is millimetres; on glassy tongues of fast water, metres.
+pub struct LeeWaves {
+    sources: Vec<WaveSource>,
+    /// Sources by cell of `cell` m.
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    cell: f64,
+}
+
+/// One stone's train of lee waves.
+#[derive(Clone, Debug)]
+struct WaveSource {
+    /// Where its waves begin (the stone's downstream side), the current's heading there, and
+    /// the stone's radius.
+    at: (f64, f64),
+    heading: (f64, f64),
+    radius: f64,
+    height: f64,
+    wavenumber: f64,
+    /// How far its waves carry, and the tangent of its wake's half angle.
+    reach: f64,
+    spread: f64,
+}
+
+/// The train of lee waves behind a stone `a` m high in water `depth` m deep flowing at
+/// `speed` m/s, its turbulence's energy `energy` (m²/s²) (`LeeWaves`): its height at the stone
+/// (m), its wavenumber (per m), how far it is drawn (m) and the tangent of its wake's half
+/// angle; none in rapid flow, or where the turbulence damps it within a quarter wavelength.
+pub fn lee_train(a: f64, depth: f64, speed: f64, energy: f64) -> Option<(f64, f64, f64, f64)> {
+    let h = depth.max(1e-3);
+    let froude = speed / (G * h).sqrt();
+    if froude >= 0.95 { return None; }
+    let height = (a * froude * froude / (1. - froude * froude)).min(a).min(h / 3.);
+    if height < 1e-3 { return None; }
+    let wavenumber = std::f64::consts::TAU / crate::terrain::river_water::stationary_wavelength(speed, h);
+    let kd = wavenumber * h;
+    let group = 0.5 * speed * (1. + if kd < 20. { 2. * kd / (2. * kd).sinh() } else { 0. });
+    let viscosity = (0.09 * energy.max(0.).sqrt() * h).max(1e-6);
+    let damping = (speed - group).max(0.) / (2. * viscosity * wavenumber * wavenumber);
+    let reach = (WAVE_REACH * damping).min(30. / wavenumber);
+    if reach < 0.25 * std::f64::consts::TAU / wavenumber { return None; }
+    let angle = 19.47f64.to_radians() + (90f64.to_radians() - 19.47f64.to_radians()) * smoothstep(0.6, 1., froude);
+    Some((height, wavenumber, reach, angle.tan().min(20.)))
+}
+
+/// The longest a train of lee waves is drawn, in e-folding lengths of its damping.
+const WAVE_REACH: f64 = 3.;
+
+impl LeeWaves {
+    pub fn new(bed: &Bed, flow: &Flow) -> LeeWaves {
+        let mut sources = vec![];
+        for stone in &bed.stones {
+            let (x, z) = (stone.centre.x, stone.centre.z);
+            // The water just upstream of the stone, which meets it.
+            let (h0, u0, v0) = flow.at(x, z);
+            let speed = u0.hypot(v0);
+            if h0 < 1e-3 || speed < 0.05 { continue; }
+            let heading = (u0 / speed, v0 / speed);
+            let r = stone.footprint();
+            let (h, u, v) = flow.at(x - heading.0 * 1.5 * r, z - heading.1 * 1.5 * r);
+            let speed = u.hypot(v);
+            if h < 0.02 || speed < 0.1 { continue; }
+            let froude = speed / (G * h).sqrt();
+            if froude >= 0.95 { continue; }
+            // The stone's height over the ground about it, no more than the depth it stands in
+            // (emergent, it blocks the whole of it). Stones whose tops lie deeper under the
+            // water than their own height (the depth over them, h0) stir little of the surface.
+            let a = (stone.centre.y + stone.axes.y - bed.ground_height(x, z)).clamp(0., h);
+            if h0 > a { continue; }
+            let Some(train) = lee_train(a, h, speed, flow.field_at(&flow.energy, x, z)) else { continue };
+            let (height, wavenumber, reach, spread) = train;
+            sources.push(WaveSource {
+                at: (x + heading.0 * r, z + heading.1 * r), heading, radius: r, height, wavenumber,
+                reach, spread,
+            });
+        }
+        let cell = sources.iter().map(|s| s.reach).fold(0.25, f64::max).min(2.);
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+        for (n, s) in sources.iter().enumerate() {
+            // Every cell its wake's box touches.
+            let (x0, x1) = (s.at.0 - s.reach, s.at.0 + s.reach);
+            let (z0, z1) = (s.at.1 - s.reach, s.at.1 + s.reach);
+            for i in (x0 / cell).floor() as i64..=(x1 / cell).floor() as i64 {
+                for j in (z0 / cell).floor() as i64..=(z1 / cell).floor() as i64 {
+                    cells.entry((i, j)).or_default().push(n);
+                }
+            }
+        }
+        LeeWaves { sources, cells, cell }
+    }
+
+    /// How many stones raise waves.
+    pub fn len(&self) -> usize { self.sources.len() }
+    pub fn is_empty(&self) -> bool { self.sources.is_empty() }
+
+    /// The waves' height at (x, z) in the reach's frame, m.
+    pub fn height(&self, x: f64, z: f64) -> f64 {
+        let key = ((x / self.cell).floor() as i64, (z / self.cell).floor() as i64);
+        let Some(near) = self.cells.get(&key) else { return 0. };
+        near.iter().map(|&n| {
+            let w = &self.sources[n];
+            let (dx, dz) = (x - w.at.0, z - w.at.1);
+            let along = dx * w.heading.0 + dz * w.heading.1;
+            if along <= 0. || along > w.reach { return 0.; }
+            let across = (-dx * w.heading.1 + dz * w.heading.0).abs();
+            let width = w.radius + along * w.spread;
+            if across > width { return 0.; }
+            let taper = 1. - smoothstep(0.6, 1., across / width);
+            let damping = (-WAVE_REACH * along / w.reach).exp() * (1. - smoothstep(0.8, 1., along / w.reach));
+            let spreading = (w.radius / (w.radius + along * w.spread)).sqrt();
+            w.height * spreading * damping * taper * (w.wavenumber * along).cos()
+        }).sum()
+    }
+}
+
 /// A stream's water: as clear or as coloured as its sediment and dissolved organic matter make
 /// it (`river_water::optics`), its surface rougher the faster it flows over the depth beneath
 /// it (`river_water`'s roughness from the Froude number).
@@ -1013,6 +1144,8 @@ pub struct StreamWater {
     pub norm: f64,
     /// The noise's standard deviation, for the surface's relief.
     pub deviation: f64,
+    /// The waves standing behind the stones.
+    pub waves: LeeWaves,
     /// The largest eddies' size, m: half the water's mean depth.
     pub eddy: f64,
 }
@@ -1026,7 +1159,7 @@ const EDDY_STRETCH: f64 = 2.;
 const RELIEF_OCTAVES: u32 = 3;
 
 impl StreamWater {
-    pub fn new(flow: std::sync::Arc<Flow>, to_reach: crate::na::Affine3<f64>, body: crate::color::Color, attenuation: crate::color::Color, seed: u64) -> StreamWater {
+    pub fn new(flow: std::sync::Arc<Flow>, waves: LeeWaves, to_reach: crate::na::Affine3<f64>, body: crate::color::Color, attenuation: crate::color::Color, seed: u64) -> StreamWater {
         let noise = SeededNoise::new(seed ^ 0xa1e);
         // The factor's mean over the noise, sampled.
         let mut rng = Pcg32::new(seed, 0xedd1);
@@ -1040,7 +1173,7 @@ impl StreamWater {
         let w = &flow.water;
         let wet: Vec<f64> = (0..w.nx * w.nz).map(|k| w.depth(k % w.nx, k / w.nx)).filter(|h| *h > 0.01).collect();
         let eddy = (0.5 * wet.iter().sum::<f64>() / wet.len().max(1) as f64).clamp(0.03, 0.3);
-        StreamWater { flow, to_reach, body, attenuation, noise, norm, deviation, eddy }
+        StreamWater { flow, to_reach, body, attenuation, noise, norm, deviation, waves, eddy }
     }
 
     /// How much more air than the flow's mean the eddies at (x, z) gather, its mean one: the
@@ -1064,9 +1197,10 @@ impl StreamWater {
         self.noise.fbm(Vector3::new(x / (EDDY_STRETCH * size), z / size, 0.), RELIEF_OCTAVES) / self.deviation.max(1e-6)
     }
 
-    /// The water's surface (`Flow::surface`), heaved by its eddies.
+    /// The water's surface (`Flow::surface`), heaved by its eddies, with the waves standing
+    /// behind its stones.
     pub fn surface(&self, frame: &crate::na::Affine3<f64>) -> crate::shapes::mesh::IndexedMesh {
-        self.flow.surface(frame, &|x, z| self.relief(x, z), self.eddy)
+        self.flow.surface(frame, &|x, z| self.relief(x, z), self.eddy, &|x, z| self.waves.height(x, z))
     }
 
     /// The share of light the water at (x, z) diffuses back white (`Flow::whiteness`), its air
@@ -1256,6 +1390,32 @@ mod tests {
         let peak = (0..nx).max_by(|&a, &b| air[a].total_cmp(&air[b])).unwrap();
         assert!(peak >= jump - 4 && peak < jump + 30, "{} {}", peak, jump);
         assert!(air[peak + 60] < 0.3 * air[peak]);
+    }
+
+    #[test]
+    fn test_lee_waves_stand_on_glassy_water_and_drown_in_churned() {
+        // A 10 cm stone in 30 cm of water at 1 m/s.
+        let (a, h, u) = (0.1, 0.3, 1.);
+        let froude = u / (G * h).sqrt();
+        // Nearly still turbulence (a smooth tongue): the train runs for metres, its crests at
+        // the stationary wavelength, in Kelvin's wedge (the flow far from critical).
+        let (height, k, reach, spread) = lee_train(a, h, u, 1e-4).unwrap();
+        assert!((height - a * froude * froude / (1. - froude * froude)).abs() < 1e-12);
+        let lambda = std::f64::consts::TAU / k;
+        assert!((lambda - crate::terrain::river_water::stationary_wavelength(u, h)).abs() < 1e-12);
+        assert!(lambda > 0.4 && lambda < 0.7, "{}", lambda);
+        assert!(reach > 1., "{}", reach);
+        assert!((spread - 19.47f64.to_radians().tan()).abs() < 1e-9);
+        // A churned pool's turbulence (k / g of a centimetre): damped within half a
+        // wavelength; a plunge's (k / g of ten), within a sixth of one.
+        let (_, _, churned, _) = lee_train(a, h, u, 0.1).unwrap();
+        assert!(churned / WAVE_REACH < 0.5 * lambda, "{} {}", churned, lambda);
+        let plunge = lee_train(a, h, u, 1.).map_or(0., |t| t.2);
+        assert!(plunge / WAVE_REACH < lambda / 6., "{} {}", plunge, lambda);
+        // Rapid water draws its own (shocks, in the solver).
+        assert!(lee_train(a, 0.05, 1., 1e-4).is_none());
+        // Nearer critical, the wake widens.
+        assert!(lee_train(a, h, 1.5, 1e-4).unwrap().3 > spread);
     }
 
     #[test]

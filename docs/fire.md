@@ -47,9 +47,18 @@ that made heat, glows about five times brighter; its formation is left as it was
 measured rate) and the scene's exposure takes the brighter fire: cutting the soot instead left
 the reaction's blue five times stronger beside it, a haze over the logs.
 
+The gases have the same trouble: fuel, oxygen and soot carried as shares by volume are mixed by
+volume too, and equal volumes of vapour at 1000 K and air at 290 K mixed to 450 K and half fuel,
+2.2 times the fuel they held. So each is carried as its share times the gas's density, 1 - q
+(q the heat's density deficit), and divided by the carried density after: mass mixed by
+volume, which is what mixing at constant pressure keeps. Little changed for the campfire on
+2 cm cells (58 kW released then, 51 kW now, its light a tenth less and its flames a centimetre
+taller), but about a burning shape on fine cells the vapour leaving the wall meets cold air at
+every step, and a ball on 6 mm cells had released nearly four times its fuel's heat.
+
 The gas rises as fast as in measured fire plumes: McCaffrey's centreline speeds for a fire of
 about 30 kW are 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m, and the simulation's fastest tenth
-of its hot gas rises at 2.8, 4.2 and 5.0 m/s (`flame_height` prints them). Its eddies are about
+of its hot gas rises at 2.8, 4.7 and 6.3 m/s on 2 cm cells (`flame_height` prints them). Its eddies are about
 as strong as the rise (rms of the velocity in the flames about 1 m/s), with a spectrum near
 Kolmogorov's -5/3 down to eddies about 4 cells across (`turbulence_statistics`, an ignored
 test, measures a saved state). Buoyancy is the hot gas's full lift, with no drag: an

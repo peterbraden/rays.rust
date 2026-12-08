@@ -544,10 +544,6 @@ const MISTY: f64 = 0.12;
 const ROPE_WIDTH: f64 = 0.3;
 const ROPE_LENGTH: f64 = 8.;
 const ROPE_RELIEF: f64 = 0.06;
-/// How far below the break-up a rope has broken into clumps half its length, metres, and how
-/// many times as long as wide the clumps are at the least (model choices, as falls are seen).
-const ROPE_BREAKING: f64 = 1.;
-const ROPE_CLUMP: f64 = 3.;
 /// The strands within the ropes: a few centimetres across and a metre or so long, the jet's
 /// fine eddies drawn out by its acceleration (falls' water is fibrous at this scale, seen in
 /// photographs as streaks; model choices), and how much more water the thickest of them holds
@@ -646,17 +642,14 @@ impl FallOptics {
     /// The ropes the water falls in at `p`, 0 (between them) to 1 (in one's core), about
     /// uniformly distributed: noise long down the fall and narrow across it, the approach
     /// flow's eddies drawn out as the jet accelerates, a few decimetres across and metres
-    /// long, shortening into clumps soon after the jet breaks up. The same ropes
+    /// long, shortening somewhat as the broken jet's ropes break into clumps. The same ropes
     /// whiten first (`turbulence`), stay whole longest below the break-up (`cover`) and stand
     /// out in relief (`bump`), so a fall is streaked from its lip to its foot. (With a noise of
     /// its own for each, and the noise's narrow spread taken as it was, the fall whitened as
     /// one sheet and broke up in spots.)
     pub fn rope(&self, y: f64, z: f64) -> f64 {
         let past = (z - self.jet.breakup).max(0.);
-        // Past the break-up the ropes break into clumps a few times as long as they are wide
-        // within a metre or two (drawn out over tens of metres, the broken water fell in long
-        // streaks with the rock between, ropy where photographs show it heaped and mottled).
-        let long = (ROPE_LENGTH / (1. + past / ROPE_BREAKING)).max(ROPE_CLUMP * ROPE_WIDTH);
+        let long = ROPE_LENGTH / (1. + past / (2. * (self.jet.breakup + 5.)));
         let n = self.noise.fbm(y / ROPE_WIDTH + 3.7, z / long + 1.3, 7.9, 3, 0.5, 2.);
         // The noise is near normal about a half, its deviation 0.08: by its distribution's
         // logistic approximation, its share below each value.

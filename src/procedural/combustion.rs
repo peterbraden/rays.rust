@@ -375,6 +375,22 @@ pub struct Budget {
     pub fuel_advected: f64,
 }
 
+/// How long the radiant output's averages remember, s (`Combustion::radiant`): longer than a
+/// flame's puffing (a few per second), so the flicker is the soot's own, and short enough to
+/// follow a fire growing or dying.
+const RADIANT_MEMORY: f64 = 1.;
+
+/// Soot's thermal emission per volume at `t` (K) and a volume fraction of 1, W/m³, where it is
+/// thin: 4 κ_P σ T⁴, the Planck mean of an absorption c f_v / λ (Rayleigh's limit,
+/// `fire::soot_absorption`) being κ_P = 4 ζ(5)/ζ(4) c f_v T / C₂ ≈ 3.83 c f_v T / C₂ (C₂ = hc/k;
+/// M. F. Modest, "Radiative Heat Transfer", ch. 11).
+pub fn soot_emission(t: f64) -> f64 {
+    const STEFAN_BOLTZMANN: f64 = 5.670e-8;
+    const C2: f64 = 0.014388;
+    let c = crate::procedural::fire::soot_absorption(1.) * 550e-9;
+    4. * STEFAN_BOLTZMANN * t.powi(4) * 3.832 * c * t / C2
+}
+
 /// The heat capacity per volume of gas at `t` (K), J/(m³ K): air's, its density as 1/T.
 fn heat_capacity(t: f64) -> f64 {
     AIR_HEAT_CAPACITY * AMBIENT / t
@@ -425,6 +441,10 @@ pub struct Combustion {
     pub timing: [f64; 6],
     /// Where the heat and fuel have gone since it was made or loaded (`Budget`).
     pub budget: Budget,
+    /// The heat released (W) and the soot's thermal emission at a volume fraction of 1 for its
+    /// relative 1 (W, `soot_emission`), each averaged over the last `RADIANT_MEMORY` seconds
+    /// or so (exponentially), for `soot_fraction`.
+    pub radiant: [f64; 2],
     /// The burning surfaces' cells: each cell's index, the direction out of the fuel and the
     /// surface's area in it, in cells' faces (`Fuel::sources`).
     sources: Vec<(usize, Vector3<f64>, f64)>,
@@ -459,6 +479,7 @@ impl Combustion {
             texture: (0..6).map(|_| centre.clone()).collect(),
             timing: [0.; 6],
             budget: Budget::default(),
+            radiant: [0.; 2],
             soot: centre,
             sources: vec![],
             solid: vec![],
@@ -820,9 +841,9 @@ impl Combustion {
         let chunk = self.params.size.0 * self.params.size.2;
         // Each slab's divergence, and its part of the budget: heat released, radiated and
         // entrained, fuel burned and entrained.
-        let slabs: Vec<(Vec<f64>, [f64; 5])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk))
+        let slabs: Vec<(Vec<f64>, [f64; 6])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk))
             .map(|(((fs, os), es), ss)| {
-            let mut sums = [0.; 5];
+            let mut sums = [0.; 6];
             let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).map(|(((f, o), e), s)| {
                 let t = AMBIENT + *e;
                 let mut raised = 0.;
@@ -841,6 +862,7 @@ impl Combustion {
                 // Soot forms in hot fuel and burns in hot oxygen.
                 *s += p.soot_formation * *f * smoothstep(1100., 1600., t) * dt;
                 *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., t) * dt).exp();
+                sums[5] += s.max(0.) * soot_emission(t);
                 // Air finer than the grid mixes in.
                 // A share of ambient air: fuel and soot diluted, oxygen restored.
                 let mixed = 1. - (-p.entrainment * dt).exp();
@@ -865,13 +887,20 @@ impl Combustion {
         }).collect();
         let v = self.params.cell.powi(3);
         let mut expansion = Vec::with_capacity(fuel.len());
+        let (mut released, mut glow) = (0., 0.);
         for (out, sums) in slabs {
             expansion.extend(out);
+            released += sums[0] * v / dt;
+            glow += sums[5] * v;
             self.budget.released += sums[0] * v;
             self.budget.radiated += sums[1] * v;
             self.budget.entrained += sums[2] * v;
             self.budget.fuel_burned += sums[3] * v;
             self.budget.fuel_entrained += sums[4] * v;
+        }
+        let remember = 1. - (-dt / RADIANT_MEMORY).exp();
+        for (r, now) in self.radiant.iter_mut().zip([released, glow]) {
+            *r += (now - *r) * remember;
         }
         expansion
     }
@@ -1192,6 +1221,15 @@ impl Combustion {
         self.heat.data.par_iter().map(|e| heat_capacity(AMBIENT + e.max(0.)) * e.max(0.)).sum::<f64>() * v
     }
 
+    /// The soot's volume fraction for its relative 1, such that it gives off `radiant_fraction`
+    /// of the heat released as thermal radiation (averaged over the last second or so,
+    /// `radiant`): so its light follows the fire's heat on any grid, however much soot the grid
+    /// resolves. 0 before anything has burned.
+    pub fn soot_fraction(&self, radiant_fraction: f64) -> f64 {
+        let [released, glow] = self.radiant;
+        if glow > 0. { radiant_fraction * released / glow } else { 0. }
+    }
+
     /// The fuel vapour, m³.
     pub fn fuel_volume(&self) -> f64 {
         self.fuel.data.par_iter().map(|f| f.max(0.)).sum::<f64>() * self.params.cell.powi(3)
@@ -1317,6 +1355,9 @@ impl Combustion {
 
     fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut bytes = self.time.to_le_bytes().to_vec();
+        for r in self.radiant {
+            bytes.extend_from_slice(&r.to_le_bytes());
+        }
         for f in [&self.u, &self.v, &self.w, &self.fuel, &self.oxygen, &self.heat, &self.soot].into_iter().chain(self.texture.iter()) {
             for x in &f.data {
                 bytes.extend_from_slice(&(*x as f32).to_le_bytes());
@@ -1334,11 +1375,14 @@ impl Combustion {
         let mut sim = Combustion::new(params);
         let bytes = std::fs::read(path)?;
         let cells: usize = [&sim.u, &sim.v, &sim.w, &sim.fuel, &sim.oxygen, &sim.heat, &sim.soot].into_iter().chain(sim.texture.iter()).map(|f| f.data.len()).sum::<usize>() + sim.lit.len();
-        if bytes.len() != 8 + 4 * cells {
+        if bytes.len() != 24 + 4 * cells {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
         }
         sim.time = f64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let mut words = bytes[8..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
+        for (r, b) in sim.radiant.iter_mut().zip(bytes[8..24].chunks_exact(8)) {
+            *r = f64::from_le_bytes(b.try_into().unwrap());
+        }
+        let mut words = bytes[24..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
         for f in [&mut sim.u, &mut sim.v, &mut sim.w, &mut sim.fuel, &mut sim.oxygen, &mut sim.heat, &mut sim.soot].into_iter().chain(sim.texture.iter_mut()) {
             for x in f.data.iter_mut() {
                 *x = words.next().unwrap();
@@ -1429,6 +1473,23 @@ mod tests {
 
     fn small() -> CombustionParams {
         CombustionParams { size: (32, 40, 32), cell: 0.04, ..CombustionParams::campfire() }
+    }
+
+    /// Soot's emission is 4π times its absorption, c f_v / λ, times Planck's law, over every
+    /// wavelength.
+    #[test]
+    fn test_soot_emits_its_planck_mean() {
+        let c = crate::procedural::fire::soot_absorption(1.) * 550e-9;
+        for t in [1000., 1500., 2000.] {
+            // nm, over 100 nm to 100 µm, logarithmically.
+            let n = 20000;
+            let (lo, hi) = (100f64.ln(), 1e5f64.ln());
+            let sum: f64 = (0..n).map(|i| {
+                let l = (lo + (hi - lo) * (i as f64 + 0.5) / n as f64).exp();
+                4. * std::f64::consts::PI * c / (l * 1e-9) * crate::spectrum::planck(l, t) * l * 1e-9 * (hi - lo) / n as f64
+            }).sum();
+            assert!((soot_emission(t) / sum - 1.).abs() < 1e-3, "{} {} {}", t, soot_emission(t), sum);
+        }
     }
 
     #[test]

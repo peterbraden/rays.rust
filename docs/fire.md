@@ -77,11 +77,25 @@ next frame continues from it, so render an animation's frames in order. The simu
 deterministic: the same parameters give the same flames on any machine.
 
 A coarser grid is a quick draft: `"resolution": 128` (2 cm cells) settles in about a minute
-and takes a few seconds a frame. Its soot formation is calibrated so its flames are as bright
-as at 1 cm (`Fire::combustion`; `flame_height`, an ignored test, measures the
-height below which 90% of the light lies, averaged over a second: 0.23 m at 1 cm and 0.25 m at
-2 cm, the same light), but it draws them as a smooth wall
-of flame, without 1 cm's separate tongues and dark gaps between them.
+and takes a few seconds a frame. Its flames are as bright as at 1 cm (`flame_height`, an
+ignored test, measures the height below which 90% of the light lies, averaged over a second:
+0.23 m at 1 cm and 0.25 m at 2 cm), but it draws them as a smooth wall of flame, without 1 cm's
+separate tongues and dark gaps between them.
+
+How much soot there is is set by the heat it radiates, not by its rate of formation: a grid
+resolves the thin fuel-rich layers where soot forms only so far, and the soot it makes grows
+steeply finer (on cells twice as coarse it took 9.2 times the formation for the same light, and
+a fire on 4 cm cells 84 times). So the simulation keeps, averaged over the last second, the
+heat released and what its soot would radiate at a volume fraction of 1 for its relative 1
+(4 κ_P σ T⁴, the Planck mean of soot's c f_v / λ being 3.83 c f_v T / C₂, Modest ch. 11;
+`soot_emission`), and the soot is drawn at the volume fraction that radiates `"radiant_fraction"`
+of the heat, 0.25 by default (measured radiant fractions of sooty fires this size are 0.2 to
+0.4, Tewarson in the SFPE Handbook; `Combustion::soot_fraction`). Calibrated by formation, the
+campfire's soot radiated 1.7 times its heat on 1 cm cells and 10 to 19 times on 2 cm, a ball's
+200 to 1200 times: peaks of 10⁻⁵ to 10⁻³ by volume, opaque, where a wood fire's are below 10⁻⁶.
+Now its peaks are about 10⁻⁶ on 1 and 2 cm cells: the flames are about as bright as they were (an
+opaque flame shows only its surface) and translucent, without the old sparkle of a few dense
+hot cells. Counted as if thin, it is a little more than what escapes a thick flame.
 
 `"detail"` draws the flames that many times finer than the simulation's cells, synthesising the
 turbulence between (`Combustion::detailed_grids`, after Kim, Thürey, James and Gross's wavelet

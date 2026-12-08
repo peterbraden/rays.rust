@@ -89,8 +89,11 @@ pub struct Fire {
     pub wind: Vector3<f64>,
     /// The soot's hottest temperature, K.
     pub temperature: f64,
-    /// The soot's peak volume fraction.
+    /// Procedural: the soot's peak volume fraction.
     pub soot: f64,
+    /// Simulated: the share of the heat released that the soot radiates (`RADIANT_FRACTION`),
+    /// which sets how much soot there is (`Combustion::soot_fraction`).
+    pub radiant_fraction: f64,
     /// How turbulent, 0 for a still candle's flame, about 1 for a wood fire's.
     pub turbulence: f64,
     /// Voxels up the box (procedural), or twice the cells across (simulated).
@@ -153,7 +156,7 @@ impl Fire {
     pub fn campfire() -> Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
-            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
+            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, radiant_fraction: RADIANT_FRACTION, turbulence: 1., resolution: 256,
             model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 0., fuel: None,
         }
     }
@@ -341,16 +344,10 @@ impl Fire {
                     across + (tall / cell).ceil() as usize)
             },
         };
-        // A coarser grid thins the fuel-rich layers where soot forms: calibrated so that the
-        // flames are as bright as on cells 4% of the radius (1 cm for a campfire;
-        // `flame_height`: at twice that, soot formation 9.2 times 1 cm's gives the same
-        // light; the flames 0.25 m tall rather than 0.23 m, at a blowing of 1.5 cm/s).
-        let coarser = cell / (0.04 * self.radius);
         CombustionParams {
             size: (across, up, across),
             cell,
             fuel,
-            soot_formation: d.soot_formation * coarser.powf(3.2),
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
             seed: self.seed,
@@ -358,22 +355,19 @@ impl Fire {
         }
     }
 
-    /// The soot (relative to `soot`) and temperature, simulated to this fire's time, on the
-    /// simulation's grid (`detail` times finer), and the reaction's light (W/(m³ sr), over all
-    /// its bands) on the simulation's own grid.
+    /// The soot (relative) and temperature, simulated to this fire's time, on the simulation's
+    /// grid (`detail` times finer), the reaction's light (W/(m³ sr), over all its bands) on the
+    /// simulation's own grid, and the soot's volume fraction for its relative 1, set by the
+    /// radiant fraction.
     pub fn simulate(&self) -> Simulated {
         let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
         // Octaves of sub-grid turbulence down to the drawn grid's cells.
         let octaves = (self.detail as f64).log2().ceil() as usize + 1;
-        let (lo, hi, n, mut soot, kelvin) = sim.detailed_grids(self.detail, DETAIL_STRENGTH, octaves);
-        // The simulation's soot is relative: about this much where flames are thickest.
-        for s in soot.iter_mut() {
-            *s /= SIMULATED_SOOT;
-        }
+        let (lo, hi, n, soot, kelvin) = sim.detailed_grids(self.detail, DETAIL_STRENGTH, octaves);
         let per_heat = (CHEMILUMINESCENCE * self.chemiluminescence / (4. * PI)) as f32;
         let glow = sim.heat_release().into_iter().map(|q| q * per_heat).collect();
         let (nx, ny, nz) = sim.params.size;
-        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow))
+        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow), sim.soot_fraction(self.radiant_fraction))
     }
 }
 
@@ -403,9 +397,10 @@ pub fn flame_bands(lambda: f64) -> f64 {
     per_nm * 1e9 / BAND_ABSORPTION
 }
 
-/// A simulated fire's bounds, its drawn grids' size, soot and temperature, and the reaction's
-/// light on the simulation's own grid (`Fire::simulate`).
-pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>));
+/// A simulated fire's bounds, its drawn grids' size, soot and temperature, the reaction's
+/// light on the simulation's own grid, and the soot's volume fraction for its relative 1
+/// (`Fire::simulate`).
+pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>), f64);
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
 /// (`Combustion::detailed_grids`): twice, so that at `"detail": 4` drawn close up the flames'
@@ -413,8 +408,13 @@ pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32
 /// simulation's own, smoothed.
 const DETAIL_STRENGTH: f64 = 2.;
 
-/// The simulation's soot where flames are thickest, which `Fire::soot` is the volume fraction of.
-const SIMULATED_SOOT: f32 = 1.;
+/// The share of a simulated fire's heat its soot radiates. Measured radiant fractions of wood
+/// and other sooty fuels' fires of this size are 0.2 to 0.4 (A. Tewarson, "Generation of Heat
+/// and Gaseous, Liquid, and Solid Products in Fires", SFPE Handbook, 2016; D. Drysdale, "An
+/// Introduction to Fire Dynamics", ch. 4); the simulation's own cooling, which shapes its
+/// temperatures, is a share of the heat too. Counted where the soot is thin, so a thick flame
+/// gives off somewhat less: its soot absorbs its own light.
+const RADIANT_FRACTION: f64 = 0.25;
 
 struct Tongue {
     /// Where it rises from, relative to the base.
@@ -491,6 +491,7 @@ fn fire_of(o: &serde_json::Value) -> Fire {
         wind: o.get("wind").map_or(d.wind, SceneFile::parse_vec3),
         temperature: num("temperature", d.temperature).max(CUTOFF + 1.),
         soot: num("soot", d.soot).max(0.),
+        radiant_fraction: num("radiant_fraction", d.radiant_fraction).clamp(0., 1.),
         turbulence: num("turbulence", d.turbulence).max(0.),
         resolution: SceneFile::parse_int(&o["resolution"], d.resolution).clamp(8, 512),
         model: match o["model"].as_str() {
@@ -535,14 +536,14 @@ impl Fire {
 
     /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`.
     pub fn object(&self, sun_intensity: f64) -> crate::sceneobject::SceneObject {
-        let (bounds, n, soot, kelvin, glow) = match self.model {
+        let (bounds, n, soot, kelvin, glow, fraction) = match self.model {
             Model::Procedural => {
                 let (b, n, s, k) = self.bake();
-                (b, n, s, k, None)
+                (b, n, s, k, None, self.soot)
             },
             Model::Simulated => {
-                let (b, n, s, k, g) = self.simulate();
-                (b, n, s, k, Some(g))
+                let (b, n, s, k, g, f) = self.simulate();
+                (b, n, s, k, Some(g), f)
             },
         };
         // Smoothly interpolated: trilinear interpolation glints in crosses where a hot cell's
@@ -557,7 +558,7 @@ impl Fire {
         };
         let soot = grid(n, soot);
         let kelvin = grid(n, kelvin);
-        let soot: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(self.soot)));
+        let soot: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, soot, soot_absorption(fraction)));
         let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, kelvin, 1.));
         use crate::volume::emission::{Band, VolumeEmission};
         let (density, emission): (Arc<dyn DensityField>, VolumeEmission) = match glow {

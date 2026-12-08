@@ -21,7 +21,7 @@
 //! over it with a flat emitter's cosine lobe, as bright as the lake), which lights the
 //! crater and the plume at night without the noise of rays finding it by chance; a ray
 //! leaving a vertex that sampled the lights then counts no lake it finds
-//! (`set_lights_sampled`). Its channels, long and narrow, count where rays find them.
+//! (`path::lights_sampled`). Its channels, long and narrow, count where rays find them.
 
 use crate::color::Color;
 use crate::geometry::Pcg32;
@@ -67,17 +67,6 @@ pub struct Eruption {
 }
 
 const CELL: f64 = 100.;
-
-thread_local! {
-    /// Whether the vertex the ray being shaded left sampled the scene's point lights, which
-    /// count the lava lakes' light (`ActiveLava::lights`): set by the integrators before
-    /// shading each hit.
-    static LIGHTS_SAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Says whether the vertex the ray about to be shaded left sampled the point lights (all of
-/// them: false for a camera ray, a specular bounce, or one that sampled only distant lights).
-pub fn set_lights_sampled(sampled: bool) { LIGHTS_SAMPLED.with(|l| l.set(sampled)); }
 
 /// How high over a lake's centre its light stands, as a share of its radius: just clear of the
 /// lake's level surface (`object::lava_lakes`), so that the pit's walls see it where they see
@@ -277,7 +266,7 @@ impl ActiveLava {
         let n = |s: f64, o: f64| self.noise.fbm(p.x / s + o * 13., p.y / s, p.z / s, 3, 0.5, 2.);
         if along == LAKE {
             // Counted by its light where the lights were sampled.
-            if LIGHTS_SAMPLED.with(|l| l.get()) { return Color::black(); }
+            if crate::path::lights_sampled() { return Color::black(); }
             return crate::spectrum::Emission::blackbody(LAKE_CORE).radiance() * (self.lake_glow(p, heat) * self.per_nit);
         }
         // Cracks in the crust: the noise's narrow valleys, metres apart, a decimetre wide.
@@ -356,11 +345,10 @@ mod tests {
         assert!((l.intensity / expected - 1.).abs() < 0.03, "{} vs {}", l.intensity, expected);
         assert_eq!(l.radiant_intensity(&-Vector3::y()).rgb, Vector3::zeros());
         let glow = || (0..200).map(|k| lava.glow(&Vector3::new(-95. + k as f64 * 0.95, 2000., 3.)).rgb.max()).sum::<f64>();
-        set_lights_sampled(false);
         assert!(glow() > 0.);
-        set_lights_sampled(true);
-        assert_eq!(glow(), 0.);
-        set_lights_sampled(false);
+        let sampled = crate::path::Arriving { lights_sampled: true, ..crate::path::Arriving::NONE };
+        assert_eq!(crate::path::arriving(sampled, glow), 0.);
+        assert!(glow() > 0.);
     }
 
     #[test]

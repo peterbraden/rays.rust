@@ -3953,7 +3953,7 @@ path traversal, the `.accum` write (temp file and rename), the `world.rs` stage 
 
 Each: what is known, why it matters, and a suggestion. All pending a decision.
 
-1. **Path state in thread-locals** (taken up; step 1 done). About 12 `thread_local!`s carry a
+1. **Path state in thread-locals** (taken up; steps 1 to 3 done). About 12 `thread_local!`s carry a
    path's state (`volume::PATH`, `VERTICES`, `DIFFUSED`, `NEXT_SUN_WEIGHT`,
    `NEXT_GLINT_WEIGHT`, `chromatic::PENDING`, the sampler's state, wavelengths, time).
    `NEXT_SUN_WEIGHT` passes a weight to the next vertex by matching the continuation ray
@@ -3969,18 +3969,24 @@ Each: what is known, why it matters, and a suggestion. All pending a decision.
       `restore`, `begin`), what the host keeps beside the record (`path::HostOnly`), the
       host's restores in one place (`Kernels::lend`), and a test that classifies every
       `thread_local!` in `src/` (path state, hand-off, or neither), so none is added unnoticed.
-   2. The host's state decoded from the kernels' record in one function and encoded back in
+   2. *Done (#194).* The host's state decoded from the kernels' record in one function and encoded back in
       another, tested by the round trip (flags in, flags out); `kernels::host::volume_state`,
       `resume_path` and `host_bounce_deferring`'s restore through them.
-   3. The hand-offs (`path::HANDOFFS`) returned by a vertex's shading as values the
-      integrator carries, as the kernels' record already carries them (`PATH_SUN_SHARED`,
-      `pack_shares`, `PATH_DEFERRED`). *Probes' shares done (#195):* `NEXT_SUN_WEIGHT` and
-      `NEXT_GLINT_WEIGHT` are gone; a probing vertex returns `LightSampling::Probed`, and the
-      integrator lends its shares to the next vertex's shading (`path::arriving`). Left:
-      `leaving::FROM`, `DEFERRED`, `LIGHTS_SAMPLED` (read outside the shading call, by the
-      lava's glow); then whether scenes whose media the host walks can keep their sun and
-      glitter probes (`volume::without_probes`), which needs the shares in the record.
-   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`, `NO_PROBES`) as arguments.
+   3. *Done (#195, and this step's last PR).* The hand-offs as values the integrator carries,
+      as the kernels' record already carries them (`PATH_SUN_SHARED`, `pack_shares`,
+      `PATH_DEFERRED`). `NEXT_SUN_WEIGHT` and `NEXT_GLINT_WEIGHT` are gone: a probing vertex
+      returns `LightSampling::Probed` (#195). The rest turned out not to pass anything between
+      vertices: each is set from what the integrator carries, for one vertex's shading or one
+      ray's tracing. They are now scoped lends (`path::LENT_TO_A_VERTEX`): what a vertex is told
+      of the one before, its probes' shares and whether it sampled the lights, which the lava's
+      glow reads inside its `scatter` (`path::Arriving`, `path::arriving`); the vertex its rays
+      leave (`leaving::with`, already scoped); its kept shadow rays (`functions::deferring`).
+      `path::HANDOFFS` is gone. And scenes whose media the host walks keep their sun and
+      glitter probes: a host vertex's shares go in the record as a kernel's do, marked
+      `PATH_HOST_PROBED`, and the host's next vertex takes those only, a kernel's probes
+      counting only what the kernels shade (`kernels::host::shares`); `volume::without_probes`
+      is gone. The kernels had been dropping the shares on a path they stopped for the host.
+   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`) as arguments.
    5. An explicit context only where code moves into `shaders/shared`, which can't hold
       thread-locals anyway.
    Checked (#201): whether anything a vertex calls waits on rayon (a thread stealing another

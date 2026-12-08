@@ -1286,14 +1286,9 @@ impl FlatScene {
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
-        // A kernel's vertex in a medium sends sun probes whose share of the next vertex's
-        // sunlight that vertex takes (`pathtrace::PATH_SUN_SHARED`); the host's, in a medium
-        // walked by its own code, doesn't, so with any of those the kernels send none.
-        if !host_media.is_empty() {
-            for m in &mut media {
-                m.sun_probes = false;
-            }
-        }
+        // (A kernel's vertex in a medium sends sun probes beside the host's media too: they
+        // count only what the kernels shade, which the host's vertices know, taking all their
+        // light from a kernel's probing vertex: `kernels::host::shares`.)
         let began = web_time::Instant::now();
         let (bvh, mut bounded) = BinaryBvh::build(bounded, |(p, _, _, _, _)| p.bounds());
         crate::report::phase(format!("flatten: the tree over {} primitives", bounded.len()), began.elapsed().as_secs_f64());

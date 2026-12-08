@@ -45,7 +45,6 @@ use std::f64::consts::PI;
 
 /// A small, fast generator seeded per cell (SplitMix64; Steele, Lea and Flood, "Fast
 /// splittable pseudorandom number generators", OOPSLA 2014).
-#[derive(Clone, Copy)]
 struct CellRng(u64);
 
 impl CellRng {
@@ -409,66 +408,6 @@ thread_local! {
     static SCANS: std::cell::RefCell<Scans> = const { std::cell::RefCell::new(Scans { entries: [([u64::MAX; 10], (0., None)); SCAN_CACHE], next: 0 }) };
 }
 
-/// A sprite as `Bombing` draws it in its cell.
-#[derive(Clone, Copy)]
-struct Sprite {
-    centre: (f64, f64),
-    /// Its angle's sine and cosine.
-    turn: (f64, f64),
-    half: f64,
-    layer: f64,
-    id: f64,
-    /// A stone's half breadth, corners (in its own frame: along, across) and tilt's sine and
-    /// cosine.
-    w: f64,
-    corners: usize,
-    at: [(f64, f64); STONE_CORNERS],
-    tilt: (f64, f64),
-    /// Where a stone's corners are drawn from, and whether they have been.
-    rng: CellRng,
-    turn_draw: f64,
-    drawn: bool,
-}
-
-impl Sprite {
-    fn draw_stone(&mut self) {
-        let (mut rng, corners, half, w, turn) = (self.rng, self.corners, self.half, self.w, self.turn_draw);
-        for (k, c) in self.at.iter_mut().enumerate().take(corners) {
-            let a = 2. * PI * (k as f64 + turn + 0.35 * (rng.uniform() - 0.5)) / corners as f64;
-            let r = 0.7 + 0.3 * rng.uniform();
-            *c = (r * half * a.cos(), r * w * a.sin());
-        }
-        let tilt = 2. * PI * rng.uniform();
-        self.tilt = tilt.sin_cos();
-        self.drawn = true;
-    }
-}
-
-/// A cell's sprites, by the cell and every parameter that draws them.
-#[derive(Clone, Copy)]
-struct CellSprites {
-    key: [u64; 9],
-    count: usize,
-    sprites: [Sprite; 8],
-}
-
-/// How many cells' sprites each thread keeps (fewer than a material's layers of stones read
-/// between a bump's points are no use).
-const CELL_CACHE: usize = 512;
-
-struct Cells(Vec<CellSprites>);
-
-thread_local! {
-    // (No cell's key is all ones: its parameters would be NaN.) About a megabyte a thread, made
-    // when a thread first scatters sprites: a material's layers of stones each read a few dozen
-    // cells at a point, and a bump reads them at four.
-    static CELLS: std::cell::RefCell<Cells> = {
-        let sprite = Sprite { centre: (0., 0.), turn: (0., 0.), half: 0., layer: 0., id: 0., w: 0., corners: 0,
-            at: [(0., 0.); STONE_CORNERS], tilt: (0., 0.), rng: CellRng(0), turn_draw: 0., drawn: false };
-        std::cell::RefCell::new(Cells(vec![CellSprites { key: [u64::MAX; 9], count: 0, sprites: [sprite; 8] }; CELL_CACHE]))
-    };
-}
-
 /// The most corners a `SpriteShape::Stone` has.
 const STONE_CORNERS: usize = 8;
 
@@ -565,101 +504,71 @@ impl Bombing {
         let soft = 0.5 * filter;
         // (layer, id, d, across, half width, facet)
         let (mut cover, mut top) = (0f64, None::<(f64, f64, f64, f64, f64, f64)>);
-        CELLS.with(|cells| {
-            let mut cells = cells.borrow_mut();
-            for i in ci - reach ..= ci + reach {
-                for j in cj - reach ..= cj + reach {
-                    for sprite in self.sprites(&mut cells, i, j, seed).iter_mut() {
-                        let (dx, dz) = (x - sprite.centre.0, z - sprite.centre.1);
-                        let (s, c) = sprite.turn;
-                        let (along, across) = (dx * c + dz * s, -dx * s + dz * c);
-                        let half = sprite.half;
-                        let t = along / half;
-                        if t.abs() >= 1. {
-                            continue;
+        for i in ci - reach ..= ci + reach {
+            for j in cj - reach ..= cj + reach {
+                let mut rng = CellRng::new(i, 0, j, seed);
+                for _ in 0 .. rng.poisson(self.density).min(8) {
+                    let (u, v) = (rng.uniform(), rng.uniform());
+                    let angle = 2. * PI * rng.uniform();
+                    let length = self.size.0 + (self.size.1 - self.size.0) * rng.uniform();
+                    let (layer, id) = (rng.uniform(), rng.uniform());
+                    let (dx, dz) = (x - (i as f64 + u) * self.cell, z - (j as f64 + v) * self.cell);
+                    let (s, c) = angle.sin_cos();
+                    let (along, across) = (dx * c + dz * s, -dx * s + dz * c);
+                    let half = 0.5 * length;
+                    let t = along / half;
+                    // A stone's numbers are drawn after the leaf's and disc's, so those are
+                    // unchanged; its corners and tilt only where the point is within it, else
+                    // drawn past unseen, so the cell's later sprites take the same numbers
+                    // wherever the point is.
+                    let stone = (self.shape == SpriteShape::Stone).then(|| (5 + (rng.uniform() * 4.) as usize, rng.uniform()));
+                    if t.abs() >= 1. || stone.is_some_and(|_| across.abs() >= self.width * half) {
+                        if let Some((corners, _)) = stone {
+                            for _ in 0 .. 2 * corners + 1 { rng.next(); }
                         }
-                        let mut facet = 0.5;
-                        let (w, d) = match self.shape {
-                            SpriteShape::Leaf | SpriteShape::Disc => {
-                                let w = self.width * half * if self.shape == SpriteShape::Leaf { 1. - t * t } else { (1. - t * t).sqrt() };
-                                // How far inside its edge, metres (across the sprite, which is near
-                                // enough for a narrow one).
-                                (w, w - across.abs())
-                            },
-                            SpriteShape::Stone => {
-                                let w = sprite.w;
-                                if across.abs() >= w {
-                                    continue;
-                                }
-                                if !sprite.drawn {
-                                    sprite.draw_stone();
-                                }
-                                let (ts, tc) = sprite.tilt;
-                                facet = (0.5 + 0.5 * (along * tc / half + across * ts / w.max(1e-12))).clamp(0., 1.);
-                                // Inside a convex polygon, the distance to its outline is the least
-                                // distance to its edges' lines.
-                                let (corners, at) = (sprite.corners, &sprite.at);
-                                let mut d = f64::INFINITY;
-                                for k in 0 .. corners {
-                                    let (a, b) = (at[k], at[(k + 1) % corners]);
-                                    let (ex, ez) = (b.0 - a.0, b.1 - a.1);
-                                    let len = (ex * ex + ez * ez).sqrt().max(1e-12);
-                                    d = d.min((ex * (across - a.1) - ez * (along - a.0)) / len);
-                                }
-                                (w, d)
-                            },
-                        };
-                        let m = if soft > 0. { smoothstep(-soft, soft, d) } else if d > 0. { 1. } else { 0. };
-                        cover = cover.max(m);
-                        let layer = sprite.layer;
-                        if d > 0. && top.is_none_or(|(l, ..)| layer > l) {
-                            top = Some((layer, sprite.id, d, across, if self.shape == SpriteShape::Stone { w } else { self.width * half }, facet));
-                        }
+                        continue;
+                    }
+                    let mut facet = 0.5;
+                    let (w, d) = match self.shape {
+                        SpriteShape::Leaf | SpriteShape::Disc => {
+                            let w = self.width * half * if self.shape == SpriteShape::Leaf { 1. - t * t } else { (1. - t * t).sqrt() };
+                            // How far inside its edge, metres (across the sprite, which is near
+                            // enough for a narrow one).
+                            (w, w - across.abs())
+                        },
+                        SpriteShape::Stone => {
+                            let w = self.width * half;
+                            let (corners, turn) = stone.unwrap();
+                            let mut at = [(0f64, 0f64); STONE_CORNERS];
+                            for (k, c) in at.iter_mut().enumerate().take(corners) {
+                                let a = 2. * PI * (k as f64 + turn + 0.35 * (rng.uniform() - 0.5)) / corners as f64;
+                                let r = 0.7 + 0.3 * rng.uniform();
+                                *c = (r * half * a.cos(), r * w * a.sin());
+                            }
+                            let tilt = 2. * PI * rng.uniform();
+                            let (ts, tc) = tilt.sin_cos();
+                            facet = (0.5 + 0.5 * (along * tc / half + across * ts / w.max(1e-12))).clamp(0., 1.);
+                            // Inside a convex polygon, the distance to its outline is the least
+                            // distance to its edges' lines.
+                            let mut d = f64::INFINITY;
+                            for k in 0 .. corners {
+                                let (a, b) = (at[k], at[(k + 1) % corners]);
+                                let (ex, ez) = (b.0 - a.0, b.1 - a.1);
+                                let len = (ex * ex + ez * ez).sqrt().max(1e-12);
+                                d = d.min((ex * (across - a.1) - ez * (along - a.0)) / len);
+                            }
+                            (w, d)
+                        },
+                    };
+                    let m = if soft > 0. { smoothstep(-soft, soft, d) } else if d > 0. { 1. } else { 0. };
+                    cover = cover.max(m);
+                    if d > 0. && top.is_none_or(|(l, ..)| layer > l) {
+                        top = Some((layer, id, d, across, if self.shape == SpriteShape::Stone { w } else { self.width * half }, facet));
                     }
                 }
             }
-        });
+        }
         (cover, top)
-    }
-
-    /// Cell (i, j)'s sprites by `seed`: drawn once and kept in `cells` (a material reads the same
-    /// cells' sprites at many points close together: a bump's differences, each output, the
-    /// pixels about), the draws' order as ever.
-    fn sprites<'a>(&self, cells: &'a mut Cells, i: i64, j: i64, seed: u64) -> &'a mut [Sprite] {
-        let shape = match self.shape { SpriteShape::Leaf => 0, SpriteShape::Disc => 1, SpriteShape::Stone => 2 };
-        let key = [i as u64, j as u64, seed, self.cell.to_bits(), self.size.0.to_bits(), self.size.1.to_bits(),
-            self.width.to_bits(), self.density.to_bits(), shape];
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for k in key {
-            h = (h ^ k).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let slot = &mut cells.0[(h ^ (h >> 29)) as usize % CELL_CACHE];
-        if slot.key != key {
-            slot.key = key;
-            slot.count = 0;
-            let mut rng = CellRng::new(i, 0, j, seed);
-            for _ in 0 .. rng.poisson(self.density).min(8) {
-                let (u, v) = (rng.uniform(), rng.uniform());
-                let angle = 2. * PI * rng.uniform();
-                let length = self.size.0 + (self.size.1 - self.size.0) * rng.uniform();
-                let (layer, id) = (rng.uniform(), rng.uniform());
-                let half = 0.5 * length;
-                let mut sprite = Sprite { centre: ((i as f64 + u) * self.cell, (j as f64 + v) * self.cell), turn: angle.sin_cos(),
-                    half, layer, id, w: 0., corners: 0, at: [(0., 0.); STONE_CORNERS], tilt: (0., 0.), rng, turn_draw: 0., drawn: false };
-                if self.shape == SpriteShape::Stone {
-                    // Drawn after the leaf's and disc's numbers, so those are unchanged; its
-                    // corners and tilt only if a point reaches it (`draw_stone`).
-                    sprite.w = self.width * half;
-                    sprite.corners = 5 + (rng.uniform() * 4.) as usize;
-                    sprite.turn_draw = rng.uniform();
-                    sprite.rng = rng;
-                    for _ in 0 .. 2 * sprite.corners + 1 { rng.next(); }
-                }
-                slot.sprites[slot.count] = sprite;
-                slot.count += 1;
-            }
-        }
-        &mut slot.sprites[.. slot.count]
     }
 
     /// The finest detail: the narrowest sprite's width.
@@ -684,22 +593,6 @@ mod tests {
     fn samples(n: usize) -> impl Iterator<Item = Vector3<f64>> {
         let mut rng = CellRng::new(1, 2, 3, 4);
         (0 .. n).map(move |_| Vector3::new(rng.uniform(), rng.uniform(), rng.uniform()) * 10. - Vector3::repeat(5.))
-    }
-
-    #[test]
-    fn test_kept_cells_scan_as_fresh_ones() {
-        // Each point's scan with every cell drawn afresh, then with them kept from points
-        // about it: the same.
-        let b = Bombing { shape: SpriteShape::Stone, cell: 0.1, size: (0.06, 0.2), width: 0.7, density: 2.5, seed: 3, output: BombingOutput::Id };
-        let mut rng = CellRng::new(1, 2, 3, 4);
-        let points: Vec<(f64, f64)> = (0 .. 2000).map(|_| (rng.uniform(), rng.uniform())).collect();
-        let fresh: Vec<Scan> = points.iter().map(|&(x, z)| {
-            CELLS.with(|c| c.borrow_mut().0.iter_mut().for_each(|e| e.key = [u64::MAX; 9]));
-            b.scan(x, z, 0.002, 3)
-        }).collect();
-        for (&(x, z), f) in points.iter().zip(&fresh) {
-            assert_eq!(b.scan(x, z, 0.002, 3), *f);
-        }
     }
 
     #[test]

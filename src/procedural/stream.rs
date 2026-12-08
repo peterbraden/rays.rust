@@ -468,6 +468,10 @@ pub struct Flow {
     /// The grid's corner (x, z) in the reach's frame.
     pub min: (f64, f64),
     pub discharge: f64,
+    /// The air entrained in each cell's water, as the depth it would stand to alone (m), and
+    /// what each cell entrains (m³/s) (`aerate`).
+    pub air: Vec<f64>,
+    pub entrained: Vec<f64>,
 }
 
 /// The finer grains' share of the median that sets the friction the solver's grid doesn't
@@ -506,11 +510,121 @@ impl Bed {
         water.run(until);
         println!("Stream: {:.2} m³/s settled over {:.0} s in {} by {} cells of {:.0} mm in {:.1} s; {:.2} m³/s leaving",
             discharge, until, nx, nz, cell * 1e3, started.elapsed().as_secs_f64(), water.discharge(nx - 1));
-        Flow { water, min, discharge }
+        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![] };
+        flow.aerate();
+        flow
     }
 }
 
+/// Rajaratnam's air entrainment by a hydraulic jump: the ratio of the air it takes in to the
+/// water through it, for an inflow of Froude number `froude` (0.018 (Fr₁ - 1)^1.245; Chanson
+/// 1997 quotes it; to verify against Rajaratnam 1962).
+pub fn jump_entrainment(froude: f64) -> f64 { 0.018 * (froude - 1.).max(0.).powf(1.245) }
+
+/// The speed bubbles rise out of the water at, m/s (millimetre bubbles).
+const BUBBLE_RISE: f64 = crate::terrain::hydraulics::BUBBLE_RISE;
+/// The bubbles' radius in whitewater, m (a millimetre or two: Chanson's measurements of
+/// bubbles in jumps and plunging jets).
+pub const BUBBLE: f64 = 1.5e-3;
+/// Bubbles' asymmetry parameter: they scatter forwards, refracting light about them.
+const BUBBLE_G: f64 = 0.85;
+
 impl Flow {
+    /// The air the flow takes in and carries. Where rapid flow slows back below critical (the
+    /// plunge below a step, a jump in a pool: the shallow water equations make each a shock,
+    /// smeared over a few cells), the jump entrains Rajaratnam's share of the water through it
+    /// (`jump_entrainment`), each cell taking what the drop in the inflow's Froude number across
+    /// it accounts for, so a smeared jump takes in the whole. The air rides the flow down,
+    /// steady (`∇·(A u) = S - A w_r / h`, upwind), rising out of the water at the bubbles' rise
+    /// speed through its depth.
+    pub fn aerate(&mut self) {
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
+        let fr = |i: usize, j: usize| {
+            let h = w.depth(i, j);
+            if h < 5e-3 { return 0.; }
+            let (u, v) = w.velocity(i, j);
+            (u * u + v * v).sqrt() / (G * h).sqrt()
+        };
+        let froude: Vec<f64> = (0..nx * nz).map(|k| fr(k % nx, k / nx)).collect();
+        let mut entrained = vec![0.; nx * nz];
+        for j in 0..nz {
+            for i in 0..nx {
+                let k = j * nx + i;
+                if froude[k] <= 1. { continue; }
+                // The neighbour the flow goes to.
+                let (u, v) = w.velocity(i, j);
+                let (a, b) = if u.abs() >= v.abs() { ((i as i64 + u.signum() as i64), j as i64) } else { (i as i64, (j as i64 + v.signum() as i64)) };
+                if a < 0 || b < 0 || a >= nx as i64 || b >= nz as i64 { continue; }
+                let next = froude[b as usize * nx + a as usize];
+                let drop = jump_entrainment(froude[k]) - jump_entrainment(next);
+                if drop <= 0. { continue; }
+                let q = w.depth(i, j) * (u * u + v * v).sqrt() * cell;
+                entrained[k] = drop * q;
+            }
+        }
+        // The steady air, by upwind sweeps in pseudo-time: each step as long as the fastest
+        // water takes to cross half a cell, the rising out taken implicitly.
+        let fastest = (0..nx * nz).map(|k| { let (u, v) = w.velocity(k % nx, k / nx); u.abs().max(v.abs()) }).fold(0.3, f64::max);
+        let dt = 0.45 * cell / fastest;
+        let mean = (0..nx * nz).map(|k| { let (u, v) = w.velocity(k % nx, k / nx); (u * u + v * v).sqrt() })
+            .filter(|s| *s > 0.05).sum::<f64>() / (nx * nz) as f64;
+        let steps = ((3. * nx as f64 * cell / mean.max(0.2)) / dt).min(20_000.) as usize;
+        let mut air = vec![0.; nx * nz];
+        let vel: Vec<(f64, f64)> = (0..nx * nz).map(|k| w.velocity(k % nx, k / nx)).collect();
+        let depth: Vec<f64> = (0..nx * nz).map(|k| w.depth(k % nx, k / nx)).collect();
+        // Face velocities, the mean of the cells either side; none into dry cells.
+        let face = |a: usize, b: usize, x: bool| {
+            if depth[a] < 1e-3 || depth[b] < 1e-3 { return 0.; }
+            if x { 0.5 * (vel[a].0 + vel[b].0) } else { 0.5 * (vel[a].1 + vel[b].1) }
+        };
+        for _ in 0..steps {
+            let next: Vec<f64> = (0..nx * nz).map(|k| {
+                let (i, j) = (k % nx, k / nx);
+                if depth[k] < 1e-3 { return 0.; }
+                let mut net = entrained[k] / (cell * cell);
+                let mut flux = |n: usize, speed: f64, outward: bool| {
+                    // speed along the axis, positive towards higher index.
+                    let out = if outward { speed } else { -speed };
+                    if out > 0. { net -= out * air[k] / cell; } else { net -= out * air[n] / cell; }
+                };
+                if i + 1 < nx { flux(k + 1, face(k, k + 1, true), true); } else { flux(k, vel[k].0.max(0.), true); }
+                if i > 0 { flux(k - 1, face(k - 1, k, true), false); }
+                if j + 1 < nz { flux(k + nx, face(k, k + nx, false), true); }
+                if j > 0 { flux(k - nx, face(k - nx, k, false), false); }
+                ((air[k] + dt * net) / (1. + dt * BUBBLE_RISE / depth[k].max(0.01))).max(0.)
+            }).collect();
+            air = next;
+        }
+        self.air = air;
+        self.entrained = entrained;
+    }
+
+    /// The air (as a depth, m) and the water's depth (m) at (x, z) in the reach's frame,
+    /// bilinear between the cells' centres.
+    pub fn air_at(&self, x: f64, z: f64) -> (f64, f64) {
+        let w = &self.water;
+        if self.air.is_empty() { return (0., 0.); }
+        let fx = ((x - self.min.0) / w.cell - 0.5).clamp(0., (w.nx - 1) as f64 - 1e-9);
+        let fz = ((z - self.min.1) / w.cell - 0.5).clamp(0., (w.nz - 1) as f64 - 1e-9);
+        let (i, j) = (fx.floor() as usize, fz.floor() as usize);
+        let (a, b) = (fx - i as f64, fz - j as f64);
+        let i1 = (i + 1).min(w.nx - 1);
+        let j1 = (j + 1).min(w.nz - 1);
+        let mix = |f: &dyn Fn(usize, usize) -> f64| (f(i, j) * (1. - a) + f(i1, j) * a) * (1. - b) + (f(i, j1) * (1. - a) + f(i1, j1) * a) * b;
+        (mix(&|i, j| self.air[j * w.nx + i]), mix(&|i, j| w.depth(i, j)))
+    }
+
+    /// The share of light that aerated water at (x, z) diffuses back, white: the bubbles'
+    /// optical depth through it, 1.5 A / r for air A (as a depth) in bubbles of radius r, and
+    /// of the reduced depth (1 - g) τ a two-stream slab over a dark bed reflects τ' 3/4 / (1 +
+    /// τ' 3/4).
+    pub fn whiteness(&self, x: f64, z: f64) -> f64 {
+        let (air, _) = self.air_at(x, z);
+        let reduced = (1. - BUBBLE_G) * 1.5 * air / BUBBLE;
+        0.75 * reduced / (1. + 0.75 * reduced)
+    }
+
     /// The water's surface as a mesh in the reach's frame mapped by `frame`: each grid corner
     /// at the mean level of the wet cells about it, dipping just under the bed where all are
     /// dry, so the water meets the stones it laps against; over the cells with water.
@@ -576,6 +690,15 @@ impl StreamWater {
 impl crate::material::model::MaterialModel for StreamWater {
     fn scatter(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay {
         use crate::material::model::MaterialModel;
+        // Seen from above, aerated water diffuses its share back white (`Flow::whiteness`),
+        // lit about the mean surface; the rest passes on into the water.
+        let q = self.to_reach.transform_point(&crate::na::Point3::from(intersection.point));
+        let white = self.flow.whiteness(q.x, q.z);
+        if r.rd.y < 0. && crate::geometry::rand() < white {
+            let albedo = crate::color::Color::new(0.95, 0.97, 0.97).as_reflectance();
+            return crate::material::functions::scatter_bsdf(
+                &crate::material::bsdf::LambertianBSDF { albedo, normal: Vector3::y() }, r, &intersection.point, s);
+        }
         self.water(&intersection.point).scatter(r, intersection, s)
     }
 
@@ -694,6 +817,32 @@ mod tests {
                 bed.steps.len(), bed.steps.iter().map(|s| (s.height * 100.).round() / 100.).collect::<Vec<_>>(),
                 bed.steps.iter().map(|s| (s.scour * 100.).round() / 100.).collect::<Vec<_>>(), bed.stones.len());
         }
+    }
+
+    #[test]
+    fn test_a_jump_entrains_rajaratnams_air() {
+        // The solver's jump below a chute (as its own test), its air summed over the cells it
+        // is smeared across.
+        use crate::procedural::shallow_water::ShallowWater;
+        let (nx, nz, dx) = (300, 2, 0.05);
+        let bed = |x: f64| if x < 4. { 0.075 * (4. - x) } else if x > 13. { 0.08 } else { 0. };
+        let corners = (0..(nx + 1) * (nz + 1)).map(|k| bed((k % (nx + 1)) as f64 * dx)).collect();
+        let mut water = ShallowWater::new(corners, nx, nz, dx, 0.02);
+        water.inflow = vec![0.3; nz];
+        water.run(40.);
+        // The inflow's Froude number just before the jump.
+        let froude: Vec<f64> = (0..nx).map(|i| { let h = water.depth(i, 0); water.velocity(i, 0).0 / (G * h).sqrt() }).collect();
+        let jump = (80..260).find(|&i| froude[i] > 1. && froude[i + 1] <= 1.).unwrap();
+        let fr1 = froude[jump - 8];
+        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![] };
+        flow.aerate();
+        let taken: f64 = (80..260).map(|i| flow.entrained[i]).sum::<f64>() / (0.3 * dx);
+        assert!((taken / jump_entrainment(fr1) - 1.).abs() < 0.2, "{} {} {}", taken, jump_entrainment(fr1), fr1);
+        // Carried down from the jump and rising out: most just below it.
+        let air: Vec<f64> = (0..nx).map(|i| flow.air[i]).collect();
+        let peak = (0..nx).max_by(|&a, &b| air[a].total_cmp(&air[b])).unwrap();
+        assert!(peak >= jump - 4 && peak < jump + 30, "{} {}", peak, jump);
+        assert!(air[peak + 60] < 0.3 * air[peak]);
     }
 
     #[test]

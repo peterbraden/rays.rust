@@ -4500,8 +4500,7 @@ impl SceneFile {
                     mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
                     attenuation: Box::new(move |_| attenuation),
                 }),
-                medium: Box::new(Solid { m: Box::new(crate::procedural::stream::StreamWater {
-                    flow, to_reach: frame.inverse(), body, attenuation }) }),
+                medium: Box::new(Solid { m: Box::new(crate::procedural::stream::StreamWater::new(flow, frame.inverse(), body, attenuation, seed)) }),
             }));
         }
         out

@@ -653,14 +653,24 @@ impl Flow {
         crate::shapes::mesh::IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }
     }
 
-    /// The depth (m) and velocity (along x and z, m/s) at (x, z) in the reach's frame: the
-    /// cell's there.
+    /// The depth (m) and velocity (along x and z, m/s) at (x, z) in the reach's frame,
+    /// bilinear between the cells' centres (the cell's own made the eddies' axes jump at its
+    /// edges, in squares).
     pub fn at(&self, x: f64, z: f64) -> (f64, f64, f64) {
         let w = &self.water;
-        let i = (((x - self.min.0) / w.cell).floor().max(0.) as usize).min(w.nx - 1);
-        let j = (((z - self.min.1) / w.cell).floor().max(0.) as usize).min(w.nz - 1);
-        let (u, v) = w.velocity(i, j);
-        (w.depth(i, j), u, v)
+        let fx = ((x - self.min.0) / w.cell - 0.5).clamp(0., (w.nx - 1) as f64 - 1e-9);
+        let fz = ((z - self.min.1) / w.cell - 0.5).clamp(0., (w.nz - 1) as f64 - 1e-9);
+        let (i, j) = (fx.floor() as usize, fz.floor() as usize);
+        let (a, b) = (fx - i as f64, fz - j as f64);
+        let (i1, j1) = ((i + 1).min(w.nx - 1), (j + 1).min(w.nz - 1));
+        let mut out = (0., 0., 0.);
+        for (ii, jj, wt) in [(i, j, (1. - a) * (1. - b)), (i1, j, a * (1. - b)), (i, j1, (1. - a) * b), (i1, j1, a * b)] {
+            let (u, v) = w.velocity(ii, jj);
+            out.0 += wt * w.depth(ii, jj);
+            out.1 += wt * u;
+            out.2 += wt * v;
+        }
+        out
     }
 }
 
@@ -673,15 +683,67 @@ pub struct StreamWater {
     pub to_reach: crate::na::Affine3<f64>,
     pub body: crate::color::Color,
     pub attenuation: crate::color::Color,
+    /// The eddies the air gathers in (`eddies`), and the mean of their factor's exponential,
+    /// to keep it one.
+    pub noise: SeededNoise,
+    pub norm: f64,
+    /// The largest eddies' size, m: half the water's mean depth.
+    pub eddy: f64,
 }
 
+/// How strongly the eddies gather the air, in the logarithm of the factor per unit of the
+/// noise (a model choice), and how many times as long down the reach as across they are drawn.
+const EDDY_CONTRAST: f64 = 3.;
+const EDDY_STRETCH: f64 = 2.;
+
 impl StreamWater {
+    pub fn new(flow: std::sync::Arc<Flow>, to_reach: crate::na::Affine3<f64>, body: crate::color::Color, attenuation: crate::color::Color, seed: u64) -> StreamWater {
+        let noise = SeededNoise::new(seed ^ 0xa1e);
+        // The factor's mean over the noise, sampled.
+        let mut rng = Pcg32::new(seed, 0xedd1);
+        let n = 4096;
+        let norm = (0..n).map(|_| {
+            let p = Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()) * 100.;
+            (EDDY_CONTRAST * noise.fbm(p, 5)).exp()
+        }).sum::<f64>() / n as f64;
+        let w = &flow.water;
+        let wet: Vec<f64> = (0..w.nx * w.nz).map(|k| w.depth(k % w.nx, k / w.nx)).filter(|h| *h > 0.01).collect();
+        let eddy = (0.5 * wet.iter().sum::<f64>() / wet.len().max(1) as f64).clamp(0.03, 0.3);
+        StreamWater { flow, to_reach, body, attenuation, noise, norm, eddy }
+    }
+
+    /// How much more air than the flow's mean the eddies at (x, z) gather, its mean one: the
+    /// turbulence's eddies, from half as large as the water is deep on the whole down to
+    /// centimetres,
+    /// drawn out down the reach, the air gathered in them log-normally (fractal noise). (The
+    /// solver's air was smooth at its cells, a white haze; with eddies as large as the depth,
+    /// smooth and turned with the flow at each point, it was swirled like marbled paper.)
+    fn eddies(&self, x: f64, z: f64) -> f64 {
+        // (One size for the reach: varying with the depth, the noise's contours of depth
+        // drew rings.)
+        let size = self.eddy;
+        let p = Vector3::new(x / (EDDY_STRETCH * size), z / size, 0.);
+        (EDDY_CONTRAST * self.noise.fbm(p, 5)).exp() / self.norm
+    }
+
+    /// The share of light the water at (x, z) diffuses back white (`Flow::whiteness`), its air
+    /// gathered by the eddies there.
+    fn whiteness(&self, x: f64, z: f64) -> f64 {
+        let (air, _) = self.flow.air_at(x, z);
+        if air <= 0. { return 0.; }
+        let reduced = (1. - BUBBLE_G) * 1.5 * air * self.eddies(x, z) / BUBBLE;
+        0.75 * reduced / (1. + 0.75 * reduced)
+    }
+
     fn water(&self, p: &Vector3<f64>) -> crate::ocean::PhysicalOcean {
         let q = self.to_reach.transform_point(&crate::na::Point3::from(*p));
         let (h, u, v) = self.flow.at(q.x, q.z);
         let froude = if h > 1e-3 { (u * u + v * v).sqrt() / (G * h).sqrt() } else { 0. };
+        // Rougher where it is aerated: bubbles bursting and the churn that brought them break
+        // the surface (a model choice in its measure).
+        let churned = 0.15 * self.whiteness(q.x, q.z);
         crate::ocean::PhysicalOcean {
-            water: self.body, roughness: (0.0005 + 0.02 * froude * froude).min(0.25), center: None,
+            water: self.body, roughness: (0.0005 + 0.02 * froude * froude + churned).min(0.25), center: None,
             absorption: Some(self.attenuation), foam: None, surf: None,
         }
     }
@@ -693,7 +755,7 @@ impl crate::material::model::MaterialModel for StreamWater {
         // Seen from above, aerated water diffuses its share back white (`Flow::whiteness`),
         // lit about the mean surface; the rest passes on into the water.
         let q = self.to_reach.transform_point(&crate::na::Point3::from(intersection.point));
-        let white = self.flow.whiteness(q.x, q.z);
+        let white = self.whiteness(q.x, q.z);
         if r.rd.y < 0. && crate::geometry::rand() < white {
             let albedo = crate::color::Color::new(0.95, 0.97, 0.97).as_reflectance();
             return crate::material::functions::scatter_bsdf(

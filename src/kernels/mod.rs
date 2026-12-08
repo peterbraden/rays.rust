@@ -417,14 +417,19 @@ pub(crate) fn space_record(tables: &mut Vec<f32>, space: &crate::procedural::spa
 /// The depth of an exported BVH (`Bvh::export`), leaves included: one for a lone leaf. The
 /// shader's stack needs an entry for each level of interior nodes, which is one fewer.
 pub(crate) fn bvh_depth(nodes: &[(crate::shapes::bbox::BBox, u32, u32)]) -> usize {
-    if nodes.is_empty() {
+    bvh_depth_by(nodes.len(), |i| nodes[i])
+}
+
+/// As `bvh_depth`, over `len` nodes given by `node`.
+fn bvh_depth_by(len: usize, node: impl Fn(usize) -> (crate::shapes::bbox::BBox, u32, u32)) -> usize {
+    if len == 0 {
         return 0;
     }
     let mut deepest = 0;
     let mut stack = vec![(0usize, 1usize)];
     while let Some((i, d)) = stack.pop() {
         deepest = deepest.max(d);
-        let (_, offset, count) = nodes[i];
+        let (_, offset, count) = node(i);
         if count == 0 {
             stack.push((i + 1, d + 1));
             stack.push((offset as usize, d + 1));
@@ -437,42 +442,50 @@ pub(crate) fn bvh_depth(nodes: &[(crate::shapes::bbox::BBox, u32, u32)]) -> usiz
 /// boxes (`pathtrace::Node`), the root first. A tree that is a single leaf gets a root with
 /// that leaf as its only child; no tree at all, a root no ray enters.
 pub(crate) fn gpu_nodes(exported: &[(crate::shapes::bbox::BBox, u32, u32)]) -> Result<Vec<GpuNode>, String> {
+    gpu_nodes_by(exported.len(), |i| exported[i])
+}
+
+/// As `gpu_nodes`, over `len` nodes given by `node`: a landscape's tree read where it is,
+/// rather than copied first.
+fn gpu_nodes_by(len: usize, node: impl Fn(usize) -> (crate::shapes::bbox::BBox, u32, u32)) -> Result<Vec<GpuNode>, String> {
     use pathtrace::glam::Vec3;
     // Children that aren't there.
     let none = pathtrace::NO_CHILD;
     let empty = GpuNode { amin: Vec3::ZERO, a: none, amax: Vec3::ZERO, a_count: 0, bmin: Vec3::ZERO, b: none, bmax: Vec3::ZERO, b_count: 0 };
     let corners = |b: &crate::shapes::bbox::BBox| (Vec3::new(b.min.x as f32, b.min.y as f32, b.min.z as f32), Vec3::new(b.max.x as f32, b.max.y as f32, b.max.z as f32));
-    let Some((root_bounds, root_offset, root_count)) = exported.first() else {
+    if len == 0 {
         return Ok(vec![empty]);
-    };
-    if *root_count > 0 {
-        let (amin, amax) = corners(root_bounds);
-        return Ok(vec![GpuNode { amin, amax, a: *root_offset, a_count: *root_count, ..empty }]);
+    }
+    let (root_bounds, root_offset, root_count) = node(0);
+    if root_count > 0 {
+        let (amin, amax) = corners(&root_bounds);
+        return Ok(vec![GpuNode { amin, amax, a: root_offset, a_count: root_count, ..empty }]);
     }
     // Each interior node's index among the interior nodes, in the same (depth-first) order.
-    let mut index = vec![u32::MAX; exported.len()];
+    let mut index = vec![u32::MAX; len];
     let mut interior = 0;
-    for (i, (_, _, count)) in exported.iter().enumerate() {
-        if *count == 0 {
-            index[i] = interior;
+    for (i, at) in index.iter_mut().enumerate() {
+        if node(i).2 == 0 {
+            *at = interior;
             interior += 1;
         }
     }
     // A child as a node holds it: (first item, count) for a leaf, (index, 0) otherwise.
     let child = |i: usize| -> Result<(Vec3, Vec3, u32, u32), String> {
-        let (bounds, offset, count) = &exported[i];
-        let (min, max) = corners(bounds);
-        if *count > pathtrace::MAX_LEAF {
+        let (bounds, offset, count) = node(i);
+        let (min, max) = corners(&bounds);
+        if count > pathtrace::MAX_LEAF {
             return Err(format!("a BVH leaf of {} primitives (the shader's hold {})", count, pathtrace::MAX_LEAF));
         }
-        Ok(if *count > 0 { (min, max, *offset, *count) } else { (min, max, index[i], 0) })
+        Ok(if count > 0 { (min, max, offset, count) } else { (min, max, index[i], 0) })
     };
     let mut nodes = Vec::with_capacity(interior as usize);
-    for (i, (_, second, count)) in exported.iter().enumerate() {
-        if *count == 0 {
+    for i in 0 .. len {
+        let (_, second, count) = node(i);
+        if count == 0 {
             // An interior node's first child is the next node; its second, at `offset`.
             let (amin, amax, a, a_count) = child(i + 1)?;
-            let (bmin, bmax, b, b_count) = child(*second as usize)?;
+            let (bmin, bmax, b, b_count) = child(second as usize)?;
             nodes.push(GpuNode { amin, a, amax, a_count, bmin, b, bmax, b_count });
         }
     }
@@ -762,12 +775,15 @@ impl Buffers {
             prototype_prims += p.prims.len();
         }
         // The shader's traversal stack holds at most one child per level of interior nodes.
-        let exported: Vec<_> = flat.bvh.export().into_iter()
-            .map(|(b, x, y)| (crate::shapes::bbox::BBox::new(b.min.coords - origin, b.max.coords - origin), x, y)).collect();
+        // (Read node by node, relative to the origin, rather than copied: `gpu_nodes_by`.)
+        let tree = |i: usize| {
+            let (b, x, y) = flat.bvh.node(i);
+            (crate::shapes::bbox::BBox::new(b.min.coords - origin, b.max.coords - origin), x, y)
+        };
         // (Into an instance, the traversal keeps two more entries, and goes as deep again as
         // its prototype's tree.)
         let prototype_depth = flat.prototypes.iter().map(|p| bvh_depth(&p.bvh.export()) + 2).max().unwrap_or(0);
-        let depth = bvh_depth(&exported) + prototype_depth;
+        let depth = bvh_depth_by(flat.bvh.len(), tree) + prototype_depth;
         if depth > pathtrace::STACK {
             return Err(format!("a BVH {} levels deep (the shader's stack holds {})", depth, pathtrace::STACK));
         }
@@ -784,7 +800,7 @@ impl Buffers {
         if count.max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
             return Err(format!("{} primitives or materials (the shader's buffers count to {})", count.max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
         }
-        let mut nodes = gpu_nodes(&exported)?;
+        let mut nodes = gpu_nodes_by(flat.bvh.len(), tree)?;
         // Each prototype's tree after the scene's, its interior nodes' indices and its leaves'
         // first triangles moved to where they are now; its root where its instances go in.
         let mut roots = Vec::with_capacity(flat.prototypes.len());

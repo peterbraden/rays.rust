@@ -3117,9 +3117,17 @@ Left, by what they would recover:
   (`pathtrace::pack_prim`, the sea's and bump maps' later changes made in the packed buffer) and
   the records are unpacked from them only for the GPU's set-up (`Buffers::records`,
   `pathtrace::unpack_prims`, exact: packing them again gives the buffer bit for bit): the
-  buffers' phase 7.82 GB to 6.77, the peak 8.47 to 7.83, the picture the same. Next, the f64
-  `Prim`s (the host's refinement of hits, covers, lights' densities; 1.58 GB) are the largest
-  copy left, but dropping them changes host vertices' precision.
+  buffers' phase 7.82 GB to 6.77, the peak 8.47 to 7.83, the picture the same. Resident
+  memory sampled twice a second then showed the peak to be two spikes: the flat tree's build,
+  whose reordering of the primitives (184 bytes each, with their materials, faces and covers)
+  collected them into a copy (`bvh::permuted`), 5.2 GB to 7.6 for a second; and the kernels'
+  buffers, converting a copy of the flat tree. Items over 256 MB in all are now permuted in
+  place, cycle by cycle (`permuted_in_place`; the tree's phase 4.1 s to 6.0, sequential and
+  reading at random), the bounds and centroids freed first, and the kernels' nodes read from
+  the tree node by node (`gpu_nodes_by`, `BinaryBvh::node`): the peak 7.83 GB to 6.78-6.90, the
+  picture the same. Next, the f64 `Prim`s (the host's refinement of hits, covers, lights'
+  densities; 1.58 GB) are the largest copy left, but dropping them changes host vertices'
+  precision.
 
 ## 21. Host vertices' shadow rays traced on the device
 

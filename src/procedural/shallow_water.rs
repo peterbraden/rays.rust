@@ -71,6 +71,9 @@ pub struct ShallowWater {
     pub manning: f64,
     /// The discharge per metre entering across the upstream (x = 0) edge at each row, m²/s.
     pub inflow: Vec<f64>,
+    /// The slope the inflow comes down, for its uniform depth (else the bed's over the first
+    /// few cells).
+    pub inflow_slope: Option<f64>,
     /// The time simulated, s.
     pub time: f64,
 }
@@ -103,7 +106,7 @@ impl ShallowWater {
         let centre: Vec<f64> = (0..nz).flat_map(|j| (0..nx).map(move |i| (i, j)))
             .map(|(i, j)| 0.25 * (c(i, j) + c(i + 1, j) + c(i, j + 1) + c(i + 1, j + 1))).collect();
         let state = centre.iter().map(|&b| [b, 0., 0.]).collect();
-        ShallowWater { nx, nz, cell, corners, centre, face_x, face_z, state, manning, inflow: vec![0.; nz], time: 0. }
+        ShallowWater { nx, nz, cell, corners, centre, face_x, face_z, state, manning, inflow: vec![0.; nz], inflow_slope: None, time: 0. }
     }
 
     fn fx(&self, i: usize, j: usize) -> f64 { self.face_x[j * (self.nx + 1) + i] }
@@ -239,7 +242,7 @@ impl ShallowWater {
         if q <= 0. { return [inside[0], -inside[1], inside[2]]; }
         // Uniform flow by Manning on the bed's slope down the first few cells.
         let n = 4.min(self.nx - 1);
-        let slope = ((self.bed(0, j) - self.bed(n, j)) / (n as f64 * self.cell)).max(1e-3);
+        let slope = self.inflow_slope.unwrap_or_else(|| (self.bed(0, j) - self.bed(n, j)) / (n as f64 * self.cell)).max(1e-3);
         let h = (q * self.manning / slope.sqrt()).powf(0.6);
         [b + h, q, 0.]
     }

@@ -8562,6 +8562,9 @@
         {"name": "length", "kind": "number", "default": 30, "doc": "How far it runs, m.", "min": 1, "max": 500},
         {"name": "ground_material", "kind": "material", "default": null, "doc": "The finer bed between its stones and its banks (river gravel)."},
         {"name": "stone_material", "kind": "material", "default": null, "doc": "Its stones (granite)."},
+        {"name": "flow", "kind": "number", "default": 0.3, "doc": "The water flowing over it, as a share of the bankfull flood: settled over the bed by the shallow water equations. 0 for a dry bed.", "min": 0},
+        {"name": "turbidity", "kind": "number", "default": 3, "doc": "Suspended sediment in its water, g/m³.", "min": 0},
+        {"name": "humic", "kind": "number", "default": 0.2, "doc": "Dissolved organic matter's absorption at 440 nm, per metre.", "min": 0},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },

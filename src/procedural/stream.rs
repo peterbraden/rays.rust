@@ -461,6 +461,127 @@ impl Bed {
     }
 }
 
+/// A reach's flow at a given discharge, settled over its bed (`shallow_water`), on a grid
+/// of its own over the channel.
+pub struct Flow {
+    pub water: crate::procedural::shallow_water::ShallowWater,
+    /// The grid's corner (x, z) in the reach's frame.
+    pub min: (f64, f64),
+    pub discharge: f64,
+}
+
+/// The finer grains' share of the median that sets the friction the solver's grid doesn't
+/// resolve: the gravel between the stones (`SMALLEST`).
+const FRICTION_GRAIN: f64 = SMALLEST;
+
+impl Bed {
+    /// The flow of `discharge` m³/s over the bed, run until it is steady: entering across the
+    /// channel at the reach's head, over its stones, which stand on the solver's grid as part
+    /// of its bed (their drag the pressure on them), the finer grains' friction by Manning's
+    /// law with Strickler's n for their size.
+    pub fn flow(&self, discharge: f64) -> Flow {
+        use crate::procedural::shallow_water::ShallowWater;
+        let r = &self.reach;
+        let cell = (r.d50 / 2.).clamp(0.05, 0.15);
+        let half = 0.65 * r.width;
+        let (nx, nz) = ((self.length / cell).floor() as usize, (2. * half / cell).ceil() as usize);
+        let min = (0., -half);
+        let corners: Vec<f64> = (0..(nz + 1) * (nx + 1)).map(|k| {
+            let (i, j) = (k % (nx + 1), k / (nx + 1));
+            self.surface_height(min.0 + i as f64 * cell, min.1 + j as f64 * cell)
+        }).collect();
+        let manning = (FRICTION_GRAIN * r.d50).powf(1. / 6.) / 21.1;
+        let mut water = ShallowWater::new(corners, nx, nz, cell, manning);
+        water.inflow_slope = Some(r.slope);
+        // The water enters over the middle four fifths of the channel's width.
+        let rows: Vec<usize> = (0..nz).filter(|&j| (min.1 + (j as f64 + 0.5) * cell).abs() < 0.4 * r.width).collect();
+        for &j in &rows { water.inflow[j] = discharge / (rows.len() as f64 * cell); }
+        // Long enough for the water to cross the reach three times at its mean speed.
+        let speed = ferguson_speed(ferguson_depth(discharge / r.width, r.slope, r.d84()), r.slope, r.d84()).max(0.3);
+        let until = 3. * self.length / speed + 10.;
+        let started = web_time::Instant::now();
+        water.run(until);
+        println!("Stream: {:.2} m³/s settled over {:.0} s in {} by {} cells of {:.0} mm in {:.1} s; {:.2} m³/s leaving",
+            discharge, until, nx, nz, cell * 1e3, started.elapsed().as_secs_f64(), water.discharge(nx - 1));
+        Flow { water, min, discharge }
+    }
+}
+
+impl Flow {
+    /// The water's surface as a mesh in the reach's frame mapped by `frame`: each grid corner
+    /// at the mean level of the wet cells about it, dipping just under the bed where all are
+    /// dry, so the water meets the stones it laps against; over the cells with water.
+    pub fn surface(&self, frame: &crate::na::Affine3<f64>) -> crate::shapes::mesh::IndexedMesh {
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
+        let wet = |i: usize, j: usize| w.depth(i, j) > 1e-3;
+        let positions = (0..(nz + 1) * (nx + 1)).map(|k| {
+            let (i, j) = (k % (nx + 1), k / (nx + 1));
+            let (mut sum, mut n) = (0., 0);
+            for (a, b) in [(i.wrapping_sub(1), j.wrapping_sub(1)), (i, j.wrapping_sub(1)), (i.wrapping_sub(1), j), (i, j)] {
+                if a < nx && b < nz && wet(a, b) { sum += w.state[b * nx + a][0]; n += 1; }
+            }
+            let y = if n > 0 { sum / n as f64 } else { w.corner(i, j) - 0.02 };
+            frame.transform_point(&crate::na::Point3::new(self.min.0 + i as f64 * cell, y, self.min.1 + j as f64 * cell)).coords
+        }).collect();
+        let mut triangles = vec![];
+        for j in 0..nz {
+            for i in 0..nx {
+                if !wet(i, j) { continue; }
+                let k = j * (nx + 1) + i;
+                triangles.push([k, k + 1, k + nx + 2]);
+                triangles.push([k, k + nx + 2, k + nx + 1]);
+            }
+        }
+        crate::shapes::mesh::IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }
+    }
+
+    /// The depth (m) and velocity (along x and z, m/s) at (x, z) in the reach's frame: the
+    /// cell's there.
+    pub fn at(&self, x: f64, z: f64) -> (f64, f64, f64) {
+        let w = &self.water;
+        let i = (((x - self.min.0) / w.cell).floor().max(0.) as usize).min(w.nx - 1);
+        let j = (((z - self.min.1) / w.cell).floor().max(0.) as usize).min(w.nz - 1);
+        let (u, v) = w.velocity(i, j);
+        (w.depth(i, j), u, v)
+    }
+}
+
+/// A stream's water: as clear or as coloured as its sediment and dissolved organic matter make
+/// it (`river_water::optics`), its surface rougher the faster it flows over the depth beneath
+/// it (`river_water`'s roughness from the Froude number).
+pub struct StreamWater {
+    pub flow: std::sync::Arc<Flow>,
+    /// From the world to the reach's frame.
+    pub to_reach: crate::na::Affine3<f64>,
+    pub body: crate::color::Color,
+    pub attenuation: crate::color::Color,
+}
+
+impl StreamWater {
+    fn water(&self, p: &Vector3<f64>) -> crate::ocean::PhysicalOcean {
+        let q = self.to_reach.transform_point(&crate::na::Point3::from(*p));
+        let (h, u, v) = self.flow.at(q.x, q.z);
+        let froude = if h > 1e-3 { (u * u + v * v).sqrt() / (G * h).sqrt() } else { 0. };
+        crate::ocean::PhysicalOcean {
+            water: self.body, roughness: (0.0005 + 0.02 * froude * froude).min(0.25), center: None,
+            absorption: Some(self.attenuation), foam: None, surf: None,
+        }
+    }
+}
+
+impl crate::material::model::MaterialModel for StreamWater {
+    fn scatter(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay {
+        use crate::material::model::MaterialModel;
+        self.water(&intersection.point).scatter(r, intersection, s)
+    }
+
+    fn sun_glint(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::color::Color> {
+        use crate::material::model::MaterialModel;
+        self.water(&intersection.point).sun_glint(r, intersection, s)
+    }
+}
+
 /// How many distinct stone shapes a bed's stones are copies of.
 const SHAPES: usize = 12;
 
@@ -643,5 +764,39 @@ mod tests {
         assert!(median > 0.8 * r.d50 && median < 2.5 * r.d50, "{} {}", median, r.d50);
         // The keystones stand proud of the bed.
         assert!(bed.stones.iter().any(|s| s.key));
+    }
+}
+
+#[cfg(test)]
+mod measure {
+    use super::*;
+
+    /// How fast the flow settles: its steps and the time each takes (run with --ignored).
+    #[test]
+    #[ignore]
+    fn measure_flow() {
+        let bed = Bed::new(Reach::new(3., 0.08), 30., 1);
+        let r = &bed.reach;
+        let cell = (r.d50 / 2.).clamp(0.05, 0.15);
+        let half = 0.65 * r.width;
+        let (nx, nz) = ((bed.length / cell).floor() as usize, (2. * half / cell).ceil() as usize);
+        let corners: Vec<f64> = (0..(nz + 1) * (nx + 1)).map(|k| {
+            let (i, j) = (k % (nx + 1), k / (nx + 1));
+            bed.surface_height(i as f64 * cell, -half + j as f64 * cell)
+        }).collect();
+        let mut w = crate::procedural::shallow_water::ShallowWater::new(corners, nx, nz, cell, 0.03);
+        w.inflow_slope = Some(r.slope);
+        for j in 0..nz { if (-half + (j as f64 + 0.5) * cell).abs() < 0.4 * r.width { w.inflow[j] = 0.9 / (0.8 * r.width); } }
+        let t = web_time::Instant::now();
+        let mut steps = 0;
+        for second in 0..20 {
+            let s0 = steps;
+            while w.time < (second + 1) as f64 { w.step(1.); steps += 1; }
+            let fastest = (0..nz).flat_map(|j| (0..nx).map(move |i| (i, j))).map(|(i, j)| { let (u, v) = w.velocity(i, j); ((u * u + v * v).sqrt(), w.depth(i, j)) })
+                .fold((0., 0.), |a, b| if b.0 > a.0 { b } else { a });
+            println!("t {} steps {} fastest {:.2} m/s at depth {:.4}, {:.1} ms a step", second + 1, steps - s0, fastest.0, fastest.1,
+                t.elapsed().as_secs_f64() * 1e3 / steps as f64);
+        }
+        println!("{} by {} cells", nx, nz);
     }
 }

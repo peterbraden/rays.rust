@@ -4466,7 +4466,9 @@ impl SceneFile {
     /// z] (where its bed's crest line starts), "direction": [dx, dy, dz] (downstream, made
     /// level), "slope": 0.08, "bankfull": 3 (the flood that shapes it, m³/s), "length": 30,
     /// "seed": 0}`, its ground `"ground_material"` (river gravel) and its stones
-    /// `"stone_material"` (granite).
+    /// `"stone_material"` (granite); and its water at `"flow"` (0.3) times the bankfull
+    /// discharge, coloured by `"turbidity"` (3 g/m³) and `"humic"` (0.2 per metre), or none
+    /// with a flow of 0.
     pub fn parse_stream(o: &Value, materials: &Map<String, Value>, media: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
         use crate::procedural::stream::{Bed, Reach};
         let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
@@ -4485,7 +4487,24 @@ impl SceneFile {
             Some(m) => SceneFile::parse_object_medium(&serde_json::json!({"material": m}), materials, media),
             None => Box::new(Solid { m: Box::new(Rock::new(RockStyle::preset("granite"), 1., seed)) }),
         };
-        bed.objects(frame, ground, stones, seed).into_iter().map(Arc::new).collect()
+        let mut out: Vec<Arc<SceneObject>> = bed.objects(frame, ground, stones, seed).into_iter().map(Arc::new).collect();
+        // Its water, at `flow` times the bankfull discharge.
+        let flow = n("flow", 0.3).max(0.);
+        if flow > 0. {
+            let flow = Arc::new(bed.flow(flow * bed.reach.bankfull));
+            let mesh = flow.surface(&frame);
+            let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
+            let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;
+            out.push(Arc::new(SceneObject {
+                geometry: Box::new(crate::terrain::rivers::WaterSurface {
+                    mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
+                    attenuation: Box::new(move |_| attenuation),
+                }),
+                medium: Box::new(Solid { m: Box::new(crate::procedural::stream::StreamWater {
+                    flow, to_reach: frame.inverse(), body, attenuation }) }),
+            }));
+        }
+        out
     }
 
     pub fn parse_cottage(o: &Value, materials: &Map<String, Value>) -> Vec<Arc<SceneObject>> {

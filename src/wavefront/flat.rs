@@ -827,7 +827,12 @@ impl FlatScene {
             // (A shape the kernels intersect by its own formula is never a light they sample: as
             // a light it is tessellated, or samples itself.)
             let emits = o.medium.material_at(Vector3::zeros()).is_emitter();
-            let prims = match o.geometry.flatten_faces().filter(|p| !(emits && p.iter().any(|(q, _)| q.is_analytic()))) {
+            // (A set of copies that will be instanced, below, isn't flattened whole first: every
+            // copy's triangles, a stream's thousands of stones, took gigabytes.)
+            let instanced = !emits && o.medium.part(1).is_none()
+                && o.geometry.instances().is_some_and(|copies| prototypes_of(&copies).is_some());
+            let flat = if instanced { None } else { o.geometry.flatten_faces() };
+            let prims = match flat.filter(|p| !(emits && p.iter().any(|(q, _)| q.is_analytic()))) {
                 Some(prims) => Some(prims),
                 // A light must be primitives, for the stages to sample by area: within a small
                 // fraction of its surface if not exactly.

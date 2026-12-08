@@ -452,17 +452,20 @@ struct CellSprites {
     sprites: [Sprite; 8],
 }
 
-/// How many cells' sprites each thread keeps.
-const CELL_CACHE: usize = 64;
+/// How many cells' sprites each thread keeps (fewer than a material's layers of stones read
+/// between a bump's points are no use).
+const CELL_CACHE: usize = 512;
 
-struct Cells([CellSprites; CELL_CACHE]);
+struct Cells(Vec<CellSprites>);
 
 thread_local! {
-    // (No cell's key is all ones: its parameters would be NaN.)
-    static CELLS: std::cell::RefCell<Cells> = const {
+    // (No cell's key is all ones: its parameters would be NaN.) About a megabyte a thread, made
+    // when a thread first scatters sprites: a material's layers of stones each read a few dozen
+    // cells at a point, and a bump reads them at four.
+    static CELLS: std::cell::RefCell<Cells> = {
         let sprite = Sprite { centre: (0., 0.), turn: (0., 0.), half: 0., layer: 0., id: 0., w: 0., corners: 0,
             at: [(0., 0.); STONE_CORNERS], tilt: (0., 0.), rng: CellRng(0), turn_draw: 0., drawn: false };
-        std::cell::RefCell::new(Cells([CellSprites { key: [u64::MAX; 9], count: 0, sprites: [sprite; 8] }; CELL_CACHE]))
+        std::cell::RefCell::new(Cells(vec![CellSprites { key: [u64::MAX; 9], count: 0, sprites: [sprite; 8] }; CELL_CACHE]))
     };
 }
 

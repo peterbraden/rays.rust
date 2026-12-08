@@ -8565,6 +8565,7 @@
         {"name": "flow", "kind": "number", "default": 0.3, "doc": "The water flowing over it, as a share of the bankfull flood: settled over the bed by the shallow water equations. 0 for a dry bed.", "min": 0},
         {"name": "turbidity", "kind": "number", "default": 3, "doc": "Suspended sediment in its water, g/m³.", "min": 0},
         {"name": "humic", "kind": "number", "default": 0.2, "doc": "Dissolved organic matter's absorption at 440 nm, per metre.", "min": 0},
+        {"name": "cache", "kind": "string", "default": null, "doc": "A directory to keep the settled flow in (minutes to settle), read back when the stream is the same."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Random seed."}
       ]
     },

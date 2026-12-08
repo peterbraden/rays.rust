@@ -4491,7 +4491,7 @@ impl SceneFile {
         // Its water, at `flow` times the bankfull discharge.
         let flow = n("flow", 0.3).max(0.);
         if flow > 0. {
-            let flow = Arc::new(bed.flow(flow * bed.reach.bankfull));
+            let flow = Arc::new(bed.flow_cached(flow * bed.reach.bankfull, o["cache"].as_str().map(|dir| (dir, seed))));
             let mesh = flow.surface(&frame);
             let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
             let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;

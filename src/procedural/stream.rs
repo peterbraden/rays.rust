@@ -472,6 +472,12 @@ pub struct Flow {
     /// what each cell entrains (m³/s) (`aerate`).
     pub air: Vec<f64>,
     pub entrained: Vec<f64>,
+    /// The turbulence the flow arrives at a step's crest with, u' / V (`approach_turbulence`).
+    pub turbulence: f64,
+    /// The air in the falling sheets over the steps, as a depth (m), and how far each cell's
+    /// water has fallen free, m along its path (`falls`).
+    pub sheet: Vec<f64>,
+    pub fallen: Vec<f64>,
 }
 
 /// The finer grains' share of the median that sets the friction the solver's grid doesn't
@@ -483,7 +489,11 @@ impl Bed {
     /// channel at the reach's head, over its stones, which stand on the solver's grid as part
     /// of its bed (their drag the pressure on them), the finer grains' friction by Manning's
     /// law with Strickler's n for their size.
-    pub fn flow(&self, discharge: f64) -> Flow {
+    pub fn flow(&self, discharge: f64) -> Flow { self.flow_cached(discharge, None) }
+
+    /// The flow of `discharge` m³/s (`flow`), its settled water kept in directory `cache`
+    /// under a key of the bed's description (`flow_file`) and read from there when it is.
+    pub fn flow_cached(&self, discharge: f64, cache: Option<(&str, u64)>) -> Flow {
         use crate::procedural::shallow_water::ShallowWater;
         let r = &self.reach;
         let cell = (r.d50 / 2.).clamp(0.05, 0.15);
@@ -506,13 +516,60 @@ impl Bed {
         water.start_near_steady(q, r.slope, |_, j| rows.contains(&j));
         let speed = ferguson_speed(ferguson_depth(discharge / r.width, r.slope, r.d84()), r.slope, r.d84()).max(0.3);
         let until = 2. * self.length / speed + 10.;
-        let started = web_time::Instant::now();
-        water.run(until);
-        println!("Stream: {:.2} m³/s settled over {:.0} s in {} by {} cells of {:.0} mm in {:.1} s; {:.2} m³/s leaving",
-            discharge, until, nx, nz, cell * 1e3, started.elapsed().as_secs_f64(), water.discharge(nx - 1));
-        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![] };
+        let path = cache.map(|(dir, seed)| self.flow_file(dir, seed, discharge));
+        let kept = path.as_ref().and_then(|p| crate::assets::read(p).ok())
+            .filter(|b| b.len() == water.state.len() * 24);
+        if let Some(bytes) = kept {
+            for (k, s) in water.state.iter_mut().enumerate() {
+                for (c, v) in s.iter_mut().enumerate() {
+                    let at = 24 * k + 8 * c;
+                    *v = f64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                }
+            }
+            water.time = until;
+            println!("Stream: {:.2} m³/s settled, read from {}", discharge, path.as_deref().unwrap_or(""));
+        } else {
+            let started = web_time::Instant::now();
+            water.run(until);
+            println!("Stream: {:.2} m³/s settled over {:.0} s in {} by {} cells of {:.0} mm in {:.1} s; {:.2} m³/s leaving",
+                discharge, until, nx, nz, cell * 1e3, started.elapsed().as_secs_f64(), water.discharge(nx - 1));
+            if let Some(path) = &path { keep(path, &water.state.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()); }
+        }
+        let tu = crate::terrain::hydraulics::approach_turbulence(r.depth, r.slope, ferguson_speed(r.depth, r.slope, r.d84()));
+        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![], turbulence: tu, sheet: vec![], fallen: vec![] };
         flow.aerate();
+        let falling = flow.sheet.iter().filter(|a| **a > 0.).count();
+        let wet = (0..nx * nz).filter(|&k| flow.water.depth(k % nx, k / nx) > 1e-3).count();
+        println!("Stream: {:.1}% of the water falling free (turbulence {:.2}), {:.0}% of it aerated, longest fall {:.2} m",
+            100. * falling as f64 / wet.max(1) as f64, flow.turbulence,
+            100. * flow.sheet.iter().filter(|a| **a > 1e-4).count() as f64 / falling.max(1) as f64,
+            flow.fallen.iter().cloned().fold(0., f64::max));
         flow
+    }
+}
+
+/// Raised when a change alters the settled flow a stream's cache keeps (the bed, the solver).
+const FLOW_FORMAT: &str = "1";
+
+impl Bed {
+    /// Where the settled flow of `discharge` m³/s over the bed seeded by `seed` is kept in
+    /// directory `dir`.
+    pub fn flow_file(&self, dir: &str, seed: u64, discharge: f64) -> String {
+        let r = &self.reach;
+        let parameters = format!("{:?}", (r.bankfull, r.slope, self.length, seed, discharge));
+        let key = crate::world::key(&["stream flow", FLOW_FORMAT, &parameters]);
+        std::path::Path::new(dir).join(format!("stream-{}.bin", key)).to_string_lossy().into_owned()
+    }
+}
+
+/// Keep `bytes` in `path`, written under another name first so the file is never there in part;
+/// where nothing can be written (a browser), nothing is.
+fn keep(path: &str, bytes: &[u8]) {
+    let path = std::path::Path::new(path);
+    if let Some(dir) = path.parent() && std::fs::create_dir_all(dir).is_err() { return; }
+    let partial = path.with_extension("bin.part");
+    if std::fs::write(&partial, bytes).is_ok() && std::fs::rename(&partial, path).is_err() {
+        let _ = std::fs::remove_file(&partial);
     }
 }
 
@@ -523,13 +580,96 @@ pub fn jump_entrainment(froude: f64) -> f64 { 0.018 * (froude - 1.).max(0.).powf
 
 /// The speed bubbles rise out of the water at, m/s (millimetre bubbles).
 const BUBBLE_RISE: f64 = crate::terrain::hydraulics::BUBBLE_RISE;
-/// The bubbles' radius in whitewater, m (a millimetre or two: Chanson's measurements of
-/// bubbles in jumps and plunging jets).
-pub const BUBBLE: f64 = 1.5e-3;
+/// The bubbles' radius in whitewater for its optics, m: their Sauter mean (the ratio of their
+/// volume to their area, which sets the cross section a volume of air presents), larger than
+/// the median of the bubble chords Chanson measured in jumps and plunging jets (most of a
+/// millimetre to four), as the few large bubbles hold much of the air: about 5 mm across.
+pub const BUBBLE: f64 = 2.5e-3;
 /// Bubbles' asymmetry parameter: they scatter forwards, refracting light about them.
 const BUBBLE_G: f64 = 0.85;
 
+/// How steeply a supercritical flow's surface must fall along it for the water to be taken as
+/// having left the bed, falling free over a step or off a stone (a model choice: a jet leaving
+/// a sharp crest at 1.5 m/s falls at this slope a few centimetres out; water hugging a
+/// rounded stone, slower to steepen, stays on it).
+const SEPARATION: f64 = 0.5;
+
 impl Flow {
+    /// The sheets of water falling free over the steps and stones, and the air they take in
+    /// as they fall. Where rapid water's surface falls along the flow steeper than `SEPARATION`,
+    /// it has left the bed: a nappe, a jet like a waterfall's (`hydraulics::Jet`), its surfaces
+    /// disturbed by the turbulence it brought from upstream, 0.38 u'/V of the path it has
+    /// fallen, taking in air once the disturbance passes `AERATION_ONSET`, until it is aerated
+    /// through (`Jet::aerated`), half air (`hydraulics::AIR`). The path is carried down with the
+    /// flow (upwind, steady), each falling cell adding its own, and ends where the water slows
+    /// below critical in the pool: there the sheet's air joins the pool's (`aerate`). Fills
+    /// `fallen` (m) and `sheet`, the air in each falling cell's water as a depth (m).
+    pub fn falls(&mut self) {
+        use crate::terrain::hydraulics::{AERATION_ONSET, AIR};
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
+        let n = nx * nz;
+        let depth: Vec<f64> = (0..n).map(|k| w.depth(k % nx, k / nx)).collect();
+        let vel: Vec<(f64, f64)> = (0..n).map(|k| w.velocity(k % nx, k / nx)).collect();
+        let level = |k: usize| w.state[k][0];
+        let wet = |k: usize| depth[k] > 1e-3;
+        // The surface's slope down the flow, by differences across the cell between wet
+        // neighbours (one-sided at the edges of the water).
+        let slope_along = |i: usize, j: usize| {
+            let k = j * nx + i;
+            let (u, v) = vel[k];
+            let speed = u.hypot(v);
+            if speed < 1e-6 { return 0.; }
+            let grad = |a: Option<usize>, b: Option<usize>, d: f64| {
+                let a = a.filter(|&a| wet(a));
+                let b = b.filter(|&b| wet(b));
+                match (a, b) {
+                    (Some(a), Some(b)) => (level(b) - level(a)) / (2. * d),
+                    (Some(a), None) => (level(k) - level(a)) / d,
+                    (None, Some(b)) => (level(b) - level(k)) / d,
+                    _ => 0.,
+                }
+            };
+            let gx = grad((i > 0).then(|| k - 1), (i + 1 < nx).then(|| k + 1), cell);
+            let gz = grad((j > 0).then(|| k - nx), (j + 1 < nz).then(|| k + nx), cell);
+            (gx * u + gz * v) / speed
+        };
+        let rapid: Vec<bool> = (0..n).map(|k| wet(k) && vel[k].0.hypot(vel[k].1) > (G * depth[k]).sqrt()).collect();
+        let fall: Vec<f64> = (0..n).map(|k| {
+            if !rapid[k] { return 0.; }
+            let s = -slope_along(k % nx, k / nx);
+            if s > SEPARATION { cell * (1. + s * s).sqrt() } else { 0. }
+        }).collect();
+        // The path fallen, carried down: each cell's the mean of what flows into it, weighted
+        // by the flux through each face, plus its own; none where the water is tranquil.
+        let mut fallen = vec![0.; n];
+        for _ in 0..4 * nx.max(nz) {
+            let mut changed = 0f64;
+            let next: Vec<f64> = (0..n).map(|k| {
+                if !rapid[k] { return 0.; }
+                let (i, j) = (k % nx, k / nx);
+                let (mut sum, mut weight) = (0., 0.);
+                let mut from = |m: usize, inward: f64| if inward > 0. && wet(m) { sum += inward * fallen[m]; weight += inward; };
+                if i > 0 { from(k - 1, vel[k - 1].0); }
+                if i + 1 < nx { from(k + 1, -vel[k + 1].0); }
+                if j > 0 { from(k - nx, vel[k - nx].1); }
+                if j + 1 < nz { from(k + nx, -vel[k + nx].1); }
+                (if weight > 0. { sum / weight } else { 0. }) + fall[k]
+            }).collect();
+            for k in 0..n { changed = changed.max((next[k] - fallen[k]).abs()); }
+            fallen = next;
+            if changed < 1e-4 * cell { break; }
+        }
+        let tu = self.turbulence;
+        self.sheet = (0..n).map(|k| {
+            if fall[k] <= 0. { return 0.; }
+            let disturbed = (0.38 * tu * fallen[k] - AERATION_ONSET).max(0.);
+            let aerated = (disturbed / (0.5 * depth[k]).max(1e-4)).min(1.);
+            aerated * AIR * depth[k]
+        }).collect();
+        self.fallen = fallen;
+    }
+
     /// The air the flow takes in and carries. Where rapid flow slows back below critical (the
     /// plunge below a step, a jump in a pool: the shallow water equations make each a shock,
     /// smeared over a few cells), the jump entrains Rajaratnam's share of the water through it
@@ -538,6 +678,7 @@ impl Flow {
     /// steady (`∇·(A u) = S - A w_r / h`, upwind), rising out of the water at the bubbles' rise
     /// speed through its depth.
     pub fn aerate(&mut self) {
+        self.falls();
         let w = &self.water;
         let (nx, nz, cell) = (w.nx, w.nz, w.cell);
         let fr = |i: usize, j: usize| {
@@ -592,7 +733,8 @@ impl Flow {
                 if i > 0 { flux(k - 1, face(k - 1, k, true), false); }
                 if j + 1 < nz { flux(k + nx, face(k, k + nx, false), true); }
                 if j > 0 { flux(k - nx, face(k - nx, k, false), false); }
-                ((air[k] + dt * net) / (1. + dt * BUBBLE_RISE / depth[k].max(0.01))).max(0.)
+                // A falling sheet carries the air it took in as it fell.
+                ((air[k] + dt * net) / (1. + dt * BUBBLE_RISE / depth[k].max(0.01))).max(self.sheet[k])
             }).collect();
             air = next;
         }
@@ -752,14 +894,18 @@ impl StreamWater {
 impl crate::material::model::MaterialModel for StreamWater {
     fn scatter(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay {
         use crate::material::model::MaterialModel;
-        // Seen from above, aerated water diffuses its share back white (`Flow::whiteness`),
-        // lit about the mean surface; the rest passes on into the water.
+        // Seen from above, aerated water diffuses its share back white (`Flow::whiteness`);
+        // the rest passes on into the water.
         let q = self.to_reach.transform_point(&crate::na::Point3::from(intersection.point));
         let white = self.whiteness(q.x, q.z);
-        if r.rd.y < 0. && crate::geometry::rand() < white {
+        // Diffused about the surface as it lies (a falling sheet's steep face, too), on the side
+        // it is seen from.
+        let n = intersection.normal;
+        let normal = if n.dot(&r.rd) < 0. { n } else { -n };
+        if normal.y > 0. && crate::geometry::rand() < white {
             let albedo = crate::color::Color::new(0.95, 0.97, 0.97).as_reflectance();
             return crate::material::functions::scatter_bsdf(
-                &crate::material::bsdf::LambertianBSDF { albedo, normal: Vector3::y() }, r, &intersection.point, s);
+                &crate::material::bsdf::LambertianBSDF { albedo, normal }, r, &intersection.point, s);
         }
         self.water(&intersection.point).scatter(r, intersection, s)
     }
@@ -896,7 +1042,7 @@ mod tests {
         let froude: Vec<f64> = (0..nx).map(|i| { let h = water.depth(i, 0); water.velocity(i, 0).0 / (G * h).sqrt() }).collect();
         let jump = (80..260).find(|&i| froude[i] > 1. && froude[i + 1] <= 1.).unwrap();
         let fr1 = froude[jump - 8];
-        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![] };
+        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![], turbulence: 0.05, sheet: vec![], fallen: vec![] };
         flow.aerate();
         let taken: f64 = (80..260).map(|i| flow.entrained[i]).sum::<f64>() / (0.3 * dx);
         assert!((taken / jump_entrainment(fr1) - 1.).abs() < 0.2, "{} {} {}", taken, jump_entrainment(fr1), fr1);
@@ -984,6 +1130,43 @@ mod tests {
 #[cfg(test)]
 mod measure {
     use super::*;
+
+    /// The air along the channel's middle, from a flow kept in `RAYS_STREAM_CACHE` (run with
+    /// --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn measure_air() {
+        let bed = Bed::new(Reach::new(3., 0.08), 30., 1);
+        let dir = std::env::var("RAYS_STREAM_CACHE").unwrap_or("target/stream".into());
+        let flow = bed.flow_cached(0.3 * 3., Some((&dir, 1)));
+        let w = &flow.water;
+        // A map about the step near x = 17: depth class, falling, whiteness.
+        let (i0, i1) = (((15.5 - flow.min.0) / w.cell) as usize, ((19. - flow.min.0) / w.cell) as usize);
+        for j in 0..w.nz {
+            let row: String = (i0..i1).map(|i| {
+                let k = j * w.nx + i;
+                let h = w.depth(i, j);
+                if h < 1e-3 { return ' '; }
+                let (u, v) = w.velocity(i, j);
+                let fr = u.hypot(v) / (G * h).sqrt();
+                if flow.sheet[k] > 0. { return 'F'; }
+                let white = flow.whiteness(flow.min.0 + (i as f64 + 0.5) * w.cell, flow.min.1 + (j as f64 + 0.5) * w.cell);
+                if fr > 1. { return if white > 0.3 { 'R' } else { 'r' }; }
+                b"0123456789"[(white * 9.99) as usize] as char
+            }).collect();
+            println!("{:3} |{}|", j, row);
+        }
+        let j = w.nz / 2;
+        for i in (0..w.nx).step_by(2) {
+            let k = j * w.nx + i;
+            let h = w.depth(i, j);
+            let (u, v) = w.velocity(i, j);
+            let fr = if h > 1e-3 { u.hypot(v) / (G * h).sqrt() } else { 0. };
+            println!("x {:5.2} bed {:6.2} h {:.3} V {:.2} Fr {:.2} fallen {:.2} sheet {:.4} air {:.4} white {:.2} entrained {:.5}",
+                flow.min.0 + (i as f64 + 0.5) * w.cell, w.bed(i, j), h, u.hypot(v), fr, flow.fallen[k], flow.sheet[k], flow.air[k],
+                flow.whiteness(flow.min.0 + (i as f64 + 0.5) * w.cell, 0.), flow.entrained[k]);
+        }
+    }
 
     /// How fast the flow settles: its steps and the time each takes (run with --ignored).
     #[test]

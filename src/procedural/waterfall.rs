@@ -104,22 +104,31 @@ impl Waterfall {
     fn half(&self, z: f64) -> f64 { self.jet.width / 2. + crate::terrain::rivers::SPREAD * z }
 
     /// The sheet as a mesh, from the lip to below where its last rope breaks up: rows down its
-    /// path, finer near the lip where it bends most, widening as it falls.
-    pub fn sheet(&self, rows: usize, columns: usize) -> crate::shapes::mesh::SmoothMesh {
+    /// path, finer near the lip where it bends most, widening as it falls, its surface
+    /// disturbed by the jet's turbulence (`heave`).
+    pub fn sheet(&self, rows: usize, columns: usize, seed: u64) -> crate::shapes::mesh::SmoothMesh {
         use crate::shapes::mesh::{IndexedMesh, SmoothMesh};
         let end = (1.25 * self.jet.breakup).min(self.height);
+        let relief = Relief::new(seed);
         let mut positions = vec![];
-        let mut normals = vec![];
         for r in 0..=rows {
             let z = end * (r as f64 / rows as f64).powf(1.5);
             let t = self.jet.time_to(z);
             // Facing out of the jet, across its path.
             let normal = (self.along * G * t + self.up * self.jet.speed).normalize();
             let half = self.half(z);
+            let heave = self.heave(z);
             for c in 0..=columns {
-                let y = half * (2. * c as f64 / columns as f64 - 1.);
-                positions.push(self.centre(z) + self.across * y);
-                normals.push(normal);
+                let u = 2. * c as f64 / columns as f64 - 1.;
+                let y = half * u;
+                // The disturbance where the water now at (u, t) was when it left the lip: its
+                // place across the lip, and how far down its path it is at the lip's speed, so
+                // the jet's acceleration draws it out downwards (`heave`).
+                let size = self.eddy();
+                let shape = relief.at(u * self.jet.width / 2. / size, self.jet.speed * t / size);
+                // The edges, where the sheet ends, held to its plane.
+                let edge = smoothstep(1., 0.9, u.abs());
+                positions.push(self.centre(z) + self.across * y + normal * (heave * shape * edge));
             }
         }
         let w = columns + 1;
@@ -131,13 +140,29 @@ impl Waterfall {
                 triangles.push([a + 1, b, b + 1]);
             }
         }
-        SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }])
+        SmoothMesh::from_indexed(&[IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }])
+    }
+
+    /// The size of the eddies the jet leaves the lip with: its thickness there.
+    fn eddy(&self) -> f64 { self.jet.brink_depth.max(0.02) }
+
+    /// How far the sheet's surface is heaved out of its plane `z` metres below the lip, its
+    /// deviation (m): its disturbance grows by 0.38 u'/V of the path fallen (Ervine and
+    /// Falvey's spread of a turbulent jet's surface, the same that lets air into it,
+    /// `Jet::aerated`), until it is as large as its eddies can hold together, slopes of about
+    /// one (the stream's `Flow::heave`): its peaks, three deviations, within a third of their
+    /// size. Each eddy left the lip with the water and is carried down with it, its length down
+    /// the jet drawn out as the water accelerates, by V / V₀, so the disturbances stretch into
+    /// streaks down the sheet as it falls.
+    fn heave(&self, z: f64) -> f64 {
+        let (x, z, _, _) = self.jet.at(self.jet.time_to(z));
+        (0.38 * self.jet.turbulence * x.hypot(z)).min(self.eddy() / 9.)
     }
 
     /// The fall's objects: its sheet, its drops and mist, and the spray at its foot.
     pub fn objects(&self, seed: u64) -> Vec<SceneObject> {
         let material = crate::terrain::river_water::FallingWater { optics: self.optics.clone() };
-        let curtain = crate::terrain::river_water::Curtain { mesh: self.sheet(64, 24), optics: self.optics.clone() };
+        let curtain = crate::terrain::river_water::Curtain { mesh: self.sheet(256, (self.jet.width / (self.eddy() / 3.)).clamp(24., 400.) as usize, seed), optics: self.optics.clone() };
         let mut out = vec![SceneObject { geometry: Box::new(curtain), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) }];
         if self.height > 0.8 * self.jet.breakup {
             let drops = Drops::new(self.clone());
@@ -182,6 +207,30 @@ impl Waterfall {
         });
         crate::scenefile::SceneFile::parse_volume_over(&o, &crate::scenefile::GeometryLibrary::new(serde_json::Map::new()), None)
     }
+}
+
+/// The shape of a jet's surface disturbance, of unit deviation: three octaves of its eddies
+/// (as the stream's surface, `stream::StreamWater::relief`).
+struct Relief {
+    noise: crate::noise::SeededNoise,
+    deviation: f64,
+}
+
+/// The octaves of eddies that disturb the sheet.
+const RELIEF_OCTAVES: u32 = 3;
+
+impl Relief {
+    fn new(seed: u64) -> Relief {
+        let noise = crate::noise::SeededNoise::new(seed ^ 0x5ee7);
+        let mut rng = crate::geometry::Pcg32::new(seed, 0x5ee7);
+        let samples: Vec<f64> = (0..4096).map(|_| noise.fbm(Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()) * 100., RELIEF_OCTAVES)).collect();
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        let deviation = (samples.iter().map(|f| (f - mean).powi(2)).sum::<f64>() / samples.len() as f64).sqrt().max(1e-6);
+        Relief { noise, deviation }
+    }
+
+    /// At (u, v) eddies across and down.
+    fn at(&self, u: f64, v: f64) -> f64 { self.noise.fbm(Vector3::new(u, v, 0.5), RELIEF_OCTAVES) / self.deviation }
 }
 
 /// A broken jet's drops, and the mist about them: their scattering per metre.

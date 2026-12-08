@@ -1265,7 +1265,12 @@ impl FlatScene {
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };
         let prim_cover = if covers.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.3).collect() };
         let prim_part = if bounded.iter().any(|b| b.4 != 0) { bounded.iter().map(|b| b.4).collect() } else { Vec::new() };
-        let (prims, prim_material): (Vec<Prim>, Vec<u32>) = bounded.into_iter().map(|(p, m, _, _, _)| (p, m)).unzip();
+        // (The primitives taken out of `bounded` in its own allocation, std's collect in place,
+        // not beside it: a landscape's are 1.6 GB, which an `unzip` held twice for a moment.)
+        let prim_material: Vec<u32> = bounded.iter().map(|b| b.1).collect();
+        let mut prims: Vec<Prim> = bounded.into_iter().map(|(p, _, _, _, _)| p).collect();
+        // (Its allocation is the tuples' size: give back the rest.)
+        prims.shrink_to_fit();
         // Emitters, by power: luminance times area (times two if two-sided).
         let mut emitters = Vec::new();
         let mut powers = Vec::new();

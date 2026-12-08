@@ -3125,7 +3125,14 @@ Left, by what they would recover:
   place, cycle by cycle (`permuted_in_place`; the tree's phase 4.1 s to 6.0, sequential and
   reading at random), the bounds and centroids freed first, and the kernels' nodes read from
   the tree node by node (`gpu_nodes_by`, `BinaryBvh::node`): the peak 7.83 GB to 6.78-6.90, the
-  picture the same. Next, the f64 `Prim`s (the host's refinement of hits, covers, lights'
+  picture the same. The report's peak is the kernel's high-water mark (`VmHWM`), which caught
+  what sampling every half second missed: following it every 50 ms put the rest at the end of
+  flattening, where the primitives were unzipped from their tuples into a new `Vec` beside
+  them; now they are collected in the tuples' own allocation (std's in-place collect) and it
+  is shrunk. And glibc kept the dicing's freed memory, 0.6 GB, until `malloc_trim`, which the
+  command line now calls after flattening and after the buffers (`release_free_memory`). The
+  peak 6.88 GB to 6.37, the render's footprint 6.40 to 6.03; the peak is now the landscape's
+  dicing and the buffers, about even. In all, 8.54 GB to 6.37. Next, the f64 `Prim`s (the host's refinement of hits, covers, lights'
   densities; 1.58 GB) are the largest copy left, but dropping them changes host vertices'
   precision.
 

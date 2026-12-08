@@ -138,6 +138,16 @@ fn save_state(path: &str, bytes: &[u8]) {
     }
 }
 
+/// Give the allocator's free memory back to the system. glibc keeps what a phase freed (a
+/// landscape's dicing, the flat tree) in its arenas, counted in the process's footprint until
+/// reused: 0.6 GB of the aerial landscape's after flattening (plan.md section 20).
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The process's peak resident memory so far, in bytes: large meshes and their acceleration
 /// structures are the main use. `getrusage` reports `ru_maxrss` in bytes on macOS and in
 /// kilobytes on Linux and the BSDs.
@@ -525,6 +535,7 @@ fn main() {
         println!("- This build has no GPU support (build with --features gpu); rendering with the wavefront integrator");
         refuse(&mut run, "gpu", "this build has no GPU support".into());
     }
+    release_free_memory();
     // Without the GPU the kernels run here, over the same buffers.
     report::enter("kernel buffers");
     let buffers_start = Instant::now();
@@ -550,6 +561,7 @@ fn main() {
     // The kernels traverse their own copy of the tree; nothing builds buffers from it again.
     if let (Some(f), Some(_)) = (flat.as_mut(), buffers.as_ref()) {
         f.bvh.release();
+        release_free_memory();
     }
     if !on_gpu && buffers.is_none() {
         eprintln!("Nothing can render this scene");

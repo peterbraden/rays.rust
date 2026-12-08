@@ -62,24 +62,47 @@ const SMAGORINSKY: f64 = 0.17;
 const WALL_ITERATIONS: usize = 30;
 const WALL_TOLERANCE: f64 = 1e-3;
 
-/// How far from a solid fuel's surface the flame's heat is looked for, m. A flame stands a few
-/// millimetres off a burning surface, in its boundary layer, finer than the grid: on the grid
-/// the flame sheet lies where the vapour has mixed with enough air, centimetres out.
+/// How far from a solid fuel's surface the flame's heat is looked for, m, at least: a flame
+/// stands a few millimetres off a burning surface, in its boundary layer, finer than the grid;
+/// on the grid the flame sheet lies where the vapour has mixed with enough air, a cell or two
+/// out, so the layer is never thinner than two cells (`flame_layer`).
 const FLAME_REACH: f64 = 0.03;
+/// The points along the surface's normal at which the layer's heat is read, evenly over it
+/// whatever the cells.
+const LAYER_SAMPLES: usize = 8;
 /// The share of a solid fuel's surface given off before it is lit (a pilot, which lights it),
-/// the flame's temperature that lights it in full, K, and how long a lit surface stays lit
-/// with no flame against it, s (its char glowing, its heat soaked into the wood).
+/// and how long a lit surface stays lit with no flame against it, s (its char glowing, its heat
+/// soaked into the wood).
 const FLAME_PILOT: f64 = 0.2;
-const FLAME_FULL: f64 = 1600.;
 const STAYS_LIT: f64 = 2.;
+/// The heat flux from a flame into a surface: convection, W/(m² K), as under small fires'
+/// flames (10 to 30, Drysdale ch. 2 and 5), and the radiation of a flame as thin as these,
+/// its emissivity. And the flux that gasifies wood as fast as it burns in full, W/m²: its 10
+/// g/(m² s) (`blowing`) times its heat of gasification, about 1.8 MJ/kg (Tewarson's, in the
+/// SFPE Handbook, for Douglas fir).
+const WALL_CONVECTION: f64 = 20.;
+const FLAME_EMISSIVITY: f64 = 0.1;
+const FULL_FLUX: f64 = 18e3;
+const STEFAN_BOLTZMANN: f64 = 5.670e-8;
 
-/// How far alight a solid fuel's surface is (0 to 1), `lit` before a step of `dt` with gas at
-/// `t` (K) within `flame_reach` of it, at `surface` K itself: lit by flame against it, by the
-/// flame's excess over the surface's temperature, and staying lit for `STAYS_LIT` once the
-/// flame has gone, held up by its own glowing char and the heat in the wood.
-fn lit(lit: f64, dt: f64, t: f64, surface: f64) -> f64 {
-    let heated = ((t - surface) / (FLAME_FULL - surface)).clamp(0., 1.);
-    (lit * (-dt / STAYS_LIT).exp()).max(heated)
+/// The heat flux into a surface at `surface` K from a flame layer at `t` K, W/m²: convected and
+/// radiated (`WALL_CONVECTION`, `FLAME_EMISSIVITY`), none if the layer is cooler.
+fn wall_flux(t: f64, surface: f64) -> f64 {
+    (WALL_CONVECTION * (t - surface) + FLAME_EMISSIVITY * STEFAN_BOLTZMANN * (t.powi(4) - surface.powi(4))).max(0.)
+}
+
+/// How far alight a solid fuel's surface is (0 to 1), `lit` before a step of `dt` with a heat
+/// flux `flux` (W/m², `wall_flux`) into it: lit by the flux over what burns it in full
+/// (`FULL_FLUX`), and staying lit for `STAYS_LIT` once the flame has gone, held up by its own
+/// glowing char and the heat in the wood.
+///
+/// The flux is from the flame layer's mean temperature, by its heat, over a layer of fixed
+/// depth (`Combustion::flame_layer`): a mean over a fixed depth is about the same on any cells,
+/// where the hottest gas near the surface, as this once was, is cooler the coarser they are,
+/// their flame sheet smeared over a cell, and so lit 5% of a ball on 2.5 cm cells, 20% on 1.2
+/// cm and 58% on 0.6 cm.
+fn lit(lit: f64, dt: f64, flux: f64) -> f64 {
+    (lit * (-dt / STAYS_LIT).exp()).max((flux / FULL_FLUX).clamp(0., 1.))
 }
 
 /// How fast a solid fuel's surface gives off vapour, as a share of `blowing`, as far as it is
@@ -735,6 +758,18 @@ impl Combustion {
     ///
     /// A shape's surface gives it off as fast as the flame heats it (`flame_driven`), the
     /// logs' where their patches flame.
+    /// The temperature of the gas in the layer off a surface at `at` facing `out`, K: its mean
+    /// by heat (the density deficit, which mixes by volume) over `FLAME_REACH`, or two cells if
+    /// they are coarser, read at `LAYER_SAMPLES` points evenly over it.
+    fn flame_layer(&self, at: &Vector3<f64>, out: &Vector3<f64>) -> f64 {
+        let depth = FLAME_REACH.max(2. * self.params.cell);
+        let q = (1..=LAYER_SAMPLES).map(|k| {
+            let e = self.heat.sample(&(at + out * (depth * k as f64 / LAYER_SAMPLES as f64))).max(0.);
+            e / (AMBIENT + e)
+        }).sum::<f64>() / LAYER_SAMPLES as f64;
+        AMBIENT / (1. - q.min(0.999))
+    }
+
     fn inject(&mut self, dt: f64, target: &mut [f64]) {
         let p = &self.params;
         let corner = self.corner();
@@ -752,10 +787,8 @@ impl Combustion {
             if !driven {
                 return (patches, 0.);
             }
-            // The flame's heat reaching the surface: the hottest gas within its reach.
-            let steps = (FLAME_REACH / p.cell).ceil().max(1.) as usize;
-            let near = (1..=steps).map(|k| self.heat.sample(&(at + out * (k as f64 * p.cell)))).fold(0., f64::max);
-            let alight = lit(self.lit[m], dt, AMBIENT + near, p.source_temperature);
+            // The flame's heat reaching the surface.
+            let alight = lit(self.lit[m], dt, wall_flux(self.flame_layer(&at, out), p.source_temperature));
             (flame_driven(patches, p.coverage, alight), alight)
         }).collect();
         if driven {

@@ -122,11 +122,18 @@ surface burns smoothly rather than in rings where it crosses the cells' layers
 The shape is a wall to the gas, as wood is: the projection keeps the flow out of it by
 conjugate gradients, the open grid's FFT solve as its preconditioner, converging in a few
 iterations (`Combustion::project_walled`). Its surface gives off vapour as far as it is lit
-(`flame_driven`): a fifth of wood's rate before, lit by flame within 3 cm of it, and staying
+(`flame_driven`): a fifth of wood's rate before, and lit by the heat reaching it, staying
 lit for two seconds after the flame has gone, as its char glows and the heat soaks into the
 wood (a burning surface's mass loss is the heat reaching it over the heat to gasify it,
 Drysdale ch. 5; on a large fuel its own radiation keeps it burning where cold air sweeps the
-flame off). So a fire spreads over a ball from its pilot to its upper half, its underside
+flame off). That heat is convection at 20 W/m²K and radiation from a thin flame of emissivity
+0.1 from the mean temperature of the gas within 3 cm of the surface (or two cells, if they are
+larger), averaged by its density deficit as the gas is mixed; wood burns fully at 18 kW/m²
+(10 g/m²s at 1.8 MJ/kg, Tewarson in the SFPE Handbook) (`wall_flux`, `flame_layer`). Lit by
+whether flame is in the nearest cell, as it was, the ball released 15, 22 and 33 kW on cells of
+2.5, 1.2 and 0.6 cm, the share of its surface lit 5, 20 and 58%; lit by the layer's flux, 15,
+20 and 21 kW, the finer two agreeing (8, 15 and 25% lit), and the heat released still the fuel's
+worth on each grid. So a fire spreads over a ball from its pilot to its upper half, its underside
 swept by the air it draws in, and keeps air in its flames: given off everywhere at once, the
 vapour wrapped the ball in a fuel-rich shroud that burnt to black smoke.
 

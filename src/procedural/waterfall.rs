@@ -552,11 +552,12 @@ mod tests {
         let (mut sum, n) = (0., 200_000);
         let mut rng = 7u64;
         let mut r = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 11) as f64 / (1u64 << 53) as f64 };
+        let drops = super::Drops::new(fall.clone());
         for _ in 0..n {
             let (y, z) = (6. * r() - 3., 5. + 12. * r());
             let rope = fall.optics.rope(y, z);
             let (strands, _) = fall.optics.packets(y, z, 0., rope);
-            let b = super::Drops::new(fall.clone()).billow(y, z, 2. * r() - 1.);
+            let b = drops.billow(y, z, 2. * r() - 1.);
             sum += super::gathered(strands * (1. - super::BILLOW_CONTRAST + 2. * super::BILLOW_CONTRAST * b));
         }
         assert!((sum / n as f64 - 1.).abs() < 0.05, "{}", sum / n as f64);

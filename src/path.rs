@@ -232,7 +232,6 @@ pub const LENT_TO_A_VERTEX: &[(&str, &str)] = &[
 /// Thread-locals that aren't a path's: settings scoped to a call (`with`-style), caches and
 /// statistics.
 pub const NOT_PATH_STATE: &[(&str, &str)] = &[
-    ("src/volume.rs", "NO_PROBES"),
     ("src/scene.rs", "WITHOUT_LIGHT_BVH"),
     ("src/shapes/displaced.rs", "ROUGHLY"),
     ("src/shapes/displaced.rs", "LAST_BASE"),

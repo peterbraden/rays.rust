@@ -3940,9 +3940,12 @@ Each: what is known, why it matters, and a suggestion. All pending a decision.
       of the one before, its probes' shares and whether it sampled the lights, which the lava's
       glow reads inside its `scatter` (`path::Arriving`, `path::arriving`); the vertex its rays
       leave (`leaving::with`, already scoped); its kept shadow rays (`functions::deferring`).
-      `path::HANDOFFS` is gone. Left: whether scenes whose media the host walks can keep their
-      sun and glitter probes (`volume::without_probes`), which needs the shares in the record.
-   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`, `NO_PROBES`) as arguments.
+      `path::HANDOFFS` is gone. And scenes whose media the host walks keep their sun and
+      glitter probes: a host vertex's shares go in the record as a kernel's do, marked
+      `PATH_HOST_PROBED`, and the host's next vertex takes those only, a kernel's probes
+      counting only what the kernels shade (`kernels::host::shares`); `volume::without_probes`
+      is gone. The kernels had been dropping the shares on a path they stopped for the host.
+   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`) as arguments.
    5. An explicit context only where code moves into `shaders/shared`, which can't hold
       thread-locals anyway.
    Checked (#201): whether anything a vertex calls waits on rayon (a thread stealing another

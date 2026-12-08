@@ -1203,13 +1203,26 @@ impl StreamWater {
         self.flow.surface(frame, &|x, z| self.relief(x, z), self.eddy, &|x, z| self.waves.height(x, z))
     }
 
-    /// The share of light the water at (x, z) diffuses back white (`Flow::whiteness`), its air
-    /// gathered by the eddies there.
-    fn whiteness(&self, x: f64, z: f64) -> f64 {
+    /// The aerated water at (x, z) as a slab of bubbles: the air there (`Flow::air_at`),
+    /// gathered by the eddies, of optical depth τ = 1.5 A / r for air A (as a depth) in bubbles
+    /// of radius r, scattering forwards (g), so of reduced depth τ' = (1 - g) τ. By the
+    /// two-stream approximation such a slab reflects R = ¾τ' / (1 + ¾τ'), diffuses through
+    /// 1 / (1 + ¾τ') of which e^-τ passes straight through, unscattered. Returns (R, the share
+    /// diffused through, the share straight through).
+    pub fn slab(&self, x: f64, z: f64) -> (f64, f64, f64) {
         let (air, _) = self.flow.air_at(x, z);
-        if air <= 0. { return 0.; }
-        let reduced = (1. - BUBBLE_G) * 1.5 * air * self.eddies(x, z) / BUBBLE;
-        0.75 * reduced / (1. + 0.75 * reduced)
+        if air <= 0. { return (0., 0., 1.); }
+        let tau = 1.5 * air * self.eddies(x, z) / BUBBLE;
+        let reduced = 0.75 * (1. - BUBBLE_G) * tau;
+        let direct = (-tau).exp();
+        (reduced / (1. + reduced), (1. / (1. + reduced) - direct).max(0.), direct)
+    }
+
+    /// The share of light passing the surface at `p` (the world's) straight through its
+    /// bubbles (`slab`).
+    pub fn clear(&self, p: &Vector3<f64>) -> f64 {
+        let q = self.to_reach.transform_point(&crate::na::Point3::from(*p));
+        self.slab(q.x, q.z).2
     }
 
     fn water(&self, p: &Vector3<f64>) -> crate::ocean::PhysicalOcean {
@@ -1253,16 +1266,19 @@ pub fn unresolved_slope(energy: f64, size: f64, from: f64) -> f64 {
 impl crate::material::model::MaterialModel for StreamWater {
     fn scatter(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay {
         use crate::material::model::MaterialModel;
-        // Seen from above, aerated water diffuses its share back white (`Flow::whiteness`);
-        // the rest passes on into the water.
+        // Aerated water is a slab of bubbles (`slab`): of the light meeting it, it diffuses
+        // its share back white, about the surface as it lies (a falling sheet's steep face
+        // too), on the side it is met from; its share through diffused out of the other side
+        // (so a sheet lit from behind glows, and light reaches the water under a white pool);
+        // and the rest passes it as clear water.
         let q = self.to_reach.transform_point(&crate::na::Point3::from(intersection.point));
-        let white = self.whiteness(q.x, q.z);
-        // Diffused about the surface as it lies (a falling sheet's steep face, too), on the side
-        // it is seen from.
+        let (back, through, _) = self.slab(q.x, q.z);
         let n = intersection.normal;
         let normal = if n.dot(&r.rd) < 0. { n } else { -n };
-        if normal.y > 0. && crate::geometry::rand() < white {
+        let u = crate::geometry::rand();
+        if u < back + through {
             let albedo = crate::color::Color::new(0.95, 0.97, 0.97).as_reflectance();
+            let normal = if u < back { normal } else { -normal };
             return crate::material::functions::scatter_bsdf(
                 &crate::material::bsdf::LambertianBSDF { albedo, normal }, r, &intersection.point, s);
         }
@@ -1278,6 +1294,18 @@ impl crate::material::model::MaterialModel for StreamWater {
 /// How far apart the water surface's vertices are, m: fine enough to draw a jet's curve and
 /// the stones' wakes.
 const FINE: f64 = 0.025;
+
+/// The stream's water shared between its surface's material and its geometry, which passes
+/// shadow rays through its bubbles as `StreamWater::clear` says.
+impl crate::material::model::MaterialModel for std::sync::Arc<StreamWater> {
+    fn scatter(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> crate::material::model::ScatteredRay {
+        crate::material::model::MaterialModel::scatter(&**self, r, intersection, s)
+    }
+
+    fn sun_glint(&self, r: &crate::ray::Ray, intersection: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::color::Color> {
+        crate::material::model::MaterialModel::sun_glint(&**self, r, intersection, s)
+    }
+}
 
 /// How many distinct stone shapes a bed's stones are copies of.
 const SHAPES: usize = 12;

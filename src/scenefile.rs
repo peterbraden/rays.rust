@@ -4495,13 +4495,15 @@ impl SceneFile {
             let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
             let waves = crate::procedural::stream::LeeWaves::new(&bed, &flow);
             println!("Stream: {} stones raise standing waves", waves.len());
-            let water = crate::procedural::stream::StreamWater::new(flow, waves, frame.inverse(), body, attenuation, seed);
+            let water = Arc::new(crate::procedural::stream::StreamWater::new(flow, waves, frame.inverse(), body, attenuation, seed));
             let mesh = water.surface(&frame);
             let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;
+            let bubbles = water.clone();
             out.push(Arc::new(SceneObject {
                 geometry: Box::new(crate::terrain::rivers::WaterSurface {
                     mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
                     attenuation: Box::new(move |_| attenuation),
+                    clear: Some(Box::new(move |p| bubbles.clear(p))),
                 }),
                 medium: Box::new(Solid { m: Box::new(water) }),
             }));

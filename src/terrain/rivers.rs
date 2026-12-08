@@ -1229,6 +1229,9 @@ pub struct WaterSurface {
     pub centre: Vector3<f64>,
     /// The water's attenuation per metre, per channel, at a point of the surface.
     pub attenuation: Attenuation,
+    /// The share of light passing a point of the surface unscattered by what is in it (a
+    /// stream's bubbles: `stream::StreamWater::clear`); all of it if none.
+    pub clear: Option<Box<dyn Fn(&Vector3<f64>) -> f64 + Send + Sync>>,
 }
 
 /// The water's attenuation at a point (`WaterSurface`).
@@ -1271,7 +1274,8 @@ impl crate::shapes::geometry::Geometry for WaterSurface {
         let depth = (hit.dist - min) * cos_air;
         let cos_water = (1. - (1. - cos_air * cos_air) / (crate::ocean::WATER_INDEX * crate::ocean::WATER_INDEX)).max(1e-3).sqrt();
         let a = (self.attenuation)(&hit.point).as_unbounded();
-        Color { rgb: a.rgb.map(|k| (-k * depth / cos_water).exp()) } * (1. - crate::ocean::fresnel(cos_air))
+        let clear = self.clear.as_ref().map_or(1., |c| c(&hit.point));
+        Color { rgb: a.rgb.map(|k| (-k * depth / cos_water).exp()) } * ((1. - crate::ocean::fresnel(cos_air)) * clear)
     }
 }
 

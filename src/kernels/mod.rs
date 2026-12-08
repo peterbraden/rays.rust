@@ -497,7 +497,7 @@ pub struct Buffers {
     pub params: Params,
     /// The primitives as the shader reads them (`pathtrace::pack_prims`); as records,
     /// `records`.
-    pub prims: Vec<pathtrace::glam::Vec4>,
+    pub prims: std::sync::Arc<Vec<pathtrace::glam::Vec4>>,
     pub nodes: Vec<GpuNode>,
     pub materials: Vec<GpuMaterial>,
     pub lights: Vec<GpuLight>,
@@ -582,6 +582,7 @@ impl Buffers {
     /// `build`, about `origin`: every position in the buffers is relative to it
     /// (`pathtrace::Params::origin`).
     pub fn build_at(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>) -> Result<Buffers, String> {
+        assert!(flat.shared.is_none(), "a flat scene's primitives were given up for buffers already built (`FlatScene::share_prims`)");
         // A shape its own code intersects needs a kernel of its kind: there is one for the
         // sea (`pathtrace::ocean_hit`), of which the kernels take one. The rest are the
         // host's (`pathtrace::PRIM_HOST`), where the device can ask it.
@@ -1073,7 +1074,7 @@ impl Buffers {
             shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
             cards: UVec4::new(clusters_off, flat.clusters.len() as u32, curves_off, 0),
         };
-        Ok(Buffers { params, prims: packed, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin, wide: Default::default() })
+        Ok(Buffers { params, prims: std::sync::Arc::new(packed), nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin, wide: Default::default() })
     }
 }
 
@@ -1813,8 +1814,51 @@ mod analytic_tests {
             let b = crate::kernels::Buffers::build(&s, &flat).unwrap();
             let again = pathtrace::pack_prims(&b.records());
             assert_eq!(again.len(), b.prims.len());
-            assert!(again.iter().zip(&b.prims).all(|(a, p)| a.to_array().map(f32::to_bits) == p.to_array().map(f32::to_bits)));
+            assert!(again.iter().zip(b.prims.iter()).all(|(a, p)| a.to_array().map(f32::to_bits) == p.to_array().map(f32::to_bits)));
         }
+    }
+
+    /// The flat scene's primitives read from the kernels' packed buffer, once shared, are its
+    /// own to single precision about the origin: triangles (smooth or flat) rebuilt, the
+    /// rest kept.
+    #[test]
+    fn test_shared_primitives_are_the_flat_scenes() {
+        use crate::wavefront::flat::Prim;
+        // (A terrain's smooth triangles, a mesh's flat ones and a sphere, away from the origin.)
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 64, "height": 64, "background": [0, 0, 0],
+            "camera": { "location": [1000, 6, -6], "lookat": [1000, 0, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [{ "type": "terrain", "material": "M",
+                "heightmap": { "type": "noise", "min": [996, -4], "max": [1004, 4], "cell_size": 0.25, "amplitude": 1, "scale": 4, "seed": 3 } },
+                { "type": "box", "min": [999, 0, 0], "max": [1001, 1, 1], "material": "M" },
+                { "type": "sphere", "location": [1000, 2, 0], "radius": 0.5, "material": "M" }]
+        }"#.to_string());
+        let mut flat = FlatScene::build(&s).unwrap();
+        let b = crate::kernels::Buffers::build(&s, &flat).unwrap();
+        let own = flat.prims.clone();
+        flat.share_prims(b.prims.clone(), b.origin);
+        assert!(flat.prims.is_empty() && flat.prim_count() == own.len());
+        let near = |a: &Vector3<f64>, b: &Vector3<f64>, of: f64| (a - b).norm() <= 1e-6 * (of + 1.);
+        let (mut triangles, mut smooth) = (0, 0);
+        for (i, p) in own.iter().enumerate() {
+            match (p, flat.prim(i as u32)) {
+                (Prim::Triangle { v, n }, Prim::Triangle { v: w, n: m }) => {
+                    for k in 0..3 {
+                        assert!(near(&v[k], &w[k], (v[k] - b.origin).norm()), "{} {:?} {:?}", i, v, w);
+                    }
+                    assert_eq!(n.is_some(), m.is_some());
+                    if let (Some(n), Some(m)) = (n, m) {
+                        (0..3).for_each(|k| assert!(near(&n[k], &m[k], 0.)));
+                        smooth += 1;
+                    }
+                    triangles += 1;
+                },
+                (Prim::Triangle { .. }, other) => panic!("{} a triangle became {:?}", i, other),
+                (p, q) => assert_eq!(format!("{:?}", p), format!("{:?}", q)),
+            }
+        }
+        assert!(triangles > 1000 && smooth > 0, "{} triangles, {} smooth", triangles, smooth);
     }
 
     #[test]

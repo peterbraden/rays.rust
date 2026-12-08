@@ -559,8 +559,10 @@ fn main() {
         lap(&mut run, "kernel buffers", buffers_start);
     }
     // The kernels traverse their own copy of the tree; nothing builds buffers from it again.
-    if let (Some(f), Some(_)) = (flat.as_mut(), buffers.as_ref()) {
+    // Nor the f64 primitives: the host reads the kernels' (`FlatScene::share_prims`).
+    if let (Some(f), Some(b)) = (flat.as_mut(), buffers.as_ref()) {
         f.bvh.release();
+        f.share_prims(b.prims.clone(), b.origin);
         release_free_memory();
     }
     if !on_gpu && buffers.is_none() {

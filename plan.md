@@ -3132,9 +3132,20 @@ Left, by what they would recover:
   is shrunk. And glibc kept the dicing's freed memory, 0.6 GB, until `malloc_trim`, which the
   command line now calls after flattening and after the buffers (`release_free_memory`). The
   peak 6.88 GB to 6.37, the render's footprint 6.40 to 6.03; the peak is now the landscape's
-  dicing and the buffers, about even. In all, 8.54 GB to 6.37. Next, the f64 `Prim`s (the host's refinement of hits, covers, lights'
-  densities; 1.58 GB) are the largest copy left, but dropping them changes host vertices'
-  precision.
+  dicing and the buffers, about even. In all, 8.54 GB to 6.37.
+- The f64 `Prim`s were the largest copy left (1.58 GB), read during the render only for the
+  host's refinement of hits, covers and lights' densities. On the CPU they are now given up
+  once the buffers are built (`FlatScene::share_prims`): the host reads triangles from the
+  kernels' packed buffer, shared by an `Arc` (`Buffers::prims`), in single precision about the
+  camera, as the kernels found them (`SharedPrims::prim`); the other primitives (spheres, bumped
+  triangles, instances, analytic shapes, whose exact data isn't all there) are kept as they
+  were, 986 of the landscape's 9.85 million. `FlatScene::prim` and `prim_count` read whichever
+  is held. The render's footprint 6.03 GB to 4.43, the peak unchanged (it is before);
+  `test_shared_primitives_render_the_same_picture` (a host-shaded terrain and box 3 km from
+  the world's origin under an area light: 2e-4 of 23 thousand apart), and at 1 sample a pixel
+  the landscape's picture differs in 8 of 130 thousand pixels; with every ground hit the
+  host's (`RAYS_SHADE_AT_HITS=1`, 4 samples) a mean FLIP of 0.0005 (RMSE 0.00013) from the f64
+  primitives'.
 
 ## 21. Host vertices' shadow rays traced on the device
 

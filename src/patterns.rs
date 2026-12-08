@@ -395,8 +395,9 @@ pub enum SpriteShape {
 /// What `Bombing::scan` finds at a point: the cover, and the topmost sprite there.
 type Scan = (f64, Option<(f64, f64, f64, f64, f64, f64)>);
 
-/// How many points' scans each thread remembers.
-const SCAN_CACHE: usize = 4;
+/// How many points' scans each thread remembers: a material's dozen layers of sprites, each
+/// read for several outputs, would push a layer out of four before its last output came.
+const SCAN_CACHE: usize = 16;
 
 struct Scans {
     entries: [([u64; 10], Scan); SCAN_CACHE],

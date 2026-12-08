@@ -42,6 +42,10 @@ pub const DROPS_SPREAD: f64 = 0.05;
 /// furthest forward (a model choice: without it the cloud's face was smooth, lit evenly as a
 /// screen is).
 const LUMPS: f64 = 0.4;
+/// The share of the broken jet's water that falls as spray between its clumps rather than in
+/// them (a model choice: with none, the rock showed between the clumps, where photographs show
+/// a broken fall white throughout, veiled between its heaps).
+const SPRAY_BETWEEN: f64 = 0.3;
 /// How strongly the broken jet's water keeps to the sheet's strands (`FallOptics::packets`).
 const STRANDS_BROKEN: f64 = 0.5;
 /// How much of the mean water the strands, packets and billows together gather at most, and
@@ -300,7 +304,8 @@ impl crate::volume::DensityField for Drops {
         // which keeps the discharge), spread across its path.
         // (Nothing worth the noise past four deviations.)
         let water = if y.abs() < half && out.abs() < (4. + HEADS) * w {
-            let share = f.optics.share_in(p, z, || rope);
+            let share = (1. - SPRAY_BETWEEN) * f.optics.share_in(p, z, || rope)
+                + SPRAY_BETWEEN * f.optics.even_share(p, z);
             if share > 0. {
                 // The strands run through the cloud, in front and behind; the packets' heads,
                 // where their water piles up, stand forward of their tails, so each is a billow

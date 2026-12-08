@@ -546,8 +546,8 @@ const ROPE_LENGTH: f64 = 8.;
 const ROPE_RELIEF: f64 = 0.06;
 /// How far below the break-up a rope has broken into clumps half its length, metres, and how
 /// many times as long as wide the clumps are at the least (model choices, as falls are seen).
-const ROPE_BREAKING: f64 = 1.;
-const ROPE_CLUMP: f64 = 3.;
+const ROPE_BREAKING: f64 = 4.;
+const ROPE_CLUMP: f64 = 8.;
 /// The strands within the ropes: a few centimetres across and a metre or so long, the jet's
 /// fine eddies drawn out by its acceleration (falls' water is fibrous at this scale, seen in
 /// photographs as streaks; model choices), and how much more water the thickest of them holds
@@ -653,9 +653,10 @@ impl FallOptics {
     /// one sheet and broke up in spots.)
     pub fn rope(&self, y: f64, z: f64) -> f64 {
         let past = (z - self.jet.breakup).max(0.);
-        // Past the break-up the ropes break into clumps a few times as long as they are wide
-        // within a metre or two (drawn out over tens of metres, the broken water fell in long
-        // streaks with the rock between, ropy where photographs show it heaped and mottled).
+        // Past the break-up the ropes break into clumps several times as long as they are wide
+        // within a few metres (drawn out over tens of metres, the broken water fell in long
+        // streaks with the rock between, ropy where photographs show it heaped and mottled;
+        // three times as long within a metre, it fell as separate puffs, like popcorn).
         let long = (ROPE_LENGTH / (1. + past / ROPE_BREAKING)).max(ROPE_CLUMP * ROPE_WIDTH);
         let n = self.noise.fbm(y / ROPE_WIDTH + 3.7, z / long + 1.3, 7.9, 3, 0.5, 2.);
         // The noise is near normal about a half, its deviation 0.08: by its distribution's
@@ -736,6 +737,13 @@ impl FallOptics {
         let want = curtain(z, self.jet.breakup) * self.edge(p, z);
         if want >= 1. { return widening; }
         widening * cover_of(want, rope()).powi(4) / rope_mean(1. - want)
+    }
+
+    /// `share` as if the water were spread evenly over the curtain's share of the jet: the
+    /// same water on the whole (`Drops` spreads some of it between the clumps as spray).
+    pub fn even_share(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z);
+        widening * (curtain(z, self.jet.breakup) * self.edge(p, z)).min(1.)
     }
 
     /// How far the jet falls `y` across it before it is no longer a sheet but drops

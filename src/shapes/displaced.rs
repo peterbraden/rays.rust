@@ -233,7 +233,13 @@ struct Tile {
     origin: Vector3<f64>,
     pos: Vec<[f32; 3]>,
     nrm: Vec<[i16; 2]>,
-    boxes: Vec<Vec<[f32; 6]>>,
+    /// The blocks' bounds, the whole cell's first, then each level's below it in turn.
+    boxes: Vec<[f32; 6]>,
+    /// How many levels of blocks there are.
+    levels: usize,
+    /// The whole cell's bounds again, here: a ray's first look at a tile reads it without
+    /// waiting for `boxes`.
+    root: [f32; 6],
     /// Where the cell is diced coarser than its pixels: the normals of the surface diced as
     /// finely as they would have it, `map_n` quads a side (`DisplacedTerrain::bump_map`), for
     /// its hits' bumps; else empty.
@@ -260,12 +266,15 @@ impl Tile {
     /// The memory it takes, bytes.
     fn bytes(&self) -> usize {
         std::mem::size_of::<Tile>() + self.pos.len() * 12 + self.nrm.len() * 4 + self.map.len() * 4
-            + self.boxes.iter().map(|b| b.len() * 24 + std::mem::size_of::<Vec<[f32; 6]>>()).sum::<usize>()
+            + self.boxes.len() * 24
     }
 
     /// The bounds of block (`bi`, `bj`) of depth `depth`.
     fn block(&self, depth: usize, bi: usize, bj: usize) -> BBox {
-        let x = &self.boxes[depth][morton(bi, bj)];
+        // Level `depth` follows the 1 + 4 + ... + 4^(top - depth - 1) blocks of the levels over it.
+        let x = if depth + 1 == self.levels { &self.root } else {
+            &self.boxes[((1 << (2 * (self.levels - 1 - depth))) - 1) / 3 + morton(bi, bj)]
+        };
         BBox::new(self.origin + Vector3::new(x[0] as f64, x[1] as f64, x[2] as f64), self.origin + Vector3::new(x[3] as f64, x[4] as f64, x[5] as f64))
     }
 }
@@ -1291,7 +1300,7 @@ impl DisplacedTerrain {
         let origin = Vector3::zeros();
         let pos: Vec<[f32; 3]> = pos.iter().map(|p: &Vector3<f64>| { let d = p - origin; [d.x as f32, d.y as f32, d.z as f32] }).collect();
         // Bounds of blocks of quads, from 2 x 2 up to the whole cell, of those (so exactly).
-        let mut boxes: Vec<Vec<[f32; 6]>> = vec![];
+        let mut by_level: Vec<Vec<[f32; 6]>> = vec![];
         let mut size = 2;
         while size <= n {
             let blocks = n / size;
@@ -1312,10 +1321,13 @@ impl DisplacedTerrain {
                 b
             };
             }
-            boxes.push(level_boxes);
+            by_level.push(level_boxes);
             size *= 2;
         }
-        Tile { n, origin, pos, nrm, boxes, map_n: 0, map: Arc::new(vec![]) }
+        let levels = by_level.len();
+        let root = by_level.last().map_or([0.; 6], |b| b[0]);
+        let boxes = by_level.into_iter().rev().flatten().collect();
+        Tile { n, origin, pos, nrm, boxes, levels, root, map_n: 0, map: Arc::new(vec![]) }
     }
 
     /// Cell k's vertices at `level`, with a ring of them outside it (for normals): (2^level +
@@ -1420,11 +1432,11 @@ impl DisplacedTerrain {
             }
             hit
         };
-        if tile.boxes.is_empty() {
+        if tile.levels == 0 {
             return quad(0, 0, far);
         }
         // Descend the quadtree, nearest block first: (depth in `boxes`, block x, block z).
-        let top = tile.boxes.len() - 1;
+        let top = tile.levels - 1;
         // On the stack, not the heap: allocated afresh for every cell a ray met, the stack was a
         // third of a finely diced terrain's render in the allocator. Each level down pushes at
         // most four, and a tile is at most `MAX_TILE_LEVEL` levels deep.
@@ -1539,10 +1551,10 @@ impl DisplacedTerrain {
         let contains = |b: &BBox| (0 .. 3).all(|a| p[a] >= b.min[a] - tol && p[a] <= b.max[a] + tol);
         // Quads whose blocks hold p, down the quadtree.
         let mut quads: Vec<(usize, usize)> = vec![];
-        if tile.boxes.is_empty() {
+        if tile.levels == 0 {
             quads.push((0, 0));
         } else {
-            let mut stack = vec![(tile.boxes.len() - 1, 0usize, 0usize)];
+            let mut stack = vec![(tile.levels - 1, 0usize, 0usize)];
             while let Some((depth, bi, bj)) = stack.pop() {
                 if !contains(&tile.block(depth, bi, bj)) { continue }
                 for (ci, cj) in [(2 * bi, 2 * bj), (2 * bi + 1, 2 * bj), (2 * bi, 2 * bj + 1), (2 * bi + 1, 2 * bj + 1)] {

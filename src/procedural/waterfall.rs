@@ -264,6 +264,12 @@ struct Centres {
 /// How much more than its samples' most water a cell's bound takes.
 const AMOUNT_MARGIN: f64 = 1.25;
 
+/// How far apart across the band the billows are sampled for a cell, metres, and how much
+/// beyond their samples' range (0 to 1) their share is taken: their noise's logistic is
+/// steep, so a sample 2 cm on can differ by a few hundredths.
+const BILLOW_SAMPLE: f64 = 0.02;
+const BILLOW_MARGIN: f64 = 0.1;
+
 /// How far beyond its samples a cell's range of the middle's offset is taken, in the cloud's
 /// widths.
 const CENTRE_MARGIN: f64 = 0.15;
@@ -284,9 +290,20 @@ impl Drops {
                 for b in 0..3 {
                     let (y, z) = (y0 + (i as f64 + a as f64 / 2.) * dy, z0 + (j as f64 + b as f64 / 2.) * dz);
                     let c = drops.shift(y, z);
-                    lo = lo.min(c);
-                    hi = hi.max(c);
-                    most = most.max(drops.amount(y, z));
+                    // The billows across the band the cloud's middle can be pushed over.
+                    let (w, pushed) = (drops.width(z.max(0.)), drops.billows(z.max(0.)));
+                    let reach = pushed + 5. * w;
+                    let n = ((2. * reach / BILLOW_SAMPLE).ceil() as usize).clamp(2, 64);
+                    let (mut least, mut greatest) = (1f64, 0f64);
+                    for k in 0..=n {
+                        let v = drops.billow(y, z, -reach + 2. * reach * k as f64 / n as f64);
+                        least = least.min(v);
+                        greatest = greatest.max(v);
+                    }
+                    let (least, greatest) = ((least - BILLOW_MARGIN).max(0.), (greatest + BILLOW_MARGIN).min(1.));
+                    lo = lo.min(c + pushed * (2. * least - 1.) / w);
+                    hi = hi.max(c + pushed * (2. * greatest - 1.) / w);
+                    most = most.max(drops.amount(y, z, 1. - BILLOW_CONTRAST + 2. * BILLOW_CONTRAST * greatest));
                 }
             }
             (((lo - CENTRE_MARGIN) as f32, (hi + CENTRE_MARGIN) as f32), (AMOUNT_MARGIN * most) as f32)
@@ -306,9 +323,9 @@ impl Drops {
     }
 
     /// The most water at `y` across and `z` below the lip, as a share of the jet's thickness
-    /// spread across its path (as `density` has it, the billows gathering their most): where
+    /// spread across its path (as `density` has it, the billows gathering it by `clumped`): where
     /// the sheet has broken, its ropes' share, its strands gathered.
-    fn amount(&self, y: f64, z: f64) -> f64 {
+    fn amount(&self, y: f64, z: f64, clumped: f64) -> f64 {
         let f = &self.fall;
         if z < 0.6 * f.jet.breakup { return 0.; }
         let broken = if z >= 1.2 * f.jet.breakup { 1. } else { smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y)) };
@@ -317,10 +334,11 @@ impl Drops {
         let rope = f.optics.rope(y, z);
         let share = f.optics.share_in(&p, z, || rope);
         let (strands, _) = f.optics.packets(y, z, 0., rope);
-        broken * share * gathered(strands * (1. + BILLOW_CONTRAST))
+        broken * share * gathered(strands * clumped)
     }
 
-    /// The range of that push over `y` and `z` give or take `reach`, in widths (`Centres`),
+    /// The range of the cloud's middle's offset, the ropes', packets' and billows' push, over
+    /// `y` and `z` give or take `reach`, in widths (`Centres`),
     /// and the most water there; the widest and the most anywhere outside them.
     fn shifts_near(&self, y: f64, z: f64, reach: f64) -> (f64, f64, f64) {
         let c = &self.centres;
@@ -475,7 +493,6 @@ impl crate::volume::DensityField for Drops {
         let mist = MIST * thickness * gauss(out, mw) * edge * smoothstep(0., f.jet.breakup, z - f.jet.breakup);
         (broken * (1.5 * water / self.radius(z) + 1.5 * mist / MIST_DROP)).min(self.bound(z))
     }
-
     fn majorant(&self) -> f64 { self.bound(0.6 * self.fall.jet.breakup) }
 
     /// A curtain: its column across the jet's path, out to as far as its mist and billows reach.
@@ -508,19 +525,28 @@ impl crate::volume::DensityField for Drops {
         // everywhere, a ray crossed the metres of mist in millimetre steps.)
         let w = self.width(z.max(0.));
         let step = (0.3 * w).max(0.2 * out.abs()).min(0.3 * mw);
-        // The middle where the ropes and packets about the step put it (`Centres`), the
-        // billows' push either way.
+        // The middle where the ropes, packets and billows about the step put it (`Centres`).
         let (lo, hi, most) = self.shifts_near(y, z, step);
         let off = if out < lo * w { lo * w - out } else if out > hi * w { out - hi * w } else { 0. };
-        let nearest = (off - 1.5 * step - self.billows(z.max(0.))).max(0.);
+        let nearest = (off - 1.5 * step).max(0.);
         let (water, mist) = self.peaks(z);
         // The water no more than the cells about the step hold at their most.
         let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z.max(0.)));
         let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
         let water = water.min(1.5 * (thickness * most * peak).min(MOST_WATER) / self.radius(z));
+        // And none past the fall's sides, where only the mist is. (The cells there kept the
+        // water's most, and past the sides was where four in five of a walk's tentative
+        // collisions found nothing.)
+        let water = if y.abs() - 1.5 * step > f.half((z + 1.5 * step).max(0.)) { 0. } else { water };
         // The mist's veil is about the middle the ropes alone put it at, falling off as its
         // own width.
         let veil = (out.abs() - LUMPS * w - 1.5 * step).max(0.);
+        // And only where `density` has it: from a break-up length below where the jet breaks
+        // up, and within its edges. (Everywhere along the path, it was most of a walk's
+        // tentative collisions, three in five finding nothing.)
+        let reach = 1.5 * step;
+        let mist = mist * smoothstep(0., f.jet.breakup, z + reach - f.jet.breakup)
+            * { let (half, mw) = (f.half((z + reach).max(0.)), self.mist_width((z + reach).max(0.))); 1. - smoothstep(half - mw, half + mw, y.abs() - reach) };
         (water * (-0.5 * (nearest / w).powi(2)).exp() + mist * (-0.5 * (veil / mw).powi(2)).exp(), step)
     }
 }

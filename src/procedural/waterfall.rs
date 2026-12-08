@@ -236,10 +236,112 @@ impl Relief {
 /// A broken jet's drops, and the mist about them: their scattering per metre.
 pub struct Drops {
     fall: Waterfall,
+    /// Where the ropes and packets put the cloud's middle (`Centres`).
+    centres: Centres,
 }
 
+/// The range of the cloud's middle's offset from the jet's path, in its widths, over cells
+/// across and down the fall: the ropes' and the packets' heads' push on it (`Drops::shift`),
+/// which depend on where across and how far down only. Sampled, three by three in each cell,
+/// and widened by `CENTRE_MARGIN`: the bound near the path (`majorant_from`) took the cloud's
+/// middle anywhere they could push it, a band several times as wide as the cloud, and a walk
+/// through it tested the density two hundred times a ray.
+struct Centres {
+    y0: f64,
+    dy: f64,
+    ny: usize,
+    z0: f64,
+    dz: f64,
+    nz: usize,
+    range: Vec<(f32, f32)>,
+    /// The most water each cell holds, as a share of the jet's thickness spread across its
+    /// path (`Drops::amount`, the billows at their most), sampled likewise and raised by
+    /// `AMOUNT_MARGIN`: in the bound, the strongest rope's everywhere, a walk's tentative
+    /// collisions were sixty times its real ones even in the cloud's middle.
+    most: Vec<f32>,
+}
+
+/// How much more than its samples' most water a cell's bound takes.
+const AMOUNT_MARGIN: f64 = 1.25;
+
+/// How far beyond its samples a cell's range of the middle's offset is taken, in the cloud's
+/// widths.
+const CENTRE_MARGIN: f64 = 0.15;
+
 impl Drops {
-    pub fn new(fall: Waterfall) -> Drops { Drops { fall } }
+    pub fn new(fall: Waterfall) -> Drops {
+        use rayon::prelude::*;
+        let z0 = 0.6 * fall.jet.breakup - 0.1;
+        let (dz, dy) = (0.05, crate::terrain::river_water::STRAND_WIDTH / 4.);
+        let nz = ((fall.height + 0.6 - z0) / dz).ceil().max(1.) as usize;
+        let y0 = -fall.half(fall.height + 0.6) - 0.1;
+        let ny = ((-2. * y0) / dy).ceil().max(1.) as usize;
+        let mut drops = Drops { fall, centres: Centres { y0, dy, ny, z0, dz, nz, range: vec![], most: vec![] } };
+        let cells: Vec<((f32, f32), f32)> = (0..ny * nz).into_par_iter().map(|k| {
+            let (i, j) = (k % ny, k / ny);
+            let (mut lo, mut hi, mut most) = (f64::INFINITY, f64::NEG_INFINITY, 0f64);
+            for a in 0..3 {
+                for b in 0..3 {
+                    let (y, z) = (y0 + (i as f64 + a as f64 / 2.) * dy, z0 + (j as f64 + b as f64 / 2.) * dz);
+                    let c = drops.shift(y, z);
+                    lo = lo.min(c);
+                    hi = hi.max(c);
+                    most = most.max(drops.amount(y, z));
+                }
+            }
+            (((lo - CENTRE_MARGIN) as f32, (hi + CENTRE_MARGIN) as f32), (AMOUNT_MARGIN * most) as f32)
+        }).collect();
+        drops.centres.range = cells.iter().map(|c| c.0).collect();
+        drops.centres.most = cells.iter().map(|c| c.1).collect();
+        drops
+    }
+
+    /// How far the ropes and the packets' heads push the cloud's middle out from the jet's
+    /// path at `y` across and `z` below the lip, in its widths (as `density` does).
+    fn shift(&self, y: f64, z: f64) -> f64 {
+        let f = &self.fall;
+        let rope = f.optics.rope(y, z);
+        let (_, head) = f.optics.packets(y, z, 0., rope);
+        LUMPS * (2. * rope - 1.) + HEADS * (head - 1. / (PACKET_CONTRAST + 1.))
+    }
+
+    /// The most water at `y` across and `z` below the lip, as a share of the jet's thickness
+    /// spread across its path (as `density` has it, the billows gathering their most): where
+    /// the sheet has broken, its ropes' share, its strands gathered.
+    fn amount(&self, y: f64, z: f64) -> f64 {
+        let f = &self.fall;
+        if z < 0.6 * f.jet.breakup { return 0.; }
+        let broken = if z >= 1.2 * f.jet.breakup { 1. } else { smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y)) };
+        if broken <= 0. { return 0.; }
+        let p = self.fall.centre(z) + f.across * y;
+        let rope = f.optics.rope(y, z);
+        let share = f.optics.share_in(&p, z, || rope);
+        let (strands, _) = f.optics.packets(y, z, 0., rope);
+        broken * share * gathered(strands * (1. + BILLOW_CONTRAST))
+    }
+
+    /// The range of that push over `y` and `z` give or take `reach`, in widths (`Centres`),
+    /// and the most water there; the widest and the most anywhere outside them.
+    fn shifts_near(&self, y: f64, z: f64, reach: f64) -> (f64, f64, f64) {
+        let c = &self.centres;
+        let cells = |v: f64, v0: f64, d: f64, n: usize| {
+            let a = ((v - reach - v0) / d).floor();
+            let b = ((v + reach - v0) / d).floor();
+            (a >= 0. && b < n as f64).then(|| (a as usize, b as usize))
+        };
+        let (Some((i0, i1)), Some((j0, j1))) = (cells(y, c.y0, c.dy, c.ny), cells(z, c.z0, c.dz, c.nz)) else {
+            return (-(LUMPS + HEADS), LUMPS + HEADS, f64::INFINITY);
+        };
+        let (mut lo, mut hi, mut most) = (f32::INFINITY, f32::NEG_INFINITY, 0f32);
+        for j in j0..=j1 {
+            for k in j * c.ny + i0..=j * c.ny + i1 {
+                lo = lo.min(c.range[k].0);
+                hi = hi.max(c.range[k].1);
+                most = most.max(c.most[k]);
+            }
+        }
+        (lo as f64, hi as f64, most as f64)
+    }
 
     /// The box they fill.
     fn bounds(&self) -> crate::shapes::bbox::BBox {
@@ -362,7 +464,9 @@ impl crate::volume::DensityField for Drops {
                 let b = self.billow(y, z, out);
                 let out = out - self.billows(z) * (2. * b - 1.);
                 let clumped = 1. - BILLOW_CONTRAST + 2. * BILLOW_CONTRAST * b;
-                (thickness * share * gathered(strands * clumped) * gauss(out, w)).min(MOST_WATER)
+                // (No more than its cell's sampled most, which the walks' bounds take.)
+                let (_, _, most) = self.shifts_near(y, z, 0.);
+                (thickness * share * gathered(strands * clumped) * gauss(out, w)).min(MOST_WATER).min(thickness * most / (w * (2. * std::f64::consts::PI).sqrt()))
             } else { 0. }
         } else { 0. };
         // The mist: a little of it, fine drops in a wider veil, over the whole width and past
@@ -404,9 +508,20 @@ impl crate::volume::DensityField for Drops {
         // everywhere, a ray crossed the metres of mist in millimetre steps.)
         let w = self.width(z.max(0.));
         let step = (0.3 * w).max(0.2 * out.abs()).min(0.3 * mw);
-        let nearest = (out.abs() - 1.5 * step - (LUMPS + HEADS) * w - self.billows(z.max(0.))).max(0.);
+        // The middle where the ropes and packets about the step put it (`Centres`), the
+        // billows' push either way.
+        let (lo, hi, most) = self.shifts_near(y, z, step);
+        let off = if out < lo * w { lo * w - out } else if out > hi * w { out - hi * w } else { 0. };
+        let nearest = (off - 1.5 * step - self.billows(z.max(0.))).max(0.);
         let (water, mist) = self.peaks(z);
-        (water * (-0.5 * (nearest / w).powi(2)).exp() + mist, step)
+        // The water no more than the cells about the step hold at their most.
+        let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z.max(0.)));
+        let peak = 1. / (w * (2. * std::f64::consts::PI).sqrt());
+        let water = water.min(1.5 * (thickness * most * peak).min(MOST_WATER) / self.radius(z));
+        // The mist's veil is about the middle the ropes alone put it at, falling off as its
+        // own width.
+        let veil = (out.abs() - LUMPS * w - 1.5 * step).max(0.);
+        (water * (-0.5 * (nearest / w).powi(2)).exp() + mist * (-0.5 * (veil / mw).powi(2)).exp(), step)
     }
 }
 

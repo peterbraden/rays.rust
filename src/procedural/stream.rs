@@ -481,6 +481,8 @@ pub struct Flow {
     /// The jet each cell's water is in, where it is falling free or flying over the pool
     /// below (`jets`).
     pub jets: Vec<Option<Nappe>>,
+    /// The turbulence's kinetic energy in each cell's water, m²/s² (`agitate`).
+    pub energy: Vec<f64>,
 }
 
 /// A sheet of water leaving a crest: where it left it (x, z in the reach's frame) and at what
@@ -558,14 +560,21 @@ impl Bed {
             if let Some(path) = &path { keep(path, &water.state.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()); }
         }
         let tu = crate::terrain::hydraulics::approach_turbulence(r.depth, r.slope, ferguson_speed(r.depth, r.slope, r.d84()));
-        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![], turbulence: tu, sheet: vec![], fallen: vec![], jets: vec![] };
+        let mut flow = Flow { water, min, discharge, air: vec![], entrained: vec![], turbulence: tu, sheet: vec![], fallen: vec![], jets: vec![], energy: vec![] };
         flow.aerate();
+        flow.agitate();
         let falling = flow.sheet.iter().filter(|a| **a > 0.).count();
         let wet = (0..nx * nz).filter(|&k| flow.water.depth(k % nx, k / nx) > 1e-3).count();
         println!("Stream: {:.1}% of the water falling free (turbulence {:.2}), {:.0}% of it aerated, longest fall {:.2} m",
             100. * falling as f64 / wet.max(1) as f64, flow.turbulence,
             100. * flow.sheet.iter().filter(|a| **a > 1e-4).count() as f64 / falling.max(1) as f64,
             flow.fallen.iter().cloned().fold(0., f64::max));
+        let heave: Vec<f64> = (0..nx * nz).filter(|&k| flow.water.depth(k % nx, k / nx) > 1e-3)
+            .map(|k| (flow.energy[k] / G).min(0.5 * flow.water.depth(k % nx, k / nx))).collect();
+        let mut sorted = heave.clone();
+        sorted.sort_by(f64::total_cmp);
+        println!("Stream: turbulent heave {:.0} mm on the median, {:.0} mm at the 95th percentile",
+            1e3 * sorted.get(sorted.len() / 2).copied().unwrap_or(0.), 1e3 * sorted.get(sorted.len() * 95 / 100).copied().unwrap_or(0.));
         flow
     }
 }
@@ -786,42 +795,113 @@ impl Flow {
                 entrained[k] = drop * q;
             }
         }
-        // The steady air, by upwind sweeps in pseudo-time: each step as long as the fastest
-        // water takes to cross half a cell, the rising out taken implicitly.
-        let fastest = (0..nx * nz).map(|k| { let (u, v) = w.velocity(k % nx, k / nx); u.abs().max(v.abs()) }).fold(0.3, f64::max);
-        let dt = 0.45 * cell / fastest;
-        let mean = (0..nx * nz).map(|k| { let (u, v) = w.velocity(k % nx, k / nx); (u * u + v * v).sqrt() })
-            .filter(|s| *s > 0.05).sum::<f64>() / (nx * nz) as f64;
-        let steps = ((3. * nx as f64 * cell / mean.max(0.2)) / dt).min(20_000.) as usize;
-        let mut air = vec![0.; nx * nz];
+        let source: Vec<f64> = entrained.iter().map(|e| e / (cell * cell)).collect();
+        let depth: Vec<f64> = (0..nx * nz).map(|k| w.depth(k % nx, k / nx)).collect();
+        // Rising out at the bubbles' speed through the depth; a falling sheet carries the air
+        // it took in as it fell.
+        let air = self.carry(&source, |k, _| BUBBLE_RISE / depth[k].max(0.01), &self.sheet);
+        self.air = air;
+        self.entrained = entrained;
+    }
+
+    /// The turbulence in the water. All the energy the flow loses, to its bed's friction, over
+    /// stones and in jumps and plunges, goes first into turbulence: each cell takes g F ΔH
+    /// for each flux F (m²/s) of water arriving from a neighbour whose total head (level and
+    /// velocity head) is ΔH higher. The water carries it down (`carry`, its depth-integrated
+    /// energy h k), and it decays as eddies as large as the depth turn it over in their own
+    /// time, ε = k^(3/2) / h (Kolmogorov's scaling with the depth as the integral scale, the
+    /// constant taken as one).
+    pub fn agitate(&mut self) {
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
+        let n = nx * nz;
+        let depth: Vec<f64> = (0..n).map(|k| w.depth(k % nx, k / nx)).collect();
+        let vel: Vec<(f64, f64)> = (0..n).map(|k| w.velocity(k % nx, k / nx)).collect();
+        let head: Vec<f64> = (0..n).map(|k| w.state[k][0] + (vel[k].0.powi(2) + vel[k].1.powi(2)) / (2. * G)).collect();
+        let source: Vec<f64> = (0..n).map(|k| {
+            let (i, j) = (k % nx, k / nx);
+            if depth[k] < 1e-3 { return 0.; }
+            let mut power = 0.;
+            let mut from = |m: usize, inward: f64| {
+                if depth[m] > 1e-3 && inward > 0. { power += G * inward * depth[m] * (head[m] - head[k]).max(0.); }
+            };
+            if i > 0 { from(k - 1, vel[k - 1].0); }
+            if i + 1 < nx { from(k + 1, -vel[k + 1].0); }
+            if j > 0 { from(k - nx, vel[k - nx].1); }
+            if j + 1 < nz { from(k + nx, -vel[k + nx].1); }
+            power / cell
+        }).collect();
+        let carried = self.carry(&source, |k, a| {
+            let h = depth[k].max(0.01);
+            (a.max(0.) / h).sqrt() / h
+        }, &[]);
+        self.energy = (0..n).map(|k| if depth[k] > 1e-3 { carried[k] / depth[k] } else { 0. }).collect();
+    }
+
+    /// The water surface's turbulent heave at (x, z) by eddies `size` m across, its standard
+    /// deviation (m): the turbulence's energy lifting the surface against gravity, k / g
+    /// (Brocchini and Peregrine 2001's measure of a surface's disturbance). Past about the
+    /// eddies' own size (their k / gL past one) the surface breaks, its slopes near two, into
+    /// spray and air (the whiteness draws it): a height field draws the surface only while it
+    /// holds together, its slopes no more than about one, so its peaks (three deviations) within
+    /// a third of the eddies' size, and within half the depth.
+    pub fn heave(&self, x: f64, z: f64, size: f64) -> f64 {
+        if self.energy.is_empty() { return 0.; }
+        let (k, h) = (self.field_at(&self.energy, x, z), self.at(x, z).0);
+        (k / G).min(0.5 * h).min(size / 9.)
+    }
+
+    /// A field of the cells at (x, z), bilinear between their centres.
+    pub fn field_at(&self, f: &[f64], x: f64, z: f64) -> f64 {
+        let w = &self.water;
+        let fx = ((x - self.min.0) / w.cell - 0.5).clamp(0., (w.nx - 1) as f64 - 1e-9);
+        let fz = ((z - self.min.1) / w.cell - 0.5).clamp(0., (w.nz - 1) as f64 - 1e-9);
+        let (i, j) = (fx.floor() as usize, fz.floor() as usize);
+        let (a, b) = (fx - i as f64, fz - j as f64);
+        let (i1, j1) = ((i + 1).min(w.nx - 1), (j + 1).min(w.nz - 1));
+        let c = |i: usize, j: usize| f[j * w.nx + i];
+        (c(i, j) * (1. - a) + c(i1, j) * a) * (1. - b) + (c(i, j1) * (1. - a) + c(i1, j1) * a) * b
+    }
+
+    /// A quantity carried by the flow, steady: per unit area, its `source` (per second) and
+    /// `rate(cell, value)` (per second) of it lost, carried by the water between cells (`∇·(A
+    /// u) = S - r A`, upwind), and no less than `floor` anywhere. Solved by sweeps in
+    /// pseudo-time, each step as long as the fastest water takes to cross half a cell, the
+    /// loss taken implicitly, for as long as the water takes to cross the reach three times.
+    fn carry(&self, source: &[f64], rate: impl Fn(usize, f64) -> f64 + Sync, floor: &[f64]) -> Vec<f64> {
+        let w = &self.water;
+        let (nx, nz, cell) = (w.nx, w.nz, w.cell);
         let vel: Vec<(f64, f64)> = (0..nx * nz).map(|k| w.velocity(k % nx, k / nx)).collect();
         let depth: Vec<f64> = (0..nx * nz).map(|k| w.depth(k % nx, k / nx)).collect();
+        let fastest = vel.iter().map(|(u, v)| u.abs().max(v.abs())).fold(0.3, f64::max);
+        let dt = 0.45 * cell / fastest;
+        let mean = vel.iter().map(|(u, v)| u.hypot(*v)).filter(|s| *s > 0.05).sum::<f64>() / (nx * nz) as f64;
+        let steps = ((3. * nx as f64 * cell / mean.max(0.2)) / dt).min(20_000.) as usize;
         // Face velocities, the mean of the cells either side; none into dry cells.
         let face = |a: usize, b: usize, x: bool| {
             if depth[a] < 1e-3 || depth[b] < 1e-3 { return 0.; }
             if x { 0.5 * (vel[a].0 + vel[b].0) } else { 0.5 * (vel[a].1 + vel[b].1) }
         };
+        let mut a = vec![0.; nx * nz];
         for _ in 0..steps {
             let next: Vec<f64> = (0..nx * nz).map(|k| {
                 let (i, j) = (k % nx, k / nx);
                 if depth[k] < 1e-3 { return 0.; }
-                let mut net = entrained[k] / (cell * cell);
+                let mut net = source[k];
                 let mut flux = |n: usize, speed: f64, outward: bool| {
                     // speed along the axis, positive towards higher index.
                     let out = if outward { speed } else { -speed };
-                    if out > 0. { net -= out * air[k] / cell; } else { net -= out * air[n] / cell; }
+                    if out > 0. { net -= out * a[k] / cell; } else { net -= out * a[n] / cell; }
                 };
                 if i + 1 < nx { flux(k + 1, face(k, k + 1, true), true); } else { flux(k, vel[k].0.max(0.), true); }
                 if i > 0 { flux(k - 1, face(k - 1, k, true), false); }
                 if j + 1 < nz { flux(k + nx, face(k, k + nx, false), true); }
                 if j > 0 { flux(k - nx, face(k - nx, k, false), false); }
-                // A falling sheet carries the air it took in as it fell.
-                ((air[k] + dt * net) / (1. + dt * BUBBLE_RISE / depth[k].max(0.01))).max(self.sheet[k])
+                ((a[k] + dt * net) / (1. + dt * rate(k, a[k]))).max(floor.get(k).copied().unwrap_or(0.))
             }).collect();
-            air = next;
+            a = next;
         }
-        self.air = air;
-        self.entrained = entrained;
+        a
     }
 
     /// The air (as a depth, m) and the water's depth (m) at (x, z) in the reach's frame,
@@ -853,8 +933,9 @@ impl Flow {
     /// with water, each cut into quads about `FINE` m across: its level between the grid's
     /// corners, each at the mean level of the wet cells about it (dipping just under the bed
     /// where all are dry, so the water meets the stones it laps against), raised where a jet
-    /// flies over it to the jet's surface (`Nappe::height`).
-    pub fn surface(&self, frame: &crate::na::Affine3<f64>) -> crate::shapes::mesh::IndexedMesh {
+    /// flies over it to the jet's surface (`Nappe::height`), and heaved by its turbulence
+    /// (`heave`) in the shape `relief` gives (of unit deviation), its eddies `size` m across.
+    pub fn surface(&self, frame: &crate::na::Affine3<f64>, relief: &(dyn Fn(f64, f64) -> f64 + Sync), size: f64) -> crate::shapes::mesh::IndexedMesh {
         let w = &self.water;
         let (nx, nz, cell) = (w.nx, w.nz, w.cell);
         let wet = |i: usize, j: usize| w.depth(i, j) > 1e-3;
@@ -877,6 +958,7 @@ impl Flow {
             let mut y = (c(0, 0) * (1. - s) + c(1, 0) * s) * (1. - t) + (c(0, 1) * (1. - s) + c(1, 1) * s) * t;
             let (x, z) = (self.min.0 + a as f64 * fine, self.min.1 + b as f64 * fine);
             if let Some(jet) = self.jets.get(j * nx + i).copied().flatten() { y = y.max(jet.height(x, z)); }
+            y += self.heave(x, z, size) * relief(x, z);
             frame.transform_point(&crate::na::Point3::new(x, y, z)).coords
         }).collect();
         let mut triangles = vec![];
@@ -929,6 +1011,8 @@ pub struct StreamWater {
     /// to keep it one.
     pub noise: SeededNoise,
     pub norm: f64,
+    /// The noise's standard deviation, for the surface's relief.
+    pub deviation: f64,
     /// The largest eddies' size, m: half the water's mean depth.
     pub eddy: f64,
 }
@@ -937,6 +1021,9 @@ pub struct StreamWater {
 /// noise (a model choice), and how many times as long down the reach as across they are drawn.
 const EDDY_CONTRAST: f64 = 3.;
 const EDDY_STRETCH: f64 = 2.;
+/// The octaves of eddies that heave the surface, from the largest: smaller ones' heave is less
+/// than the mesh's spacing.
+const RELIEF_OCTAVES: u32 = 3;
 
 impl StreamWater {
     pub fn new(flow: std::sync::Arc<Flow>, to_reach: crate::na::Affine3<f64>, body: crate::color::Color, attenuation: crate::color::Color, seed: u64) -> StreamWater {
@@ -944,14 +1031,16 @@ impl StreamWater {
         // The factor's mean over the noise, sampled.
         let mut rng = Pcg32::new(seed, 0xedd1);
         let n = 4096;
-        let norm = (0..n).map(|_| {
-            let p = Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()) * 100.;
-            (EDDY_CONTRAST * noise.fbm(p, 5)).exp()
-        }).sum::<f64>() / n as f64;
+        let samples: Vec<f64> = (0..n).map(|_| noise.fbm(Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()) * 100., 5)).collect();
+        let norm = samples.iter().map(|f| (EDDY_CONTRAST * f).exp()).sum::<f64>() / n as f64;
+        // The relief's deviation, sampled likewise.
+        let relief: Vec<f64> = (0..n).map(|_| noise.fbm(Vector3::new(rng.next_f64(), rng.next_f64(), rng.next_f64()) * 100., RELIEF_OCTAVES)).collect();
+        let mean = relief.iter().sum::<f64>() / n as f64;
+        let deviation = (relief.iter().map(|f| (f - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
         let w = &flow.water;
         let wet: Vec<f64> = (0..w.nx * w.nz).map(|k| w.depth(k % w.nx, k / w.nx)).filter(|h| *h > 0.01).collect();
         let eddy = (0.5 * wet.iter().sum::<f64>() / wet.len().max(1) as f64).clamp(0.03, 0.3);
-        StreamWater { flow, to_reach, body, attenuation, noise, norm, eddy }
+        StreamWater { flow, to_reach, body, attenuation, noise, norm, deviation, eddy }
     }
 
     /// How much more air than the flow's mean the eddies at (x, z) gather, its mean one: the
@@ -966,6 +1055,18 @@ impl StreamWater {
         let size = self.eddy;
         let p = Vector3::new(x / (EDDY_STRETCH * size), z / size, 0.);
         (EDDY_CONTRAST * self.noise.fbm(p, 5)).exp() / self.norm
+    }
+
+    /// The eddies' shape at (x, z), of unit deviation: the same eddies the air gathers in
+    /// (`eddies`), so the boils that heave the surface are its whitest.
+    fn relief(&self, x: f64, z: f64) -> f64 {
+        let size = self.eddy;
+        self.noise.fbm(Vector3::new(x / (EDDY_STRETCH * size), z / size, 0.), RELIEF_OCTAVES) / self.deviation.max(1e-6)
+    }
+
+    /// The water's surface (`Flow::surface`), heaved by its eddies.
+    pub fn surface(&self, frame: &crate::na::Affine3<f64>) -> crate::shapes::mesh::IndexedMesh {
+        self.flow.surface(frame, &|x, z| self.relief(x, z), self.eddy)
     }
 
     /// The share of light the water at (x, z) diffuses back white (`Flow::whiteness`), its air
@@ -1146,7 +1247,7 @@ mod tests {
         let froude: Vec<f64> = (0..nx).map(|i| { let h = water.depth(i, 0); water.velocity(i, 0).0 / (G * h).sqrt() }).collect();
         let jump = (80..260).find(|&i| froude[i] > 1. && froude[i + 1] <= 1.).unwrap();
         let fr1 = froude[jump - 8];
-        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![], turbulence: 0.05, sheet: vec![], fallen: vec![], jets: vec![] };
+        let mut flow = Flow { water, min: (0., 0.), discharge: 0.3 * nz as f64 * dx, air: vec![], entrained: vec![], turbulence: 0.05, sheet: vec![], fallen: vec![], jets: vec![], energy: vec![] };
         flow.aerate();
         let taken: f64 = (80..260).map(|i| flow.entrained[i]).sum::<f64>() / (0.3 * dx);
         assert!((taken / jump_entrainment(fr1) - 1.).abs() < 0.2, "{} {} {}", taken, jump_entrainment(fr1), fr1);

@@ -4492,15 +4492,16 @@ impl SceneFile {
         let flow = n("flow", 0.3).max(0.);
         if flow > 0. {
             let flow = Arc::new(bed.flow_cached(flow * bed.reach.bankfull, o["cache"].as_str().map(|dir| (dir, seed))));
-            let mesh = flow.surface(&frame);
             let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
+            let water = crate::procedural::stream::StreamWater::new(flow, frame.inverse(), body, attenuation, seed);
+            let mesh = water.surface(&frame);
             let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;
             out.push(Arc::new(SceneObject {
                 geometry: Box::new(crate::terrain::rivers::WaterSurface {
                     mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
                     attenuation: Box::new(move |_| attenuation),
                 }),
-                medium: Box::new(Solid { m: Box::new(crate::procedural::stream::StreamWater::new(flow, frame.inverse(), body, attenuation, seed)) }),
+                medium: Box::new(Solid { m: Box::new(water) }),
             }));
         }
         out

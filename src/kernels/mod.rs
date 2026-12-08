@@ -482,10 +482,9 @@ pub(crate) fn gpu_nodes(exported: &[(crate::shapes::bbox::BBox, u32, u32)]) -> R
 /// The shader's inputs, built on the CPU (`Buffers::build`).
 pub struct Buffers {
     pub params: Params,
-    /// The primitives as the shader reads them (`pathtrace::pack_prims`), and as records, for the
-    /// GPU's set-up (emptied on the CPU, `Layout::new`).
+    /// The primitives as the shader reads them (`pathtrace::pack_prims`); as records,
+    /// `records`.
     pub prims: Vec<pathtrace::glam::Vec4>,
-    pub prim_records: Vec<GpuPrim>,
     pub nodes: Vec<GpuNode>,
     pub materials: Vec<GpuMaterial>,
     pub lights: Vec<GpuLight>,
@@ -517,6 +516,12 @@ pub fn origin(s: &Scene) -> Vector3<f64> {
 }
 
 impl Buffers {
+    /// The primitives as records (`pathtrace::unpack_prims`), for the GPU's set-up: made when
+    /// asked, as the CPU never needs them.
+    pub fn records(&self) -> Vec<GpuPrim> {
+        pathtrace::unpack_prims(&self.prims)
+    }
+
     /// The tree four children to a node, which the CPU traverses (`pathtrace::widen`); none
     /// with `RAYS_BINARY_BVH`, which keeps to the binary tree the GPU traverses.
     fn wide(&self) -> &(Vec<pathtrace::Wide>, Vec<u32>) {
@@ -693,21 +698,29 @@ impl Buffers {
             }
             g
         };
-        // Sized for all that follows, so the planes, shapes and prototypes don't double it.
-        let all = flat.prims.len() + flat.planes.len() + flat.shapes.len() + flat.prototypes.iter().map(|p| p.prims.len()).sum::<usize>() + 1;
-        let mut prims: Vec<GpuPrim> = Vec::with_capacity(all);
-        prims.par_extend(flat.prims.par_iter().enumerate().map(|(i, p)| {
-            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
-        }));
-        // The sea's triangles take their normal from the waves (`pathtrace::normals`).
-        if let Some((_, m)) = flat.sea {
-            for (i, g) in prims.iter_mut().enumerate() {
-                if flat.prim_material[i] == m && g.info.x == pathtrace::PRIM_TRIANGLE {
-                    g.info.w = 2;
-                }
+        // Packed as they are made (`pathtrace::pack_prim`), never all held as records too: the
+        // bounded primitives, the planes, the shapes, then the prototypes' triangles; a scene
+        // with none has one, empty (a buffer may not be).
+        let count = (flat.prims.len() + flat.planes.len() + flat.shapes.len() + flat.prototypes.iter().map(|p| p.prims.len()).sum::<usize>()).max(1);
+        let (test_size, shading_size) = (pathtrace::PRIM_TEST as usize, pathtrace::PRIM_SHADING as usize);
+        let mut packed = vec![Vec4::ZERO; count * (test_size + shading_size)];
+        let (test, shading) = packed.split_at_mut(count * test_size);
+        test.par_chunks_mut(test_size).zip(shading.par_chunks_mut(shading_size)).zip(flat.prims.par_iter().enumerate()).for_each(|((t, sh), (i, p))| {
+            let mut g = to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32));
+            // The sea's triangles take their normal from the waves (`pathtrace::normals`).
+            if flat.sea.is_some_and(|(_, m)| flat.prim_material[i] == m) && g.info.x == pathtrace::PRIM_TRIANGLE {
+                g.info.w = 2;
             }
+            pathtrace::pack_prim(&g, t, sh);
+        });
+        let mut next = flat.prims.len();
+        let mut put = |g: &GpuPrim| {
+            pathtrace::pack_prim(g, &mut test[next * test_size .. (next + 1) * test_size], &mut shading[next * shading_size .. (next + 1) * shading_size]);
+            next += 1;
+        };
+        for (p, m) in &flat.planes {
+            put(&to_gpu(p, *m, 0, None, 0));
         }
-        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None, 0)));
         // The shapes, after the planes and tested as they are, outside the tree: the sea by
         // its kernel, the others never (the host's, as their vertices are: `MAT_HOST`).
         let ocean = sea.map(|k| (flat.shapes[k].0.geometry.ocean().expect("the sea"), flat.shapes[k].1));
@@ -722,7 +735,7 @@ impl Buffers {
             } else {
                 UVec4::new(pathtrace::PRIM_HOST, host_material, 0, 0)
             };
-            prims.push(g);
+            put(&g);
         }
         // The prototypes' triangles, in their own space (`pathtrace::PRIM_INSTANCE`).
         let mut prototype_prims = 0usize;
@@ -744,12 +757,9 @@ impl Buffers {
                 }
                 // Its face, for a leaf's state (`pathtrace::leaf_face`).
                 g.n1.w = f32::from_bits(p.faces[local]);
-                prims.push(g);
+                put(&g);
             }
             prototype_prims += p.prims.len();
-        }
-        if prims.is_empty() {
-            prims.push(GpuPrim::zeroed());
         }
         // The shader's traversal stack holds at most one child per level of interior nodes.
         let exported: Vec<_> = flat.bvh.export().into_iter()
@@ -767,12 +777,12 @@ impl Buffers {
         if flat.instances.len() >= pathtrace::MAX_PACKED_INDEX as usize {
             return Err(format!("{} instances (a hit names one in a float, exact to {})", flat.instances.len(), pathtrace::MAX_PACKED_INDEX));
         }
-        if prims.len() > pathtrace::MAX_LEAF_ITEMS as usize {
-            return Err(format!("{} primitives (the shader's traversal counts to {})", prims.len(), pathtrace::MAX_LEAF_ITEMS));
+        if count > pathtrace::MAX_LEAF_ITEMS as usize {
+            return Err(format!("{} primitives (the shader's traversal counts to {})", count, pathtrace::MAX_LEAF_ITEMS));
         }
         // The packed buffer keeps a primitive's material and emitter as floats.
-        if prims.len().max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
-            return Err(format!("{} primitives or materials (the shader's buffers count to {})", prims.len().max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
+        if count.max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
+            return Err(format!("{} primitives or materials (the shader's buffers count to {})", count.max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
         }
         let mut nodes = gpu_nodes(&exported)?;
         // Each prototype's tree after the scene's, its interior nodes' indices and its leaves'
@@ -888,8 +898,12 @@ impl Buffers {
             tables.extend(b.texels.iter().map(|t| f32::from_bits(((t[0] as u16 as u32) << 16) | t[1] as u16 as u32)));
         }
         if !bump_records.is_empty() {
-            for g in prims.iter_mut().filter(|g| g.info.x == pathtrace::PRIM_TRIANGLE && g.info.w == pathtrace::SMOOTH_BUMPED) {
-                g.n0.z = f32::from_bits(bump_records[g.n0.z.to_bits() as usize]);
+            // (In the packed buffer: the kind in the test's second vector's w, n0 the shading's third.)
+            let (test, shading) = packed.split_at_mut(count * test_size);
+            for (t, sh) in test.chunks(test_size).zip(shading.chunks_mut(shading_size)) {
+                if t[1].w as u32 == pathtrace::PRIM_TRIANGLE && sh[2].w as u32 == pathtrace::SMOOTH_BUMPED {
+                    sh[2].z = f32::from_bits(bump_records[sh[2].z.to_bits() as usize]);
+                }
             }
         }
         // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
@@ -1043,7 +1057,7 @@ impl Buffers {
             shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
             cards: UVec4::new(clusters_off, flat.clusters.len() as u32, curves_off, 0),
         };
-        Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin, wide: Default::default() })
+        Ok(Buffers { params, prims: packed, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin, wide: Default::default() })
     }
 }
 
@@ -1772,6 +1786,21 @@ mod analytic_tests {
     /// The CPU's tree four children to a node (`pathtrace::widen`) finds what the binary one
     /// the GPU traverses finds, ray by ray: the same primitive at the same distance, nearest or
     /// any, through forests of instances at full detail and as cards.
+    /// The primitives are packed as they are made, and the records the GPU's set-up wants are
+    /// unpacked from them: packing those again gives the same buffer bit for bit, through
+    /// triangles, planes, instances, prototypes and cards.
+    #[test]
+    fn test_the_records_unpack_from_the_packed_primitives() {
+        for lod in ["false", r#"{ "pixels": 16 }"#] {
+            let s = crate::wavefront::integrator::tests::autumn_scene(lod);
+            let flat = FlatScene::build(&s).unwrap();
+            let b = crate::kernels::Buffers::build(&s, &flat).unwrap();
+            let again = pathtrace::pack_prims(&b.records());
+            assert_eq!(again.len(), b.prims.len());
+            assert!(again.iter().zip(&b.prims).all(|(a, p)| a.to_array().map(f32::to_bits) == p.to_array().map(f32::to_bits)));
+        }
+    }
+
     #[test]
     fn test_the_wide_tree_finds_what_the_binary_one_does() {
         for lod in ["false", r#"{ "pixels": 16 }"#] {

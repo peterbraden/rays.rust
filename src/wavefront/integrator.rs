@@ -140,10 +140,7 @@ pub struct Layout {
 
 impl Layout {
     /// The layout of `flat`, laid out as `buffers` (`Buffers::build`).
-    pub fn new(flat: &FlatScene, mut buffers: Buffers) -> Layout {
-        // The records unpacked are the GPU's set-up's; on the CPU, packed, they'd be a third
-        // copy of every primitive (1.1 GB of a landscape's ten million).
-        buffers.prim_records = Vec::new();
+    pub fn new(flat: &FlatScene, buffers: Buffers) -> Layout {
         let host_media = flat.shapes.iter().any(|(o, _)| o.geometry.is_stochastic());
         let bounds = |k: usize| flat.shapes[k].0.geometry.bounds();
         let bounded = |b: &crate::shapes::bbox::BBox| (b.min.coords - b.max.coords).iter().all(|d| d.is_finite() && *d <= 0.);
@@ -1072,7 +1069,7 @@ pub mod tests {
         let flat = FlatScene::build(&far).unwrap();
         let world = crate::kernels::Buffers::build_at(&far, &flat, &Vector3::zeros()).unwrap();
         let local = crate::kernels::Buffers::build(&far, &flat).unwrap();
-        let fine = |b: &crate::kernels::Buffers| b.prim_records.iter().filter(|p| p.info.x == pathtrace::PRIM_TRIANGLE)
+        let fine = |b: &crate::kernels::Buffers| b.records().iter().filter(|p| p.info.x == pathtrace::PRIM_TRIANGLE)
             .any(|p| (p.v0.x.fract() != 0. && (p.v0.x * 2.).fract() != 0.) || (p.v1.x * 2.).fract() != 0. || (p.v2.x * 2.).fract() != 0.);
         assert!(fine(&local) && !fine(&world));
     }

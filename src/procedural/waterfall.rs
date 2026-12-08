@@ -327,7 +327,7 @@ impl Drops {
         let cells = |v: f64, v0: f64, d: f64, n: usize| {
             let a = ((v - reach - v0) / d).floor();
             let b = ((v + reach - v0) / d).floor();
-            (a >= 0. && b < n as f64).then(|| (a as usize, b as usize))
+            (a >= 0. && b < n as f64).then_some((a as usize, b as usize))
         };
         let (Some((i0, i1)), Some((j0, j1))) = (cells(y, c.y0, c.dy, c.ny), cells(z, c.z0, c.dz, c.nz)) else {
             return (-(LUMPS + HEADS), LUMPS + HEADS, f64::INFINITY);

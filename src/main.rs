@@ -329,6 +329,115 @@ struct ReportArgs {
     json: bool,
 }
 
+/// rays raycast: quick previews from the realtime raycaster
+#[derive(Parser, Debug)]
+#[command(name = "rays raycast", about = "Quick previews from the realtime raycaster (src/raycaster.rs): one unbounced \
+ray a pixel, displaced ground seen at its heightmap's cells. With --frames, an animation along a camera path, forests' \
+levels of detail chosen afresh each frame (--shading lod colours them)", long_about = None)]
+struct RaycastArgs {
+    ///Scene file
+    #[arg(index = 1)]
+    scene: String,
+
+    ///Write the image here (default <scene>-raycast.png); with --frames, a .gif or .mp4 (joined by ffmpeg) or a .png
+    ///name for the frames, which are kept in <output>-frames/
+    #[arg(short, long)]
+    output: Option<String>,
+
+    ///Override the scene's width
+    #[arg(long)]
+    width: Option<usize>,
+
+    ///Override the scene's height
+    #[arg(long)]
+    height: Option<usize>,
+
+    ///How hits are shaded: headlight, or lod (levels of detail by colour: red full detail, then orange, yellow, green,
+    ///cyan, blue, violet, magenta)
+    #[arg(long, default_value = "headlight")]
+    shading: String,
+
+    ///Frames along the camera path
+    #[arg(long, default_value_t = 1)]
+    frames: usize,
+
+    ///Degrees the camera turns about the vertical through its lookat over the path
+    #[arg(long, default_value_t = 0.)]
+    orbit: f64,
+
+    ///The camera's distance from its lookat at the path's end, as a multiple of its start (0.1 flies in tenfold)
+    #[arg(long, default_value_t = 1.)]
+    dolly: f64,
+
+    ///Frames a second of a .gif or .mp4
+    #[arg(long, default_value_t = 12)]
+    fps: usize,
+}
+
+/// `rays raycast`: build the scene once, then raycast it from each camera of the path.
+fn raycast(a: RaycastArgs) {
+    use rays::raycaster::{self, Raycaster, Shading};
+    let fail = |e: String| -> ! { eprintln!("{}", e); std::process::exit(1) };
+    let shading = Shading::parse(&a.shading)
+        .unwrap_or_else(|| fail(format!("No shading {:?}: one of {:?}", a.shading, Shading::NAMES)));
+    let mut doc = scenefile::SceneFile::read_document(&a.scene).unwrap_or_else(|e| fail(e.to_string()));
+    weather::scene::choose_seeds(&mut doc);
+    let camera = scenefile::SceneFile::substitute_variables(doc.clone()).map(|d| d["camera"].clone())
+        .unwrap_or_else(|_| doc["camera"].clone());
+    let path = raycaster::camera_path(&camera, a.frames, a.orbit, a.dolly);
+    if a.frames > 1 {
+        // Every frame's eye, so forests build the levels each needs (`forest::Lod::eyes`).
+        doc["camera"]["views"] = path.iter().map(|c| c["location"].clone()).collect();
+    }
+    let build = Instant::now();
+    let mut scene = scenefile::SceneFile::from_value_overridden(doc, &scenefile::Overrides { width: a.width, height: a.height, seed: None });
+    println!("- Built in {:.1} s", build.elapsed().as_secs_f64());
+    let (cols, rows) = (scene.image.width, scene.image.height);
+    let stem = a.scene.trim_end_matches(".json");
+    let output = a.output.clone().unwrap_or_else(|| format!("{}-raycast.{}", stem, if a.frames > 1 { "gif" } else { "png" }));
+    let joined = [".gif", ".mp4"].iter().any(|e| output.ends_with(e));
+    let base = output.rsplit_once('.').map_or(output.as_str(), |(b, _)| b).to_string();
+    let dir = format!("{}-frames", base);
+    if a.frames > 1 {
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(format!("{}: {}", dir, e)));
+    } else if joined {
+        fail(format!("{}: a single frame is written as a .png", output));
+    }
+    let rc = Raycaster::new(shading);
+    let mut total = 0.;
+    for (k, cam) in path.iter().enumerate() {
+        scene.camera = scenefile::SceneFile::parse_camera(cam.clone(), cols as u32, rows as u32);
+        rays::procedural::forest::show_view(k);
+        let t = Instant::now();
+        let frame = raycaster::render_frame(&rc, &scene, cols, rows);
+        let secs = t.elapsed().as_secs_f64();
+        total += secs;
+        let mut rgba = vec![0u8; cols * rows * 4];
+        rays::preview::encode_rgba(&frame, 1., &scene.output, &mut rgba);
+        let name = if a.frames > 1 { format!("{}/frame-{:04}.png", dir, k) } else { output.clone() };
+        image::save_buffer(&name, &rgba, cols as u32, rows as u32, image::ColorType::Rgba8)
+            .unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
+        println!("- Frame {}/{}: {}x{} in {:.0} ms, {}", k + 1, path.len(), cols, rows, secs * 1e3, name);
+    }
+    println!("- Raycast {} frames in {:.1} s ({:.0} ms each)", path.len(), total, total * 1e3 / path.len() as f64);
+    if a.frames > 1 && joined {
+        let pattern = format!("{}/frame-%04d.png", dir);
+        let mut ffmpeg = std::process::Command::new("ffmpeg");
+        ffmpeg.args(["-y", "-loglevel", "error", "-framerate", &a.fps.to_string(), "-i", &pattern]);
+        if output.ends_with(".gif") {
+            // A palette made for the frames, rather than a fixed one.
+            ffmpeg.args(["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"]);
+        } else {
+            ffmpeg.args(["-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+        }
+        match ffmpeg.arg(&output).status() {
+            Ok(s) if s.success() => println!("- Wrote {}", output),
+            Ok(_) => fail(format!("ffmpeg couldn't write {}; the frames are in {}", output, dir)),
+            Err(e) => fail(format!("Can't run ffmpeg ({}); the frames are in {}", e, dir)),
+        }
+    }
+}
+
 /// `rays report`: print a render's report.
 fn print_report(a: ReportArgs) {
     let path = if a.render.ends_with(".accum") { a.render.clone() } else { rendercontext::state_path_for(&a.render) };
@@ -357,6 +466,10 @@ fn main() {
             eprintln!("{}", e);
             std::process::exit(1);
         }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("raycast") {
+        raycast(RaycastArgs::parse_from(std::env::args().skip(1)));
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("report") {

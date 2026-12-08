@@ -199,6 +199,12 @@
           "doc": "Perspective, orthographic and isometric: lens radius in scene units, for depth of field; 0 for a pinhole. The orthographic cameras default to 0, and blur by aperture × |depth − focus| / focus, depth measured from the camera's plane."
         },
         {
+          "name": "views",
+          "kind": "json",
+          "default": null,
+          "doc": "A camera path's eyes, [[x, y, z], ...], one for each frame (usually set by `rays raycast --frames`): a forest with \"lod\" builds each tree at the level of detail each eye calls for, one view of the forest a frame, the levels shared, and shows the first unless told another (`forest::show_view`)."
+        },
+        {
           "name": "unwrap",
           "kind": "json",
           "default": null,

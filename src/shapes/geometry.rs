@@ -202,6 +202,11 @@ pub trait Geometry: Sync{
     // (`volume::Volume::flat`).
     fn medium(&self) -> Option<&crate::volume::Volume> { None }
 
+    // The level of detail (`shapes::lod`; 0 the full detail) of what the ray meets nearest
+    // between `min` and `max`, for a shape seen at levels of detail (a forest's
+    // `procedural::forest::Stand`), for the raycaster to show (`raycaster::Shading::Lod`).
+    fn level_of_detail(&self, _r: &Ray, _min: f64, _max: f64) -> Option<usize> { None }
+
     // What kind of shape this is, for telling someone which of a scene's objects is in the way
     // of something (the wavefront integrator and the GPU, which need `flatten`): the type's
     // name, or for a wrapper its contents'.
@@ -317,6 +322,7 @@ impl<G: Geometry + Send + ?Sized> Geometry for std::sync::Arc<G> {
     fn intersects_rest(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> { (**self).intersects_rest(r, min, max) }
     fn tessellate(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> { (**self).tessellate() }
     fn occludes_rest(&self, r: &Ray, min: f64, max: f64) -> bool { (**self).occludes_rest(r, min, max) }
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> { (**self).level_of_detail(r, min, max) }
     fn kind(&self) -> &'static str { (**self).kind() }
     fn ocean(&self) -> Option<&crate::ocean::Ocean> { (**self).ocean() }
     fn medium(&self) -> Option<&crate::volume::Volume> { (**self).medium() }

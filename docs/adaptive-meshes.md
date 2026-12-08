@@ -76,6 +76,22 @@ and reflections stay consistent, and only the levels in use are built. Hybrid me
 LoDs (Loubet and Neyret, Eurographics 2017) go further, turning sub-pixel aggregates into
 volumes with SGGX phase functions; the cards here are the surface counterpart of that idea.
 
+## Seeing the levels
+
+`rays raycast <scene> --shading lod` colours every tree by the level it is seen at, red at full
+detail, then orange, yellow, green, cyan, blue, violet and magenta as detail is dropped, over the
+rest of the scene in grey. With `--frames N --dolly F --orbit DEG` the camera flies along a path
+and the levels change as it moves: the forest is built once, with every level the frames need,
+and each frame shows its own (the camera's `"views"`):
+
+    cargo run --release -- raycast demo/scenes/forest-aerial.json --width 480 --height 270 \
+        --shading lod --frames 36 --dolly 0.12 --orbit 50 -o forest-lod.gif
+
+The levels are chosen for the preview's pixels (`--width`, `--height`), as a render of that
+size would choose them. For `forest-aerial`, 36 frames took a minute to build (2 million
+primitives for the scene's own camera, 26 million for every frame's levels: the last frames
+see the nearest trees in full) and 0.5 s a frame at 480 by 270 on four cores.
+
 ## A test: a forest from the air
 
 [`demo/scenes/forest-aerial.json`](../demo/scenes/forest-aerial.json): 243,016 trees of 14

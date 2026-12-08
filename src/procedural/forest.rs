@@ -256,18 +256,74 @@ impl Placed {
 
 /// The trees of a forest, stored in one array behind a BVH (`crate::bvh::Bvh`), and the models
 /// they place.
+///
+/// A forest seen along a camera path (an animation's frames, `Lod::eyes`) has a view for each
+/// frame: its trees each at the level of detail that frame's eye calls for, the levels every
+/// view needs built once and shared. Which view rays meet is `show_view`'s, for every stand;
+/// a forest built for one camera has one.
 pub struct Stand {
+    views: Vec<View>,
+    models: Vec<Model>,
+    /// Each model's level of detail (`shapes::lod`), 0 its full detail.
+    levels: Vec<usize>,
+    /// Every view's bounds together, so the scene's structure holds the forest in any of them.
+    bounds: BBox,
+}
+
+/// One view of a stand: its trees and the BVH over them.
+struct View {
     bvh: crate::bvh::Bvh,
     trees: Vec<Placed>,
-    models: Vec<Model>,
     primitives: u64,
 }
 
+/// The view of every forest that rays meet: frame `k` of the camera path they were built for
+/// (`Lod::eyes`), or the last where there are fewer. Only between frames: rays rendering
+/// meanwhile would see trees change under them.
+pub fn show_view(k: usize) {
+    VIEW.store(k, std::sync::atomic::Ordering::Relaxed);
+}
+
+static VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Stand {
     pub fn new(models: Vec<Model>, trees: Vec<Placed>) -> Stand {
-        let primitives = trees.iter().map(|t| models[t.model()].primitives()).sum();
-        let (bvh, trees) = crate::bvh::Bvh::build(trees, |t| t.bounds(&models[t.model()]));
-        Stand { bvh, trees, models, primitives }
+        let levels = vec![0; models.len()];
+        Stand::with_views(models, levels, vec![trees])
+    }
+
+    /// A stand of `models`, of the levels of detail `levels`, seen as each of `views`, each the
+    /// trees placed for one frame of a camera path.
+    pub fn with_views(models: Vec<Model>, levels: Vec<usize>, views: Vec<Vec<Placed>>) -> Stand {
+        assert_eq!(models.len(), levels.len());
+        let views: Vec<View> = views.into_iter().map(|trees| {
+            let primitives = trees.iter().map(|t| models[t.model()].primitives()).sum();
+            let (bvh, trees) = crate::bvh::Bvh::build(trees, |t| t.bounds(&models[t.model()]));
+            View { bvh, trees, primitives }
+        }).collect();
+        let bounds = views.iter().filter(|v| !v.trees.is_empty())
+            .fold(BBox::empty(), |b, v| b.union(&v.bvh.bounds()));
+        Stand { views, models, levels, bounds }
+    }
+
+    fn view(&self) -> &View {
+        &self.views[VIEW.load(std::sync::atomic::Ordering::Relaxed).min(self.views.len() - 1)]
+    }
+
+    /// How many views it has (`show_view`).
+    pub fn views(&self) -> usize {
+        self.views.len()
+    }
+
+    fn nearest(&self, r: &Ray, min: f64, max: f64) -> Option<(usize, RawIntersection)> {
+        let view = self.view();
+        if view.trees.is_empty() {
+            return None;
+        }
+        view.bvh.nearest(r, min, max, |i, best| {
+            let t = &view.trees[i];
+            t.hit_range(&self.models[t.model()], r, min, best)
+        })
     }
 }
 
@@ -281,45 +337,45 @@ impl Geometry for Stand {
     }
 
     fn intersects_range(&self, r: &Ray, min: f64, max: f64) -> Option<RawIntersection> {
-        if self.trees.is_empty() {
-            return None;
-        }
-        self.bvh.nearest(r, min, max, |i, best| {
-            let t = &self.trees[i];
-            t.hit_range(&self.models[t.model()], r, min, best)
-        }).map(|(_, x)| x)
+        self.nearest(r, min, max).map(|(_, x)| x)
     }
 
     fn occludes(&self, r: &Ray, min: f64, max: f64) -> bool {
-        !self.trees.is_empty() && self.bvh.any_hit(r, min, max, |i| {
-            let t = &self.trees[i];
+        let view = self.view();
+        !view.trees.is_empty() && view.bvh.any_hit(r, min, max, |i| {
+            let t = &view.trees[i];
             let local = t.local_ray(r);
             crate::shapes::leaving::with(t.local_vertex(), || self.models[t.model()].occludes(&local, min / t.scale(), max / t.scale()))
         })
     }
 
     fn bounds(&self) -> BBox {
-        self.bvh.bounds()
+        self.bounds
     }
 
     fn primitives(&self) -> u64 {
-        self.primitives
+        self.view().primitives
+    }
+
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> {
+        self.nearest(r, min, max).map(|(i, _)| self.levels[self.view().trees[i].model()])
     }
 
     // Each tree, a copy of its model (`Placed::transform`): instances for the wavefront's
     // kernels where every model flattens (`flat::prototypes_of`).
     fn instances(&self) -> Option<Vec<crate::shapes::geometry::Instanced>> {
-        Some(self.trees.iter().map(|t| crate::shapes::geometry::Instanced {
+        Some(self.view().trees.iter().map(|t| crate::shapes::geometry::Instanced {
             shape: self.models[t.model()].clone(), transform: t.transform(), keep: u32::MAX, add: 0,
         }).collect())
     }
 }
 
 /// How to choose each placed tree's level of detail (`crate::shapes::lod`): by the size of a
-/// pixel where it stands, seen from `eye`.
+/// pixel where it stands, seen from each of `eyes`: the camera's, or the frames' of a camera
+/// path, one view of the forest each (`Stand::with_views`).
 #[derive(Clone, Debug)]
 pub struct Lod {
-    pub eye: Vector3<f64>,
+    pub eyes: Vec<Vector3<f64>>,
     /// The angle between neighbouring pixels, in radians.
     pub pixel_angle: f64,
     /// The largest detail dropped, in pixels.
@@ -329,14 +385,19 @@ pub struct Lod {
 
 impl Lod {
     /// The level of detail for a tree whose own `bounds` (about its base) are placed at `at`,
-    /// scaled by `scale`, whose pieces are `base` across: by the size of a pixel at its nearest
-    /// point to the eye, in the tree's own units. A tree is placed turned and maybe mirrored, so
-    /// its nearest point is taken from a sphere about its bounds.
-    pub fn level(&self, bounds: &BBox, at: Vector3<f64>, scale: f64, base: f64) -> usize {
+    /// scaled by `scale`, whose pieces are `base` across, seen from each of the eyes: by the
+    /// size of a pixel at its nearest point to the eye, in the tree's own units. A tree is
+    /// placed turned and maybe mirrored, so its nearest point is taken from a sphere about its
+    /// bounds.
+    pub fn levels(&self, bounds: &BBox, at: Vector3<f64>, scale: f64, base: f64) -> Vec<usize> {
+        self.eyes.iter().map(|eye| self.level(bounds, at, scale, base, eye)).collect()
+    }
+
+    fn level(&self, bounds: &BBox, at: Vector3<f64>, scale: f64, base: f64, eye: &Vector3<f64>) -> usize {
         let mid = (bounds.min.coords + bounds.max.coords) * 0.5;
         let centre = at + Vector3::new(0., mid.y * scale, 0.);
         let radius = (0.5 * (bounds.max - bounds.min).norm() + mid.xz().norm()) * scale;
-        let distance = ((centre - self.eye).norm() - radius).max(0.);
+        let distance = ((centre - eye).norm() - radius).max(0.);
         // Beyond the coarsest level worth making, a card as large as the whole tree.
         let most = crate::shapes::lod::level_for(base, (bounds.max - bounds.min).max(), 1., self.max_level) + 1;
         crate::shapes::lod::level_for(base, distance * self.pixel_angle / scale, self.pixels, most.min(self.max_level))
@@ -786,6 +847,44 @@ mod tests {
         let trees = place_favouring(&layout(), &[one(1., 0.)], 8, &[&ground], &|x, _| if x > 0. { 1. } else { 0.1 });
         let east = trees.iter().filter(|t| t.position.x > 0.).count();
         assert!(east > 3 * (trees.len() - east), "{} of {}", east, trees.len());
+    }
+
+    /// A stand of several views shows the one `show_view` names, each tree at its own level.
+    #[test]
+    fn test_a_stand_shows_the_view_asked_for() {
+        // Two models, a large and a small sphere, as two levels of one tree.
+        let fine: Model = std::sync::Arc::new(Sphere::new(Vector3::new(0., 1., 0.), 1.));
+        let coarse: Model = std::sync::Arc::new(Sphere::new(Vector3::new(0., 1., 0.), 0.5));
+        let at = Vector3::new(0., 0., 10.);
+        let stand = Stand::with_views(vec![fine, coarse], vec![0, 3],
+            vec![vec![Placed::new(0, at, 0., 1., false)], vec![Placed::new(1, at, 0., 1., false)]]);
+        assert_eq!(stand.views(), 2);
+        let r = Ray { ro: Vector3::new(0., 1., 0.), rd: Vector3::new(0., 0., 1.) };
+        let seen = |k: usize| {
+            show_view(k);
+            let hit = stand.intersects(&r).map(|h| h.dist);
+            (hit, stand.level_of_detail(&r, 0., f64::INFINITY))
+        };
+        let (near, fine_level) = seen(0);
+        let (far, coarse_level) = seen(1);
+        // Beyond the views, the last.
+        let (beyond, _) = seen(5);
+        show_view(0);
+        assert!((near.unwrap() - 9.).abs() < 1e-6 && (far.unwrap() - 9.5).abs() < 1e-6, "{:?} {:?}", near, far);
+        assert_eq!((fine_level, coarse_level), (Some(0), Some(3)));
+        assert_eq!(beyond, far);
+        // Its bounds hold both.
+        assert!(stand.bounds().min.z <= 9. && stand.bounds().max.z >= 11.);
+    }
+
+    /// One level an eye, each by its own distance.
+    #[test]
+    fn test_levels_are_chosen_for_each_eye() {
+        let bounds = BBox::new(Vector3::new(-2., 0., -2.), Vector3::new(2., 10., 2.));
+        let lod = Lod { eyes: vec![Vector3::new(0., 5., 20.), Vector3::new(0., 5., 2000.)], pixel_angle: 1e-3, pixels: 1., max_level: 12 };
+        let levels = lod.levels(&bounds, Vector3::zeros(), 1., 0.01);
+        assert_eq!(levels.len(), 2);
+        assert!(levels[0] < levels[1], "{:?}", levels);
     }
 
     #[test]

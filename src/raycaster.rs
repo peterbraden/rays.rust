@@ -17,6 +17,13 @@
 //! terrain's shape at its heightmap's resolution, without the relief finer than that; and
 //! `pick` sees the same surface, so a click selects what was drawn.
 //!
+//! The command line's `rays raycast` makes cheap previews with it (`camera_path`,
+//! `render_frame`): a still, or with `--frames` an animation along a camera path (an orbit
+//! about the `lookat` and a dolly towards it). The scene is built once for the whole path:
+//! forests with a `"lod"` build each tree at the level of detail every frame's eye calls for
+//! (the camera's `"views"`, `forest::Lod::eyes`) and show each frame its own
+//! (`forest::show_view`), so `--shading lod` shows the levels changing as the camera moves.
+//!
 //! Every pixel draws the same random numbers every time (`primary_ray` seeds them by its
 //! index), so a still camera gives a still image and the same click picks the same thing,
 //! whatever the lens.
@@ -25,6 +32,7 @@ use crate::color::Color;
 use crate::geometry::seed_rand;
 use crate::ray::Ray;
 use crate::scene::Scene;
+use crate::shapes::geometry::Geometry as _;
 
 /// How the raycaster turns what a camera ray hits into a colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,16 +43,22 @@ pub enum Shading {
     /// encoded with the scene's `output` like the path tracer's picture.
     #[default]
     Headlight,
+    /// As `Headlight`, but greyed, with what is seen at a level of detail (a forest's trees,
+    /// `shapes::lod`) coloured by its level: red at full detail, then orange, yellow, green,
+    /// cyan, blue, violet and magenta as detail is dropped (`LEVEL_COLOURS`), so that a camera
+    /// path's frames show the levels changing (`rays raycast --shading lod --frames`).
+    Lod,
 }
 
 impl Shading {
     /// Every shading's name, as `parse` takes it.
-    pub const NAMES: &'static [&'static str] = &["headlight"];
+    pub const NAMES: &'static [&'static str] = &["headlight", "lod"];
 
     /// The shading of this name, if there is one.
     pub fn parse(name: &str) -> Option<Shading> {
         match name {
             "headlight" => Some(Shading::Headlight),
+            "lod" => Some(Shading::Lod),
             _ => None,
         }
     }
@@ -52,6 +66,7 @@ impl Shading {
     pub fn name(self) -> &'static str {
         match self {
             Shading::Headlight => "headlight",
+            Shading::Lod => "lod",
         }
     }
 }
@@ -86,6 +101,7 @@ impl Raycaster {
     fn shade(&self, r: &Ray, scene: &Scene) -> Color {
         match self.shading {
             Shading::Headlight => headlight(r, scene, None),
+            Shading::Lod => lod(r, scene, None),
         }
     }
 
@@ -94,6 +110,7 @@ impl Raycaster {
     fn pixel(&self, r: &Ray, x: usize, y: usize, sky: &mut SkyLattice, scene: &Scene) -> Color {
         match self.shading {
             Shading::Headlight => headlight(r, scene, Some((x, y, sky))),
+            Shading::Lod => lod(r, scene, Some((x, y, sky))),
         }
     }
 
@@ -127,6 +144,39 @@ impl Raycaster {
         let hit = seen_roughly(|| scene.objects.nearest_intersection(&r, f64::INFINITY, 0.))?;
         scene.source_index(hit.object)
     }
+}
+
+/// A camera path of `frames` cameras from the scene file's `camera` (its JSON, variables
+/// substituted): turned `orbit` degrees about the vertical through its `lookat` by the last,
+/// and brought `dolly` times its distance from it (so 0.1 flies in tenfold, 4 backs off), by
+/// equal ratios a frame, as levels of detail change by doublings of distance. Each frame's
+/// camera is the scene's but for its `location`.
+pub fn camera_path(camera: &serde_json::Value, frames: usize, orbit: f64, dolly: f64) -> Vec<serde_json::Value> {
+    let v = |k: &str| crate::scenefile::SceneFile::parse_vec3(&camera[k]);
+    let (from, at) = (v("location"), v("lookat"));
+    (0 .. frames.max(1)).map(|k| {
+        let t = if frames > 1 { k as f64 / (frames - 1) as f64 } else { 0. };
+        let (s, c) = (orbit.to_radians() * t).sin_cos();
+        let d = (from - at) * dolly.max(1e-6).powf(t);
+        let eye = at + crate::na::Vector3::new(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+        let mut cam = camera.clone();
+        cam["location"] = serde_json::json!([eye.x, eye.y, eye.z]);
+        cam
+    }).collect()
+}
+
+/// A whole frame `cols` by `rows` from the scene's camera, on every thread, in bands of rows:
+/// linear, three `f32`s a pixel, rows from the top, as `render_rows` writes them.
+pub fn render_frame(rc: &Raycaster, scene: &Scene, cols: usize, rows: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    // A multiple of the sky's lattice, so each band's sky starts on its points.
+    let band = 4 * SKY_STEP;
+    let mut out = vec![0f32; cols * rows * 3];
+    out.par_chunks_mut(band * cols * 3).enumerate().for_each(|(i, chunk)| {
+        let y0 = i * band;
+        rc.render_rows(scene, cols, rows, y0, (y0 + band).min(rows), chunk);
+    });
+    out
 }
 
 /// Run `f` seeing the scene as built, without building more of it (see the module's notes).
@@ -195,6 +245,41 @@ fn headlight(r: &Ray, s: &Scene, lattice: Option<(usize, usize, &mut SkyLattice)
     let Some(hit) = s.objects.nearest_intersection(r, f64::INFINITY, 0f64) else {
         return s.render.background.radiance(&r.rd);
     };
+    headlight_at(r, s, hit, lattice)
+}
+
+/// The colours of the levels of detail in `Shading::Lod`, from full detail (level 0) on;
+/// levels beyond are the last.
+pub const LEVEL_COLOURS: [[f64; 3]; 9] = [
+    [0.90, 0.10, 0.08], [0.95, 0.45, 0.05], [0.95, 0.85, 0.10], [0.55, 0.85, 0.15], [0.10, 0.70, 0.25],
+    [0.10, 0.75, 0.80], [0.15, 0.35, 0.95], [0.50, 0.25, 0.90], [0.85, 0.20, 0.75],
+];
+
+/// `Shading::Lod`: the headlight's picture in grey, but for what is seen at a level of detail,
+/// coloured by its level and as bright as it is lit, three times over so it stands out.
+fn lod(r: &Ray, s: &Scene, lattice: Option<(usize, usize, &mut SkyLattice)>) -> Color {
+    crate::path::begin();
+    let Some(hit) = s.objects.nearest_intersection(r, f64::INFINITY, 0f64) else {
+        return s.render.background.radiance(&r.rd);
+    };
+    let object = hit.object;
+    // (Just beyond the hit, so the same surface is found again.)
+    let level = object.level_of_detail(r, 0., hit.dist * (1. + 1e-9) + 1e-9);
+    let lit = headlight_at(r, s, hit, lattice);
+    let luminance = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let y = luminance([lit.rgb.x, lit.rgb.y, lit.rgb.z]).max(0.);
+    match level {
+        None => Color::new(y, y, y),
+        Some(level) => {
+            let c = LEVEL_COLOURS[level.min(LEVEL_COLOURS.len() - 1)];
+            let k = 3. * y / luminance(c);
+            Color::new(c[0] * k, c[1] * k, c[2] * k)
+        },
+    }
+}
+
+/// `headlight` once the ray's nearest `hit` is found.
+fn headlight_at(r: &Ray, s: &Scene, hit: crate::intersection::Intersection, lattice: Option<(usize, usize, &mut SkyLattice)>) -> Color {
     if let Some((x, y, sky)) = lattice
         && hit.object.medium.material_at(hit.point).is_sky()
         && let Some(c) = sky.at(x, y, hit.object) {
@@ -248,6 +333,33 @@ mod tests {
         // Sky at the top, lit ground at the bottom, and they differ.
         assert!(px(0, 0).iter().all(|v| *v > 0.) && px(0, 3).iter().all(|v| *v > 0.));
         assert_ne!(px(0, 0), px(0, 3));
+    }
+
+    /// A camera path starts at the scene's camera and ends turned and moved as asked.
+    #[test]
+    fn test_a_camera_path_orbits_and_dollies() {
+        let camera = serde_json::json!({ "location": [0, 2, 10], "lookat": [0, 2, 0], "angle": 0.5 });
+        let path = camera_path(&camera, 5, 90., 0.5);
+        assert_eq!(path.len(), 5);
+        let eye = |k: usize| crate::scenefile::SceneFile::parse_vec3(&path[k]["location"]);
+        assert!((eye(0) - crate::na::Vector3::new(0., 2., 10.)).norm() < 1e-9);
+        // A quarter turn, at half the distance.
+        assert!((eye(4) - crate::na::Vector3::new(-5., 2., 0.)).norm() < 1e-9, "{}", eye(4));
+        assert_eq!(path[4]["lookat"], camera["lookat"]);
+        let still = &camera_path(&camera, 1, 90., 0.5)[0];
+        assert_eq!(crate::scenefile::SceneFile::parse_vec3(&still["location"]), eye(0));
+    }
+
+    /// A whole frame on every thread is the rows rendered at once.
+    #[test]
+    fn test_a_frame_is_its_rows() {
+        let _turn = turn();
+        let p = Preview::new(SCENE);
+        let rc = Raycaster::new(Shading::Lod);
+        let (cols, rows) = (7, 37);
+        let mut rows_at_once = vec![0f32; cols * rows * 3];
+        rc.render_rows(&p.scene, cols, rows, 0, rows, &mut rows_at_once);
+        assert_eq!(render_frame(&rc, &p.scene, cols, rows), rows_at_once);
     }
 
     #[test]

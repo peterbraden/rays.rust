@@ -84,6 +84,10 @@ impl Geometry for SceneObject {
         self.geometry.flatten()
     }
 
+    fn level_of_detail(&self, r: &Ray, min: f64, max: f64) -> Option<usize> {
+        self.geometry.level_of_detail(r, min, max)
+    }
+
     fn kind(&self) -> &'static str {
         self.geometry.kind()
     }

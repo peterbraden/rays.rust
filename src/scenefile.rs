@@ -1640,7 +1640,7 @@ impl SceneFile {
         // `"cache"`, a tree's levels are kept on disk and read back, and a tree whose header is
         // there isn't grown at all (`tree_cache`).
         // Each placement's level, position, yaw and scale; each part's geometry by level.
-        type Place = (usize, Vector3<f64>, f64, f64, bool);
+        type Place = (Vec<usize>, Vector3<f64>, f64, f64, bool);
         type Levels = Vec<(usize, SharedGeometry)>;
         type Grown = (Vec<(Levels, Box<dyn Medium + Sync + Send>)>, Vec<Place>);
         // And each distinct tree's species and variant, and its crown's radius.
@@ -1676,10 +1676,11 @@ impl SceneFile {
             let places: Vec<Place> = here.iter().map(|t| {
                 let sink = base_radius * t.scale * (t.slope.to_radians().tan() + 0.05);
                 let at = t.position - Vector3::new(0., sink, 0.);
-                let level = lod.as_ref().map_or(0, |l| l.level(&bounds, at, t.scale, base));
-                (level, at, t.yaw, t.scale, t.mirror)
+                // A level for each view (one but for a camera path, `Lod::eyes`).
+                let levels = lod.as_ref().map_or(vec![0], |l| l.levels(&bounds, at, t.scale, base));
+                (levels, at, t.yaw, t.scale, t.mirror)
             }).collect();
-            let mut levels: Vec<usize> = places.iter().map(|p| p.0).collect();
+            let mut levels: Vec<usize> = places.iter().flat_map(|p| p.0.iter().copied()).collect();
             levels.sort_unstable();
             levels.dedup();
             let media = SceneFile::tree_media(entry, &header.parts, Arc::new(header.states), materials, media);
@@ -1721,8 +1722,10 @@ impl SceneFile {
         // Each tree at each level is one model of all its parts, each numbered for its medium,
         // placed as many times as there are trees at that level; the whole forest is one
         // object, so a ray searches one structure and stops at the first tree it meets.
-        let mut trees: Vec<forest::Placed> = vec![];
+        let views = lod.as_ref().map_or(1, |l| l.eyes.len());
+        let mut trees: Vec<Vec<forest::Placed>> = vec![vec![]; views];
         let mut all_models: Vec<forest::Model> = vec![];
+        let mut model_levels: Vec<usize> = vec![];
         let mut parts: Vec<Box<dyn Medium + Sync + Send>> = vec![];
         let mut per_level: Vec<usize> = vec![];
         let (mut primitives, mut built) = (0u64, 0u64);
@@ -1742,26 +1745,35 @@ impl SceneFile {
                 let model = Arc::new(GeometrySet::new(&items)) as forest::Model;
                 let primitives = model.primitives();
                 all_models.push(model);
+                model_levels.push(level);
                 (level, ((all_models.len() - 1) as u32, primitives))
             }).collect();
             built += models.values().map(|m| m.1).sum::<u64>();
-            for (level, at, yaw, scale, mirror) in places {
-                if per_level.len() <= level {
-                    per_level.resize(level + 1, 0);
-                }
-                per_level[level] += 1;
-                if let Some(&(model, count)) = models.get(&level) {
-                    primitives += count;
-                    trees.push(forest::Placed::new(model, at, yaw, scale, mirror));
+            for (levels, at, yaw, scale, mirror) in places {
+                for (view, &level) in levels.iter().enumerate() {
+                    // What the first view, the scene's camera, sees.
+                    if view == 0 {
+                        if per_level.len() <= level {
+                            per_level.resize(level + 1, 0);
+                        }
+                        per_level[level] += 1;
+                    }
+                    if let Some(&(model, count)) = models.get(&level) {
+                        if view == 0 { primitives += count; }
+                        trees[view].push(forest::Placed::new(model, at, yaw, scale, mirror));
+                    }
                 }
             }
         }
         println!("Forest: {} trees, from {} distinct; {} primitives built, {} placed{}", placements.len(), distinct.len(), built, primitives,
             if lod.is_some() { format!("; trees at each level of detail: {:?}", per_level) } else { String::new() });
-        if trees.is_empty() {
+        if views > 1 {
+            println!("Forest: {} views along the camera path", views);
+        }
+        if trees.iter().all(|t| t.is_empty()) {
             return (vec![], claims);
         }
-        let stand = forest::Stand::new(all_models, trees);
+        let stand = forest::Stand::with_views(all_models, model_levels, trees);
         (vec![Arc::new(SceneObject {
             geometry: Box::new(stand),
             medium: Box::new(Solid { m: Box::new(forest::PartsMaterial { parts }) }),
@@ -2234,8 +2246,14 @@ impl SceneFile {
             println!("A forest's \"lod\" needs the scene's camera: seeing every tree in full");
             return None;
         }
+        // The camera's eye; or along a camera path, its frames' eyes (the camera's `"views"`,
+        // the scene's camera usually the first), each a view of the forest (`forest::show_view`).
+        let mut eyes = vec![SceneFile::parse_vec3(&camera["location"])];
+        if let Some(views) = camera["views"].as_array() {
+            eyes = views.iter().map(SceneFile::parse_vec3).collect();
+        }
         Some(crate::procedural::forest::Lod {
-            eye: SceneFile::parse_vec3(&camera["location"]),
+            eyes,
             pixel_angle: angle.tan() / height,
             pixels,
             max_level: SceneFile::parse_int(&o["lod"]["max_level"], 12),

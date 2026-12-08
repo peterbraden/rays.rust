@@ -947,6 +947,24 @@ mod tests {
     }
 
     #[test]
+    fn test_a_plunge_pools_white_reaches_past_a_jumps_roller() {
+        // Where the jet's water leaves the pool along its floor it is a jump's inflow: as thick
+        // as the jet (b = q / V) and as fast. A hydraulic jump's roller, the white of its
+        // surface, is 8 (F1 - 1.5) inflow depths long (Hager, Bremen and Kawagoshi 1990, for
+        // F1 of 2.5 to 8 and somewhat beyond); a pool's white is whole over at least that, its
+        // bubbles surfacing past it, but not several times it in the pools a fall carves
+        // (a few metres).
+        for (discharge, width, height, depth) in [(1.5, 5., 5., 1.), (5., 5., 10., 2.), (5., 5., 20., 3.), (25., 5., 20., 5.)] {
+            let j = Jet::new(discharge, width, height);
+            let v = j.impact_speed();
+            let b = j.q / v;
+            let roller = 8. * (v / (G * b).sqrt() - 1.5) * b;
+            let whole = (0..2000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(depth, x, 0.) > 0.99).last().unwrap();
+            assert!(whole > roller && whole < 4. * roller, "{} {} {}: white {} roller {}", discharge, height, depth, whole, roller);
+        }
+    }
+
+    #[test]
     fn test_a_waterfalls_jet() {
         // 20 m³/s over a 10 m lip, falling 100 m.
         let j = Jet::new(20., 10., 100.);

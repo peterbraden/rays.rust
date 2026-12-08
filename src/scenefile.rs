@@ -1820,6 +1820,8 @@ impl SceneFile {
             for key in ["surface", "camera"] {
                 if spec.get(key).is_none() && o.get(key).is_some() { spec[key] = o[key].clone(); }
             }
+            // Its trees kept where the ecosystem says (`tree_cache`).
+            if kind == "forest" && spec.get("cache").is_none() && o.get("cache").is_some() { spec["cache"] = o["cache"].clone(); }
             if spec.get("seed").is_none() { spec["seed"] = Value::from(seed.wrapping_mul(31).wrapping_add(k as u64 + 1)); }
             let began = web_time::Instant::now();
             let given = spec.clone();
@@ -5567,6 +5569,21 @@ impl SceneFile {
         manifests
     }
 
+    /// Give every forest and ecosystem of the scene file `doc` that doesn't name a `"cache"`
+    /// the directory `dir` (`"cache": false` keeps one without): its trees, once grown and
+    /// simplified to their levels of detail, are kept there and read back by the next run
+    /// (`procedural::tree_cache`), which renders the same. Returns how many it gave one.
+    pub fn default_forest_caches(doc: &mut Value, dir: &str) -> usize {
+        let mut given = 0;
+        for o in doc["objects"].as_array_mut().into_iter().flatten() {
+            if matches!(o["type"].as_str(), Some("forest" | "ecosystem")) && o.get("cache").is_none() {
+                o["cache"] = Value::from(dir);
+                given += 1;
+            }
+        }
+        given
+    }
+
     pub fn from_file(filename: &str, overrides: &Overrides) -> Scene {
         let doc = SceneFile::read_document(filename).unwrap_or_else(|e| panic!("{}", e));
         SceneFile::from_value_overridden(doc, overrides)
@@ -5576,6 +5593,18 @@ impl SceneFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Forests and ecosystems without a cache are given one; one that names its own, or none
+    /// (`false`), keeps it.
+    #[test]
+    fn test_forests_are_given_a_cache() {
+        let mut doc = serde_json::json!({ "objects": [
+            { "type": "forest" }, { "type": "forest", "cache": "mine" }, { "type": "forest", "cache": false },
+            { "type": "ecosystem" }, { "type": "sphere" } ] });
+        assert_eq!(SceneFile::default_forest_caches(&mut doc, "here"), 2);
+        let caches: Vec<&Value> = doc["objects"].as_array().unwrap().iter().map(|o| &o["cache"]).collect();
+        assert_eq!(caches, [&Value::from("here"), &Value::from("mine"), &Value::Bool(false), &Value::from("here"), &Value::Null]);
+    }
     use crate::ray::Ray;
 
     #[test]

@@ -8027,7 +8027,7 @@
           "name": "cache",
           "kind": "string",
           "default": null,
-          "doc": "A directory to keep each distinct tree's levels of detail, and where the trees stand, in, read back instead of growing and placing them again."
+          "doc": "A directory to keep each distinct tree's levels of detail, and where the trees stand, in, read back instead of growing and placing them again. The command line gives a forest without one .forest-cache beside the scene file; false keeps none."
         },
         {
           "name": "autumn",

@@ -157,6 +157,16 @@ impl Placed {
         }
     }
 
+    /// Its bits, to tell placements apart.
+    fn key(&self) -> [u32; 7] {
+        [self.at[0].to_bits(), self.at[1].to_bits(), self.at[2].to_bits(), self.cos.to_bits(), self.sin.to_bits(), self.scale.to_bits(), self.model]
+    }
+
+    fn from_key(k: &[u32; 7]) -> Placed {
+        let f = f32::from_bits;
+        Placed { at: [f(k[0]), f(k[1]), f(k[2])], cos: f(k[3]), sin: f(k[4]), scale: f(k[5]), model: k[6] }
+    }
+
     /// Which of its stand's models this places.
     pub fn model(&self) -> usize {
         (self.model & !MIRROR) as usize
@@ -295,10 +305,22 @@ impl Stand {
     /// A stand of `models`, of the levels of detail `levels`, seen as each of `views`, each the
     /// trees placed for one frame of a camera path.
     pub fn with_views(models: Vec<Model>, levels: Vec<usize>, views: Vec<Vec<Placed>>) -> Stand {
+        use rayon::prelude::*;
         assert_eq!(models.len(), levels.len());
-        let views: Vec<View> = views.into_iter().map(|trees| {
+        // A tree's bounds, which its model's parts make from their inner boxes, are most of
+        // the cost of a view's BVH; along a camera path most trees keep their model from one
+        // view to the next, so each placement's are found once.
+        let bounds: std::collections::HashMap<[u32; 7], BBox> = if views.len() > 1 {
+            let distinct: std::collections::HashSet<[u32; 7]> = views.iter().flatten().map(Placed::key).collect();
+            let distinct: Vec<[u32; 7]> = distinct.into_iter().collect();
+            distinct.par_iter().map(|k| { let t = Placed::from_key(k); (*k, t.bounds(&models[t.model()])) }).collect()
+        } else {
+            Default::default()
+        };
+        let bounds_of = |t: &Placed| bounds.get(&t.key()).copied().unwrap_or_else(|| t.bounds(&models[t.model()]));
+        let views: Vec<View> = views.into_par_iter().map(|trees| {
             let primitives = trees.iter().map(|t| models[t.model()].primitives()).sum();
-            let (bvh, trees) = crate::bvh::Bvh::build(trees, |t| t.bounds(&models[t.model()]));
+            let (bvh, trees) = crate::bvh::Bvh::build(trees, bounds_of);
             View { bvh, trees, primitives }
         }).collect();
         let bounds = views.iter().filter(|v| !v.trees.is_empty())

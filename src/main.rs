@@ -329,6 +329,16 @@ struct ReportArgs {
     json: bool,
 }
 
+/// Give the scene's forests a cache of their trees, `.forest-cache` beside the scene file,
+/// where they don't name one (`SceneFile::default_forest_caches`).
+fn forest_cache(doc: &mut serde_json::Value, scene: &str) {
+    let dir = std::path::Path::new(scene).parent().unwrap_or(std::path::Path::new("")).join(".forest-cache");
+    let dir = dir.to_string_lossy();
+    if scenefile::SceneFile::default_forest_caches(doc, &dir) > 0 {
+        println!("- Forests' trees kept in {} (a forest's \"cache\": false for none)", dir);
+    }
+}
+
 /// rays raycast: quick previews from the realtime raycaster
 #[derive(Parser, Debug)]
 #[command(name = "rays raycast", about = "Quick previews from the realtime raycaster (src/raycaster.rs): one unbounced \
@@ -389,6 +399,7 @@ fn raycast(a: RaycastArgs) {
         // Every frame's eye, so forests build the levels each needs (`forest::Lod::eyes`).
         doc["camera"]["views"] = path.iter().map(|c| c["location"].clone()).collect();
     }
+    forest_cache(&mut doc, &a.scene);
     let build = Instant::now();
     let mut scene = scenefile::SceneFile::from_value_overridden(doc, &scenefile::Overrides { width: a.width, height: a.height, seed: None });
     println!("- Built in {:.1} s", build.elapsed().as_secs_f64());
@@ -510,6 +521,9 @@ fn main() {
     }
     // What the render's saved state is keyed by: the scene, in whatever format it was read.
     let contents = doc.to_string();
+    // Forests keep their trees beside the scene unless it says otherwise; a render is the same
+    // either way, so the render's key, `contents`, is the scene as written.
+    forest_cache(&mut doc, &args.scene);
     let mut s = scenefile::SceneFile::from_value_overridden(doc, &scenefile::Overrides {
         width: args.width,
         height: args.height,

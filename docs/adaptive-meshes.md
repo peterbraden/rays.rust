@@ -88,9 +88,11 @@ and each frame shows its own (the camera's `"views"`):
         --shading lod --frames 36 --dolly 0.12 --orbit 50 -o forest-lod.gif
 
 The levels are chosen for the preview's pixels (`--width`, `--height`), as a render of that
-size would choose them. For `forest-aerial`, 36 frames took a minute to build (2 million
-primitives for the scene's own camera, 26 million for every frame's levels: the last frames
-see the nearest trees in full) and 0.5 s a frame at 480 by 270 on four cores.
+size would choose them. For `forest-aerial`, 36 frames took 81 s to build the first time (2
+million primitives for the scene's own camera, 26 million for every frame's levels: the last
+frames see the nearest trees in full) and 12 s once its trees were kept in the forest's cache
+(`.forest-cache` beside the scene, by default, 1.9 GB for this path), then 0.45 s a frame at
+480 by 270 on four cores.
 
 ## A test: a forest from the air
 

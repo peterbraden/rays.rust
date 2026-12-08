@@ -290,7 +290,9 @@ impl GpuRenderer {
             clock = now;
         };
         #[allow(unused_mut)]
-        let Buffers { mut params, prims, prim_records, nodes, materials, lights, mut tables, hosts: any_host, unported, origin, .. } = Buffers::build(s, flat)?;
+        let built = Buffers::build(s, flat)?;
+        let prim_records = built.records();
+        let Buffers { mut params, prims, nodes, materials, lights, mut tables, hosts: any_host, unported, origin, .. } = built;
         // A kernel can't stop for the host in the midst of a shadow ray.
         if !unported.is_empty() {
             // (By kind, how many, then the first few by name.)
@@ -1556,13 +1558,14 @@ mod tests {
             let count = (b.params.counts.x + b.params.counts.y) as usize;
             assert_eq!(count, spheres + planes);
             // Every primitive on its own is a scene the traversal searches in full.
+            let records = b.records();
             let alone: Vec<(Params, Vec<pathtrace::glam::Vec4>, Vec<GpuNode>)> = (0..count).map(|i| {
                 let plane = i >= b.params.counts.x as usize;
                 let mut params = b.params;
                 params.counts.x = if plane { 0 } else { 1 };
                 params.counts.y = if plane { 1 } else { 0 };
                 let nodes = gpu_nodes(&if plane { vec![] } else { vec![(flat.bvh.export()[0].0, 0, 1)] }).unwrap();
-                (params, pathtrace::pack_prims(&[b.prim_records[i]]), nodes)
+                (params, pathtrace::pack_prims(&[records[i]]), nodes)
             }).collect();
             for _ in 0..400 {
                 let ro = Vec3::new(next() as f32 * 30. - 15., next() as f32 * 30. - 15., next() as f32 * 30. - 15.);
@@ -1639,7 +1642,7 @@ mod tests {
             pathtrace::stats::time_traversal(false);
             pathtrace::stats::take();
             let short = name.rsplit('/').next().unwrap().trim_end_matches(".json");
-            println!("{:<16} {:>9} {:>9} {:>10} {:>10.1} {:>10.1}   (tree {} levels deep; max depth {}, {:.0}% of path-rounds live, traversal {:.0}% of the time)", short, b.prim_records.len(), b.nodes.len(), total_rays,
+            println!("{:<16} {:>9} {:>9} {:>10} {:>10.1} {:>10.1}   (tree {} levels deep; max depth {}, {:.0}% of path-rounds live, traversal {:.0}% of the time)", short, b.records().len(), b.nodes.len(), total_rays,
                 boxes as f64 / total_rays as f64, prims as f64 / total_rays as f64, bvh_depth(&flat.bvh.export()), b.params.dims.w, 100. * live_share, 100. * traversal_share);
         }
     }

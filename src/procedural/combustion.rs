@@ -644,9 +644,20 @@ impl Combustion {
         // itself, mixed by volume, weighs the light hot gas as much as the dense cold, and
         // the advection's smoothing would make heat: several times the fire's own.
         let deficit = Field { data: self.heat.data.par_iter().map(|e| { let e = e.max(0.); e / (AMBIENT + e) }).collect(), ..self.heat.clone() };
-        let [fuel, oxygen, mut heat, soot] = [&self.fuel, &self.oxygen, &deficit, &self.soot].map(|f| self.advect_traced(f, &traced));
+        // The gases likewise mix by their mass in a volume, their share by volume times the
+        // gas's density, 1 - q: mixed by volume share alone, hot vapour meeting cold air would
+        // be weighed as much as the dense air and its fuel multiplied (equal volumes of fuel at
+        // 1000 K and air at 290 K mix to 450 K, half fuel by volume: 2.2 times the fuel).
+        let by_mass = |f: &Field| Field { data: f.data.par_iter().zip(&deficit.data).map(|(f, q)| f * (1. - q)).collect(), ..f.clone() };
+        let [fuel, oxygen, soot] = [&self.fuel, &self.oxygen, &self.soot].map(|f| self.advect_traced(&by_mass(f), &traced));
+        let mut heat = self.advect_traced(&deficit, &traced);
+        let by_volume = |mut f: Field| {
+            f.data.par_iter_mut().zip(&heat.data).for_each(|(f, q)| *f /= 1. - q.min(0.999));
+            f
+        };
+        let [fuel, oxygen, soot] = [fuel, oxygen, soot].map(by_volume);
         heat.data.par_iter_mut().for_each(|q| *q = AMBIENT * *q / (1. - q.min(0.999)));
-        let [mut fuel, mut oxygen, mut heat, mut soot] = [fuel, oxygen, heat, soot];
+        let [mut fuel, mut oxygen, mut soot] = [fuel, oxygen, soot];
         // Inside a solid fuel: no gas, the wood as hot as the vapour it gives off.
         let wood = self.params.source_temperature - AMBIENT;
         for (n, _) in self.solid.iter().enumerate().filter(|(_, s)| **s) {

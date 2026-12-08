@@ -700,6 +700,9 @@ fn main() {
     if rc.samples_rendered > 0 {
         save_state(&state_path, &rc.encode_state(key));
     }
+    if let Some(diced) = rays::shapes::displaced::diced_summary() {
+        println!("- {}", diced);
+    }
     if s.render.adaptive.is_some() {
         println!("- {:.1} samples per pixel on average, from {} to {}; more can be added with --add-samples",
             rc.mean_samples(), rc.min_samples(), rc.max_samples());

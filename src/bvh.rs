@@ -516,7 +516,6 @@ impl BinaryBvh {
         (cost, leaves)
     }
 
-    #[cfg(test)]
     /// The nearest hit at least `min` and less than `max` along the ray, with the index of the
     /// item hit. `hit(i, best)` intersects the ray with item `i`; `best` is the distance of the
     /// nearest hit so far, which an item may use to give up early. Hits outside `[min, best)` are
@@ -535,7 +534,6 @@ impl BinaryBvh {
         })
     }
 
-    #[cfg(test)]
     /// As `nearest`, but `leaf(items, best)` searches a whole leaf's items at once (as
     /// `triangle::may_hit` does, several at a time), returning the nearest hit among them in
     /// `[min, best)`.

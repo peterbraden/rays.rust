@@ -3073,6 +3073,36 @@ Left, by what they would recover:
   vertices 4.20, 3.78 and 3.02 million of 4.40, the renders 10.7, 10.8 and 12.2 s (the timings
   noisy under memory pressure). Below 8 pixels too few triangles leave the host to show; at 8 to
   16 the error is a bias, which more samples don't remove. The limit stays at 2 pixels.
+- Baked only where camera rays meet it (`flat::plan_bake`, `bake_seen`: 2 x 2 rays a pixel
+  through the scene's tree once it is built, the triangles they meet and those sharing a corner;
+  `RAYS_BAKE_ALL=1` for all in view): a full-scale landscape from 250 m (aerial, 480 x 270, 8
+  samples) baked 0.95 of the 3.27 million vertices in its view, most of the rest hidden behind
+  ridges or under nearer patches: flattening 110 s against 245 (the baking 62 against 197), a
+  peak of 8.47 GB against 8.91, the render 8.1 s against 5.3, its paths' later vertices shaded at
+  their hits (151 thousand host vertices against 60). Shading every hit (`RAYS_SHADE_AT_HITS=1`):
+  flattening 42 s, the render 27.5 s.
+- But there, baked ground is far from the same picture: against shading every hit, a block RMS
+  of 11.9 levels and 6.1 brighter (baking where seen, 11.4 and 5.7, a little nearer, since its
+  paths' later vertices are shaded at their hits). Not baking itself: the host shading the same
+  covers (`LandscapeMedium::scatter_covered`) was 2.8 from shading every hit. The kernels'
+  `ground_material` lacked what the host drew on bare rock at shading time: its weathering and
+  lichen (darker by a fifth over most rock), its facets (`rough_rock`) and Oren and Nayar's
+  roughness. Now the weathering, lichen and facets are baked into each vertex's cover
+  (`Ground::bake`: a factor on the albedo, and the facets' tilt added to the material's), and the
+  kernels' diffuse lobe takes a roughness (`pathtrace::Lobe::sigma`, the ground's
+  `GROUND_DIFFUSE_SIGMA`; `test_the_kernels_oren_nayar_is_the_renderers`): baked 2.7 from every
+  hit and 1.1 darker (where seen, 2.6 and 1.0), the rest what interpolating vertices 2 pixels
+  apart smooths of the rock's texture.
+- Baking where seen left the paths' later vertices on the ground no camera ray met to the host:
+  the render half as long again. Now every other triangle of the ground is baked coarsely, for
+  paths after a diffuse or glossy bounce only (`flat::COVER_COARSE` on its first corner; a sharp
+  path, from the camera or through glass or water, shades it at its hit, `pathtrace::shade`,
+  `FlatScene::covered_at`): one cover a cell of a grid `COARSE_CELL` (4) triangles' longest edges
+  wide, from one evaluation of the cover (`Medium::bake_coarse_at`, `COARSE_BAKE_SAMPLES`). On the
+  aerial landscape (same run, 480 x 270, 8 samples): 156 thousand coarse covers in 1.7 s (a cover
+  a vertex was 4.1 million in 24 s, for the same render); host vertices 257 thousand to 24, the
+  render 8.1 s to 3.5, flattening 70.6 s to 73.5, the peak 8.44 GB to 8.53; the picture the same
+  (block RMS 0.20 between them; 2.66 from shading every hit). `RAYS_COARSE_BAKE=0` for none.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
 

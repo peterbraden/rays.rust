@@ -280,6 +280,11 @@ impl Geometry for Transform {
         self.item.uv(&self.inverse.transform_point(&Point3::from(*p)).coords, face)
     }
 
+    fn bump_map(&self, face: u32) -> Option<crate::shapes::geometry::BumpMap> {
+        let b = self.item.bump_map(face)?;
+        Some(crate::shapes::geometry::BumpMap { to_world: self.normal_matrix * b.to_world, ..b })
+    }
+
     fn undisplaced(&self, p: &Vector3<f64>, face: u32) -> Option<crate::shapes::geometry::Undisplaced> {
         let u = self.item.undisplaced(&self.inverse.transform_point(&Point3::from(*p)).coords, face)?;
         Some(crate::shapes::geometry::Undisplaced {

@@ -42,6 +42,12 @@ pub trait Medium : Sync{
     fn bake_at(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::material::model::Covered> {
         self.material_at(i.point).bake(i, s).map(crate::material::model::Covered::bare)
     }
+    /// `bake_at` more cheaply, for paths after a diffuse or glossy bounce only, which see a
+    /// vertex's cover blurred over their wide footprint (`flat::bake_seen`'s coarse bake):
+    /// by default the same.
+    fn bake_coarse_at(&self, i: &crate::intersection::Intersection, s: &crate::scene::Scene) -> Option<crate::material::model::Covered> {
+        self.bake_at(i, s)
+    }
     /// What the kernels need to shade this medium's surface from its vertices' covers
     /// (`bake_at`), if they can. By default bare all over, with no snow, ice or water, which
     /// the kernels then read only the bare parameters of (`pathtrace::ground_material`): any
@@ -49,7 +55,7 @@ pub trait Medium : Sync{
     /// at its vertices where they are near enough; a landscape's ground says more.
     fn ground(&self) -> Option<crate::material::model::GroundExport> {
         let black = crate::color::Color::black();
-        Some(crate::material::model::GroundExport { snow: [black; 2], ice: [black; 2], ice_index: 1.31, ice_roughness: [1.; 2], water: None })
+        Some(crate::material::model::GroundExport { snow: [black; 2], ice: [black; 2], ice_index: 1.31, ice_roughness: [1.; 2], water: None, diffuse_sigma: 0. })
     }
     /// Shade the hit `i` from what covers it, `c`, interpolated from its triangle's vertices
     /// (`bake_at`), rather than by its material there; None to shade it by its material.

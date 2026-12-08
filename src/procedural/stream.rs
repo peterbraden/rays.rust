@@ -1214,16 +1214,40 @@ impl StreamWater {
 
     fn water(&self, p: &Vector3<f64>) -> crate::ocean::PhysicalOcean {
         let q = self.to_reach.transform_point(&crate::na::Point3::from(*p));
-        let (h, u, v) = self.flow.at(q.x, q.z);
-        let froude = if h > 1e-3 { (u * u + v * v).sqrt() / (G * h).sqrt() } else { 0. };
-        // Rougher where it is aerated: bubbles bursting and the churn that brought them break
-        // the surface (a model choice in its measure).
-        let churned = 0.15 * self.whiteness(q.x, q.z);
+        let energy = self.flow.field_at(&self.flow.energy, q.x, q.z);
+        // The eddies smaller than the relief's (`RELIEF_OCTAVES` of them from `eddy`) tilt the
+        // surface below the mesh: their slopes as the microfacets'.
+        let smallest = self.eddy / 2f64.powi(RELIEF_OCTAVES as i32);
         crate::ocean::PhysicalOcean {
-            water: self.body, roughness: (0.0005 + 0.02 * froude * froude + churned).min(0.25), center: None,
+            water: self.body, roughness: STILL_SLOPE + unresolved_slope(energy, self.eddy, smallest), center: None,
             absorption: Some(self.attenuation), foam: None, surf: None,
         }
     }
+}
+
+/// The mean square slope of still water's surface: the faintest ripples of the air over it.
+const STILL_SLOPE: f64 = 5e-4;
+/// Water's surface tension over its density, m³/s².
+const TENSION: f64 = 7.3e-5;
+
+/// The mean square slope (`PhysicalOcean::roughness`) that eddies smaller than `from` metres
+/// give a surface over turbulence of energy `energy` (m²/s²) whose largest eddies are `size`
+/// metres across. An eddy of size ℓ moves at u² = k (ℓ / L)^(2/3) (Kolmogorov's inertial
+/// range), heaving the surface by u² over what restores it, gravity and surface tension,
+/// g + (σ / ρ) κ² (κ = 2π / ℓ), so that it slopes by κ η, up to one, past which the surface
+/// breaks; the octaves of eddies down to a millimetre add their squares. (Tension flattens the
+/// smallest: below a centimetre or so they add little.)
+pub fn unresolved_slope(energy: f64, size: f64, from: f64) -> f64 {
+    let mut sum = 0.;
+    let mut l = from;
+    while l > 1e-3 {
+        let kappa = std::f64::consts::TAU / l;
+        let u2 = energy.max(0.) * (l / size.max(l)).powf(2. / 3.);
+        let slope = (kappa * u2 / (G + TENSION * kappa * kappa)).min(1.);
+        sum += slope * slope;
+        l /= 2.;
+    }
+    sum
 }
 
 impl crate::material::model::MaterialModel for StreamWater {
@@ -1416,6 +1440,22 @@ mod tests {
         assert!(lee_train(a, 0.05, 1., 1e-4).is_none());
         // Nearer critical, the wake widens.
         assert!(lee_train(a, h, 1.5, 1e-4).unwrap().3 > spread);
+    }
+
+    #[test]
+    fn test_turbulence_roughens_the_surface_below_the_mesh() {
+        // Still water: no slope from turbulence.
+        assert_eq!(unresolved_slope(0., 0.15, 0.02), 0.);
+        // A glassy tongue (k / g of a tenth of a millimetre) is nearly a mirror; a churned pool
+        // (k / g of a centimetre) rougher than a gale's sea (Cox and Munk's 0.05), near
+        // breaking; the most turbulent, broken, no rougher than slopes of one at every octave.
+        let glassy = unresolved_slope(1e-3, 0.15, 0.02);
+        let churned = unresolved_slope(0.1, 0.15, 0.02);
+        assert!(glassy < 2e-3, "{}", glassy);
+        assert!(churned > 0.05 && churned < 0.5, "{}", churned);
+        assert!(unresolved_slope(100., 0.15, 0.02) <= 5.);
+        // Surface tension holds the smallest eddies: the millimetre octaves add little.
+        assert!(unresolved_slope(0.1, 0.15, 0.004) < 0.2 * churned);
     }
 
     #[test]

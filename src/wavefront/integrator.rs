@@ -214,7 +214,7 @@ impl pathtrace::HostShapes for Kernels<'_> {
     }
 
     fn sample_light(&self, prim: u32, org: Vec3, u: [f32; 3]) -> (Vec3, Vec3, f32) {
-        let listed = self.flat.prims.len() + self.flat.planes.len();
+        let listed = self.flat.prim_count() + self.flat.planes.len();
         let Some((light, _)) = (prim as usize).checked_sub(listed).and_then(|k| self.flat.shapes.get(k)) else { return (Vec3::ZERO, Vec3::ZERO, 0.) };
         let f64s = |v: Vec3| Vector3::new(v.x as f64, v.y as f64, v.z as f64);
         let f32s = |v: &Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
@@ -408,6 +408,7 @@ impl<'a> Kernels<'a> {
     // (Never inlined: a profiler collects inside it, `--toggle-collect=*Kernels*batch*`.)
     #[inline(never)]
     fn batch<M: pathtrace::Media>(&self, wanted: &[(u32, u32, u32)]) -> (Vec<(u32, Color, u64)>, f64, Stats) {
+        let _tracing = crate::path::Batch::begin();
         if self.flat.all_host {
             return self.batch_host(wanted);
         }
@@ -415,7 +416,7 @@ impl<'a> Kernels<'a> {
         let (s, flat) = (self.s, self.flat);
         let host_shapes = &self.buffers.host_shapes;
         let scene = self.buffers.scene(if host_shapes.is_empty() && flat.host_emitters == 0 { None } else { Some(self) });
-        let listed = flat.prims.len() + flat.planes.len();
+        let listed = flat.prim_count() + flat.planes.len();
         // Each stage's batch is counted and timed (`scheduler::Stats`): two clock readings a
         // stage a round, against thousands of paths.
         let mut stats = Stats::default();
@@ -560,7 +561,7 @@ impl Kernels<'_> {
         let (s, flat) = (self.s, self.flat);
         let origin = self.buffers.origin;
         let scene = self.buffers.scene(Some(self));
-        let listed = flat.prims.len() + flat.planes.len();
+        let listed = flat.prim_count() + flat.planes.len();
         let mut stats = Stats::default();
         let mut clock = web_time::Instant::now();
         let mut lap = |stats: &mut Stats, stage: Stage, items: usize| {
@@ -843,7 +844,7 @@ pub struct HostVertex {
 pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, sampler: crate::sobol::SampleState) {
     // A shape the host intersects is the host's to shade whatever its material; else a
     // material that isn't data.
-    let listed = flat.prims.len() + flat.planes.len();
+    let listed = flat.prim_count() + flat.planes.len();
     let o = if let Some(k) = flat.shape_of(hit.prim) {
         &flat.shapes[k].0
     } else if let FlatMaterial::Host { object } = flat.hit_material(hit.prim) {
@@ -892,7 +893,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     // sunlight: `volume::without_probes`.)
     // (And it chooses lights as they do: `scene::without_light_bvh`; unless every vertex is
     // the host's, which counts the lights it hits by the scene's own choice.)
-    let mut bounce = || crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point)).flatten().as_ref(), v.defer));
+    let mut bounce = || crate::volume::without_probes(|| host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point, v.specular)).flatten().as_ref(), v.defer));
     let mut deferred = if flat.all_host { bounce() } else { crate::scene::without_light_bvh(bounce) };
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
@@ -1068,7 +1069,7 @@ pub mod tests {
         let flat = FlatScene::build(&far).unwrap();
         let world = crate::kernels::Buffers::build_at(&far, &flat, &Vector3::zeros()).unwrap();
         let local = crate::kernels::Buffers::build(&far, &flat).unwrap();
-        let fine = |b: &crate::kernels::Buffers| b.prim_records.iter().filter(|p| p.info.x == pathtrace::PRIM_TRIANGLE)
+        let fine = |b: &crate::kernels::Buffers| b.records().iter().filter(|p| p.info.x == pathtrace::PRIM_TRIANGLE)
             .any(|p| (p.v0.x.fract() != 0. && (p.v0.x * 2.).fract() != 0.) || (p.v1.x * 2.).fract() != 0. || (p.v2.x * 2.).fract() != 0.);
         assert!(fine(&local) && !fine(&world));
     }
@@ -1624,6 +1625,51 @@ pub mod tests {
                 assert!((a[t][ch] - b[t][ch]).abs() < 0.03 * b[t][ch] + 1e-3, "tile {} channel {}: wavefront {} vs path {}", t, ch, a[t][ch], b[t][ch]);
             }
         }
+    }
+
+    /// The host's vertices on triangles read from the kernels' packed buffer
+    /// (`FlatScene::share_prims`: single precision about the camera) render the picture they
+    /// did from the f64 primitives, far from the world's origin: a host-shaded box and a
+    /// terrain, lit by an area light whose density the host weighs (`light_pdf`).
+    #[test]
+    fn test_shared_primitives_render_the_same_picture() {
+        let s = SceneFile::from_string(r#"{
+            "width": 24, "height": 16, "max_depth": 4, "background": [0.1, 0.12, 0.15],
+            "camera": { "location": [3000, 1.4, -4], "lookat": [3000, 0.5, 0], "up": [0, 1, 0], "angle": 0.7 },
+            "materials": {
+                "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] },
+                "L": { "type": "diffuse-light", "color": [1, 0.9, 0.8], "intensity": 8 },
+                "C": { "type": "checker", "colors": [[0.9, 0.9, 0.2], [0.1, 0.2, 0.8]], "scale": [6, 6] }
+            },
+            "objects": [
+                { "type": "terrain", "material": "C",
+                  "heightmap": { "type": "noise", "min": [2996, -4], "max": [3004, 4], "cell_size": 0.25, "amplitude": 0.3, "scale": 3, "seed": 3 } },
+                { "type": "box", "min": [2999.4, 0, -0.4], "max": [3000.2, 0.9, 0.4], "material": "C" },
+                { "type": "quad", "points": [[2998.5, 2.5, -1], [3000.5, 2.5, -1], [2998.5, 2.5, 1], [3000.5, 2.5, 1]], "material": "L" },
+                { "type": "sphere", "location": [3001, 0.6, 0.2], "radius": 0.3, "material": "F" }
+            ]
+        }"#.to_string());
+        let n = 64;
+        let image = |share: bool| {
+            let mut flat = FlatScene::build(&s).unwrap();
+            let buffers = Buffers::build(&s, &flat).unwrap();
+            if share {
+                flat.share_prims(buffers.prims.clone(), buffers.origin);
+                assert!(flat.prims.is_empty());
+            }
+            let kernels = Kernels::with(&s, &flat, buffers);
+            let mut sum = vec![Color::black(); s.image.width * s.image.height];
+            for k in 0..n {
+                for (a, b) in sum.iter_mut().zip(kernels.pass(k).0) {
+                    *a = *a + b;
+                }
+            }
+            sum
+        };
+        let (own, shared) = (image(false), image(true));
+        let total = |i: &[Color]| i.iter().map(|c| c.rgb.sum()).sum::<f64>();
+        let differs = own.iter().zip(&shared).map(|(a, b)| (a.rgb - b.rgb).abs().sum()).sum::<f64>();
+        assert!(total(&own) > 0. && differs <= 1e-3 * total(&own), "{} of {} differs", differs, total(&own));
     }
 
     /// Instances (`FlatScene::instances`): a scatter's copies of a few boulders are kept as

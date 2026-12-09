@@ -74,6 +74,17 @@ def moves(lines):
     return out
 
 
+def move_notes(moves):
+    """[(x, letter, note)]: each move a letter to mark it on the plot and a note to list
+    beneath it, since notes beside adjacent lines overlap."""
+    out = []
+    for i, (x, changes) in enumerate(sorted(moves.items())):
+        note = ", ".join(f"{n} to {INTEGRATORS[b][0]}" + ("" if a == "path-tracer" else f" from {INTEGRATORS[a][0]}")
+                         for (a, b), n in sorted(changes.items(), key=lambda c: -c[1]))
+        out.append((x, chr(ord("a") + i % 26), note))
+    return out
+
+
 POWERS = {"sqrt": 1 / 2, "cbrt": 1 / 3}
 
 
@@ -158,26 +169,27 @@ def plot(args):
                         color=colour[scene], fillstyle=fill, markerfacecoloralt="white", alpha=alpha,
                         **({"markerfacecolor": "white"} if fill == "none" else {}))
     scale_axis(ax, args.scale)
-    for x, changes in sorted(moves(lines).items()):
+    notes = move_notes(moves(lines))
+    for x, letter, _ in notes:
         ax.axvline(x - 0.5, color="grey", linestyle=":", linewidth=1)
-        text = ", ".join(f"{n} to {INTEGRATORS[b][0]}" + ("" if a == "path-tracer" else f" from {INTEGRATORS[a][0]}")
-                         for (a, b), n in sorted(changes.items(), key=lambda c: -c[1]))
-        ax.text(x - 0.45, 0.99, text, transform=ax.get_xaxis_transform(), rotation=90, va="top",
-                ha="left", fontsize=7, color="dimgrey")
+        ax.text(x - 0.5, 1.0, letter, transform=ax.get_xaxis_transform(), va="bottom", ha="center",
+                fontsize=7, color="dimgrey")
     ax.set_xticks(range(len(labels)), list(labels.values()), rotation=90, fontsize=7)
     ax.set_xlim(-0.5, len(labels) - 0.5)
+    listed = "; ".join(f"{letter} {note}" for _, letter, note in notes)
     ax.set_xlabel("renderer version (first commit and its date; commits changing only scripts or statistics share one;"
-                  " * dirty)", fontsize=8)
+                  " * dirty); bars: ±1 s.d. of the runs"
+                  + (f"\ndotted lines, scenes moving between integrators: {listed}" if notes else ""),
+                  fontsize=8, wrap=True)
     what = {"trace_s": "render time less the GPU's setup", "render_s": "render time",
             "device_s": "time in the GPU's stages", "setup_s": "GPU setup", "shader_s": "shader compilation",
             "wall_s": "wall time", "build_s": "build time"}[args.metric]
-    ax.set_ylabel(("fraction of the line's first measurement" if args.relative
-                   else f"{what}, s" + (f" (on {ref}'s scale)" if args.normalise else ""))
-                  + "; bars: ±1 s.d. of the runs", fontsize=8)
+    ax.set_ylabel("fraction of the line's first" if args.relative
+                  else f"{what}, s" + (f" (on {ref}'s scale)" if args.normalise else ""), fontsize=8)
     ax.grid(True, which="major", alpha=0.3)
     ax.set_title(f"{args.kind if args.kind != 'any' else 'all'} measurements: "
                  + what + (" by commit, relative to the first" if args.relative else " by commit") + ", "
-                 f"{len(scenes)} scenes on {len(machines)} machines", fontsize=10)
+                 f"{len(scenes)} scenes on {len(machines)} machines", fontsize=10, pad=12)
     # One legend under the plot, so the picture is 1000 pixels wide however many commits it shows.
     handles = [Line2D([], [], color=colour[sc], linewidth=3) for sc in scenes]
     names = list(scenes)

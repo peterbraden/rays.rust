@@ -7,7 +7,8 @@ Status: a working document. Sections 1 to 8 are the original workstreams, severa
 built (the wavefront integrator, flare, spectral rendering and more: `CLAUDE.md` lists what
 exists); sections 12 onwards are current (the GPU path, the scheduler, the world from one
 seed, one renderer on either device, render reports, and water in section 24), each saying
-what is done, with measurements, and what is next.
+what is done, with measurements, and what is next; section 28 is a review of the codebase
+(November 2026), its bugs and architecture, every item pending a decision.
 
 
 ## Process
@@ -3072,8 +3073,79 @@ Left, by what they would recover:
   vertices 4.20, 3.78 and 3.02 million of 4.40, the renders 10.7, 10.8 and 12.2 s (the timings
   noisy under memory pressure). Below 8 pixels too few triangles leave the host to show; at 8 to
   16 the error is a bias, which more samples don't remove. The limit stays at 2 pixels.
+- Baked only where camera rays meet it (`flat::plan_bake`, `bake_seen`: 2 x 2 rays a pixel
+  through the scene's tree once it is built, the triangles they meet and those sharing a corner;
+  `RAYS_BAKE_ALL=1` for all in view): a full-scale landscape from 250 m (aerial, 480 x 270, 8
+  samples) baked 0.95 of the 3.27 million vertices in its view, most of the rest hidden behind
+  ridges or under nearer patches: flattening 110 s against 245 (the baking 62 against 197), a
+  peak of 8.47 GB against 8.91, the render 8.1 s against 5.3, its paths' later vertices shaded at
+  their hits (151 thousand host vertices against 60). Shading every hit (`RAYS_SHADE_AT_HITS=1`):
+  flattening 42 s, the render 27.5 s.
+- But there, baked ground is far from the same picture: against shading every hit, a block RMS
+  of 11.9 levels and 6.1 brighter (baking where seen, 11.4 and 5.7, a little nearer, since its
+  paths' later vertices are shaded at their hits). Not baking itself: the host shading the same
+  covers (`LandscapeMedium::scatter_covered`) was 2.8 from shading every hit. The kernels'
+  `ground_material` lacked what the host drew on bare rock at shading time: its weathering and
+  lichen (darker by a fifth over most rock), its facets (`rough_rock`) and Oren and Nayar's
+  roughness. Now the weathering, lichen and facets are baked into each vertex's cover
+  (`Ground::bake`: a factor on the albedo, and the facets' tilt added to the material's), and the
+  kernels' diffuse lobe takes a roughness (`pathtrace::Lobe::sigma`, the ground's
+  `GROUND_DIFFUSE_SIGMA`; `test_the_kernels_oren_nayar_is_the_renderers`): baked 2.7 from every
+  hit and 1.1 darker (where seen, 2.6 and 1.0), the rest what interpolating vertices 2 pixels
+  apart smooths of the rock's texture.
+- Baking where seen left the paths' later vertices on the ground no camera ray met to the host:
+  the render half as long again. Now every other triangle of the ground is baked coarsely, for
+  paths after a diffuse or glossy bounce only (`flat::COVER_COARSE` on its first corner; a sharp
+  path, from the camera or through glass or water, shades it at its hit, `pathtrace::shade`,
+  `FlatScene::covered_at`): one cover a cell of a grid `COARSE_CELL` (4) triangles' longest edges
+  wide, from one evaluation of the cover (`Medium::bake_coarse_at`, `COARSE_BAKE_SAMPLES`). On the
+  aerial landscape (same run, 480 x 270, 8 samples): 156 thousand coarse covers in 1.7 s (a cover
+  a vertex was 4.1 million in 24 s, for the same render); host vertices 257 thousand to 24, the
+  render 8.1 s to 3.5, flattening 70.6 s to 73.5, the peak 8.44 GB to 8.53; the picture the same
+  (block RMS 0.20 between them; 2.66 from shading every hit). `RAYS_COARSE_BAKE=0` for none.
 - So the ground leaves the host only with its colour evaluated at each hit: the cover's classes
   and the library materials' patterns in the kernels (the graph evaluator in `shared`).
+- Where the memory goes (aerial landscape, 9.85 million primitives; sizes from the
+  structures): the flat scene's f64 `Prim`s 1.58 GB, its tree 0.66, materials, faces, emitters
+  and covers 0.58; the kernels' packed primitives 1.27, their records unpacked 1.10 (for the
+  GPU's set-up; built by `collect` then grown, so reserved twice over, though the unwritten half
+  was never resident) and their nodes 0.75. On the CPU the records and the flat tree are dropped
+  once the buffers are built (`Layout::new`, `BinaryBvh::release` in `main.rs`), and the records
+  are sized before they are filled: the render's footprint 8.22 GB to 6.42, the picture the
+  same bit for bit. The peak (8.47 GB, while the buffers are built: the flat scene, the records
+  and the packed copy at once) was unchanged, so the primitives are now packed as they are made
+  (`pathtrace::pack_prim`, the sea's and bump maps' later changes made in the packed buffer) and
+  the records are unpacked from them only for the GPU's set-up (`Buffers::records`,
+  `pathtrace::unpack_prims`, exact: packing them again gives the buffer bit for bit): the
+  buffers' phase 7.82 GB to 6.77, the peak 8.47 to 7.83, the picture the same. Resident
+  memory sampled twice a second then showed the peak to be two spikes: the flat tree's build,
+  whose reordering of the primitives (184 bytes each, with their materials, faces and covers)
+  collected them into a copy (`bvh::permuted`), 5.2 GB to 7.6 for a second; and the kernels'
+  buffers, converting a copy of the flat tree. Items over 256 MB in all are now permuted in
+  place, cycle by cycle (`permuted_in_place`; the tree's phase 4.1 s to 6.0, sequential and
+  reading at random), the bounds and centroids freed first, and the kernels' nodes read from
+  the tree node by node (`gpu_nodes_by`, `BinaryBvh::node`): the peak 7.83 GB to 6.78-6.90, the
+  picture the same. The report's peak is the kernel's high-water mark (`VmHWM`), which caught
+  what sampling every half second missed: following it every 50 ms put the rest at the end of
+  flattening, where the primitives were unzipped from their tuples into a new `Vec` beside
+  them; now they are collected in the tuples' own allocation (std's in-place collect) and it
+  is shrunk. And glibc kept the dicing's freed memory, 0.6 GB, until `malloc_trim`, which the
+  command line now calls after flattening and after the buffers (`release_free_memory`). The
+  peak 6.88 GB to 6.37, the render's footprint 6.40 to 6.03; the peak is now the landscape's
+  dicing and the buffers, about even. In all, 8.54 GB to 6.37.
+- The f64 `Prim`s were the largest copy left (1.58 GB), read during the render only for the
+  host's refinement of hits, covers and lights' densities. On the CPU they are now given up
+  once the buffers are built (`FlatScene::share_prims`): the host reads triangles from the
+  kernels' packed buffer, shared by an `Arc` (`Buffers::prims`), in single precision about the
+  camera, as the kernels found them (`SharedPrims::prim`); the other primitives (spheres, bumped
+  triangles, instances, analytic shapes, whose exact data isn't all there) are kept as they
+  were, 986 of the landscape's 9.85 million. `FlatScene::prim` and `prim_count` read whichever
+  is held. The render's footprint 6.03 GB to 4.43, the peak unchanged (it is before);
+  `test_shared_primitives_render_the_same_picture` (a host-shaded terrain and box 3 km from
+  the world's origin under an area light: 2e-4 of 23 thousand apart), and at 1 sample a pixel
+  the landscape's picture differs in 8 of 130 thousand pixels; with every ground hit the
+  host's (`RAYS_SHADE_AT_HITS=1`, 4 samples) a mean FLIP of 0.0005 (RMSE 0.00013) from the f64
+  primitives'.
 
 ## 21. Host vertices' shadow rays traced on the device
 
@@ -3938,3 +4010,203 @@ Order: tiles (1) first, as both others are only checkable once a river is the sa
 cameras; then held trunks (2), measured by the test of rivers along coarser rivers tightened
 to the same course; then falls from the rock (3), measured by falls found the same at two
 levels and from two foci.
+
+
+## 29. Codebase review (November 2026)
+
+Status: **pending a decision, every item.** Nothing here is agreed or scheduled; each item
+waits for a decision to fix it, defer it or drop it. Found by reading the code (three
+reviewers over the render pipeline, scene input and the server, and the wavefront/GPU, plus
+`cargo clippy`), not by running anything; items marked *checked* were re-read against the
+code after the review. Line numbers are as of commit `c9f5369`.
+
+Since the review (master merged 30 November, at `3c2ae5d`; rechecked by reading, each item
+still pending a decision): the wavefront now renders everything and `trace`/`render_pixel`
+are the tests' reference only (section 15), so:
+- Bugs 3 and 5 no longer reach a render: the scene's `sampler` is ignored (the kernels always
+  use their Sobol' points); they apply only to `render_pixel` in tests. Whether to fix or
+  delete that code is the decision.
+- Bug 2 still applies: the kernels' batches reach `set_pixel` as sums, still NaN-zeroed there
+  with their full count.
+- Bugs 1, 4, 7, 8, 9, 10 and the smaller items read as before. `KEPT_OBJECTS` is now a
+  thread-local, but is still `take()`n and put back only at the end.
+- Architecture 6 is mostly settled: `trace` is now the reference the kernels are tested
+  against, not a second renderer.
+- Architecture 7 is mostly done: CI now runs the GPU tests on lavapipe and checks the library
+  for `wasm32-unknown-unknown`; clippy is still `-D errors`.
+- Architecture 1 to 3 have grown: 18 `thread_local!`s (item 1 since taken up), `Geometry` 34 methods,
+  `MaterialModel` 15, `scenefile.rs` 6,145 lines.
+
+### Bugs
+
+Each: what is known, the failure, and a suggested fix. All pending a decision.
+
+1. **The `serve` server builds any web page's scene** (pending a decision; *checked*).
+   `Handler::respond` (`src/server.rs`) only decides whether CORS headers are added; the
+   request is handled whatever its `Origin`. A page on any site can send a "simple"
+   `text/plain` POST to `127.0.0.1:8787/api/scene` without a preflight, and building a scene
+   writes files (`"map"`, `"planet_map"`, `"climate_map"` write PNGs to any path; `"cache"`
+   creates directories and JSON anywhere) and reads any file (meshes, textures). No `Host`
+   check, so DNS rebinding makes such a page same-origin. The body has no size limit, and a
+   scene's `width` × `height` is allocated unchecked (an abort `catch_unwind` can't stop);
+   variables referring to variables (`substitute_variables`) expand exponentially.
+   Suggested: refuse API requests whose `Origin` isn't allowed, require `application/json`,
+   check `Host`, cap the body and the image size; and see architecture item 8.
+2. **One NaN sample discards a whole pass, and infinities are kept** (pending a decision;
+   *checked*). `RenderContext::set_pixel` zeroes a NaN channel of a pass's summed samples
+   (`Color::ignore_nan`) yet adds the full count: with 4 samples a pass, one NaN throws away
+   3 good ones, biasing pixels dark and shifting their colour; the sum of squares likewise, so
+   adaptive sampling stops early on those pixels. An infinite sample makes the pixel infinite
+   for good, saved into `.accum`. Suggested: filter each sample in `render_pixel` before
+   summing, and count only those kept.
+3. **Resuming with the Stratified or ZSobol' sampler changes the picture** (pending a
+   decision; *checked*). Both lay out their samples from `supersamples`
+   (`Stratified::new(.., supersamples)`, ZSobol's `planned`), which `render_key` leaves out:
+   `--samples 8` then `--samples 64` mixes two layouts, neither stratified nor what an
+   uninterrupted render gives. Suggested: lay out by a fixed count (or one recorded in the
+   `.accum`), or key the state on `supersamples` for these samplers.
+4. **`lookat` equal to `location` renders black silently** (pending a decision; *checked*).
+   `Frame::look_at` normalises a zero vector; the guard replaces only `camx`, so every ray is
+   NaN (and item 2 turns them black). Suggested: refuse it when the scene is read.
+5. **ZSobol' indices are cut to 32 bits** (pending a decision). `src/sampler.rs` casts the
+   sample index to `u32`; 1080p at 2048 spp or 4K at 512 spp need 33 bits, so pixels share
+   points (correlated error, not blue noise). pbrt uses 64-bit indices.
+6. **Resumes aren't bit-identical at counts that aren't whole passes** (pending a decision).
+   A pass's samples are summed before adding to the pixel, so stopping at 5 and going on to
+   32 groups the additions differently (and with adaptive sampling, the counts can differ).
+   `test_resumed_render_is_identical` uses `samples_per_chunk: 1`, which hides it.
+7. **The scaled landscape's terrain cache** (pending a decision; *checked*).
+   `Simulation::run_cached` (`src/terrain/simulation.rs`): no format version in the key (old
+   terrain reused after the erosion code changes); `DefaultHasher`, not stable across Rust
+   releases; written straight to its final name (a killed run leaves a truncated file, which
+   is recomputed); and any snapshot with `years <= time.round()` is restored, so a cached
+   t=3000 serves `"time": 2999.6`. `world.rs` handles all of these; suggested: use it.
+8. **`Store::write_json` can rename a truncated file into place** (pending a decision).
+   `src/world.rs`: the `BufWriter`'s flush happens on drop, which ignores errors; on a full
+   disk the truncated temp file is renamed over the real one and recorded as done.
+   Suggested: `into_inner()`/`flush()` and check before the rename.
+9. **`build.rs` doesn't rerun when the generated shader files are deleted** (pending a
+   decision; *checked*). The `rerun-if-changed` list omits `src/gpu/pathtrace.{spv,wgsl,
+   spv.sources}`, so after `git clean -fdx` a `--features gpu` build fails until a file
+   under `shaders/` changes. Also `scripts/shader-sources.sh` hashes only `*.rs` and
+   `Cargo.toml`.
+10. **Hashes that change between Rust versions** (pending a decision). The `.accum` key
+    (`render_key`) and item 7's cache key use `DefaultHasher`; a toolchain update silently
+    starts saved renders afresh.
+11. **Smaller** (each pending a decision):
+    - NFF: `p 1e10` reserves that capacity before reading a vertex, and aborts
+      (`src/nff.rs`, `count()`); bound it by the tokens left.
+    - A panic while building a scene drops every kept object (`KEPT_OBJECTS` is `take()`n in
+      `parse_objects_indexed` and put back only at the end), so each typo in the editor
+      forces a full rebuild.
+    - World pictures are drawn only `if !path.exists()`, straight to the final name, so one
+      interrupted mid-write is never redrawn (`world.rs`, `Builder::picture`).
+    - The GPU encodes `max_depth + 1` rounds per block whatever is alive; a large `max_depth`
+      makes the rounds and readback buffers exceed WebGPU's limits, unchecked before
+      `create_buffer`. No demo scene is affected.
+    - `--width 0` / `--height 0` reach NaN progress messages and a failed PNG write.
+    - `sample_area_light_with` (`material/functions.rs`) ignores the light BVH; dead now, but
+      wrong MIS weights for a future caller. Remove it or route it through
+      `sample_lights_with`.
+    - `src/gpu/mod.rs`'s module doc still says the GPU uses independent random numbers, not
+      Sobol' points.
+    - 57 clippy warnings, all style.
+
+Checked and sound: MIS weights, the light BVH's pmf against its sampling, the sun disc's
+pdf, Russian roulette and its agreement between `trace` and the kernels, the host/shader
+struct layouts, the GPU queues' capacity and 32-bit slot indexing, the static file handler's
+path traversal, the `.accum` write (temp file and rename), the `world.rs` stage keys, and
+`schema.json` against the parser's defaults.
+
+### Architecture
+
+Each: what is known, why it matters, and a suggestion. All pending a decision.
+
+1. **Path state in thread-locals** (taken up; step 1 done). About 12 `thread_local!`s carry a
+   path's state (`volume::PATH`, `VERTICES`, `DIFFUSED`, `NEXT_SUN_WEIGHT`,
+   `NEXT_GLINT_WEIGHT`, `chromatic::PENDING`, the sampler's state, wavelengths, time).
+   `NEXT_SUN_WEIGHT` passes a weight to the next vertex by matching the continuation ray
+   exactly, so code that rebuilds or nudges that ray loses it silently. It is what section
+   15's step 3 has to undo. They are four kinds: a path's state; hand-offs from one vertex to
+   the next; settings scoped to a call; caches and statistics. Only the first two are the
+   problem. On the GPU the kernels' record (`PathState`, 96 bytes) is the truth for what it
+   holds, since a path takes bounces on the device between the host's visits, so the host
+   rebuilds its state from that record at each visit rather than keeping a copy; what only
+   the host has (wavelengths, chromatic state) occurs only in scenes the GPU refuses. Steps,
+   each leaving the pictures the same bits:
+   1. *Done (#191).* `src/path.rs`: a path's state named whole (`path::State`, `save`,
+      `restore`, `begin`), what the host keeps beside the record (`path::HostOnly`), the
+      host's restores in one place (`Kernels::lend`), and a test that classifies every
+      `thread_local!` in `src/` (path state, hand-off, or neither), so none is added unnoticed.
+   2. The host's state decoded from the kernels' record in one function and encoded back in
+      another, tested by the round trip (flags in, flags out); `kernels::host::volume_state`,
+      `resume_path` and `host_bounce_deferring`'s restore through them.
+   3. The hand-offs (`path::HANDOFFS`) returned by a vertex's shading as values the
+      integrator carries, as the kernels' record already carries them (`PATH_SUN_SHARED`,
+      `pack_shares`, `PATH_DEFERRED`). *Probes' shares done (#195):* `NEXT_SUN_WEIGHT` and
+      `NEXT_GLINT_WEIGHT` are gone; a probing vertex returns `LightSampling::Probed`, and the
+      integrator lends its shares to the next vertex's shading (`path::arriving`). Left:
+      `leaving::FROM`, `DEFERRED`, `LIGHTS_SAMPLED` (read outside the shading call, by the
+      lava's glow); then whether scenes whose media the host walks can keep their sun and
+      glitter probes (`volume::without_probes`), which needs the shares in the record.
+   4. Settings scoped to a call (`ROUGHLY`, `WITHOUT_LIGHT_BVH`, `NO_PROBES`) as arguments.
+   5. An explicit context only where code moves into `shaders/shared`, which can't hold
+      thread-locals anyway.
+   Checked (#201): whether anything a vertex calls waits on rayon (a thread stealing another
+   path's work would overwrite this one's state). One did: river and lake waves, built when
+   first shaded, measuring their slopes in parallel; now built apart (`geometry::build_apart`).
+   `path::Batch` now panics if a thread takes up paths while tracing others.
+2. **The core traits grow a getter per feature** (pending a decision). `Geometry` has 28
+   methods, many asking what kind of thing it is (`flatten`, `ocean`, `medium`,
+   `faces_are_primitives`, `kind`, `transmits`, `undisplaced`, `tangent`); `MaterialModel`
+   has 12 (`water`, `air`, `is_sky`, `flat`, `sun_glint`, `volume_sunlight`). Each feature
+   the kernels gain adds another `Option<&Concrete>` to a trait every shape or material
+   implements. Suggested: a lean core trait each, and one export trait returning an enum
+   (`Prims`, `Ocean`, `Medium`, `Host`), so the flattener's choice is one `match`.
+3. **`scenefile.rs` is the bottleneck** (pending a decision). 5,468 lines: every object
+   type, materials, media, variables, object reuse (`KEPT_OBJECTS`, a static), the sky
+   following the sun. Most features touch it, and errors are panics (the server reports them
+   through `catch_unwind`). Suggested: each type's parser beside its implementation behind a
+   registry, as `scenefile_shapes.rs` began; object reuse as a cache the preview and server
+   own; `Result` errors naming the JSON path.
+4. **`Scene` mixes description with derived data** (pending a decision). Objects, camera
+   and lights sit beside `area_light_choice`, `light_bvh`, `area_light_indices` (keyed by an
+   `Arc`'s address), `environment`, `sea` and the render options. Suggested: the scene apart
+   from a light-sampling set-up derived from it, with indices given when it is built.
+5. **Global caches keyed by strings** (pending a decision). The ocean, weather, climate,
+   tectonics, sky LUT and sky tables each keep a `static` map keyed by a formatted string:
+   never evicted (in `serve` and the browser, long-lived processes), keys built by hand
+   (bug 7). Suggested: one cache owned by the render context, keyed by a stable hash of the
+   parameter structs with a format version, bounded in size; `world.rs`'s store is most of it.
+6. **Two copies of light transport must agree** (pending a decision). Until section 15's
+   step 5, `trace` and the kernels must match on MIS, roulette and the sun disc; they do
+   today, kept by care and spot tests. Suggested: a standing test rendering the demo scenes
+   the kernels can lay out both ways at low spp and comparing them by FLIP.
+7. **CI gaps** (pending a decision). `cargo clippy -- -D errors` doesn't fail on warnings
+   (hence item 11's 57); the library is checked without `cli` but not for
+   `wasm32-unknown-unknown`; the GPU tests (`cargo test --release --features gpu gpu::` on
+   lavapipe) don't run. Suggested: `-D warnings` after a clean-up, the wasm target, and the
+   lavapipe tests.
+8. **No boundary on what building a scene may do** (pending a decision). Building a scene
+   can write files and read any path, and the server and the browser build scenes from
+   untrusted text. Suggested: a parse context with a restricted mode (no writes, no absolute
+   or parent paths) that `serve` and the page use; the root of bug 1.
+9. **Smaller** (each pending a decision): `material/legacy.rs` (Whitted) survives for tests'
+   `FlatColor` (move `FlatColor` out, or keep it as test support); `participatingmedia.rs`
+   (`Scene::air_medium`) and `volume.rs`/`volume/` look like two abstractions for media.
+
+### Suggested order, if taken up
+
+1. CI (architecture 7, 6): cheap, and guards the rest.
+2. The server and the parse boundary (bug 1, architecture 8), and sample filtering (bug 2).
+3. The remaining bugs, smallest first.
+4. `PathContext` (architecture 1), the precondition for section 15's step 3.
+5. The traits and the scene-file registry (architecture 2, 3), as files are touched.
+
+### Open decisions
+
+- Which of the above to take up, defer or drop.
+- Whether `serve` stays local-only (and is fixed as bug 1 says) or is meant to be reachable
+  from the deployed page, which needs the allowed origins decided.
+- Whether a resumed render must be bit-identical (bugs 3, 6) or only statistically the same;
+  the documentation promises the first.

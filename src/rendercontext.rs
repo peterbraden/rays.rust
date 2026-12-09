@@ -543,6 +543,7 @@ const R2: (f64, f64) = (0.754_877_666_246_692_7, 0.569_840_290_998_053_2);
 pub(crate) fn render_pixel(x: usize, y: usize, first: usize, count: usize, s: &Scene) -> (u64, usize, Color, Color) {
     // Where the pixel is in the whole frame, if the image is cropped from it: its rays and
     // random numbers are those of that pixel of the frame.
+    let _tracing = crate::path::Batch::begin();
     let (x, y, index) = s.image.in_frame(x, y);
     let pixels = s.image.frame_pixels() as u64;
     let index = index as u64;

@@ -871,6 +871,9 @@ impl Relief {
     fn splined(&self, d: &Vector3<f64>) -> f64 {
         let mut rest = 1.;
         let mut h = 0.;
+        // The planet's relief down to twice the finest spacing, found with the first layer to
+        // want it (`Planet::elevations`) and kept for the others.
+        let mut fine = None;
         for l in self.layers.iter() {
             let w = l.weight(d) * rest;
             if w > 0. {
@@ -886,15 +889,22 @@ impl Relief {
                     let playa = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
                     let flow = l.fields.at(&l.domain, crate::graph::Field::Flow, d, 0.).unwrap_or(0.);
                     let valley = smoothstep(0.3, 1.3, flow - (l.spacing * l.spacing).log10());
-                    let relief = self.planet.elevation(d, 2. * self.finest) - self.planet.elevation(d, 2. * l.spacing);
-                    v += relief * (1. - smoothstep(0.02, 0.2, playa)) * (1. - valley);
+                    let (f, coarse) = match fine {
+                        Some(f) => (f, self.planet.elevation(d, 2. * l.spacing)),
+                        None => {
+                            let [f, coarse] = self.planet.elevations(d, [2. * self.finest, 2. * l.spacing]);
+                            fine = Some(f);
+                            (f, coarse)
+                        },
+                    };
+                    v += (f - coarse) * (1. - smoothstep(0.02, 0.2, playa)) * (1. - valley);
                 }
                 h += w * v;
                 rest -= w;
             }
             if rest <= 1e-12 { return h; }
         }
-        h + rest * self.planet.elevation(d, 2. * self.finest)
+        h + rest * fine.unwrap_or_else(|| self.planet.elevation(d, 2. * self.finest))
     }
 
     /// Two directions perpendicular to `d` and each other.
@@ -2589,6 +2599,11 @@ impl Ground {
 /// pixel's samples; a vertex stands for its own area, so it takes several.
 pub const BAKE_SAMPLES: u32 = 8;
 
+/// Evaluations of the cover a coarse bake takes (`Ground::bake_with`; `flat::bake_seen`): for
+/// vertices only paths after a diffuse bounce see, whose footprints blend the cover's classes
+/// over many vertices.
+pub const COARSE_BAKE_SAMPLES: u32 = 1;
+
 impl Ground {
     /// What covers the ground at the hit `i` (`Covered`), for shading at vertices: the cover
     /// averaged over `BAKE_SAMPLES` evaluations, each on a Sobol' point of its own seeded by the
@@ -2597,13 +2612,21 @@ impl Ground {
     /// there (`Covered::tilt`: the woods' crowns and lava's lobes are metres across, as far
     /// apart as the vertices or more; baked flat, the woods lost half their contrast).
     pub fn bake(&self, i: &Intersection, s: &Scene) -> crate::material::model::Covered {
+        self.bake_with(i, s, BAKE_SAMPLES)
+    }
+
+    /// `bake` from `samples` evaluations of the cover.
+    pub fn bake_with(&self, i: &Intersection, s: &Scene, samples: u32) -> crate::material::model::Covered {
         use crate::material::model::{Baked, Covered};
         let seed = [i.point.x, i.point.y, i.point.z].iter().fold(0x6772_6f75_6e64, |h, c| crate::sobol::hash(h, c.to_bits()));
         let mut out = Covered::bare(Baked::diffuse(Color::black()));
         // Each kind's material baked once a vertex, with its tilt: it is the point's,
         // whichever evaluation of the cover chose it.
         let mut materials: [Option<(Option<Baked>, Vector3<f64>)>; Bare::COUNT] = [None; Bare::COUNT];
-        for k in 0..BAKE_SAMPLES {
+        // Rock's faceting and weathering at the vertex, for whichever evaluations find rock:
+        // its facets' tilt (`rough_rock`, at full strength) and the weathering's factor.
+        let mut rocky: Option<(Vector3<f64>, f64)> = None;
+        for k in 0..samples {
             crate::geometry::begin_sample(seed, k);
             let c = self.cover(&i.point, &i.normal);
             let kind = c.surface.index();
@@ -2612,13 +2635,24 @@ impl Ground {
                 None => (None, Vector3::zeros()),
             });
             let mut bare = material.unwrap_or_else(|| Baked::diffuse(c.ground));
-            // Rock greyed, and rock and loose ground given the cover's hue, as a hit's are
-            // (`palest_rock`, `Bare::hue`, `fresh_scree`); rock's faceting and weathering are
-            // drawn where it is shaded (`LandscapeMedium::scatter_covered`).
+            // Rock greyed, weathered and lichened, and rock and loose ground given the cover's
+            // hue, as a hit's are (`palest_rock`, `weathering`, `lichen`, `Bare::hue`,
+            // `fresh_scree`), and rock broken into facets (`rough_rock`) on its material's
+            // relief: so the kernels shade it as the host does (they had none of these, and
+            // drew a mountainside's rock a third brighter and smooth).
             let rock = c.surface.rocky();
             let hue = rock_hue(c.ground, bare.albedo, c.surface.hue());
-            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface)
-                * if rock > 0. { fresh_scree(c.surface) } else { 1. };
+            let mut tilt = tilt;
+            let mut f = palest_rock(bare.albedo, rock) * self.lava_tone(&i.point, c.surface);
+            if rock > 0. {
+                let (facets, weathering) = *rocky.get_or_insert_with(|| {
+                    let n = self.rough_rock(&i.point, &i.normal, ROUGH_ROCK_AMOUNT);
+                    (crate::material::model::tilt(&i.normal, &n), self.weathering(&i.point))
+                });
+                f *= fresh_scree(c.surface) * (1. + rock * (weathering - 1.)) * self.lichen(&i.point, bare.albedo, rock);
+                tilt += facets * rock;
+            }
+            bare.albedo = Color { rgb: bare.albedo.rgb.component_mul(&hue) } * f;
             crate::geometry::end_sample();
             let w = 1. / (k + 1) as f64;
             out = Covered {
@@ -2972,6 +3006,7 @@ impl Medium for LandscapeMedium {
             ice_index: crate::material::snow::ICE_REFRACTIVE_INDEX,
             ice_roughness: [g.ice[0].style.roughness.sqrt(), g.ice[1].style.roughness.sqrt()],
             water: self.water.water(),
+            diffuse_sigma: GROUND_ROUGHNESS.to_radians(),
         })
     }
 
@@ -3004,15 +3039,9 @@ impl Medium for LandscapeMedium {
                 if b.coat > 0. && rand() < b.coat {
                     crate::material::plastic::Plastic { albedo: b.albedo.into(), refractive_index: b.refractive_index, roughness: b.roughness, roughness_map: None }.scatter(r, &bumped, s)
                 } else {
-                    // Rough and matte, as `Land::scatter` draws it: rock broken into facets and
-                    // weathered at the scale of its faces.
-                    let mut normal = bumped.normal;
-                    if c.rock > 0. {
-                        let n = g.rough_rock(&facing.point, &facing.normal, ROUGH_ROCK_AMOUNT * c.rock);
-                        if n.dot(&r.rd) < 0. { normal = n; }
-                    }
-                    let f = if c.rock > 0. { (1. + c.rock * (g.weathering(&facing.point) - 1.)) * g.lichen(&facing.point, b.albedo, c.rock) } else { 1. };
-                    let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: (b.albedo * f).as_reflectance(), normal, sigma: GROUND_ROUGHNESS.to_radians() };
+                    // Rough and matte, as `Land::scatter` draws it (rock's facets and weathering
+                    // baked, `Ground::bake`).
+                    let bsdf = crate::material::bsdf::OrenNayarBSDF { albedo: b.albedo.as_reflectance(), normal: bumped.normal, sigma: GROUND_ROUGHNESS.to_radians() };
                     scatter_bsdf(&bsdf, r, &facing.point, s)
                 }
             },
@@ -3022,10 +3051,21 @@ impl Medium for LandscapeMedium {
     /// The ground's cover (`Ground::bake`), wet where a river or lake is: only for the
     /// landscape's own ground, not a scene's material in its place.
     fn bake_at(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Covered> {
+        self.bake_landscape(i, s, BAKE_SAMPLES)
+    }
+
+    fn bake_coarse_at(&self, i: &Intersection, s: &Scene) -> Option<crate::material::model::Covered> {
+        self.bake_landscape(i, s, COARSE_BAKE_SAMPLES)
+    }
+}
+
+impl LandscapeMedium {
+    /// `bake_at` from `samples` evaluations of the cover (`Ground::bake_with`).
+    fn bake_landscape(&self, i: &Intersection, s: &Scene, samples: u32) -> Option<crate::material::model::Covered> {
         if !self.bakes() {
             return None;
         }
-        let mut c = self.ground.bake(i, s);
+        let mut c = self.ground.bake_with(i, s, samples);
         if self.ground.wet(&i.point) || self.ground.salt_lake(&i.point) {
             c.water = 1.;
         }

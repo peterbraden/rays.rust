@@ -530,21 +530,29 @@ pub fn phasor(seed: u64, p: &Vector3<f64>, along: &Vector3<f64>, wavelength: f64
     let sigma = KERNEL_SIGMA * wavelength;
     let k = along * (TAU / wavelength);
     let cell = (p / spacing).map(|x| x.floor() as i64);
+    // How far into its cell `p` is along each axis, in cells: a neighbouring cell lying wholly
+    // beyond the kernels' reach is passed (with a margin over rounding: none of its kernels
+    // would count). Each cell's kernels are drawn from its own hash, so the others are the same.
+    let into = (p / spacing).map(|x| x - x.floor());
     let (mut re, mut im, mut power) = (0., 0., 0.);
     for dz in -1..=1 {
         for dy in -1..=1 {
             for dx in -1..=1 {
+                let gap = |d: i64, f: f64| match d { -1 => f, 1 => 1. - f, _ => 0. };
+                let (gx, gy, gz) = (gap(dx, into.x), gap(dy, into.y), gap(dz, into.z));
+                if gx * gx + gy * gy + gz * gz > 1. + 1e-6 { continue; }
                 let c = cell + Vector3::new(dx, dy, dz);
                 let mut h = mix(seed ^ mix((c.x as u64).wrapping_mul(0x8da6_b343) ^ mix((c.y as u64).wrapping_mul(0xd816_3841) ^ mix(c.z as u64))));
                 for _ in 0..KERNELS {
                     let mut r = || { h = mix(h); unit(h) };
                     let x = Vector3::new(c.x as f64 + r(), c.y as f64 + r(), c.z as f64 + r()) * spacing;
-                    // A random real amplitude, rather than the paper's random phase, so that the
-                    // sum for -k is the conjugate of that for k (see the doc comment).
-                    let amplitude = (r() * TAU).cos();
+                    let turn = r();
                     let off = p - x;
                     let r2 = off.norm_squared();
                     if r2 >= spacing * spacing { continue; }
+                    // A random real amplitude, rather than the paper's random phase, so that the
+                    // sum for -k is the conjugate of that for k (see the doc comment).
+                    let amplitude = (turn * TAU).cos();
                     // A Gaussian windowed to reach zero, with zero slope, at the cutoff: cut
                     // off abruptly, the kernels' edges were steps in the folds.
                     let window = 1. - r2 / (spacing * spacing);

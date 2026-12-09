@@ -9,10 +9,11 @@
 //! (`test_every_thread_local_is_accounted_for`).
 //!
 //! The wavefront's host takes up paths the kernels keep (`wavefront::integrator`): what it
-//! lends the thread for each is rebuilt from the kernels' record (`PathState`) and, for state
-//! only the host has, from `HostOnly`, which the host keeps beside the record. The kernels'
-//! record stays the truth for what it holds: on the GPU a path takes bounces on the device
-//! between the host's visits, which change it.
+//! lends the thread for each is rebuilt from the kernels' record (`PathState`), its flags
+//! decoded and encoded back in one place (`kernels::host::Flags`, tested by the round trip),
+//! and, for state only the host has, from `HostOnly`, which the host keeps beside the record.
+//! The kernels' record stays the truth for what it holds: on the GPU a path takes bounces on
+//! the device between the host's visits, which change it.
 //!
 //! Where this is going (plan.md section 15, step 3): the hand-offs between one vertex and the
 //! next (`HANDOFFS`) become values the integrator carries, as the kernels' record already
@@ -140,6 +141,38 @@ pub fn glint_share() -> f64 {
     ARRIVING.with(|a| a.get().1)
 }
 
+thread_local! {
+    /// Whether this thread is tracing paths (`Batch`).
+    static TRACING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This thread at work on paths, until dropped: an integrator holds one over each unit of work
+/// a thread takes up (a batch of paths, a pixel, a host's vertex).
+///
+/// A path's state is this thread's while it holds one, so nothing a vertex calls may wait on
+/// rayon's pool: a thread waiting there takes up other work meanwhile, which may be another
+/// batch of paths, whose state would overwrite this one's (and which may wait for the same
+/// table, a deadlock). Work a vertex needs done in parallel is done apart from the render's
+/// threads (`geometry::build_apart`). Taking up a second batch inside the first is that
+/// mistake made, and panics here rather than rendering the wrong picture.
+pub struct Batch(());
+
+impl Batch {
+    pub fn begin() -> Batch {
+        if TRACING.with(|t| t.replace(true)) {
+            panic!("a thread took up paths while tracing others: something a vertex calls waited on rayon's pool \
+                    (build it apart from the render's threads, `geometry::build_apart`)");
+        }
+        Batch(())
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        TRACING.with(|t| t.set(false));
+    }
+}
+
 /// The thread-locals that are a path's state, all in `State`: (file, name).
 pub const PATH_STATE: &[(&str, &str)] = &[
     ("src/geometry.rs", "RNG"),
@@ -181,11 +214,21 @@ pub const NOT_PATH_STATE: &[(&str, &str)] = &[
     ("src/procedural/cauliflower.rs", "FRONT_TREES"),
     ("src/weather/fields.rs", "HEAP_CELLS"),
     ("src/scheduler.rs", "OBJECTS"),
+    ("src/path.rs", "TRACING"),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_thread_taking_up_paths_inside_its_own_panics() {
+        let outer = Batch::begin();
+        assert!(std::panic::catch_unwind(|| { let _inner = Batch::begin(); }).is_err());
+        drop(outer);
+        // Released, it takes up paths again.
+        let _again = Batch::begin();
+    }
 
     /// Every `static` declared in a `thread_local!` block under `src/`: (file, name).
     fn thread_locals() -> Vec<(String, String)> {

@@ -145,6 +145,8 @@ pub struct GroundExport {
     pub ice_index: f64,
     pub ice_roughness: [f64; 2],
     pub water: Option<Water>,
+    /// Bare ground's diffuse roughness: Oren and Nayar's σ, radians (0: Lambertian).
+    pub diffuse_sigma: f64,
 }
 
 pub trait MaterialModel: Sync{

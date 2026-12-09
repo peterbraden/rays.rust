@@ -1069,6 +1069,25 @@ impl VolumeMaterial {
         self.albedo.rgb.mean()
     }
 
+    /// What absorption leaves of the light diffused `depth` optical depths in from the face it
+    /// entered by, in each channel: the diffuse field decays as e^(-κ τ), κ = √(3 (1 - ω)
+    /// (1 - ω g)) per optical depth, ω the albedo (the diffusion solution with absorption,
+    /// σ_tr = √(3 σ_a σ_t')). The slabs' diffusion is otherwise conservative: a muddy fall's
+    /// drops, absorbing a few parts in a thousand a scattering, diffused skylight blue where
+    /// the paths through them were tan. (For slabs only, so far: decks of cloud in the scenes
+    /// are given an albedo of 0.99, by which a deck a hundred optical depths thick would be
+    /// dark at its base; cloud water's is nearer 0.9999.)
+    fn diffusion_absorbed(&self, depth: f64) -> Color {
+        if self.extinction.is_some() {
+            return Color::white();
+        }
+        let g = self.phase.mean_cosine();
+        Color { rgb: self.albedo.as_reflectance().rgb.map(|w| {
+            let w = w.clamp(0., 1.);
+            (-(3. * (1. - w) * (1. - w * g)).max(0.).sqrt() * depth.max(0.)).exp()
+        }) }
+    }
+
     /// The density scale for the path's segments after `scatterings` volume scatterings:
     /// truncation's, then similarity's on what remains.
     pub fn density_scale(&self, scatterings: u32) -> f64 {
@@ -1322,7 +1341,7 @@ impl VolumeMaterial {
             let above = (above * toward.dot(&lit)).min(column);
             let radiance = diffused_radiance(mu, column * reduce, (column - above) * reduce);
             let top = point + lit * (reach + 1e-3);
-            return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance;
+            return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * self.diffusion_absorbed(above) * radiance;
         }
         let mu = sun.direction.normalize().y;
         if mu <= 0. {
@@ -1374,7 +1393,7 @@ impl VolumeMaterial {
             let mut out = Color::black();
             for (face, under) in [(normal, ahead), (-normal, behind)] {
                 let top = point + face * (reach + 1e-3);
-                out = out + gather(&top, &face, column, column - under);
+                out = out + gather(&top, &face, column, column - under) * self.diffusion_absorbed(under);
             }
             return out;
         }

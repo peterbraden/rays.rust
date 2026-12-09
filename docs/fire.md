@@ -160,6 +160,19 @@ heat its fuel held by its second second: with a solid fuel the velocities are ca
 semi-Lagrangian, and a 40 cm ball then releases what it gives off, about 23 kW from 0.2 m² of
 its surface flaming at wood's 10 g/(m² s).
 
+The soot the simulation forms burns out at the flames' tips, as most of a flame's does, but a
+wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot yield, Tewarson in
+the SFPE Handbook). So the simulation carries the smoke as a field of its own (`Combustion::smoke`,
+g per m³ of gas at ambient temperature, carried by mass as the gases are), made as the fuel
+burns, by the heat released over wood's effective heat of combustion, 12.4 MJ/kg, times the
+yield (`SMOKE_YIELD`), and never burned: it rises with the plume and thins as air mixes in. It is
+drawn as a medium of its own that scatters, 8.7 m² of extinction per gram (Mulholland and
+Croarkin's for flaming fires' smoke) with an albedo of 0.3, brownish, and Henyey-Greenstein's g
+of 0.6, only where the gas has cooled below 900 K (faded out from 600 K): within the flames the
+soot it will leave as is already drawn by the soot's glowing field, and drawn there too it
+scattered the flames' light in speckles. Against a pale background the campfire's plume is a
+light grey haze, as a well burning wood fire's is.
+
 ### Procedural
 
 After Lamorlette and Foster ("Structural Modeling of Flames for a Production Environment",
@@ -263,8 +276,8 @@ its glow. Beyond the flames' reach it is bark.
 ## Not yet
 
 - The GPU: glowing media and lights that sample themselves are the CPU's.
-- Motion blur within a frame (bake the shutter's two ends and interpolate), smoke above the
-  flames, sparks, heat shimmer.
+- Motion blur within a frame (bake the shutter's two ends and interpolate), sparks, heat
+  shimmer; smoke beyond the simulation's box (it ends at the box's top, 1.28 m up a campfire's).
 - The logs' glow isn't sampled as a light, only met (fine beside the flames, which outshine it),
   and their cracks are colour only, not relief.
 - A glowing medium filling a `shape` isn't sampled as a light.

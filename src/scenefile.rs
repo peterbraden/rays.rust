@@ -1014,7 +1014,7 @@ impl SceneFile {
             } else if obj["type"] == "fire" {
                 // The flames, and the logs they burn on.
                 let logs = crate::procedural::fire::parse_fuel_bed(&obj);
-                let mut v: Vec<Arc<SceneObject>> = SceneFile::parse_object(obj, materials, media, geometries).into_iter().collect();
+                let mut v: Vec<Arc<SceneObject>> = crate::procedural::fire::parse_fire(&obj, geometries).into_iter().map(Arc::new).collect();
                 v.extend(logs.into_iter().map(Arc::new));
                 v
             } else if Some(i) == deck && !hills.is_empty() {
@@ -1459,7 +1459,7 @@ impl SceneFile {
         }
 
         if t == "fire" {
-            return Some(Arc::new(crate::procedural::fire::parse_fire(&o, geometries)));
+            return crate::procedural::fire::parse_fire(&o, geometries).into_iter().next().map(Arc::new);
         }
 
         if t == "overcast" {

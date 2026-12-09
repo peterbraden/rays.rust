@@ -357,8 +357,8 @@ impl Fire {
 
     /// The soot (relative) and temperature, simulated to this fire's time, on the simulation's
     /// grid (`detail` times finer), the reaction's light (W/(m³ sr), over all its bands) on the
-    /// simulation's own grid, and the soot's volume fraction for its relative 1, set by the
-    /// radiant fraction.
+    /// simulation's own grid, the soot's volume fraction for its relative 1, set by the radiant
+    /// fraction, and the smoke (g/m³) on the simulation's own grid.
     pub fn simulate(&self) -> Simulated {
         let sim = crate::procedural::combustion::Combustion::cached(self.combustion(), SETTLE + self.time.max(0.), self.cache.as_deref());
         // Octaves of sub-grid turbulence down to the drawn grid's cells.
@@ -367,7 +367,7 @@ impl Fire {
         let per_heat = (CHEMILUMINESCENCE * self.chemiluminescence / (4. * PI)) as f32;
         let glow = sim.heat_release().into_iter().map(|q| q * per_heat).collect();
         let (nx, ny, nz) = sim.params.size;
-        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow), sim.soot_fraction(self.radiant_fraction))
+        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow), sim.soot_fraction(self.radiant_fraction), sim.smoke())
     }
 }
 
@@ -398,9 +398,18 @@ pub fn flame_bands(lambda: f64) -> f64 {
 }
 
 /// A simulated fire's bounds, its drawn grids' size, soot and temperature, the reaction's
-/// light on the simulation's own grid, and the soot's volume fraction for its relative 1
-/// (`Fire::simulate`).
-pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>), f64);
+/// light on the simulation's own grid, the soot's volume fraction for its relative 1, and the
+/// smoke on the simulation's own grid, g/m³ (`Fire::simulate`).
+pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>), f64, Vec<f32>);
+
+/// Smoke's extinction per gram in a cubic metre, m²/g, and its single-scattering albedo, for
+/// the smoke of flaming fires (G. W. Mulholland and C. Croarkin, "Specific extinction
+/// coefficient of flame generated smoke", Fire and Materials 24, 2000: 8.7 m²/g at 633 nm;
+/// albedos of 0.2 to 0.4, wood's smoke browner than plastics'), its forward scattering that of
+/// soot's aggregates.
+const SMOKE_EXTINCTION: f64 = 8.7;
+const SMOKE_ALBEDO: [f64; 3] = [0.32, 0.28, 0.24];
+const SMOKE_G: f64 = 0.6;
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
 /// (`Combustion::detailed_grids`): twice, so that at `"detail": 4` drawn close up the flames'
@@ -439,8 +448,8 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
 /// `"fuel"`: a closed shape to burn instead of logs (a geometry, or the name of one in
 /// `geometries`), not drawn: the scene draws it as it likes. The fire is centred under it and
 /// sized to it, so `"position"` and `"radius"` are its; simulated only.
-pub fn parse_fire(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary) -> crate::sceneobject::SceneObject {
-    fire_in(o, geometries).object(crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.))
+pub fn parse_fire(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary) -> Vec<crate::sceneobject::SceneObject> {
+    fire_in(o, geometries).objects(crate::scenefile::SceneFile::parse_number(&o["sun_intensity"], 1.))
 }
 
 /// The fire, burning its `"fuel"` if it has one.
@@ -534,21 +543,23 @@ impl Fire {
         }))
     }
 
-    /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`.
-    pub fn object(&self, sun_intensity: f64) -> crate::sceneobject::SceneObject {
-        let (bounds, n, soot, kelvin, glow, fraction) = match self.model {
+    /// The fire as a glowing medium, bright on the scale of a sun of `sun_intensity`, and a
+    /// simulated fire's smoke, a medium that scatters.
+    pub fn objects(&self, sun_intensity: f64) -> Vec<crate::sceneobject::SceneObject> {
+        let (bounds, n, soot, kelvin, glow, fraction, smoke) = match self.model {
             Model::Procedural => {
                 let (b, n, s, k) = self.bake();
-                (b, n, s, k, None, self.soot)
+                (b, n, s, k, None, self.soot, None)
             },
             Model::Simulated => {
-                let (b, n, s, k, g, f) = self.simulate();
-                (b, n, s, k, Some(g), f)
+                let (b, n, s, k, g, f, m) = self.simulate();
+                (b, n, s, k, Some(g), f, Some(m))
             },
         };
         // Smoothly interpolated: trilinear interpolation glints in crosses where a hot cell's
         // light, steep in its temperature, is drawn (`Grid::smooth`).
         let warp = self.warp_for(&bounds, glow.as_ref().map_or(n[0], |(m, _)| m[0]));
+        let glow_size = glow.as_ref().map(|(m, _)| (*m, ()));
         let grid = |n: [usize; 3], v: Vec<f32>| {
             let g = Grid::new(n[0], n[1], n[2], v).smooth();
             Arc::new(match &warp {
@@ -575,7 +586,16 @@ impl Fire {
         scattering.albedo = crate::color::Color::black();
         scattering.sun_probes = false;
         scattering.emission = Some(emission);
-        crate::volume::create_medium(volume, scattering)
+        let mut objects = vec![crate::volume::create_medium(volume, scattering)];
+        if let (Some(smoke), Some((m, _))) = (smoke, glow_size) {
+            if smoke.iter().any(|x| *x > 0.) {
+                let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, grid(m, smoke), SMOKE_EXTINCTION));
+                let [r, g, b] = SMOKE_ALBEDO;
+                let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"albedo": [r, g, b]}), SMOKE_G);
+                objects.push(crate::volume::create_medium(crate::volume::Volume::new(bounds, density), scattering));
+            }
+        }
+        objects
     }
 }
 

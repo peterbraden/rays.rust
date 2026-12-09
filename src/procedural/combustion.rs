@@ -84,6 +84,11 @@ const WALL_CONVECTION: f64 = 20.;
 const FLAME_EMISSIVITY: f64 = 0.1;
 const FULL_FLUX: f64 = 18e3;
 const STEFAN_BOLTZMANN: f64 = 5.670e-8;
+/// A burning wood surface's temperature, K: held about its ignition temperature (piloted, about
+/// 350 °C; Drysdale ch. 6 and 7) as the heat reaching it goes into gasifying the wood below.
+/// Not the vapour's (`source_temperature`), which leaves through the glowing char: a surface
+/// as hot as that took almost all of a thin flame's heat back, and lit only a ball's top.
+const WOOD_SURFACE: f64 = 620.;
 
 /// The heat flux into a surface at `surface` K from a flame layer at `t` K, W/m²: convected and
 /// radiated (`WALL_CONVECTION`, `FLAME_EMISSIVITY`), none if the layer is cooler.
@@ -822,7 +827,7 @@ impl Combustion {
                 return (patches, 0.);
             }
             // The flame's heat reaching the surface.
-            let alight = lit(self.lit[m], dt, wall_flux(self.flame_layer(&at, out), p.source_temperature));
+            let alight = lit(self.lit[m], dt, wall_flux(self.flame_layer(&at, out), WOOD_SURFACE));
             (flame_driven(patches, p.coverage, alight), alight)
         }).collect();
         if driven {

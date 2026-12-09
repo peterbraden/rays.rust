@@ -147,7 +147,12 @@ larger), averaged by its density deficit as the gas is mixed; wood burns fully a
 whether flame is in the nearest cell, as it was, the ball released 15, 22 and 33 kW on cells of
 2.5, 1.2 and 0.6 cm, the share of its surface lit 5, 20 and 58%; lit by the layer's flux, 15,
 20 and 21 kW, the finer two agreeing (8, 15 and 25% lit), and the heat released still the fuel's
-worth on each grid. So a fire spreads over a ball from its pilot to its upper half, its underside
+worth on each grid. The surface's own temperature was taken as the vapour's, 1000 K, so that a
+thin flame over the ball's upper flanks (its layer about 740 K, its hottest gas 1,250 K) passed
+it no heat and only the top caught; a burning wood surface stays near its ignition temperature,
+about 620 K (Drysdale ch. 6 and 7), the heat reaching it going into gasifying the wood below
+(`WOOD_SURFACE`). Now the ball releases 23 kW on 2.5 cm cells and 24 kW on 1.2 cm, 27 and 29% of
+its surface lit. So a fire spreads over a ball from its pilot to its upper half, its underside
 swept by the air it draws in, and keeps air in its flames: given off everywhere at once, the
 vapour wrapped the ball in a fuel-rich shroud that burnt to black smoke.
 

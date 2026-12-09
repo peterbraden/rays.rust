@@ -535,10 +535,6 @@ pub fn rope_mean(t: f64) -> f64 {
 const BUBBLE_G: f64 = 0.85;
 /// Pure water's absorption coefficients in the red, green and blue, per metre (Pope and Fry).
 const WATER_ABSORPTION: [f64; 3] = [0.35, 0.06, 0.015];
-/// Light diffused by aerated water travels about this many transport mean free paths in it
-/// (a model choice: tens, as in snow's and foam's diffuse reflection), at most a few of its
-/// thicknesses.
-const DIFFUSED_PATHS: f64 = 20.;
 /// The margin over which a falling streamer's water thins to nothing at its sides, as a share
 /// of the curtain (a model choice).
 const MISTY: f64 = 0.12;
@@ -600,8 +596,9 @@ pub struct FallOptics {
 
 /// The light a ray meeting a fall's water at a point meets: what its surface reflects as a
 /// mirror (`specular`), what passes straight through (`direct`), and of the rest, what is
-/// diffused back (`back`) and on (`on`); the colour water's absorption leaves on light diffused
-/// in it (`tint`) and on light crossing it (`clear`).
+/// diffused back (`back`) and on (`on`), as if the water absorbed nothing; the share of each
+/// that the water's absorption leaves, in each channel (`tint` back, `tint_on` on), and of
+/// light crossing it (`clear`).
 #[derive(Clone, Copy, Debug)]
 pub struct FallLight {
     pub specular: f64,
@@ -609,7 +606,22 @@ pub struct FallLight {
     pub back: f64,
     pub on: f64,
     pub tint: [f64; 3],
+    pub tint_on: [f64; 3],
     pub clear: [f64; 3],
+}
+
+/// Kubelka and Munk's diffuse reflectance and transmittance of a slab of scattering optical
+/// thickness `s` and absorbing `k` (their S d and K d).
+fn kubelka_munk(s: f64, k: f64) -> (f64, f64) {
+    if s < 1e-9 { return (0., (-k).exp()); }
+    if k < 1e-9 { return (s / (1. + s), 1. / (1. + s)); }
+    let a = 1. + k / s;
+    let b = (a * a - 1.).sqrt();
+    let x = b * s;
+    // Divided through by cosh, so a thick slab doesn't overflow.
+    let t = x.tanh();
+    let d = a * t + b;
+    (t / d, b / (d * x.cosh()))
 }
 
 impl FallOptics {
@@ -806,7 +818,6 @@ impl FallOptics {
         // Two streams through the slab (Kubelka and Munk's for a conservative scatterer, its
         // optical depth reduced by the forward peak): back R = τ' / (2 + τ'), through in all
         // 2 / (2 + τ'), of which e^-τ unscattered.
-        let reduced_bubbles = (1. - BUBBLE_G) * 1.5 * air / BUBBLE;
         let reduced = (1. - BUBBLE_G) * bubbles_optical_depth(bulked, air, BUBBLE) / cos + 2. * self.backscattering * across;
         let back = reduced / (2. + reduced);
         let direct = (-tau).exp();
@@ -815,12 +826,21 @@ impl FallOptics {
         // it is aerated the surface is broken, its reflection part of the diffusion.
         let fresnel = 0.02 + 0.98 * (1. - cos).powi(5);
         let specular = fresnel * (1. - aerated);
-        // Water's absorption along the paths: across it unscattered; diffused, some tens of
-        // transport mean free paths, at most a few thicknesses.
-        let transport = 1. / (reduced_bubbles + 2. * self.backscattering).max(1e-6);
-        let diffused = (DIFFUSED_PATHS * transport).min(3. * (bulked + (1. - aerated) * thickness));
-        let (tint, clear) = (self.absorption.map(|a| (-a * diffused).exp()), self.absorption.map(|a| (-a * across).exp()));
-        FallLight { specular, direct, back, on, tint, clear }
+        // Water's absorption: across it unscattered, by its path; diffused, absorbing as it
+        // scatters, by Kubelka and Munk's slab, scattering as above (S d, half the reduced
+        // optical depth, as the conservative two streams have it) and absorbing a per metre of
+        // its water (K / S = a / b_b in the glassy sheet, so its thick limit is the river's own
+        // hue). (Tinted after as a conservative slab, by tens of transport paths through it,
+        // the glassy sheet of a muddy river was orange over its tan pool.)
+        let clear = self.absorption.map(|a| (-a * across).exp());
+        let mut tint = [1.; 3];
+        let mut tint_on = [1.; 3];
+        for k in 0..3 {
+            let (r, t) = kubelka_munk(0.5 * reduced, self.absorption[k] * across);
+            if back > 0. { tint[k] = (r / back).min(1.); }
+            if on > 0. { tint_on[k] = ((t - direct * clear[k]).max(0.) / on).min(1.); }
+        }
+        FallLight { specular, direct, back, on, tint, tint_on, clear }
     }
 }
 
@@ -884,14 +904,14 @@ impl MaterialModel for FallingWater {
         // Diffused: back from its near side or on from its far side, by the shares of the
         // light the slab scatters.
         let back = l.back / (l.back + l.on).max(1e-12);
-        let tint = Color::new(l.tint[0], l.tint[1], l.tint[2]);
-        let (cr, ct) = ((tint * back).as_reflectance(), (tint * (1. - back)).as_reflectance());
+        let (tint, tint_on) = (Color::new(l.tint[0], l.tint[1], l.tint[2]), Color::new(l.tint_on[0], l.tint_on[1], l.tint_on[2]));
+        let (cr, ct) = ((tint * back).as_reflectance(), (tint_on * (1. - back)).as_reflectance());
         let far = Intersection { point: near.point - near.normal * 2. * crate::material::functions::surface_offset(&near, s), normal: -near.normal, ..near };
         let emit = crate::material::functions::direct_lighting(cr, &near, s) + crate::material::functions::direct_lighting(ct, &far, s);
         let continued = if rand() < back {
             crate::material::functions::scatter_lambertian(tint.as_reflectance(), &near)
         } else {
-            crate::material::functions::scatter_lambertian(tint.as_reflectance(), &far)
+            crate::material::functions::scatter_lambertian(tint_on.as_reflectance(), &far)
         };
         ScatteredRay { emit, light_sampling: crate::material::model::LightSampling::Exclusive, ..continued }
     }
@@ -1081,6 +1101,21 @@ mod tests {
         let (m, c) = (muddy.light(&below(0.01), 0.5), optics.light(&below(0.01), 0.5));
         assert!(m.back > 0.05 && m.back > 4. * c.back && m.direct < 0.5 * c.direct, "{:?} {:?}", m, c);
         assert!(m.tint[0] > m.tint[2] && m.clear[0] > m.clear[2], "{:?}", m);
+        // A muddy river's glassy sheet, thick in its own silt, is the river's hue: what it
+        // sends back in each channel, against the red, as the river's reflectance
+        // (0.33 b_b / (a + b_b)) is, within a fifth.
+        let (absorption, scattering, backscattering) = FallOptics::of_water(220., 0.);
+        let sheet = FallOptics { absorption, scattering, backscattering, ..optics.clone() }.light(&below(0.3), 1.);
+        let (river, _) = optics_of(220.);
+        for k in 1..3 {
+            let (a, b) = (sheet.back * sheet.tint[k] / (sheet.back * sheet.tint[0]), river[k] / river[0]);
+            assert!((a / b - 1.).abs() < 0.2, "{} {} {:?}", k, a / b, sheet);
+        }
+    }
+
+    fn optics_of(c: f64) -> ([f64; 3], [f64; 3]) {
+        let (r, e) = optics(c, 0.);
+        ([r.rgb.x, r.rgb.y, r.rgb.z], [e.rgb.x, e.rgb.y, e.rgb.z])
     }
 
     #[test]

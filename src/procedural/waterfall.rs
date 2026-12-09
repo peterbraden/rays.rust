@@ -245,7 +245,11 @@ pub struct Drops {
 /// which depend on where across and how far down only. Sampled, three by three in each cell,
 /// and widened by `CENTRE_MARGIN`: the bound near the path (`majorant_from`) took the cloud's
 /// middle anywhere they could push it, a band several times as wide as the cloud, and a walk
-/// through it tested the density two hundred times a ray.
+/// through it tested the density two hundred times a ray. Filled a band of `BAND` rows at a
+/// time, where a walk first asks (`Drops::band`): a landscape has scores of falls, some
+/// hundreds of metres high, and filling every row of them up front took hours, for falls most
+/// of which a render sees a few pixels of, if any. Until a band is filled, nothing asks it:
+/// what it bounds is only how fast a walk is, not what it finds.
 struct Centres {
     y0: f64,
     dy: f64,
@@ -253,13 +257,21 @@ struct Centres {
     z0: f64,
     dz: f64,
     nz: usize,
+    bands: Vec<std::sync::OnceLock<Band>>,
+}
+
+/// A band of `Centres`' rows: each cell's range of the middle's offset, and the most water it
+/// holds, as a share of the jet's thickness spread across its path (`Drops::amount`, the
+/// billows at their most), sampled likewise and raised by `AMOUNT_MARGIN`: in the bound, the
+/// strongest rope's everywhere, a walk's tentative collisions were sixty times its real ones
+/// even in the cloud's middle.
+struct Band {
     range: Vec<(f32, f32)>,
-    /// The most water each cell holds, as a share of the jet's thickness spread across its
-    /// path (`Drops::amount`, the billows at their most), sampled likewise and raised by
-    /// `AMOUNT_MARGIN`: in the bound, the strongest rope's everywhere, a walk's tentative
-    /// collisions were sixty times its real ones even in the cloud's middle.
     most: Vec<f32>,
 }
+
+/// How many rows of `Centres` are filled together.
+const BAND: usize = 16;
 
 /// How much more than its samples' most water a cell's bound takes.
 const AMOUNT_MARGIN: f64 = 1.25;
@@ -276,41 +288,50 @@ const CENTRE_MARGIN: f64 = 0.15;
 
 impl Drops {
     pub fn new(fall: Waterfall) -> Drops {
-        use rayon::prelude::*;
         let z0 = 0.6 * fall.jet.breakup - 0.1;
         let (dz, dy) = (0.05, crate::terrain::river_water::STRAND_WIDTH / 4.);
         let nz = ((fall.height + 0.6 - z0) / dz).ceil().max(1.) as usize;
         let y0 = -fall.half(fall.height + 0.6) - 0.1;
         let ny = ((-2. * y0) / dy).ceil().max(1.) as usize;
-        let mut drops = Drops { fall, centres: Centres { y0, dy, ny, z0, dz, nz, range: vec![], most: vec![] } };
-        let cells: Vec<((f32, f32), f32)> = (0..ny * nz).into_par_iter().map(|k| {
-            let (i, j) = (k % ny, k / ny);
-            let (mut lo, mut hi, mut most) = (f64::INFINITY, f64::NEG_INFINITY, 0f64);
-            for a in 0..3 {
-                for b in 0..3 {
-                    let (y, z) = (y0 + (i as f64 + a as f64 / 2.) * dy, z0 + (j as f64 + b as f64 / 2.) * dz);
-                    let c = drops.shift(y, z);
-                    // The billows across the band the cloud's middle can be pushed over.
-                    let (w, pushed) = (drops.width(z.max(0.)), drops.billows(z.max(0.)));
-                    let reach = pushed + 5. * w;
-                    let n = ((2. * reach / BILLOW_SAMPLE).ceil() as usize).clamp(2, 64);
-                    let (mut least, mut greatest) = (1f64, 0f64);
-                    for k in 0..=n {
-                        let v = drops.billow(y, z, -reach + 2. * reach * k as f64 / n as f64);
-                        least = least.min(v);
-                        greatest = greatest.max(v);
+        let bands = (0..nz.div_ceil(BAND)).map(|_| std::sync::OnceLock::new()).collect();
+        Drops { fall, centres: Centres { y0, dy, ny, z0, dz, nz, bands } }
+    }
+
+    /// Band `b` of the `Centres`, filled the first time it is asked for: on the asking thread
+    /// alone, since a thread filling it in parallel could take up another walk that asks for it.
+    fn band(&self, b: usize) -> &Band {
+        self.centres.bands[b].get_or_init(|| {
+            let c = &self.centres;
+            let rows = b * BAND..((b + 1) * BAND).min(c.nz);
+            let (y0, z0, dy, dz, ny) = (c.y0, c.z0, c.dy, c.dz, c.ny);
+            let drops = self;
+            let cells: Vec<((f32, f32), f32)> = (rows.start * ny..rows.end * ny).map(|k| {
+                let (i, j) = (k % ny, k / ny);
+                let (mut lo, mut hi, mut most) = (f64::INFINITY, f64::NEG_INFINITY, 0f64);
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let (y, z) = (y0 + (i as f64 + a as f64 / 2.) * dy, z0 + (j as f64 + b as f64 / 2.) * dz);
+                        let c = drops.shift(y, z);
+                        // The billows across the band the cloud's middle can be pushed over.
+                        let (w, pushed) = (drops.width(z.max(0.)), drops.billows(z.max(0.)));
+                        let reach = pushed + 5. * w;
+                        let n = ((2. * reach / BILLOW_SAMPLE).ceil() as usize).clamp(2, 64);
+                        let (mut least, mut greatest) = (1f64, 0f64);
+                        for k in 0..=n {
+                            let v = drops.billow(y, z, -reach + 2. * reach * k as f64 / n as f64);
+                            least = least.min(v);
+                            greatest = greatest.max(v);
+                        }
+                        let (least, greatest) = ((least - BILLOW_MARGIN).max(0.), (greatest + BILLOW_MARGIN).min(1.));
+                        lo = lo.min(c + pushed * (2. * least - 1.) / w);
+                        hi = hi.max(c + pushed * (2. * greatest - 1.) / w);
+                        most = most.max(drops.amount(y, z, 1. - BILLOW_CONTRAST + 2. * BILLOW_CONTRAST * greatest));
                     }
-                    let (least, greatest) = ((least - BILLOW_MARGIN).max(0.), (greatest + BILLOW_MARGIN).min(1.));
-                    lo = lo.min(c + pushed * (2. * least - 1.) / w);
-                    hi = hi.max(c + pushed * (2. * greatest - 1.) / w);
-                    most = most.max(drops.amount(y, z, 1. - BILLOW_CONTRAST + 2. * BILLOW_CONTRAST * greatest));
                 }
-            }
-            (((lo - CENTRE_MARGIN) as f32, (hi + CENTRE_MARGIN) as f32), (AMOUNT_MARGIN * most) as f32)
-        }).collect();
-        drops.centres.range = cells.iter().map(|c| c.0).collect();
-        drops.centres.most = cells.iter().map(|c| c.1).collect();
-        drops
+                (((lo - CENTRE_MARGIN) as f32, (hi + CENTRE_MARGIN) as f32), (AMOUNT_MARGIN * most) as f32)
+            }).collect();
+            Band { range: cells.iter().map(|c| c.0).collect(), most: cells.iter().map(|c| c.1).collect() }
+        })
     }
 
     /// How far the ropes and the packets' heads push the cloud's middle out from the jet's
@@ -352,10 +373,12 @@ impl Drops {
         };
         let (mut lo, mut hi, mut most) = (f32::INFINITY, f32::NEG_INFINITY, 0f32);
         for j in j0..=j1 {
-            for k in j * c.ny + i0..=j * c.ny + i1 {
-                lo = lo.min(c.range[k].0);
-                hi = hi.max(c.range[k].1);
-                most = most.max(c.most[k]);
+            let band = self.band(j / BAND);
+            let row = (j % BAND) * c.ny;
+            for k in row + i0..=row + i1 {
+                lo = lo.min(band.range[k].0);
+                hi = hi.max(band.range[k].1);
+                most = most.max(band.most[k]);
             }
         }
         (lo as f64, hi as f64, most as f64)

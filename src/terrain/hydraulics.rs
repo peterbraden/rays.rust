@@ -571,19 +571,24 @@ impl Jet {
     /// (depth / 0.25 seconds, T): integrating dx/dt = 2.4 V √b x^-1/2, x = (3.6 V √b T)^(2/3),
     /// tens of metres below a tall fall (the outflow's mean speed, q / depth, carried them a
     /// few metres, and the white hid behind the curtain). Upstream and to the sides they
-    /// surface within about the depth, the plume spreading as it goes. The white is whole
-    /// within half that and fades out to it.
+    /// surface within about the depth, the plume spreading as it goes. Each size of bubble's
+    /// white is whole within half that and fades out to it; the bubbles are of a spread of
+    /// sizes (`PLUNGE_BUBBLES`), the finer rising slower and carried further, as x ∝ T^(2/3),
+    /// so the white thins out downstream over a tail (with the millimetre bubbles alone, all
+    /// of it ended at once, a line across the river).
     pub fn plunge(&self, depth: f64, ahead: f64, across: f64) -> f64 {
         let v = self.impact_speed();
         let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., v);
         if strength <= 0. { return 0.; }
         let depth = depth.max(0.1);
         let b = self.q / v;
-        let carried = (3.6 * v * b.sqrt() * depth / BUBBLE_RISE).powf(2. / 3.);
-        let along = if ahead > 0. { ahead / (depth + carried) } else { -ahead / depth };
-        let side = across / (0.5 * self.width + depth + 0.25 * carried);
-        let r = along.hypot(side);
-        strength * (1. - crate::math::smoothstep(0.5, 1., r))
+        PLUNGE_BUBBLES.iter().map(|&(rise, share)| {
+            let carried = (3.6 * v * b.sqrt() * depth / rise).powf(2. / 3.);
+            let along = if ahead > 0. { ahead / (depth + carried) } else { -ahead / depth };
+            let side = across / (0.5 * self.width + depth + 0.25 * carried);
+            let r = along.hypot(side);
+            share * (1. - crate::math::smoothstep(0.5, 1., r))
+        }).sum::<f64>() * strength
     }
 }
 
@@ -593,6 +598,13 @@ pub const DROP_TERMINAL: f64 = 9.;
 pub const ENTRAINMENT_ONSET: f64 = 1.;
 /// The speed bubbles a millimetre or more across rise through water, m/s.
 pub const BUBBLE_RISE: f64 = 0.25;
+/// The bubbles a plunging jet carries down: their rise speeds, m/s, and the share of the
+/// white each makes. Bubbles from about a millimetre across up rise at about 0.25 m/s
+/// whatever their size; smaller ones, rounder and slower, down to about 0.1 m/s at half a
+/// millimetre (Clift, Grace and Weber 1978). Plunging jets' bubbles are mostly a few
+/// millimetres across, with a tail of finer ones (Chanson 1997); the shares are a model
+/// choice.
+const PLUNGE_BUBBLES: [(f64, f64); 3] = [(BUBBLE_RISE, 0.6), (0.17, 0.25), (0.1, 0.15)];
 
 /// The flow of mean discharge `mean` (m³/s), at `p`'s multiple of it, down a parabolic channel
 /// `width` wide on `slope`, its bed of sediment or (`bedrock`) bare rock.
@@ -944,6 +956,23 @@ mod tests {
         // Steep channels have no subcritical profile.
         let steep = Channel { slope: 0.05, ..c };
         assert!(steep.profile(q, steep.critical(q), 1e4).is_empty());
+    }
+
+    #[test]
+    fn test_a_plunge_pools_white_thins_out_over_a_tail() {
+        // Its finer bubbles carried further, the white fades from nine tenths to a tenth over
+        // at least as far again as it is whole for, not at a line.
+        let j = Jet::new(5., 5., 20.);
+        let at = |cover: f64| (0..4000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(3., x, 0.) > cover).last().unwrap();
+        let (whole, most, little) = (at(0.99), at(0.9), at(0.1));
+        assert!(little - most > whole, "{} {} {}", whole, most, little);
+        // And it goes on falling.
+        let mut last = 1.;
+        for i in 0..400 {
+            let w = j.plunge(3., i as f64 * 0.2, 0.);
+            assert!(w <= last + 1e-12, "{} {} {}", i, w, last);
+            last = w;
+        }
     }
 
     #[test]

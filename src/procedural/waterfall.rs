@@ -173,11 +173,24 @@ impl Waterfall {
             // as a slab at a path's first vertex in it, so it is white at any depth of path. (A
             // walk scattered there scores of times; cut at a landscape's half dozen bounces, or
             // a dozen, the fall was grey, and at sixty-four, slow.)
-            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1, "diffusion": {"steps": 16}}), 0.85);
+            let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"g": 0.85, "similarity_after": 1, "diffusion": {"steps": 16}, "albedo": self.drops_albedo()}), 0.85);
             out.push(crate::volume::create_medium(volume, scattering));
         }
         out.push(self.spray(seed));
         out
+    }
+
+    /// The drops' single-scattering albedo in each channel: what a drop doesn't absorb of the
+    /// light it meets. A drop millimetres across is a weak absorber, taking about 0.84 a D of
+    /// the light on its cross-section (geometric optics: its mean chord, two thirds of D, drawn
+    /// out by refraction, n²(1 - (1 - 1/n²)^(3/2)), 1.26 for water), against its extinction
+    /// efficiency of 2, for the water's absorption `a` per metre (its silt and stain, the
+    /// river's own: `FallOptics::of_water`). Light leaving the broken jet has scattered tens of
+    /// times, so a muddy river's fall is tan, as its glassy sheet above is (white drops of
+    /// clear water under a sheet the colour of the river, the break was a line across the
+    /// fall).
+    fn drops_albedo(&self) -> [f64; 3] {
+        self.optics.absorption.map(|a| (1. - 0.42 * a * 2. * DROP).clamp(0., 1.))
     }
 
     /// The spray its landing throws up: a cloud of fine drops about where it lands, thinning
@@ -591,6 +604,19 @@ mod tests {
         let (low, reach, _) = drops.slab(&fall.centre(15.)).unwrap();
         assert!(high.z > 0. && low.z > high.z && low.z > 0.9, "{} {}", high, low);
         assert!(reach > drops.mist_width(15.), "{}", reach);
+    }
+
+    #[test]
+    fn test_a_muddy_rivers_drops_are_tan() {
+        // Clear water's drops scatter nearly all they meet; a muddy river's keep its colour,
+        // absorbing blue the most, by a few parts in a thousand a scattering.
+        let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.);
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let fall = |c: f64| super::Waterfall::new(crate::na::Vector3::new(0., 18., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 18., jet.clone(), &frame, crate::terrain::river_water::FallOptics::of_water(c, 0.), 0);
+        let clear = fall(0.).drops_albedo();
+        let muddy = fall(220.).drops_albedo();
+        assert!(clear.iter().all(|a| *a > 0.999), "{:?}", clear);
+        assert!(muddy[2] < muddy[1] && muddy[1] < muddy[0] && muddy[2] > 0.98 && muddy[2] < 0.997, "{:?}", muddy);
     }
 
     #[test]

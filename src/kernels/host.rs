@@ -92,6 +92,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         specular: came.specular,
         lights_counted: came.lights_counted,
         directional: came.directional,
+        sky_counted: came.sky_counted,
         prev_pdf: p.d.w as f64,
         scattered: came.scattered,
         volume: came.volume(flat),
@@ -195,7 +196,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
     }
     next.d = f32s(&v.ray.rd).extend(v.prev_pdf as f32);
     next.beta = f32s(&v.beta.rgb).extend(v.depth as f32);
-    let went = Flags { specular: v.specular, scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, media: came.media };
+    let went = Flags { specular: v.specular, scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, sky_counted: v.sky_counted, media: came.media };
     // (A surface leaves what the path has done in media as it was; a collision in a medium
     // the host walks counts there.)
     let went = match flat.shape_of(prim) {
@@ -342,6 +343,8 @@ pub struct Flags {
     /// the distant ones (`PATH_DIRECTIONAL`).
     pub lights_counted: bool,
     pub directional: bool,
+    /// And the sky too (`PATH_SKY_COUNTED`, `LightSampling::Diffused`).
+    pub sky_counted: bool,
     /// What it has done in media, as the kernels keep it (`PATH_MEDIA | PATH_PROVEN`): the
     /// medium it last scattered in, how many times in all, and whether a walk has met a
     /// density over its bound. Read by `volume` and `diffused`.
@@ -350,7 +353,7 @@ pub struct Flags {
 
 /// The flags the host keeps of a path that goes on from its vertex; the others are the
 /// kernels' own and are cleared there (`FLAGS_THE_HOST_CLEARS`).
-pub const FLAGS_THE_HOST_KEEPS: u32 = PATH_ACTIVE | PATH_SPECULAR | PATH_SCATTERED | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL
+pub const FLAGS_THE_HOST_KEEPS: u32 = PATH_ACTIVE | PATH_SPECULAR | PATH_SCATTERED | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL | pathtrace::PATH_SKY_COUNTED
     | pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN | pathtrace::PATH_DEFERRED;
 
 /// The kernels' flags a host vertex clears: the path is no longer waiting for it
@@ -368,6 +371,7 @@ impl Flags {
             scattered: flags & PATH_SCATTERED != 0,
             lights_counted: flags & PATH_LIGHTS_COUNTED != 0,
             directional: flags & PATH_DIRECTIONAL != 0,
+            sky_counted: flags & pathtrace::PATH_SKY_COUNTED != 0,
             media: flags & (pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN),
         }
     }
@@ -378,6 +382,7 @@ impl Flags {
         let flag = |on: bool, bit: u32| if on { bit } else { 0 };
         self.media | PATH_ACTIVE | flag(deferring, pathtrace::PATH_DEFERRED) | flag(self.specular, PATH_SPECULAR)
             | flag(self.scattered, PATH_SCATTERED) | flag(self.lights_counted, PATH_LIGHTS_COUNTED) | flag(self.directional, PATH_DIRECTIONAL)
+            | flag(self.sky_counted, pathtrace::PATH_SKY_COUNTED)
     }
 
     /// The record's flags for a path that ended at the host's vertex but for the shadow rays
@@ -489,6 +494,7 @@ mod flags_tests {
             "ADDED" => pathtrace::PATH_ADDED, "HOST" => PATH_HOST, "LIGHTS_COUNTED" => PATH_LIGHTS_COUNTED,
             "DIRECTIONAL" => PATH_DIRECTIONAL, "SUN_SHARED" => pathtrace::PATH_SUN_SHARED, "MEDIA" => pathtrace::PATH_MEDIA,
             "PROVEN" => pathtrace::PATH_PROVEN, "DEFERRED" => pathtrace::PATH_DEFERRED, "SHADOWS_ONLY" => pathtrace::PATH_SHADOWS_ONLY,
+            "SKY_COUNTED" => pathtrace::PATH_SKY_COUNTED,
             other => panic!("PATH_{} is a flag the host doesn't classify: add it to FLAGS_THE_HOST_KEEPS or FLAGS_THE_HOST_CLEARS", other),
         };
         let mut all = 0;
@@ -534,7 +540,7 @@ mod flags_tests {
         // (Its densities are reduced further from the second scattering on, so the scale
         // tells how many scatterings the record kept.)
         assert!(medium.density_scale(3) < medium.density_scale(1), "{} {}", medium.density_scale(1), medium.density_scale(3));
-        let before = Flags { specular: true, scattered: false, lights_counted: true, directional: false, media: pathtrace::PATH_PROVEN };
+        let before = Flags { specular: true, scattered: false, lights_counted: true, directional: false, sky_counted: true, media: pathtrace::PATH_PROVEN };
         assert_eq!(before.volume(&flat), (0, 1.));
         for n in [1u32, 2, 3, 7, 254, 255, 300] {
             let after = before.scattered_in_host_medium(&flat, 0, n);

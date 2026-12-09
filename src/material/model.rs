@@ -260,6 +260,10 @@ pub enum LightSampling {
     /// ray's direction was sampled from the BSDF with density `bsdf_pdf` per steradian: their
     /// emission counts weighted by the power heuristic against the lights' own density.
     MIS { bsdf_pdf: f64 },
+    /// As `Exclusive`, and the sky too: from a later vertex of a path in a medium lit by
+    /// diffusion, whose first vertex there counted the sky's light diffused through it
+    /// (`VolumeMaterial::diffused_skylight`), so the ray ignores the sky it escapes to.
+    Diffused,
     /// As `Exclusive`, from a vertex in a medium that also sent probes along with the ray
     /// (`VolumeMaterial::sun_probe`, `glitter_probe`): the vertex the ray reaches takes
     /// `sun_share` of the sunlight it gathers, and a sea it reaches `glint_share` of the sun's

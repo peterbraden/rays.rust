@@ -78,6 +78,8 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
         },
         None => (1, s.render.background.radiance(&r.rd) * mis),
     };
+    // A sky the vertex before counted, diffused through its medium (`LightSampling::Diffused`).
+    let color = if prior == LightSampling::Diffused && reaches_sky { Color::black() } else { color };
     // A sky sampled directly (`environment`) is weighted against that, as the lights are.
     let color = match (&s.environment, prior) {
         (Some(env), LightSampling::MIS { bsdf_pdf }) if reaches_sky => color * power_heuristic(bsdf_pdf, env.pdf(&r.rd.normalize())),
@@ -104,7 +106,7 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
 fn light_weight(prior: LightSampling, light_pdf: impl FnOnce() -> f64) -> f64 {
     match prior {
         LightSampling::None => 1.,
-        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Diffused | LightSampling::Probed { .. } => 0.,
         LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, light_pdf()),
     }
 }
@@ -166,7 +168,7 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     crate::volume::at_vertex();
     // Whether the vertex the ray left counted the point lights, which stand in for glowing
     // lava lakes (`terrain::eruption::ActiveLava::lights`).
-    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. }));
+    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Diffused | LightSampling::Probed { .. }));
     // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`).
     let interaction = crate::path::arriving(prior, || material.scatter(r, &shaded, s));
     if matches!(interaction.light_sampling, LightSampling::None) {

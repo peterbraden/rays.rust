@@ -1177,6 +1177,10 @@ impl VolumeMaterial {
                 Some(_) => Color::black(),
             };
         }
+        // The sky's, likewise.
+        if diffusing == Some(true) {
+            direct = direct + self.diffused_skylight(point, s);
+        }
         // Moonlight, by the plain phase function (no halos: their tables are the sun's).
         if let Some(moon) = &s.moonlight {
             let m = &moon.light;
@@ -1333,6 +1337,53 @@ impl VolumeMaterial {
         sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance
     }
 
+    /// The diffusion approximation's skylight, as radiance arriving at `point` from all
+    /// around, as `diffused_sunlight` has the sun's: the sky over each lit face (a slab's two;
+    /// a deck's top) sampled in `SKY_SAMPLES` cosine-weighted directions past what the scene
+    /// blocks, each direction's flux diffused through the column as the sun's is. Counted at a
+    /// path's first vertex in the medium, its later vertices' rays don't count the sky they
+    /// escape to (`LightSampling::Diffused`). (Gathered only by escaping, the skylight in a
+    /// cloud tens of optical depths thick came from a few rare paths: a fall in its cliff's
+    /// shadow was grainy at hundreds of samples, and darker for every bounce a path was cut
+    /// short of.)
+    fn diffused_skylight(&self, point: &Vector3<f64>, s: &Scene) -> Color {
+        let steps = self.approximation.diffusion.unwrap_or(32).max(1);
+        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
+        let gather = |top: &Vector3<f64>, face: &Vector3<f64>, column: f64, below: f64| {
+            let mut sum = Color::black();
+            for _ in 0..SKY_SAMPLES {
+                let (d, mu) = cosine_about(face);
+                // Cosine-weighted, the flux's estimate is π L.
+                let per = diffused_per_flux(mu, column * reduce, below * reduce);
+                if per > 0. {
+                    sum = sum + sky_along(&Ray { ro: *top, rd: d }, s) * (std::f64::consts::PI * per);
+                }
+            }
+            sum / SKY_SAMPLES as f64
+        };
+        if let Some((normal, reach, _)) = self.field.slab(point) {
+            // The column along the normal, and how deep the point lies under each face.
+            let step = reach / steps as f64;
+            let (mut ahead, mut behind) = (0., 0.);
+            for k in 0..steps {
+                let t = (k as f64 + rand()) * step;
+                ahead += self.field.density(&(point + normal * t)) * step;
+                behind += self.field.density(&(point - normal * t)) * step;
+            }
+            let column = ahead + behind;
+            let mut out = Color::black();
+            for (face, under) in [(normal, ahead), (-normal, behind)] {
+                let top = point + face * (reach + 1e-3);
+                out = out + gather(&top, &face, column, column - under);
+            }
+            return out;
+        }
+        let (lo, hi) = self.column;
+        let (below, above) = self.field.column_depths(point, lo, hi, steps);
+        let top = Vector3::new(point.x, hi + 1e-3, point.z);
+        gather(&top, &Vector3::y(), below + above, below)
+    }
+
     /// Wrenninge et al.'s sum over octaves, per unit sun irradiance: Σ b^i p_i(θ) T(a^i σ),
     /// p_i the phase function with its mean cosine scaled c^i (as Henyey-Greenstein beyond the
     /// first octave).
@@ -1449,9 +1500,41 @@ impl VolumeMaterial {
 /// thickness `column`, at a reduced depth `below` above its base, per unit irradiance from a
 /// sun at cosine `mu` from the zenith (`ScatteringApproximation::diffusion`).
 fn diffused_radiance(mu: f64, column: f64, below: f64) -> f64 {
+    mu * diffused_per_flux(mu, column, below)
+}
+
+/// `diffused_radiance` per unit of the flux the light brings across the slab's face (its
+/// irradiance there, rather than across its beam): for diffuse light, which brings each
+/// direction's at its own cosine.
+fn diffused_per_flux(mu: f64, column: f64, below: f64) -> f64 {
     let injection = 3. / 7. * (1. + 2. * mu);
-    let flux = mu * injection / (1. + 0.75 * column);
-    3. * flux / (4. * std::f64::consts::PI) * (below + 2. / 3.)
+    injection / (1. + 0.75 * column) * 3. / (4. * std::f64::consts::PI) * (below + 2. / 3.)
+}
+
+/// How many directions over a face's hemisphere a medium lit by diffusion samples the sky in
+/// (`VolumeMaterial::diffused_skylight`).
+const SKY_SAMPLES: usize = 4;
+
+/// The sky's light along `ray`, past what the scene lets through, the sun's disc apart.
+fn sky_along(ray: &Ray, s: &Scene) -> Color {
+    let through = s.objects.transmittance(ray, crate::light::SUN_SHADOW_DISTANCE, f64::MIN_POSITIVE);
+    if through.rgb.max() <= 0. {
+        return Color::black();
+    }
+    let sky = match &s.environment {
+        Some(env) => env.radiance(ray, s),
+        None => s.render.background.radiance(&ray.rd),
+    };
+    sky * through
+}
+
+/// A direction about the unit `n`, cosine-weighted, and its cosine.
+fn cosine_about(n: &Vector3<f64>) -> (Vector3<f64>, f64) {
+    let a = if n.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() };
+    let (e1, e2) = (n.cross(&a).normalize(), n.cross(&n.cross(&a).normalize()));
+    let (u, phi) = (rand(), std::f64::consts::TAU * rand());
+    let (r, mu) = (u.sqrt(), (1. - u).sqrt());
+    ((n * mu + e1 * (r * phi.cos()) + e2 * (r * phi.sin())).normalize(), mu)
 }
 
 impl MaterialModel for VolumeMaterial {
@@ -1518,6 +1601,9 @@ impl MaterialModel for VolumeMaterial {
         // On a ray whose stretch through this medium was also sampled equi-angularly, where along
         // it the collision is (`equiangular_inscattering`).
         let stretch = i.object.geometry.medium().filter(|v| v.equiangular).and_then(|v| Stretch::of(v, r, i.dist));
+        // A later vertex of a path that has gathered the light diffused through such a medium:
+        // that counted the sky's light, so the ray from here mustn't again.
+        let sky_counted = self.approximation.diffusion.is_some() && DIFFUSED.with(|d| d.get());
         let mut emit = albedo * self.direct_lighting(&incoming, &i.point, s, &phase, scatterings, first, sun_weight, stretch);
         // The next vertex's sunlight, by two techniques combined: along the continuation, and
         // by a probe towards the sun.
@@ -1532,7 +1618,7 @@ impl MaterialModel for VolumeMaterial {
         }
         // And the sea's glitter of the sun, by the continuation and a probe towards it.
         let glitter = match (&s.sea, &s.sun) {
-            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
+            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && !sky_counted && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
             _ => None,
         };
         let glint_share = glitter.map(|(sea, sun)| {
@@ -1556,6 +1642,8 @@ impl MaterialModel for VolumeMaterial {
             // vertex's share of the sunlight and the glitter goes with the ray.
             light_sampling: if sun_share.is_some() || glint_share.is_some() {
                 LightSampling::Probed { sun_share: sun_share.unwrap_or(1.), glint_share: glint_share.unwrap_or(1.) }
+            } else if sky_counted {
+                LightSampling::Diffused
             } else {
                 LightSampling::Exclusive
             },

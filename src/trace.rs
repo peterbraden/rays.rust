@@ -269,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn test_a_conservative_deck_diffuses_a_uniform_sky_unchanged() {
+        // A deck that absorbs nothing, under and over a sky of 0.5 all round, is 0.5 wherever
+        // it is seen from: the diffusion's skylight must come in through its base as well as
+        // its top (by its top alone, from below it was 0.08), as later vertices count no sky.
+        let s = SceneFile::from_string(r#"{
+            "width": 4, "height": 4, "supersamples": 1, "max_depth": 6,
+            "path_termination": "russian_roulette", "background": [0.5, 0.5, 0.5],
+            "camera": { "location": [0, -5, 0], "lookat": [0, 10, 1], "up": [0, 0, 1], "angle": 0.3 },
+            "objects": [ { "type": "volume", "min": [-500, 0, -500], "max": [500, 10, 500],
+                "density": 3, "albedo": [1, 1, 1], "g": 0.85, "diffusion": true } ]
+        }"#.to_string());
+        for (from, way) in [(-5., 1.), (15., -1.)] {
+            let r = Ray { ro: Vector3::new(0., from, 0.), rd: Vector3::new(0.05, way, 0.).normalize() };
+            let n = 4000;
+            let mean = (0..n).map(|_| trace(&r, 0, &s).1.rgb[0]).sum::<f64>() / n as f64;
+            assert!((mean - 0.5).abs() < 0.03, "from {}: {}", from, mean);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "Unknown path_termination")]
     fn test_unknown_path_termination() {
         plane_scene_with(HALF_MIRROR, 1., 1, r#", "path_termination": "roulette""#);

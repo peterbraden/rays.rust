@@ -584,7 +584,8 @@ pub fn place_favouring(layout: &ForestLayout, species: &[ForestSpecies], seed: u
         let found: Vec<Option<(f64, Vec<f64>)>> = {
             use rayon::prelude::*;
             let grid = &grid;
-            chunk.par_iter().map(|d| (!beside(d) && !near(grid, d.x, d.z, smallest)).then(|| fields(d.x, d.z))).collect()
+            // (Within `displaced::coarsely`, on threads that dice as this one does.)
+            crate::shapes::displaced::install(|| chunk.par_iter().map(|d| (!beside(d) && !near(grid, d.x, d.z, smallest)).then(|| fields(d.x, d.z))).collect())
         };
         for (d, found) in chunk.iter().zip(found) {
             let &Dart { mut x, mut z, pick, spread, yaw, mirror, which, .. } = d;

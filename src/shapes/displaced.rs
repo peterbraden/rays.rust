@@ -62,7 +62,7 @@ use crate::shapes::bbox::BBox;
 use crate::shapes::geometry::Geometry;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// Threads for dicing large cells asked for from outside a thread pool, shared by every
 /// displaced terrain (one pool each would start a thread per core for each).
@@ -100,29 +100,66 @@ pub fn roughly<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// While nonzero, displaced terrains are diced no finer than this level less one, on the fly,
-/// keeping no tiles (`coarsely`).
-static COARSELY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    /// While nonzero, displaced terrains are diced on this thread no finer than this level less
+    /// one, on the fly, keeping no tiles (`coarsely`); and the tiles so diced, by terrain
+    /// (`DisplacedTerrain::id`) and cell, shared by the threads doing that work.
+    static COARSE: Cell<u32> = const { Cell::new(0) };
+    static COARSE_TILES: std::cell::RefCell<Option<CoarseTiles>> = const { std::cell::RefCell::new(None) };
+    /// On the thread that called `coarsely`: a thread pool whose threads dice so (`install`),
+    /// made when first wanted.
+    static COARSE_POOL: std::cell::RefCell<Option<Arc<OnceLock<Option<rayon::ThreadPool>>>>> = const { std::cell::RefCell::new(None) };
+}
 
-/// The tiles diced coarsely while `coarsely` runs, by terrain and cell; dropped after.
-static COARSE_TILES: LazyLock<std::sync::Mutex<HashMap<(usize, usize), Arc<Tile>>>> = LazyLock::new(Default::default);
+type CoarseTiles = Arc<std::sync::Mutex<HashMap<(u64, usize), Arc<Tile>>>>;
 
 /// Run `f` with displaced terrains diced no finer than `level` (cells split 2^level ways),
 /// each ray's cells diced afresh and not kept: for placing things on the ground while a scene
 /// is built (a landscape's own boulders), where the camera's detail isn't needed, and keeping
 /// the tile under every one of thousands of candidates, diced as finely as the camera wants
-/// the cells near it, took gigabytes. For every thread, so only while nothing renders.
+/// the cells near it, took gigabytes.
+///
+/// Only for `f`'s own work: on this thread, and in parallel work it hands to `install`, whose
+/// threads alone dice so. This was once a setting for every thread, its tiles kept by each
+/// terrain's address: another scene's terrains, built or rendered meanwhile (as tests do side
+/// by side), were diced coarsely too, or met the tiles of a terrain since dropped whose address
+/// they had taken, a surface a kilometre off.
 pub fn coarsely<T>(level: u32, f: impl FnOnce() -> T) -> T {
-    use std::sync::atomic::Ordering;
-    struct Restore(u32);
+    struct Restore(u32, Option<CoarseTiles>, Option<Arc<OnceLock<Option<rayon::ThreadPool>>>>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            COARSELY.store(self.0, Ordering::Relaxed);
-            if self.0 == 0 { COARSE_TILES.lock().unwrap().clear(); }
+            COARSE.with(|c| c.set(self.0));
+            COARSE_TILES.with(|t| t.replace(self.1.take()));
+            COARSE_POOL.with(|p| p.replace(self.2.take()));
         }
     }
-    let _restore = Restore(COARSELY.swap(level + 1, Ordering::Relaxed));
+    let _restore = Restore(COARSE.with(|c| c.replace(level + 1)), COARSE_TILES.with(|t| t.replace(Some(Arc::default()))),
+        COARSE_POOL.with(|p| p.replace(Some(Arc::default()))));
     f()
+}
+
+/// Run `f`, which may use rayon, so that its threads dice displaced terrains as this one does:
+/// within `coarsely`, on that call's own pool, whose threads dice coarsely too; elsewhere, as
+/// it is. Parallel work within `coarsely` must go through it, or be diced as finely as the
+/// camera wants and keep its tiles.
+pub fn install<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let Some(pool) = COARSE_POOL.with(|p| p.borrow().clone()) else { return f() };
+    #[cfg(target_arch = "wasm32")]
+    { drop(pool); return f(); }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (level, tiles) = (COARSE.with(Cell::get), COARSE_TILES.with(|t| t.borrow().clone()));
+        // (The pool's threads hold the tiles, not the pool: dropped with the call's scope, its
+        // threads end.)
+        let built = pool.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("coarse-{}", i)).start_handler(move |_| {
+            COARSE.with(|c| c.set(level));
+            COARSE_TILES.with(|t| t.replace(tiles.clone()));
+        }).build().ok());
+        match built {
+            Some(p) => p.install(f),
+            None => f(),
+        }
+    }
 }
 
 /// How finely to dice: from the camera, or everywhere alike.
@@ -1395,14 +1432,15 @@ impl DisplacedTerrain {
         if ROUGHLY.with(Cell::get) {
             return self.intersect_base(r, k, t0, t1).map(|(t, n)| CellHit { t, normal: n, at: None });
         }
-        let coarse = COARSELY.load(std::sync::atomic::Ordering::Relaxed);
+        let coarse = COARSE.with(Cell::get);
         let fresh: Arc<Tile>;
         let tile = if coarse > 0 && (self.levels[k] as u32) >= coarse && self.tiles[k].get().is_none() {
-            let key = (self as *const DisplacedTerrain as usize, k);
-            let kept = COARSE_TILES.lock().unwrap().get(&key).cloned();
+            let key = (self.id, k);
+            let tiles = COARSE_TILES.with(|t| t.borrow().clone()).expect("coarse tiles beside the level");
+            let kept = tiles.lock().unwrap().get(&key).cloned();
             fresh = kept.unwrap_or_else(|| {
                 let t = Arc::new(self.dice_at(k, coarse - 1, false));
-                COARSE_TILES.lock().unwrap().insert(key, t.clone());
+                tiles.lock().unwrap().insert(key, t.clone());
                 t
             });
             &*fresh
@@ -1413,7 +1451,7 @@ impl DisplacedTerrain {
         let inv = Vector3::new(1. / r.rd.x, 1. / r.rd.y, 1. / r.rd.z);
         let mut best: Option<CellHit> = None;
         let mut far = t1;
-        // Only a kept tile's hits say where they are on it: `COARSELY`'s are passing.
+        // Only a kept tile's hits say where they are on it: `coarsely`'s are passing.
         let kept = std::ptr::eq(tile, self.tiles[k].get().map_or(std::ptr::null(), |t| t as *const Tile));
         let quad = |i: usize, j: usize, far: f64| -> Option<CellHit> {
             let v = |a: usize, b: usize| b * (n + 1) + a;
@@ -1815,6 +1853,36 @@ mod tests {
         assert!(known.levels[centre] > 0);
         let chosen = built.with_parallax(0.5, None);
         assert_eq!(chosen.levels, known.levels);
+    }
+
+    /// `coarsely` dices only its own work: this thread's and what it hands to `install`, each
+    /// terrain its own tiles; another thread meanwhile, and this one after, dice as the camera
+    /// wants. (It was once a setting for every thread, its tiles kept by terrains' addresses:
+    /// tests building scenes side by side met each other's.)
+    #[test]
+    fn test_coarse_dicing_is_only_for_its_own_work() {
+        use rayon::prelude::*;
+        let made = |amplitude: f64| terrain(json!({"node": "fractal", "scale": 1.5, "smallest": 0.01, "amplitude": amplitude}), Detail { level: 6, ..Default::default() });
+        let points: Vec<(f64, f64)> = (0 .. 40).map(|k| (-3.3 + 0.17 * k as f64, 2.9 - 0.15 * k as f64)).collect();
+        let heights = |t: &DisplacedTerrain| -> Vec<f64> {
+            points.iter().map(|&(x, z)| t.intersects(&Ray { ro: Vector3::new(x, 10., z), rd: -Vector3::y() }).expect("hit").point.y).collect()
+        };
+        let fine = heights(&made(0.3));
+        let (a, other, b, after) = (made(0.3), made(0.3), made(0.6), made(0.3));
+        let (coarse, in_pool, meanwhile, b_coarse) = coarsely(1, || {
+            let coarse = heights(&a);
+            let in_pool: Vec<Vec<f64>> = install(|| (0 .. 8).into_par_iter().map(|_| heights(&a)).collect());
+            let meanwhile = std::thread::scope(|s| s.spawn(|| heights(&other)).join().unwrap());
+            (coarse, in_pool, meanwhile, heights(&b))
+        });
+        assert!(coarse.iter().zip(&fine).any(|(c, f)| (c - f).abs() > 1e-3), "diced as finely within `coarsely`");
+        assert!(in_pool.iter().all(|h| *h == coarse), "the pool's threads dice otherwise");
+        assert_eq!(meanwhile, fine, "another thread diced coarsely");
+        // Each terrain its own coarse tiles: b's as it is diced coarsely alone.
+        assert_eq!(b_coarse, coarsely(1, || heights(&made(0.6))));
+        assert_ne!(b_coarse, coarse);
+        assert_eq!(heights(&after), fine);
+        assert_eq!(COARSE.with(Cell::get), 0);
     }
 
     #[test]

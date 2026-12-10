@@ -531,11 +531,12 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
 }
 
 /// A river vertex with its level, and how far below the drawn ground that is; or in a lake.
-/// With how far it is along its course, metres; the level just below it (`level` but at a
-/// fall's lip, where it is the fall's foot: the step in the course's long profile); and how
+/// With how far it is along its course, metres, and how many pool-riffle sequences
+/// (`river_water::RIFFLE_SPACING` widths each) down it; the level just below it (`level` but at
+/// a fall's lip, where it is the fall's foot: the step in the course's long profile); and how
 /// much of a gorge its valley is, 0 to 1 (`Carve::new`).
 #[derive(Clone, Copy, Debug)]
-struct Vertex { node: Node, level: f64, below: f64, cut: f64, kind: Kind, along: f64, gorge: f64 }
+struct Vertex { node: Node, level: f64, below: f64, cut: f64, kind: Kind, along: f64, riffles: f64, gorge: f64 }
 
 /// What a stretch of a course is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,11 +690,18 @@ impl Carve {
     pub fn new(courses: &[Course], levels: &[Vec<f64>], ground: &[Vec<f64>], kind: &[Vec<Kind>], falls: Vec<Fall>) -> Carve {
         let mut courses: Vec<Vec<Vertex>> = courses.iter().zip(levels).zip(ground).zip(kind)
             .map(|(((c, l), g), k)| {
-                let mut along = 0.;
+                let (mut along, mut riffles) = (0., 0.);
                 c.nodes.iter().enumerate().zip(l).zip(g).zip(k).map(|((((j, &node), &level), &g), &kind)| {
-                    if j > 0 { along += dist(c.nodes[j - 1].p, node.p); }
+                    if j > 0 {
+                        let (step, last) = (dist(c.nodes[j - 1].p, node.p), &c.nodes[j - 1]);
+                        along += step;
+                        // Counted width by width, so the rhythm keeps its spacing where the
+                        // river widens (metres along over the width here would jump by
+                        // sequences between neighbouring points far down a course).
+                        riffles += step / crate::terrain::river_water::riffle_spacing(last.half + node.half);
+                    }
                     let cut = if kind == Kind::River { (g - level).max(0.) } else { 0. };
-                    Vertex { node, level, below: level, cut, kind, along, gorge: 0. }
+                    Vertex { node, level, below: level, cut, kind, along, riffles, gorge: 0. }
                 }).collect()
             }).collect();
         for f in &falls { courses[f.course][f.lip].below = f.foot; }
@@ -916,9 +924,10 @@ impl Carve {
 
     /// The flow at `q` if it is on a river's surface (as `ribbon` draws it): the node there,
     /// interpolated, the direction of flow (patch coordinates, unit), and where `q` is on the
-    /// river: metres along its course and across it.
-    pub fn water_at(&self, q: Point) -> Option<(Node, Point, [f64; 2])> {
-        let mut best: Option<(f64, Node, Point, [f64; 2])> = None;
+    /// river: metres along its course and across it, and how many pool-riffle sequences down
+    /// it (`Vertex::riffles`).
+    pub fn water_at(&self, q: Point) -> Option<(Node, Point, [f64; 3])> {
+        let mut best: Option<(f64, Node, Point, [f64; 3])> = None;
         for s in self.near(q) {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             let (half, _, _) = s.at(t);
@@ -934,9 +943,9 @@ impl Carve {
             let (dx, dz) = (b.p[0] - a.p[0], b.p[1] - a.p[1]);
             let len = dx.hypot(dz).max(1e-12);
             let (ux, uz) = (dx / len, dz / len);
-            // Where on the river: how far along its course, and how far across (left of the
-            // flow positive).
-            let station = [l(s.a.along, s.b.along), (q[0] - a.p[0]) * -uz + (q[1] - a.p[1]) * ux];
+            // Where on the river: how far along its course, how far across (left of the flow
+            // positive), and how many pool-riffle sequences down it.
+            let station = [l(s.a.along, s.b.along), (q[0] - a.p[0]) * -uz + (q[1] - a.p[1]) * ux, l(s.a.riffles, s.b.riffles)];
             best = Some((r, node, [ux, uz], station));
         }
         best.map(|(_, n, d, s)| (n, d, s))
@@ -1478,6 +1487,24 @@ mod tests {
         let lake = [None, None, Some(101.), Some(101.), Some(101.), None, None, None, None, None];
         let l = levels(&[c], &[raw.to_vec()], &[lake.to_vec()]);
         assert_eq!(l[0], vec![110., 101., 101., 101., 101., 101., 101., 101., 101., 100.]);
+    }
+
+    #[test]
+    fn test_riffles_keep_their_spacing_where_a_long_river_widens() {
+        // A river 30 km long, widening from 10 m to 30 m: its pool-riffle sequences counted
+        // width by width, so a metre down it is a metre's worth of sequences at its width there
+        // (30 km over the width there moved by tens of sequences between points metres apart).
+        let mut c = course(1, 2, 1., &(0..=300).map(|k| (100. * k as f64, 0.)).collect::<Vec<_>>());
+        for (k, n) in c.nodes.iter_mut().enumerate() { n.half = 5. + 10. * k as f64 / 300.; }
+        let n = c.nodes.len();
+        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]);
+        for x in [50., 15_020., 29_950.] {
+            let (node, _, s) = carve.water_at([x, 0.]).unwrap();
+            let (_, _, t) = carve.water_at([x + 1., 0.]).unwrap();
+            let per_metre = t[2] - s[2];
+            let spacing = crate::terrain::river_water::riffle_spacing(2. * node.half);
+            assert!((per_metre * spacing - 1.).abs() < 0.01, "{} m: {} sequences a metre, spacing {}", x, per_metre, spacing);
+        }
     }
 
     #[test]

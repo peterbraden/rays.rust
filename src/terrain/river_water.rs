@@ -164,12 +164,18 @@ pub fn coefficients(c: f64, humic: f64, k: usize) -> (f64, f64, f64) {
 pub fn roughness(froude: f64) -> f64 { (0.0005 + 0.02 * froude * froude).min(0.25) }
 
 /// Pools and riffles alternate along a river every five to seven channel widths (Leopold,
-/// Wolman and Miller 1964 give about 5-7; Keller and Melhorn 1978 likewise; unverified): the
-/// local Froude number over the reach's, deeper and slower in the pools, shallower and faster
-/// over the riffles, at a point `along` metres down a river `width` wide (`wander`, a noise
-/// in -1 to 1, shifts the rhythm so it isn't regular).
-pub fn riffles(along: f64, width: f64, wander: f64) -> f64 {
-    1. + 0.6 * (std::f64::consts::TAU * along / (6. * width.max(1.)) + 2.5 * wander).sin()
+/// Wolman and Miller 1964 give about 5-7; Keller and Melhorn 1978 likewise; unverified).
+pub const RIFFLE_SPACING: f64 = 6.;
+
+/// How far apart a river `width` wide has its riffles, metres (`RIFFLE_SPACING`).
+pub fn riffle_spacing(width: f64) -> f64 { RIFFLE_SPACING * width.max(1.) }
+
+/// The local Froude number over the reach's through its pools and riffles: deeper and slower
+/// in the pools, shallower and faster over the riffles, `sequences` pool-riffle sequences down
+/// the river (`rivers::Vertex::riffles`), `wander` (a noise in about -1 to 1, varying over
+/// several sequences) shifting the rhythm so it isn't regular.
+pub fn riffles(sequences: f64, wander: f64) -> f64 {
+    1. + 0.6 * (std::f64::consts::TAU * sequences + 2.5 * wander).sin()
 }
 
 /// The fraction of the surface white with foam, for Froude number `froude` and relative
@@ -407,15 +413,16 @@ impl RiverWater {
 
     /// The flow at scene point `p`, and its direction there (scene, unit); its Froude number
     /// varying through pools and riffles. With where `p` is on the river: metres along its
-    /// course and across it.
-    fn flow(&self, p: &Vector3<f64>) -> Option<(Node, Vector3<f64>, [f64; 2])> {
+    /// course and across it, and pool-riffle sequences down it.
+    fn flow(&self, p: &Vector3<f64>) -> Option<(Node, Vector3<f64>, [f64; 3])> {
         let (d, _) = self.frame.on_planet(p);
         let (mut node, along, station) = self.relief.river_at(&d)?;
         // The flow's direction, from the patch's tangent plane into the scene.
         let ahead = (self.frame.to_scene(&(d + along / self.frame.radius).normalize(), 0.) - self.frame.to_scene(&d, 0.)).normalize();
-        let width = 2. * node.half;
-        let wander = 2. * self.noise.noise(p.x / (20. * width), p.y / (20. * width), p.z / (20. * width)) - 1.;
-        node.froude *= riffles(station[0], width, wander);
+        // (Its rhythm wandering over a few sequences down the river: read along the course, as
+        // scene points over the width moved by kilometres where the width changed a little.)
+        let wander = self.noise.noise(station[2] / 3., 0.37, 4.1);
+        node.froude *= riffles(station[2], wander);
         Some((node, ahead, station))
     }
 
@@ -442,7 +449,7 @@ impl RiverWater {
     /// The hit as the waves tilt it, seen from above: its normal from their slopes, the river's
     /// (`RiverWaves`) where it flows, else the lake's. Unchanged from below, or where a wave
     /// would face away from the ray.
-    fn on_waves<'a>(&self, r: &Ray, intersection: &Intersection<'a>, flow: Option<&(Node, Vector3<f64>, [f64; 2])>) -> Intersection<'a> {
+    fn on_waves<'a>(&self, r: &Ray, intersection: &Intersection<'a>, flow: Option<&(Node, Vector3<f64>, [f64; 3])>) -> Intersection<'a> {
         let p = intersection.point;
         let up = (p - self.frame.centre()).normalize();
         if r.rd.dot(&up) >= 0. { return *intersection; }
@@ -456,7 +463,7 @@ impl RiverWater {
         if let Some((node, ahead, station)) = flow {
             let side = up.cross(ahead).normalize();
             let ahead = side.cross(&up);
-            let (sa, sc) = self.currents.slopes(node, *station);
+            let (sa, sc) = self.currents.slopes(node, [station[0], station[1]]);
             n -= ahead * sa + side * sc;
         }
         if wind.is_none() && flow.is_none() { return *intersection; }
@@ -1210,7 +1217,7 @@ mod tests {
         assert!(boulders > 0.5 && boulders <= 0.9, "{}", boulders);
         // A slow glide is nearly a mirror; a riffle near critical is rough.
         assert!(roughness(0.2) < 0.002 && roughness(0.9) > 0.015 && roughness(10.) == 0.25);
-        let r: Vec<f64> = (0..60).map(|k| riffles(k as f64, 10., 0.)).collect();
+        let r: Vec<f64> = (0..60).map(|k| riffles(k as f64 / 60., 0.)).collect();
         assert!(r.iter().all(|&x| x > 0.3 && x < 1.7));
     }
 }

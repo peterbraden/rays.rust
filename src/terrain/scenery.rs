@@ -1176,9 +1176,9 @@ impl Relief {
         self.pits.iter().fold(g, |g, pit| pit.cut(self.radius * (d - pit.centre).norm(), g))
     }
 
-    /// The river at direction `d`, if `d` is on a river's surface: the flow there, and its
-    /// direction (a unit vector in the planet's frame).
-    pub fn river_at(&self, d: &Vector3<f64>) -> Option<(crate::terrain::rivers::Node, Vector3<f64>, [f64; 2])> {
+    /// The river at direction `d`, if `d` is on a river's surface: the flow there, its
+    /// direction (a unit vector in the planet's frame), and where on it (`Carve::water_at`).
+    pub fn river_at(&self, d: &Vector3<f64>) -> Option<(crate::terrain::rivers::Node, Vector3<f64>, [f64; 3])> {
         let l = self.layers.iter().find(|l| l.contains(d))?;
         let (q, carve) = l.carve(d)?;
         let (node, along, station) = carve.water_at(q)?;

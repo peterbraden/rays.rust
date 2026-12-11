@@ -352,7 +352,33 @@ pub struct Fall {
 /// model choice of the order of the spread Ervine and Falvey measured in turbulent jets).
 pub const SPREAD: f64 = 0.04;
 
+/// The slope of a plunge pool's sides, rise over run: the angle of repose of loose gravel,
+/// about 32° (Carrigy 1970 gives 30-35° for natural sands and gravels), at which the scoured
+/// bed slumps back into the hole.
+const REPOSE: f64 = 0.62;
+
 impl Fall {
+    /// How deep the jet scours its plunge pool below the water's surface, metres: Veronese's
+    /// (1937) equilibrium scour of a plunging jet, d = 1.9 H^0.225 q^0.54 for a fall of H
+    /// metres carrying q m²/s per metre of its width, as dam engineers still use it (Mason
+    /// and Arumugam 1985 compare it with prototype scour); never shallower than the river.
+    pub fn scour_depth(&self) -> f64 {
+        (1.9 * (self.top - self.foot).max(0.).powf(0.225) * self.jet.q.max(0.).powf(0.54)).max(1.5 * self.node.depth)
+    }
+
+    /// How far its plunge pool is scoured below the river's own bed under the jet, metres
+    /// (`scour_depth` less the river's depth).
+    pub fn scour(&self) -> f64 { self.scour_depth() - 1.5 * self.node.depth }
+
+    /// The plunge pool's half width: the jet's own where it lands (`SPREAD`), and beyond it the
+    /// hole's sides rising from its floor to the water's edge at the angle of repose
+    /// (`REPOSE`), so a fall stands in a bowl wider than itself, as the jet scours it and the
+    /// fall's retreat undercuts the walls beside it. Never narrower than the river.
+    pub fn bowl(&self) -> f64 {
+        let landing = self.jet.width / 2. + SPREAD * (self.top - self.foot);
+        (landing + self.scour_depth() / REPOSE).max(self.node.half)
+    }
+
     /// The point `x` metres out from the lip along the jet and `y` across it (patch
     /// coordinates).
     pub fn point(&self, x: f64, y: f64) -> Point {
@@ -623,16 +649,29 @@ const BANK_SAMPLE: (f64, f64) = (0.15, 1.);
 
 /// A segment of a levelled river.
 #[derive(Clone, Copy, Debug)]
-struct Segment { a: Vertex, b: Vertex, course: u32 }
+struct Segment { a: Vertex, b: Vertex, course: u32, pool: Option<Pool> }
+
+/// A fall's plunge pool, for the segments below its lip that it widens (`Fall::pool_half`):
+/// the lip's distance along the course, the pool's length and the bowl's half width.
+#[derive(Clone, Copy, Debug)]
+struct Pool { lip: f64, length: f64, bowl: f64 }
 
 impl Segment {
     fn river(&self) -> bool { self.a.kind == Kind::River && self.b.kind == Kind::River }
 
     /// The river's half width, level and greatest depth at fraction `t` along: from the level
     /// below its first vertex (the foot, if that is a fall's lip) to its second's.
+    /// In a fall's plunge pool, as wide as its bowl (`Fall::pool_half`).
     fn at(&self, t: f64) -> (f64, f64, f64) {
         let l = |x: f64, y: f64| x + (y - x) * t;
-        (l(self.a.node.half, self.b.node.half), l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+        let mut half = l(self.a.node.half, self.b.node.half);
+        if let Some(p) = self.pool {
+            let x = l(self.a.along, self.b.along) - p.lip;
+            if (0. ..=p.length).contains(&x) {
+                half = half.max(half + (p.bowl - half) * (1. - smoothstep(0.5 * p.length, p.length, x)));
+            }
+        }
+        (half, l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
     }
 
     /// How much of a gorge the valley is at fraction `t` along, 0 to 1 (`Vertex::gorge`).
@@ -662,7 +701,8 @@ impl Segment {
             let rim = (v.node.half * (1. + BANK_SAMPLE.0) + BANK_SAMPLE.1) * (1. + v.node.freeboard / (1.5 * v.node.depth).max(1e-3)).sqrt();
             rim + FLOODPLAIN * 2. * v.node.half + (v.cut + 2.) / VALLEY_SIDE
         };
-        s(&self.a).max(s(&self.b))
+        let pool = self.pool.map_or(0., |p| 1.5 * (p.bowl - self.a.node.half.min(self.b.node.half)).max(0.));
+        s(&self.a).max(s(&self.b)) + pool
     }
 }
 
@@ -733,7 +773,17 @@ impl Carve {
         // Lakes are drawn as before (the mask; step 8 of the plan), so neither carved nor
         // given a surface.
         let segments: Vec<Segment> = courses.iter()
-            .enumerate().flat_map(|(k, c)| c.windows(2).map(move |w| Segment { a: w[0], b: w[1], course: k as u32 }))
+            .enumerate().flat_map(|(k, c)| {
+                let falls = &falls;
+                c.windows(2).map(move |w| {
+                    // A segment below a fall's lip, within its pool.
+                    let pool = falls.iter().filter(|f| f.course == k).find_map(|f| {
+                        let lip = c[f.lip].along;
+                        (w[1].along > lip && w[0].along < lip + f.pool).then(|| Pool { lip, length: f.pool, bowl: f.bowl() })
+                    });
+                    Segment { a: w[0], b: w[1], course: k as u32, pool }
+                })
+            })
             .collect();
         let mut reaches: Vec<f64> = segments.iter().filter(|s| s.river()).map(|s| s.reach()).collect();
         reaches.sort_by(|a, b| a.total_cmp(b));
@@ -831,7 +881,7 @@ impl Carve {
         let ahead = (q[0] - f.node.p[0]) * f.along[0] + (q[1] - f.node.p[1]) * f.along[1];
         let (half, _, deepest) = s.at(t);
         // The pool: deepest under the jet, shoaling to the river's own depth at its end.
-        let pool = (0.2 * height).min(6.) * (1. - smoothstep(0.6 * f.pool, f.pool.max(1e-6), ahead));
+        let pool = f.scour() * (1. - smoothstep(0.6 * f.pool, f.pool.max(1e-6), ahead));
         let below = Carve::profile(s, t, r, (half, f.foot, deepest + pool), least, widen);
         // Above the lip the course's own channel is the top's; below it the foot's.
         let (above, below) = if along <= lip.along {
@@ -839,12 +889,10 @@ impl Carve {
         } else {
             (Carve::profile(s, t, r, (half, f.top, deepest), least, widen), below.min(h))
         };
-        // The face's line: across the water at the lip, and from the water's edges turning
-        // downstream at once, the pool's walls (a circle about half the water's width across,
-        // so the gorge is as narrow as the fall at its head: any face beside the curtain
-        // facing down the gorge, flat or standing out, was a grey slab seen from below it);
-        // ragged.
-        let half = f.node.half;
+        // The face's line: across the pool at the lip, the cliff standing beside the curtain
+        // out to the bowl's sides (`Fall::bowl`), and from there turning downstream at once,
+        // the pool's walls (a circle about half the water's width across); ragged.
+        let half = f.bowl();
         let radius = (0.5 * half).max(2.);
         let line = |r: f64| {
             let beyond = (r - half).max(0.);
@@ -987,8 +1035,15 @@ impl Carve {
     pub fn ribbon(&self, keep: impl Fn(Point, f64) -> bool) -> (Vec<(Point, f64)>, Vec<[usize; 3]>) {
         let mut vertices = vec![];
         let mut triangles = vec![];
-        for c in &self.courses {
+        for (k, c) in self.courses.iter().enumerate() {
             let mut previous: Option<(usize, usize)> = None;
+            // As wide as a fall's bowl at the vertices in its pool and the first beyond, so the
+            // pool's water, narrowing between them (`Segment::at`), stays within the strip.
+            let bowl = |j: usize| self.falls.iter().filter(|f| f.course == k).find_map(|f| {
+                let lip = c[f.lip].along;
+                let after = c[..j].last().is_some_and(|w| w.along > lip && w.along < lip + f.pool);
+                ((c[j].along > lip && c[j].along < lip + f.pool) || after).then(|| f.bowl())
+            });
             for (j, v) in c.iter().enumerate() {
                 // (Lakes are drawn by their cells, `Rivers::lake_cells`.)
                 let half = v.node.half;
@@ -996,7 +1051,7 @@ impl Carve {
                 let (a, b) = (c[j.saturating_sub(1)].node.p, c[(j + 1).min(c.len() - 1)].node.p);
                 let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
                 let len = dx.hypot(dz).max(1e-9);
-                let w = half * (1. + TUCK.0) + TUCK.1;
+                let w = bowl(j).map_or(half, |b| b.max(half)) * (1. + TUCK.0) + TUCK.1;
                 let (nx, nz) = (-dz / len * w, dx / len * w);
                 let p = v.node.p;
                 let k = vertices.len();
@@ -1008,8 +1063,10 @@ impl Carve {
                 }
                 previous = Some((k, k + 1));
                 // At a fall's lip the water goes on from the foot (its jet is drawn over the
-                // step).
+                // step), across its pool.
                 if v.below != v.level {
+                    let w = self.falls.iter().find(|f| f.course == k && f.lip == j).map_or(w, |f| f.bowl() * (1. + TUCK.0) + TUCK.1);
+                    let (nx, nz) = (-dz / len * w, dx / len * w);
                     let k = vertices.len();
                     vertices.push(([p[0] + nx, p[1] + nz], v.below));
                     vertices.push(([p[0] - nx, p[1] - nz], v.below));
@@ -1411,12 +1468,26 @@ mod tests {
         let deepest = 1.5 * fall.node.depth;
         assert!((at(-3., 0.) - (fall.top - deepest)).abs() < 1e-6, "{}", at(-3., 0.));
         let (height, run) = (fall.top - fall.foot, (fall.top - fall.foot) / FACE);
-        // Under the water it drops sheer from the lip.
-        assert!(at(0.5 * run, 0.) < fall.foot - deepest, "{}", at(0.5 * run, 0.));
-        assert!(at(run + 3., 0.) < fall.foot - deepest - 1., "{}", at(run + 3., 0.));
+        // Under the water it drops sheer from the lip to the pool's floor, as deep as the jet
+        // scours it (`Fall::scour_depth`; this trickle, 0.1 m²/s, no deeper than the river).
+        let floor = fall.foot - fall.scour_depth();
+        assert!(fall.scour_depth() >= deepest);
+        // A stream of half a cubic metre a second a metre falling 30 m scours about 3 m.
+        let mut strong = fall.clone();
+        strong.jet.q = 0.55;
+        assert!((strong.scour_depth() - 1.9 * 30f64.powf(0.225) * 0.55f64.powf(0.54)).abs() < 1e-9 && (strong.scour_depth() - 2.96).abs() < 0.01, "{}", strong.scour_depth());
+        assert!((at(0.5 * run, 0.) - floor).abs() < 1e-6, "{} {}", at(0.5 * run, 0.), floor);
+        assert!((at(run + 3., 0.) - floor).abs() < 1e-6, "{} {}", at(run + 3., 0.), floor);
         // Beside the water the rock stands out downstream, and further out the face curves
         // downstream round the pool: the amphitheatre.
-        assert!(at(0.5 * run, 15.) > at(0.5 * run, 0.) + 5., "{} {}", at(0.5 * run, 15.), at(0.5 * run, 0.));
+        // The pool is a bowl scoured wider than the fall (`Fall::bowl`), its water reaching
+        // out to the bowl's sides beside the curtain; beyond them the rock stands out
+        // downstream.
+        let bowl = fall.bowl();
+        assert!(bowl > 1.2 * fall.node.half && bowl < 3. * fall.node.half, "{} {}", bowl, fall.node.half);
+        assert!(at(0.5 * run, 0.9 * bowl) < fall.foot, "{}", at(0.5 * run, 0.9 * bowl));
+        assert!(carve.water_at(fall.point(0.5 * run, 0.9 * bowl)).is_some());
+        assert!(at(0.5 * run, bowl + 6.) > at(0.5 * run, 0.) + 5., "{} {}", at(0.5 * run, bowl + 6.), at(0.5 * run, 0.));
         assert!(at(run + 3., 40.) > at(run + 3., 0.) + 10., "{} {}", at(run + 3., 40.), at(run + 3., 0.));
         // And the whole is one surface: no step on a fine grid steeper than the face.
         // (The face is a cliff, so its risers and the pool's walls are near vertical: a quarter

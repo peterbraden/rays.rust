@@ -151,10 +151,25 @@ worth on each grid. The surface's own temperature was taken as the vapour's, 100
 thin flame over the ball's upper flanks (its layer about 740 K, its hottest gas 1,250 K) passed
 it no heat and only the top caught; a burning wood surface stays near its ignition temperature,
 about 620 K (Drysdale ch. 6 and 7), the heat reaching it going into gasifying the wood below
-(`WOOD_SURFACE`). Now the ball releases 23 kW on 2.5 cm cells and 24 kW on 1.2 cm, 27 and 29% of
-its surface lit. So a fire spreads over a ball from its pilot to its upper half, its underside
-swept by the air it draws in, and keeps air in its flames: given off everywhere at once, the
-vapour wrapped the ball in a fuel-rich shroud that burnt to black smoke.
+(`Burns::wood`). Now the ball releases 23 kW on 2.5 cm cells and 24 kW on 1.2 cm, 27 and 29% of
+its surface lit: a cap of flame on its top. Started alight all over, it goes out on its sides
+within a few seconds and settles to the same cap, as it should: a lone piece of wood doesn't
+keep flaming on its sides, its own flames giving back too little heat for the cold air drawn up
+past them (Drysdale; wood burns steadily where pieces heat each other, as a campfire's logs do).
+Given off everywhere at once regardless, the vapour had wrapped the ball in a fuel-rich shroud
+that burnt to black smoke.
+
+What the shape is made of is `"fuel_type"` (`Burns`): how fast it gives off fuel flaming in full,
+the heat that gasifies it, the heat its fuel releases, its surface's temperature as it burns and
+its smoke yield. `"wood"` is the default; `"paraffin"` is a surface soaked in paraffin
+(kerosene), burning as a pool its size does (Babrauskas's 0.039 kg/(m² s) (1 - e^(-3.5 D)),
+0.67 MJ/kg to gasify, 43.2 MJ/kg released; boiling at about 450 K; 0.042 of it smoke): each
+watt reaching it gasifies 2.7 times the fuel wood's does, releasing 3.5 times the heat, so its
+flames keep its sides burning, and a 40 cm ball burns over its whole upper half, 155 kW on 2.5 cm
+cells, flames two metres tall. The vapour given off is wood's scaled by the heat released, and the
+domain is made tall enough for Heskestad's flame height for the shape's upper half burning; or
+give the numbers (`{"burning_rate", "heat_of_gasification", "heat_of_combustion",
+"surface_temperature", "smoke_yield"}`, wood's where not given).
 
 Walls are hard on advection's bookkeeping. The cells inside the fuel were a false edge to
 interpolation, no fuel and the wood's heat, which MacCormack's correction took for gas carried
@@ -170,7 +185,7 @@ wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot y
 the SFPE Handbook). So the simulation carries the smoke as a field of its own (`Combustion::smoke`,
 g per m³ of gas at ambient temperature, carried by mass as the gases are), made as the fuel
 burns, by the heat released over wood's effective heat of combustion, 12.4 MJ/kg, times the
-yield (`SMOKE_YIELD`), and never burned: it rises with the plume and thins as air mixes in. It is
+yield (`Burns::smoke_yield`), and never burned: it rises with the plume and thins as air mixes in. It is
 drawn as a medium of its own that scatters, 8.7 m² of extinction per gram (Mulholland and
 Croarkin's for flaming fires' smoke) with an albedo of 0.3, brownish, and Henyey-Greenstein's g
 of 0.6, only where the gas has cooled below 900 K (faded out from 600 K): within the flames the

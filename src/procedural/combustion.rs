@@ -77,18 +77,56 @@ const FLAME_PILOT: f64 = 0.2;
 const STAYS_LIT: f64 = 2.;
 /// The heat flux from a flame into a surface: convection, W/(m² K), as under small fires'
 /// flames (10 to 30, Drysdale ch. 2 and 5), and the radiation of a flame as thin as these,
-/// its emissivity. And the flux that gasifies wood as fast as it burns in full, W/m²: its 10
-/// g/(m² s) (`blowing`) times its heat of gasification, about 1.8 MJ/kg (Tewarson's, in the
-/// SFPE Handbook, for Douglas fir).
+/// its emissivity.
 const WALL_CONVECTION: f64 = 20.;
 const FLAME_EMISSIVITY: f64 = 0.1;
-const FULL_FLUX: f64 = 18e3;
 const STEFAN_BOLTZMANN: f64 = 5.670e-8;
-/// A burning wood surface's temperature, K: held about its ignition temperature (piloted, about
-/// 350 °C; Drysdale ch. 6 and 7) as the heat reaching it goes into gasifying the wood below.
-/// Not the vapour's (`source_temperature`), which leaves through the glowing char: a surface
-/// as hot as that took almost all of a thin flame's heat back, and lit only a ball's top.
-const WOOD_SURFACE: f64 = 620.;
+
+/// What a solid fuel's surface is, as it burns: how fast it gives off fuel flaming in full,
+/// kg/(m² s); the heat that gasifies it, J/kg, so that it gasifies as fast as the heat reaching
+/// it allows (Drysdale ch. 5), up to that rate; the heat its fuel releases burning, J/kg; its
+/// temperature as it burns, K; and the share of its mass burned that leaves the flames as smoke.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Burns {
+    pub burning_rate: f64,
+    pub heat_of_gasification: f64,
+    pub heat_of_combustion: f64,
+    pub surface_temperature: f64,
+    pub smoke_yield: f64,
+}
+
+impl Burns {
+    /// Wood: 10 g/(m² s) flaming (Babrauskas, "Ignition Handbook", for wood's mass loss rate
+    /// burning, `CombustionParams::blowing`), gasified by 1.8 MJ/kg (Tewarson's, in the SFPE
+    /// Handbook, for Douglas fir), releasing its effective 12.4 MJ/kg and 0.015 of it as smoke
+    /// (red oak's, Tewarson); its surface held about its ignition temperature (piloted, about
+    /// 350 °C; Drysdale ch. 6 and 7) as the heat reaching it goes into gasifying the wood
+    /// below. Not the vapour's 1000 K (`source_temperature`), which leaves through the glowing
+    /// char: a surface as hot as that took almost all of a thin flame's heat back, and lit only
+    /// a ball's top. Its own flames don't keep a lone piece burning on its sides (Drysdale: a
+    /// single slab of wood goes out without heat from outside it), so a ball burns on top.
+    pub fn wood() -> Burns {
+        Burns { burning_rate: 0.010, heat_of_gasification: 1.8e6, heat_of_combustion: 12.4e6, surface_temperature: 620., smoke_yield: 0.015 }
+    }
+
+    /// A surface soaked in paraffin (kerosene), as a pool of it `diameter` m across burns:
+    /// Babrauskas's m∞ (1 - e^(-kβ D)), 0.039 kg/(m² s) and 3.5 /m, gasified by 0.67 MJ/kg and
+    /// releasing 43.2 MJ/kg (V. Babrauskas, "Estimating large pool fire burning rates", Fire
+    /// Technology 19, 1983); its surface at about its boiling point, 450 K; and sooty, 0.042 of
+    /// it smoke (Tewarson). Its flames give back enough heat to keep it burning all over.
+    pub fn paraffin(diameter: f64) -> Burns {
+        Burns {
+            burning_rate: 0.039 * (1. - (-3.5 * diameter.max(0.)).exp()),
+            heat_of_gasification: 0.67e6, heat_of_combustion: 43.2e6, surface_temperature: 450., smoke_yield: 0.042,
+        }
+    }
+
+    /// The heat flux that gasifies it as fast as it burns in full, W/m².
+    pub fn full_flux(&self) -> f64 { self.burning_rate * self.heat_of_gasification }
+
+    /// The heat it releases flaming in full, W/m².
+    pub fn heat_release(&self) -> f64 { self.burning_rate * self.heat_of_combustion }
+}
 
 /// The heat flux into a surface at `surface` K from a flame layer at `t` K, W/m²: convected and
 /// radiated (`WALL_CONVECTION`, `FLAME_EMISSIVITY`), none if the layer is cooler.
@@ -98,7 +136,7 @@ fn wall_flux(t: f64, surface: f64) -> f64 {
 
 /// How far alight a solid fuel's surface is (0 to 1), `lit` before a step of `dt` with a heat
 /// flux `flux` (W/m², `wall_flux`) into it: lit by the flux over what burns it in full
-/// (`FULL_FLUX`), and staying lit for `STAYS_LIT` once the flame has gone, held up by its own
+/// (`full`, `Burns::full_flux`), and staying lit for `STAYS_LIT` once the flame has gone, held up by its own
 /// glowing char and the heat in the wood.
 ///
 /// The flux is from the flame layer's mean temperature, by its heat, over a layer of fixed
@@ -106,8 +144,8 @@ fn wall_flux(t: f64, surface: f64) -> f64 {
 /// where the hottest gas near the surface, as this once was, is cooler the coarser they are,
 /// their flame sheet smeared over a cell, and so lit 5% of a ball on 2.5 cm cells, 20% on 1.2
 /// cm and 58% on 0.6 cm.
-fn lit(lit: f64, dt: f64, flux: f64) -> f64 {
-    (lit * (-dt / STAYS_LIT).exp()).max((flux / FULL_FLUX).clamp(0., 1.))
+fn lit(lit: f64, dt: f64, flux: f64, full: f64) -> f64 {
+    (lit * (-dt / STAYS_LIT).exp()).max((flux / full).clamp(0., 1.))
 }
 
 /// How fast a solid fuel's surface gives off vapour, as a share of `blowing`, as far as it is
@@ -272,6 +310,9 @@ pub struct CombustionParams {
     pub blowing: f64,
     /// The temperature fuel leaves the wood at, K.
     pub source_temperature: f64,
+    /// What a solid fuel's surface is (`Burns`: wood for logs; its `burning_rate` is
+    /// `blowing`'s, which a fire scales for another): how it lights, and its smoke.
+    pub burns: Burns,
     /// The share of the wood's surface flaming at any time (0 to 1), and the size of its
     /// patches, m.
     pub coverage: f64,
@@ -328,6 +369,7 @@ impl CombustionParams {
             cell: 0.01,
             fuel: Fuel::Logs(campfire_logs(0.25)),
             blowing: 0.03,
+            burns: Burns::wood(),
             source_temperature: 1000.,
             coverage: 0.3,
             patch: 0.2,
@@ -379,14 +421,6 @@ pub struct Budget {
     pub fuel_sponged: f64,
     pub fuel_advected: f64,
 }
-
-/// The smoke a fire gives off: the soot that leaves its flames unburned, as a share of the
-/// fuel's mass burned, for wood burning freely (red oak's 0.015, A. Tewarson, "Generation of
-/// Heat and Gaseous, Liquid, and Solid Products in Fires", SFPE Handbook, 2016), and wood's
-/// heat of combustion in a fire (its effective heat, 12.4 MJ/kg, Tewarson's), which turns the
-/// simulation's heat released into fuel burned.
-pub const SMOKE_YIELD: f64 = 0.015;
-const HEAT_OF_COMBUSTION: f64 = 12.4e6;
 
 /// How long the radiant output's averages remember, s (`Combustion::radiant`): longer than a
 /// flame's puffing (a few per second), so the flicker is the soot's own, and short enough to
@@ -827,7 +861,7 @@ impl Combustion {
                 return (patches, 0.);
             }
             // The flame's heat reaching the surface.
-            let alight = lit(self.lit[m], dt, wall_flux(self.flame_layer(&at, out), WOOD_SURFACE));
+            let alight = lit(self.lit[m], dt, wall_flux(self.flame_layer(&at, out), p.burns.surface_temperature), p.burns.full_flux());
             (flame_driven(patches, p.coverage, alight), alight)
         }).collect();
         if driven {
@@ -859,7 +893,7 @@ impl Combustion {
         let (fuel, oxygen, heat, soot, smoke) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data, &mut self.smoke.data);
         // The smoke made per unit of fuel's share burned, g/m³ at ambient: the heat it releases
         // per m³ (ρ_a c_p times its rise) over the heat of combustion, times the yield.
-        let smoke_per_burned = SMOKE_YIELD * AIR_HEAT_CAPACITY * p.heat / HEAT_OF_COMBUSTION * 1e3;
+        let smoke_per_burned = p.burns.smoke_yield * AIR_HEAT_CAPACITY * p.heat / p.burns.heat_of_combustion * 1e3;
         let chunk = self.params.size.0 * self.params.size.2;
         // Each slab's divergence, and its part of the budget: heat released, radiated and
         // entrained, fuel burned and entrained.

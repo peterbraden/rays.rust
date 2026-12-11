@@ -125,6 +125,8 @@ pub struct Fire {
 pub struct FuelShape {
     pub shape: Arc<dyn crate::shapes::geometry::Geometry + Send + Sync>,
     pub key: String,
+    /// What its surface is (`"fuel_type"`): wood by default.
+    pub burns: crate::procedural::combustion::Burns,
 }
 
 impl std::fmt::Debug for FuelShape {
@@ -330,24 +332,35 @@ impl Fire {
 impl Fire {
     /// The simulation's parameters for this fire.
     pub fn combustion(&self) -> crate::procedural::combustion::CombustionParams {
-        use crate::procedural::combustion::{campfire_logs, CombustionParams, Fuel};
+        use crate::procedural::combustion::{campfire_logs, Burns, CombustionParams, Fuel};
         let across = (self.resolution / 2).next_power_of_two().max(16);
         let d = CombustionParams::campfire();
         let cell = 5.12 * self.radius / across as f64;
-        let (fuel, up) = match &self.fuel {
-            None => (Fuel::Logs(campfire_logs(self.radius)), across),
+        let (fuel, up, burns, blowing) = match &self.fuel {
+            None => (Fuel::Logs(campfire_logs(self.radius)), across, d.burns.clone(), d.blowing),
             Some(f) => {
-                // Tall enough for the shape and a campfire's room for flames above it.
+                // Tall enough for the shape and the flames above it: a campfire's room, or more
+                // for a fuel that burns fiercer, by Heskestad's flame height, 0.235 Q^0.4 - 1.02
+                // D (kW, m; Drysdale ch. 4), for its upper half burning, a hemisphere as wide
+                // as it is, with 20% to spare.
                 let b = f.shape.bounds();
                 let tall = (b.max.y - self.base.y).max(0.);
+                let width = 2.6 * self.radius;
+                let q = f.burns.heat_release() * 0.5 * PI * width * width / 1e3;
+                let flames = 0.235 * q.powf(0.4) - 1.02 * width;
+                let room = across.max((1.2 * flames / cell).ceil() as usize);
+                // The vapour given off flaming in full: wood's, scaled by the heat released.
+                let blowing = d.blowing * f.burns.heat_release() / Burns::wood().heat_release();
                 (Fuel::Shape { shape: f.shape.clone(), origin: self.base, key: f.key.clone() },
-                    across + (tall / cell).ceil() as usize)
+                    room + (tall / cell).ceil() as usize, f.burns.clone(), blowing)
             },
         };
         CombustionParams {
             size: (across, up, across),
             cell,
             fuel,
+            burns,
+            blowing,
             vorticity: d.vorticity * self.turbulence,
             wind: Vector3::new(self.wind.x, 0., self.wind.z),
             seed: self.seed,
@@ -467,7 +480,35 @@ fn fire_in(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary
         Some(name) => format!("{}={}", name, geometries.definition(name).map_or(String::new(), |d| d.to_string())),
         None => f.to_string(),
     };
-    fire.fitted_to(FuelShape { shape, key })
+    let span = { let b = shape.bounds(); (b.max.x - b.min.x).max(b.max.z - b.min.z) };
+    let burns = burns_of(&o["fuel_type"], span);
+    fire.fitted_to(FuelShape { shape, key, burns })
+}
+
+/// What a fuel shape `span` m across is, from the scene file: `"wood"` (the default),
+/// `"paraffin"` (soaked in it, burning as a pool its size does), or `{"burning_rate" (kg/(m² s)),
+/// "heat_of_gasification" (J/kg), "heat_of_combustion" (J/kg), "surface_temperature" (K),
+/// "smoke_yield"}`, wood's where not given.
+fn burns_of(o: &serde_json::Value, span: f64) -> crate::procedural::combustion::Burns {
+    use crate::procedural::combustion::Burns;
+    use crate::scenefile::SceneFile;
+    match o {
+        serde_json::Value::Null => Burns::wood(),
+        serde_json::Value::String(s) if s == "wood" => Burns::wood(),
+        serde_json::Value::String(s) if s == "paraffin" => Burns::paraffin(span),
+        serde_json::Value::Object(_) => {
+            let w = Burns::wood();
+            let num = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+            Burns {
+                burning_rate: num("burning_rate", w.burning_rate).max(1e-6),
+                heat_of_gasification: num("heat_of_gasification", w.heat_of_gasification).max(1e3),
+                heat_of_combustion: num("heat_of_combustion", w.heat_of_combustion).max(1e5),
+                surface_temperature: num("surface_temperature", w.surface_temperature).max(300.),
+                smoke_yield: num("smoke_yield", w.smoke_yield).clamp(0., 1.),
+            }
+        },
+        _ => panic!("A fire's \"fuel_type\" is \"wood\", \"paraffin\" or an object of its numbers, not {}", o),
+    }
 }
 
 /// The logs a fire from the scene file burns on (`fuel_bed`), if it has any: a campfire's
@@ -614,6 +655,21 @@ mod tests {
         assert!(nits > 100. && nits < 1000., "{} cd/m²", nits);
         let rgb = crate::spectrum::xyz_to_srgb(&xyz);
         assert!(rgb.rgb.z > 2. * rgb.rgb.x && rgb.rgb.z > rgb.rgb.y, "{}", rgb);
+    }
+
+    /// A fuel shape's `"fuel_type"`: wood by default, paraffin burning as a pool its size,
+    /// or numbers over wood's.
+    #[test]
+    fn test_fuel_types_parse() {
+        use crate::procedural::combustion::Burns;
+        assert_eq!(burns_of(&serde_json::Value::Null, 0.4), Burns::wood());
+        let p = burns_of(&serde_json::json!("paraffin"), 0.4);
+        // A 40 cm pool: 0.039 (1 - e^-1.4), about 0.029 kg/(m² s), ten times wood's heat a metre.
+        assert!((p.burning_rate - 0.0294).abs() < 1e-3, "{}", p.burning_rate);
+        assert!(p.heat_release() > 9. * Burns::wood().heat_release());
+        assert!(p.full_flux() < 1.1 * Burns::wood().full_flux());
+        let c = burns_of(&serde_json::json!({"smoke_yield": 0.1}), 0.4);
+        assert_eq!(Burns { smoke_yield: 0.1, ..Burns::wood() }, c);
     }
 
     #[test]

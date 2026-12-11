@@ -1312,8 +1312,8 @@ fn leaving(f: &crate::terrain::rivers::Fall) -> crate::terrain::hydraulics::Jet 
 fn describe_jet(f: &crate::terrain::rivers::Fall) -> String {
     let j = leaving(f);
     let white = (0..400).map(|k| k as f64 * 0.25).find(|&z| j.aerated(z, j.turbulence) >= 1.).unwrap_or(f64::INFINITY);
-    format!("{:.2} m²/s leaving at {:.1} m/s from a river on a slope of {:.3} (the bed's {:.3}), turbulence {:.3}, {:.0}% aerated at the lip, aerated through after {:.1} m, breaking up after {:.1} m",
-        j.q, j.speed, f.approach, f.node.slope, j.turbulence, 100. * j.aerated, white, j.breakup)
+    format!("{:.2} m²/s leaving at {:.1} m/s from a river {:.0} m wide on a slope of {:.3} (the bed's {:.3}), turbulence {:.3}, {:.0}% aerated at the lip, aerated through after {:.1} m, breaking up after {:.1} m; its plunge pool {:.1} m deep, {:.0} m wide and {:.0} m long",
+        j.q, j.speed, 2. * f.node.half, f.approach, f.node.slope, j.turbulence, 100. * j.aerated, white, j.breakup, f.scour_depth(), 2. * f.bowl(), f.pool)
 }
 
 /// Where the planet's radius through direction `d` crosses the scene's plane y = 0: the

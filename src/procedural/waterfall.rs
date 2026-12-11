@@ -31,6 +31,13 @@ pub const DROP: f64 = 1e-3;
 /// reflected half the light and showed the rock through, grey where photographs of falls show
 /// them white; it is translucent only where its water is thinnest, between its strands.)
 pub const CLUMP: f64 = 1.5e-3;
+/// The splash a jet's landing throws up (`Waterfall::spray`): its drops' radius, metres (as
+/// the broken jet's, `DROP`); the share of the jet's speed they leave the pool at, and the
+/// share of its discharge thrown up (model choices: drops splashed from a plunging jet leave
+/// at a fraction of its speed, and a few percent of its water).
+pub const SPLASH_DROP: f64 = DROP;
+pub const SPLASH_LAUNCH: f64 = 0.5;
+pub const SPLASHED: f64 = 0.02;
 /// The mist's drops' radius, metres (a tenth of a millimetre: the spray torn from the drops).
 pub const MIST_DROP: f64 = 1.5e-4;
 /// The share of the broken jet's water torn off as mist about it (a model choice).
@@ -180,6 +187,18 @@ impl Waterfall {
         out
     }
 
+    /// The splash at its foot (`spray`): its scattering per metre at its heart, the half width
+    /// of its wall (the jet's where it lands), how far out from it the drops fly, and how high
+    /// they rise, metres.
+    pub fn splash(&self) -> (f64, f64, f64, f64) {
+        let u = SPLASH_LAUNCH * self.jet.impact_speed();
+        let (rise, reach) = ((u * u / (2. * G)).max(0.1), (u * u / G).max(0.2));
+        let half = self.half(self.height);
+        let aloft = SPLASHED * self.jet.q * self.jet.width * 2. * u / G;
+        let volume = 2. * (half + reach) * 2. * reach * rise;
+        ((1.5 * aloft / volume / SPLASH_DROP).min(20.), half, reach, rise)
+    }
+
     /// The drops' single-scattering albedo in each channel: what a drop doesn't absorb of the
     /// light it meets. A drop millimetres across is a weak absorber, taking about 0.84 a D of
     /// the light on its cross-section (geometric optics: its mean chord, two thirds of D, drawn
@@ -193,29 +212,45 @@ impl Waterfall {
         self.optics.absorption.map(|a| (1. - 0.42 * a * 2. * DROP).clamp(0., 1.))
     }
 
-    /// The spray its landing throws up: a cloud of fine drops about where it lands, thinning
-    /// out from it and up from the pool (a model choice in its extent: about a twelfth of the
-    /// fall's height and a third of its width across, a seventh of its height up, billowed by
-    /// noise), as dense as the water landing and the speed it lands at make it (scattering 0.02
-    /// per metre at its heart for 10 m³/s landing at 10 m/s, with the square roots of both:
-    /// more, an 18 m fall stood in a cloud twice its width), white and forward scattering as
-    /// drops are.
+    /// The spray its landing throws up, in two parts.
+    ///
+    /// The splash: the jet striking the pool throws up drops (`SPLASH_DROP`) at a share of its
+    /// speed (`SPLASH_LAUNCH`), which fly ballistically, rising u² / 2g and landing u² / g
+    /// out, so they hang in a low wall over the landing as wide as the jet, as dense as the
+    /// water aloft makes it: a share `SPLASHED` of the discharge, each drop up for its flight
+    /// 2u / g, in the layer's volume (its width, twice its reach and its height), scattering
+    /// 1.5 C / r for volume fraction C in drops of radius r. Metres of it are optically thick:
+    /// the white at a fall's foot.
+    ///
+    /// And the veil: a cloud of finer drops about where it lands, carried up by the air the
+    /// fall drags down and thinning out from it (a model choice in its extent: about a twelfth
+    /// of the fall's height and a third of its width across, a seventh of its height up,
+    /// billowed by noise), as dense as the water landing and the speed it lands at make it
+    /// (scattering 0.02 per metre at its heart for 10 m³/s landing at 10 m/s, with the square
+    /// roots of both: more, an 18 m fall stood in a cloud twice its width). Both white and
+    /// forward scattering, as drops are.
     fn spray(&self, seed: u64) -> SceneObject {
         let at = self.centre(self.height);
         let h = self.height.max(1.);
         let (across, up) = (0.08 * h + 0.3 * self.jet.width + 1., 0.15 * h + 1.5);
         let discharge = self.jet.q * self.jet.width;
-        let strength = (0.02 * (discharge / 10.).sqrt() * (self.jet.impact_speed() / 10.).sqrt()).clamp(0.002, 0.3);
+        let veil = (0.02 * (discharge / 10.).sqrt() * (self.jet.impact_speed() / 10.).sqrt()).clamp(0.002, 0.3);
+        let (splash, half, reach, rise) = self.splash();
+        let (a, c) = (self.along, self.across);
+        let wide = (half + reach).max(across);
         let o = serde_json::json!({
             "type": "volume",
-            "min": [at.x - 2. * across, at.y - 1., at.z - 2. * across],
-            "max": [at.x + 2. * across, at.y + 2. * up, at.z + 2. * across],
+            "min": [at.x - 2. * wide, at.y - 1., at.z - 2. * wide],
+            "max": [at.x + 2. * wide, at.y + 2. * up.max(4. * rise), at.z + 2. * wide],
             "density": {"node": "expr",
-                "expr": format!("max(0, exp(-((x - {x})^2 + (z - {z})^2) / {r2}) * exp(-max(y - {y}, 0) / {up}) * (0.4 + 1.2 * n))", x = at.x, z = at.z, y = at.y, r2 = across * across, up = up),
+                "expr": format!(
+                    "max(0, {veil} * exp(-((x - {x})^2 + (z - {z})^2) / {r2}) * exp(-max(y - {y}, 0) / {up}) * (0.4 + 1.2 * n) \
+                     + {splash} * exp(-(sqr(max(abs((x - {x}) * {cx} + (z - {z}) * {cz}) - {half}, 0)) + sqr((x - {x}) * {ax} + (z - {z}) * {az})) / {reach2}) * exp(-max(y - {y}, 0) / {rise}) * (0.6 + 0.8 * n))",
+                    x = at.x, z = at.z, y = at.y, r2 = across * across, up = up, ax = a.x, az = a.z, cx = c.x, cz = c.z, reach2 = reach * reach),
                 "inputs": {"n": {"node": "fractal", "scale": across / 3., "seed": seed % 997}},
-                "range": [0, 1.6]},
+                "range": [0, 1.6 * veil + 1.4 * splash]},
             "sigma_a": [0, 0, 0],
-            "sigma_s": [strength, strength, strength],
+            "sigma_s": [1, 1, 1],
             "g": 0.8,
         });
         crate::scenefile::SceneFile::parse_volume_over(&o, &crate::scenefile::GeometryLibrary::new(serde_json::Map::new()), None)
@@ -617,6 +652,24 @@ mod tests {
         let muddy = fall(220.).drops_albedo();
         assert!(clear.iter().all(|a| *a > 0.999), "{:?}", clear);
         assert!(muddy[2] < muddy[1] && muddy[1] < muddy[0] && muddy[2] > 0.98 && muddy[2] < 0.997, "{:?}", muddy);
+    }
+
+    #[test]
+    fn test_a_falls_splash_is_a_low_white_wall() {
+        // An 18 m fall of 8.8 m³/s over 16 m: its splash drops leave at half its landing speed,
+        // rising about a metre and flying twice that, a wall across the jet a few optical
+        // depths a metre, opaque through its few metres; a trickle's far thinner.
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let water = crate::terrain::river_water::FallOptics::of_water(0., 0.);
+        let fall = |q: f64, w: f64| super::Waterfall::new(crate::na::Vector3::new(0., 18., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 18., crate::terrain::hydraulics::Jet::new(q * w, w, 18.), &frame, water, 0);
+        let f = fall(0.55, 16.);
+        let (sigma, half, reach, rise) = f.splash();
+        let u = super::SPLASH_LAUNCH * f.jet.impact_speed();
+        assert!((rise - u * u / (2. * crate::terrain::hydraulics::G)).abs() < 1e-9 && (reach - 2. * rise).abs() < 1e-9);
+        assert!(rise > 0.5 && rise < 2.5, "{}", rise);
+        assert!(half >= 8. && sigma > 0.5 && sigma < 10., "{} {}", half, sigma);
+        assert!(sigma * 2. * reach > 3., "{}", sigma * 2. * reach);
+        assert!(fall(0.02, 2.).splash().0 < 0.2 * sigma);
     }
 
     #[test]

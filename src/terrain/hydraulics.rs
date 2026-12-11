@@ -601,6 +601,32 @@ impl Jet {
         }).sum::<f64>() * strength
     }
 
+    /// What the jet leaves the pool `depth` metres deep carrying downstream, `ahead` metres
+    /// below where it lands, the water leaving at `outflow` m/s: the share of the surface that
+    /// is foam its bubbles left as they surfaced (`plunge`), and how churned the water still is
+    /// by its turbulence, each 0 to 1 (`strength` as `plunge` takes it).
+    ///
+    /// The jet's energy goes into turbulence in the pool, eddies the size of the depth that
+    /// well up at the surface as boils and decay as the water flows on: downstream of a
+    /// hydraulic jump its intensity falls back to the river's own over some twenty to thirty
+    /// depths (as Wu and Rajaratnam 1996 measured below jumps; unverified here), so here an
+    /// e-folding of `TURBULENCE_DECAY` depths. The foam floats on with the surface water,
+    /// fading with `RIVER_FOAM_LIFE` (an e-folding time) from where the bubbles rose. Upstream
+    /// of the landing, within the depth, as `plunge`.
+    pub fn churn(&self, depth: f64, ahead: f64, outflow: f64) -> (f64, f64) {
+        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., self.impact_speed());
+        if strength <= 0. { return (0., 0.); }
+        let depth = depth.max(0.1);
+        if ahead < 0. {
+            let near = 1. - crate::math::smoothstep(0.5 * depth, depth, -ahead);
+            return (strength * near, strength * near);
+        }
+        let turbulence = (-ahead / (TURBULENCE_DECAY * depth)).exp();
+        let risen = (ahead - self.penetration().min(depth)).max(0.);
+        let foam = (-risen / (outflow.max(0.2) * RIVER_FOAM_LIFE)).exp();
+        (strength * foam, strength * turbulence)
+    }
+
     /// How deep its bubbles go under the pool's surface, metres, in water deep enough:
     /// McKeogh and Ervine's 2.6 (V d)^0.7, V d the discharge per width.
     pub fn penetration(&self) -> f64 {
@@ -620,6 +646,13 @@ pub const BUBBLE_RISE: f64 = 0.25;
 /// millimetre (Clift, Grace and Weber 1978). Plunging jets' bubbles are mostly a few
 /// millimetres across, with a tail of finer ones (Chanson 1997); the shares are a model
 /// choice.
+/// How far a plunge pool's turbulence carries downstream before falling by e, in depths of the
+/// pool (`Jet::churn`).
+pub const TURBULENCE_DECAY: f64 = 8.;
+/// How long the foam a fall leaves on its river lasts, its e-folding time, seconds (a model
+/// choice: river foam, held by suspended sediment and dissolved organic matter, outlasts the
+/// sea's whitecaps, `ocean`'s few seconds).
+pub const RIVER_FOAM_LIFE: f64 = 10.;
 const PLUNGE_BUBBLES: [(f64, f64); 3] = [(BUBBLE_RISE, 0.6), (0.17, 0.25), (0.1, 0.15)];
 
 /// The flow of mean discharge `mean` (m³/s), at `p`'s multiple of it, down a parabolic channel
@@ -1008,6 +1041,27 @@ mod tests {
             let whole = (0..2000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(depth, x, 0.) > 0.99).last().unwrap();
             assert!(whole > roller && whole < 4. * roller, "{} {} {}: white {} roller {}", discharge, height, depth, whole, roller);
         }
+    }
+
+    #[test]
+    fn test_a_pool_carries_its_churn_and_foam_downstream() {
+        // An 18 m fall into a pool 2.6 m deep, the water leaving at 1.4 m/s.
+        let j = Jet::new(0.55 * 16., 16., 18.);
+        let (depth, u) = (2.6, 1.4);
+        let (f0, t0) = j.churn(depth, 0., u);
+        assert!(f0 > 0.99 && t0 > 0.99, "{} {}", f0, t0);
+        // The turbulence falls by e over TURBULENCE_DECAY depths, and is all but gone by 30.
+        let (_, t) = j.churn(depth, TURBULENCE_DECAY * depth, u);
+        assert!((t - (-1f64).exp()).abs() < 1e-6, "{}", t);
+        assert!(j.churn(depth, 30. * depth, u).1 < 0.03);
+        // The foam floats on at the water's speed, fading over its lifetime from where the
+        // bubbles surface: a tenth left after 2.3 lifetimes' travel past them.
+        let risen = j.penetration().min(depth);
+        let (f, _) = j.churn(depth, risen + 2.3 * u * RIVER_FOAM_LIFE, u);
+        assert!((f - (-2.3f64).exp()).abs() < 1e-6, "{}", f);
+        // Upstream of the landing, nothing beyond the depth; a trickle's slow jet, nothing.
+        assert_eq!(j.churn(depth, -depth - 0.1, u), (0., 0.));
+        assert_eq!(Jet::new(0.01, 1., 0.01).churn(depth, 1., u), (0., 0.));
     }
 
     #[test]

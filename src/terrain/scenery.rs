@@ -649,12 +649,24 @@ const ECOTONE_RAIN: f64 = 0.25;
 const ECOTONE_PATCHES: f64 = 0.6;
 const ECOTONE_DITHER: f64 = 0.4;
 
-/// Heights of the landscape, from its layers and the planet's own topography.
 /// The large-scale surface's slope at a point: its gradient (uphill, metres per metre, in the
 /// planet's frame, along the surface) and the steepness, its length up to 1.5.
 #[derive(Clone, Copy, Debug)]
 pub struct Slope { pub steepness: f64, pub gradient: Vector3<f64> }
 
+/// What a fall plunging into a river makes of its water at a point (`Relief::plunge`): how
+/// white it is with the bubbles rising about the landing (`white`), how much of the surface
+/// is foam they left floating downstream (`foam`), and how churned the water is by the jet's
+/// turbulence (`churn`), each 0 to 1; and the depth of the pool the churn is from, metres.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Plunge {
+    pub white: f64,
+    pub foam: f64,
+    pub churn: f64,
+    pub depth: f64,
+}
+
+/// Heights of the landscape, from its layers and the planet's own topography.
 pub struct Relief {
     pub layers: Arc<Vec<Layer>>,
     planet: Planet,
@@ -813,19 +825,20 @@ impl Relief {
         crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
     }
 
-    /// How white the water is at `d` from a fall plunging into it, 0 to 1
-    /// (`hydraulics::Jet::plunge`): churned to foam about where its jet lands, and carried
-    /// downstream by the pool's outflow.
-    pub fn plunge(&self, d: &Vector3<f64>) -> f64 {
-        let Some((q, carve)) = self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) else { return 0. };
-        carve.falls.iter().map(|f| {
+    /// What a fall plunging into the water at `d` makes of it (`Plunge`), from each fall's jet
+    /// (`hydraulics::Jet::plunge` and `churn`) in its pool as `Carve::fall_step` scours it
+    /// (`Fall::scour_depth`), the water leaving at the river's speed there.
+    pub fn plunge(&self, d: &Vector3<f64>) -> Plunge {
+        let Some((q, carve)) = self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) else { return Plunge::default() };
+        let outflow = carve.water_at(q).map_or(0., |(n, _, _)| n.froude * (9.81 * n.depth.max(0.)).sqrt());
+        carve.falls.iter().fold(Plunge::default(), |p, f| {
             let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
             let ahead = dx * f.along[0] + dz * f.along[1];
             let across = (dx * f.along[1] - dz * f.along[0]).abs();
-            // The pool as `Carve::fall_step` deepens it, under the river's own depth.
-            let depth = f.node.depth + (0.2 * (f.top - f.foot)).min(6.);
-            f.jet.plunge(depth, ahead, across)
-        }).fold(0., f64::max)
+            let depth = f.scour_depth();
+            let (foam, churn) = f.jet.churn(depth, ahead, outflow);
+            Plunge { white: p.white.max(f.jet.plunge(depth, ahead, across)), foam: p.foam.max(foam), churn: p.churn.max(churn), depth: if churn > p.churn { depth } else { p.depth } }
+        })
     }
 
     /// What a thing stands on at `d`: the ground (`height`), or the water over it where that is

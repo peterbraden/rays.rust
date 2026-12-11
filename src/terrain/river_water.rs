@@ -234,6 +234,76 @@ fn foam_logit(cover: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// The boils a fall's turbulence wells up at a point of its river (`hydraulics::Jet::churn`):
+/// eddies as large as the pool is deep rising as domes, their crowns smooth and spreading,
+/// their rims rough where the water they push out meets the next one's, and there, at the
+/// lines where the surface converges, the foam the fall left gathered. Laid out on cells
+/// `BOIL_SIZE` depths across in the river's own coordinates (along and across it), so they
+/// follow its bends; fading as the churn does.
+#[derive(Clone, Copy, Debug, Default)]
+struct Boils {
+    /// The extra mean square slope of the ripples here (`RiverWaves::slopes`).
+    roughness: f64,
+    /// The dome's slopes, along the flow and across it.
+    tilt: [f64; 2],
+    /// How far from the line where it meets the next boil, metres, and how much foam the fall
+    /// left here (`Plunge::foam`).
+    edge: f64,
+    foam: f64,
+}
+
+/// A boil's width, in depths of the pool it rises from (a model choice: eddies scale with the
+/// depth, and boils are seen about once to twice as wide as the water is deep).
+const BOIL_SIZE: f64 = 1.5;
+/// A boil's crown's slope at its edge at full churn (a model choice: a dome a few centimetres
+/// high over metres), and the ripples' extra mean square slope on its rim (churned water's, as
+/// rough as flow at a Froude number of 1.5, `roughness`).
+const BOIL_SLOPE: f64 = 0.06;
+const BOIL_RIM: f64 = 0.045;
+/// How wide the foam's lines at the boils' edges are, metres.
+const BOIL_LINE: f64 = 0.12;
+
+impl Boils {
+    /// At a point of a river `station` (`Carve::water_at`) where the fall's effect is `p`.
+    fn at(p: &crate::terrain::scenery::Plunge, station: Option<[f64; 3]>) -> Boils {
+        let Some(station) = station else { return Boils::default() };
+        if p.churn <= 1e-3 && p.foam <= 1e-3 { return Boils::default(); }
+        let size = BOIL_SIZE * p.depth.max(0.5);
+        let (f1, f2, to) = cells(station[0] / size, station[1] / size, 0x5b01);
+        let edge = 0.5 * (f2 - f1) * size;
+        // The crown slopes away from its centre, steepest towards its edge; the rim is rough.
+        let r = f1.min(1.);
+        let tilt = [-to[0] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn, -to[1] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn];
+        let rim = 1. - smoothstep(0., 0.25 * size, edge);
+        Boils { roughness: BOIL_RIM * p.churn * (0.2 + 0.8 * rim), tilt, edge, foam: p.foam }
+    }
+
+    /// The share of the surface white with the foam's lines here, seen by a pixel `width`
+    /// metres across.
+    fn lines(&self, width: f64) -> f64 {
+        if self.foam <= 1e-3 { return 0.; }
+        let w = BOIL_LINE.max(width);
+        self.foam * (BOIL_LINE / w) * (1. - smoothstep(0.5 * w, w, self.edge))
+    }
+}
+
+/// Worley's cells on a jittered unit grid at (`u`, `v`): the distances to the nearest and
+/// second nearest feature points, and the offset of the nearest from the point.
+fn cells(u: f64, v: f64, seed: u32) -> (f64, f64, [f64; 2]) {
+    let (iu, iv) = (u.floor(), v.floor());
+    let (mut f1, mut f2, mut to) = (f64::MAX, f64::MAX, [0., 0.]);
+    for du in -1..=1 {
+        for dv in -1..=1 {
+            let (cu, cv) = (iu as i64 + du, iv as i64 + dv);
+            let h = |s: u32| crate::noise::worley_hash(cu as u32, cv as u32, 0, seed.wrapping_add(s));
+            let (x, y) = (cu as f64 + h(0) - u, cv as f64 + h(1) - v);
+            let d = x.hypot(y);
+            if d < f1 { f2 = f1; f1 = d; to = [x, y]; } else if d < f2 { f2 = d; }
+        }
+    }
+    (f1, f2, to)
+}
+
 /// The foam at a point of a river (`foam_at`): how much of the surface it covers, and how
 /// thick it is there, 0 (bubbles under the surface) to 1 (a sheet of foam).
 #[derive(Default, Clone, Copy, Debug)]
@@ -309,8 +379,9 @@ impl RiverWaves {
     }
 
     /// The slopes (along the flow and across it) of the waves on the river `node` at `station`
-    /// (metres along and across it).
-    pub fn slopes(&self, node: &Node, station: [f64; 2]) -> (f64, f64) {
+    /// (metres along and across it), `extra` mean square slope rougher than its Froude number
+    /// makes it (churned by a fall, `Boils`).
+    pub fn slopes(&self, node: &Node, station: [f64; 2], extra: f64) -> (f64, f64) {
         let speed = node.froude * (9.81 * node.depth.max(0.)).sqrt();
         if speed <= 0.01 { return (0., 0.); }
         let lambda = stationary_wavelength(speed, node.depth);
@@ -323,7 +394,7 @@ impl RiverWaves {
             crate::ocean::WaveField::sea(nalgebra::Vector2::new(speed, 0.), 0., self.seed.wrapping_add(bin as u64),
                 crate::ocean::SeaState { peak: Some(peak), scale, choppiness: 0., resolved: Some(1.), ..Default::default() })
         }));
-        let wanted = (roughness(node.froude) - RIPPLES).max(0.);
+        let wanted = (roughness(node.froude) - RIPPLES).max(0.) + extra;
         if field.mean_square_slope <= 0. { return (0., 0.); }
         let k = (wanted / field.mean_square_slope).sqrt();
         let w = field.at(station[0], station[1]);
@@ -449,7 +520,7 @@ impl RiverWater {
     /// The hit as the waves tilt it, seen from above: its normal from their slopes, the river's
     /// (`RiverWaves`) where it flows, else the lake's. Unchanged from below, or where a wave
     /// would face away from the ray.
-    fn on_waves<'a>(&self, r: &Ray, intersection: &Intersection<'a>, flow: Option<&(Node, Vector3<f64>, [f64; 3])>) -> Intersection<'a> {
+    fn on_waves<'a>(&self, r: &Ray, intersection: &Intersection<'a>, flow: Option<&(Node, Vector3<f64>, [f64; 3])>, boils: &Boils) -> Intersection<'a> {
         let p = intersection.point;
         let up = (p - self.frame.centre()).normalize();
         if r.rd.dot(&up) >= 0. { return *intersection; }
@@ -463,8 +534,9 @@ impl RiverWater {
         if let Some((node, ahead, station)) = flow {
             let side = up.cross(ahead).normalize();
             let ahead = side.cross(&up);
-            let (sa, sc) = self.currents.slopes(node, [station[0], station[1]]);
-            n -= ahead * sa + side * sc;
+            let (sa, sc) = self.currents.slopes(node, [station[0], station[1]], boils.roughness);
+            // And the boils' domes.
+            n -= ahead * (sa + boils.tilt[0]) + side * (sc + boils.tilt[1]);
         }
         if wind.is_none() && flow.is_none() { return *intersection; }
         let n = n.normalize();
@@ -476,10 +548,12 @@ impl RiverWater {
 impl MaterialModel for RiverWater {
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let flow = self.flow(&intersection.point);
-        let waved = self.on_waves(r, intersection, flow.as_ref());
+        // Where a fall plunges, its pool churned white, and boiling downstream (`Relief::plunge`).
+        let plunged = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
+        let boils = Boils::at(&plunged, flow.as_ref().map(|f| f.2));
+        let waved = self.on_waves(r, intersection, flow.as_ref(), &boils);
         let intersection = &waved;
-        // Where a fall plunges, its pool churned white (`Relief::plunge`).
-        let plunge = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
+        let plunge = plunged.white;
         // Seen from above, foam over as much of the surface as `foam_at` says, as finely as
         // the pixel's footprint there shows.
         let above = r.rd.dot(&intersection.normal) < 0.;
@@ -494,7 +568,11 @@ impl MaterialModel for RiverWater {
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
         let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
-        let foam = foam_at(&self.noise, station[0], station[1], cover, width);
+        let mut foam = foam_at(&self.noise, station[0], station[1], cover, width);
+        // The foam the fall left, drawn into lines where the boils meet (as fine as the pixel
+        // shows them: wider, their share spread over it).
+        let lines = boils.lines(width);
+        if lines > foam.share { foam = Foam { share: lines, thick: foam.thick.max(0.5 * boils.foam) }; }
         if above && rand() < 0.95 * foam.share {
             return self.foam_scatter(r, &intersection.point, &foam, s);
         }
@@ -503,7 +581,8 @@ impl MaterialModel for RiverWater {
 
     fn sun_glint(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> Option<Color> {
         let flow = self.flow(&intersection.point);
-        let waved = self.on_waves(r, intersection, flow.as_ref());
+        let boils = Boils::at(&self.relief.plunge(&self.frame.on_planet(&intersection.point).0), flow.as_ref().map(|f| f.2));
+        let waved = self.on_waves(r, intersection, flow.as_ref(), &boils);
         let intersection = &waved;
         let node = self.flow(&intersection.point).map_or(Node::still(), |f| f.0);
         self.water(&node, 0., &intersection.point).sun_glint(r, intersection, s)
@@ -1147,17 +1226,17 @@ mod tests {
         node.froude = 0.57;
         let n = 4000;
         let mss = (0..n).map(|i| {
-            let (a, c) = waves.slopes(&node, [0.37 * i as f64, 0.11 * (i % 50) as f64]);
+            let (a, c) = waves.slopes(&node, [0.37 * i as f64, 0.11 * (i % 50) as f64], 0.);
             a * a + c * c
         }).sum::<f64>() / n as f64;
         let wanted = roughness(0.57) - RIPPLES;
         assert!((mss / wanted - 1.).abs() < 0.25, "{} vs {}", mss, wanted);
         // The crests lie across the flow: the slopes are steeper along it than across.
-        let (along, across) = (0..n).map(|i| waves.slopes(&node, [0.37 * i as f64, 0.11 * (i % 50) as f64]))
+        let (along, across) = (0..n).map(|i| waves.slopes(&node, [0.37 * i as f64, 0.11 * (i % 50) as f64], 0.))
             .fold((0., 0.), |(x, y), (a, c)| (x + a * a, y + c * c));
         assert!(along > 2. * across, "{} {}", along, across);
         // Still water: none.
-        assert_eq!(waves.slopes(&Node::still(), [3., 1.]), (0., 0.));
+        assert_eq!(waves.slopes(&Node::still(), [3., 1.], 0.), (0., 0.));
     }
 
     #[test]
@@ -1195,7 +1274,7 @@ mod tests {
         pool.in_place_scope(|scope| {
             scope.spawn(|_| {
                 let _tracing = crate::path::Batch::begin();
-                let (a, c) = waves.slopes(&node, [0.37, 0.11]);
+                let (a, c) = waves.slopes(&node, [0.37, 0.11], 0.);
                 assert!(a.is_finite() && c.is_finite());
             });
             for _ in 0..400 {

@@ -766,4 +766,83 @@ pub(crate) mod look {
         }).collect();
         draw(&panels, &out);
     }
+
+    /// The plume of a fire from a scene file (`RAYS_FIRE_SCENE`, its first fire), from its
+    /// state at its `time` (cached as the fire's is) on for `RAYS_FIRE_SECONDS` (1 s): by
+    /// height, its width, centreline excess and rise against Heskestad's plume, and how much a
+    /// probe on its axis wanders, for whether it puffs.
+    #[test]
+    #[ignore]
+    fn plume_of_a_scene() {
+        use crate::procedural::combustion::Combustion;
+        let path = std::env::var("RAYS_FIRE_SCENE").unwrap();
+        let seconds: f64 = std::env::var("RAYS_FIRE_SECONDS").map_or(1., |s| s.parse().unwrap());
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let geometries = crate::scenefile::GeometryLibrary::new(doc["geometries"].as_object().cloned().unwrap_or_default());
+        let o = doc["objects"].as_array().unwrap().iter().find(|o| o["type"] == "fire").unwrap();
+        let fire = fire_in(o, &geometries);
+        let p = fire.combustion();
+        let mut sim = Combustion::cached(p.clone(), SETTLE + fire.time.max(0.), fire.cache.as_deref());
+        let (nx, ny, nz) = p.size;
+        let h = p.cell;
+        println!("{} x {} x {} cells of {:.2} cm", nx, ny, nz, 100. * h);
+        let heights: Vec<usize> = (1..8).map(|k| k * ny / 8).collect();
+        let mut series = vec![vec![]; heights.len()];
+        let mut sums = vec![(0., 0., 0., 0.); heights.len()];
+        let mut power = vec![];
+        let start = sim.time;
+        let mut frames = 0.;
+        while sim.time < start + seconds {
+            sim.advance_to(sim.time + 0.01);
+            frames += 1.;
+            power.push(sim.heat_release().iter().map(|q| *q as f64).sum::<f64>() * h * h * h / 1e3);
+            for (m, &j) in heights.iter().enumerate() {
+                // Heat-weighted centre and rms radius, the hottest gas and the fastest rise.
+                let (mut w, mut cx, mut cz, mut most, mut rise) = (0., 0., 0., 0f64, 0f64);
+                for i in 0..nx {
+                    for k in 0..nz {
+                        let e = sim.heat.at(i, j, k).max(0.);
+                        w += e;
+                        cx += e * i as f64;
+                        cz += e * k as f64;
+                        most = most.max(e);
+                        rise = rise.max(sim.v.at(i, j, k));
+                    }
+                }
+                let (cx, cz) = (cx / w.max(1e-9), cz / w.max(1e-9));
+                let mut r2 = 0.;
+                for i in 0..nx {
+                    for k in 0..nz {
+                        r2 += sim.heat.at(i, j, k).max(0.) * ((i as f64 - cx).powi(2) + (k as f64 - cz).powi(2));
+                    }
+                }
+                let s = &mut sums[m];
+                s.0 += (r2 / w.max(1e-9)).sqrt() * h;
+                s.1 += most;
+                s.2 += rise;
+                s.3 += ((cx - 0.5 * nx as f64).powi(2) + (cz - 0.5 * nz as f64).powi(2)).sqrt() * h;
+                series[m].push((sim.v.at(nx / 2, j, nz / 2), sim.heat.at(nx / 2, j, nz / 2)));
+            }
+        }
+        let q = power.iter().sum::<f64>() / frames;
+        let qrms = (power.iter().map(|x| (x - q).powi(2)).sum::<f64>() / frames).sqrt();
+        println!("heat released {:.1} kW, rms {:.1}", q, qrms);
+        let b = sim.budget;
+        let ls = |m: f64| m / b.seconds * 1e3;
+        println!("fuel, l/s: injected {:.2}, burned {:.2}, sponged {:.2}, advection {:+.2}, entrained {:.2}",
+            ls(b.fuel_injected), ls(b.fuel_burned), ls(b.fuel_sponged), ls(b.fuel_advected), ls(b.fuel_entrained));
+        for (m, &j) in heights.iter().enumerate() {
+            let s = sums[m];
+            let z = (j as f64 + 0.5) * h;
+            let v: Vec<f64> = series[m].iter().map(|s| s.0).collect();
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            let rms = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+            let e: Vec<f64> = series[m].iter().map(|s| s.1).collect();
+            let em = e.iter().sum::<f64>() / e.len() as f64;
+            let erms = (e.iter().map(|x| (x - em).powi(2)).sum::<f64>() / e.len() as f64).sqrt();
+            let crossings = v.windows(2).filter(|w| (w[0] - mean) * (w[1] - mean) < 0.).count();
+            println!("z {:.2} m: rms radius {:.3} m, hottest +{:.0} K, fastest {:.2} m/s, off axis {:.3} m; axis rise {:.2} rms {:.2}, excess {:.0} rms {:.0}, {} crossings",
+                z, s.0 / frames, s.1 / frames, s.2 / frames, s.3 / frames, mean, rms, em, erms, crossings);
+        }
+    }
 }

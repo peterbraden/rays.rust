@@ -264,17 +264,21 @@ const BOIL_RIM: f64 = 0.045;
 /// drawn out along the flow than across it (sheared by the current, the faster water at the
 /// surface carrying their tops on); and the share of the fall's foam floating in streaks
 /// between them (model choices).
-const BOIL_LINE: f64 = 0.12;
+const BOIL_LINE: f64 = 0.3;
 const BOIL_STRETCH: f64 = 2.;
 const BOIL_STREAKS: f64 = 0.3;
 
 impl Boils {
     /// At a point of a river `station` (`Carve::water_at`) where the fall's effect is `p`.
-    fn at(p: &crate::terrain::scenery::Plunge, station: Option<[f64; 3]>) -> Boils {
+    fn at(p: &crate::terrain::scenery::Plunge, station: Option<[f64; 3]>, noise: &crate::noise::PerlinNoise) -> Boils {
         let Some(station) = station else { return Boils::default() };
         if p.churn <= 1e-3 && p.foam <= 1e-3 { return Boils::default(); }
         let size = BOIL_SIZE * p.depth.max(0.5);
-        let (f1, f2, to) = cells(station[0] / (BOIL_STRETCH * size), station[1] / size, 0x5b01);
+        // (The cells warped by noise of their own size, so the boils are rounded and their
+        // edges curve, not polygons.)
+        let (u, v) = (station[0] / (BOIL_STRETCH * size), station[1] / size);
+        let (wu, wv) = (noise.noise(u, v, 5.3), noise.noise(u + 31.7, v, 8.9));
+        let (f1, f2, to) = cells(u + 0.35 * wu, v + 0.35 * wv, 0x5b01);
         let edge = 0.5 * (f2 - f1) * size;
         // The crown slopes away from its centre, steepest towards its edge; the rim is rough.
         let r = f1.min(1.);
@@ -559,7 +563,7 @@ impl MaterialModel for RiverWater {
         let flow = self.flow(&intersection.point);
         // Where a fall plunges, its pool churned white, and boiling downstream (`Relief::plunge`).
         let plunged = self.relief.plunge(&self.frame.on_planet(&intersection.point).0);
-        let boils = Boils::at(&plunged, flow.as_ref().map(|f| f.2));
+        let boils = Boils::at(&plunged, flow.as_ref().map(|f| f.2), &self.noise);
         let waved = self.on_waves(r, intersection, flow.as_ref(), &boils);
         let intersection = &waved;
         let plunge = plunged.white;
@@ -591,7 +595,7 @@ impl MaterialModel for RiverWater {
 
     fn sun_glint(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> Option<Color> {
         let flow = self.flow(&intersection.point);
-        let boils = Boils::at(&self.relief.plunge(&self.frame.on_planet(&intersection.point).0), flow.as_ref().map(|f| f.2));
+        let boils = Boils::at(&self.relief.plunge(&self.frame.on_planet(&intersection.point).0), flow.as_ref().map(|f| f.2), &self.noise);
         let waved = self.on_waves(r, intersection, flow.as_ref(), &boils);
         let intersection = &waved;
         let node = self.flow(&intersection.point).map_or(Node::still(), |f| f.0);

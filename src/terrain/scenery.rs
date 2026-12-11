@@ -830,15 +830,20 @@ impl Relief {
     /// (`Fall::scour_depth`), the water leaving at the river's speed there.
     pub fn plunge(&self, d: &Vector3<f64>) -> Plunge {
         let Some((q, carve)) = self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) else { return Plunge::default() };
-        let outflow = carve.water_at(q).map_or(0., |(n, _, _)| n.froude * (9.81 * n.depth.max(0.)).sqrt());
-        carve.falls.iter().fold(Plunge::default(), |p, f| {
+        // The bubbles' boil about each landing, bounded to its sides (`Jet::plunge`).
+        let white = carve.falls.iter().map(|f| {
             let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
             let ahead = dx * f.along[0] + dz * f.along[1];
             let across = (dx * f.along[1] - dz * f.along[0]).abs();
-            let depth = f.scour_depth();
-            let (foam, churn) = f.jet.churn(depth, ahead, outflow);
-            Plunge { white: p.white.max(f.jet.plunge(depth, ahead, across)), foam: p.foam.max(foam), churn: p.churn.max(churn), depth: if churn > p.churn { depth } else { p.depth } }
-        })
+            f.jet.plunge(f.scour_depth(), ahead, across)
+        }).fold(0., f64::max);
+        // What the nearest fall up this river leaves in it, by how far down its course (a fall
+        // on another river, its jet's line passing near, left nothing here).
+        let Some((f, below)) = carve.below_fall(q) else { return Plunge { white, ..Plunge::default() } };
+        let outflow = carve.water_at(q).map_or(0., |(n, _, _)| n.froude * (9.81 * n.depth.max(0.)).sqrt());
+        let depth = f.scour_depth();
+        let (foam, churn) = f.jet.churn(depth, below, outflow);
+        Plunge { white, foam, churn, depth }
     }
 
     /// What a thing stands on at `d`: the ground (`height`), or the water over it where that is

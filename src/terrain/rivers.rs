@@ -999,6 +999,23 @@ impl Carve {
         best.map(|(_, n, d, s)| (n, d, s))
     }
 
+    /// The fall above `q` on the river `q` is on, nearest upstream, and how far down its course
+    /// `q` is from where its jet lands, metres (negative between the lip and the landing).
+    pub fn below_fall(&self, q: Point) -> Option<(&Fall, f64)> {
+        let s = self.near(q).filter_map(|s| {
+            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+            let (half, _, _) = s.at(t);
+            (r <= half * (1. + TUCK.0) + TUCK.1 + 0.5).then_some((s, t, r))
+        }).min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let (s, t, _) = s;
+        let along = s.a.along + (s.b.along - s.a.along) * t;
+        self.falls.iter().filter(|f| f.course == s.course as usize)
+            .map(|f| (f, along - self.courses[f.course][f.lip].along))
+            .filter(|&(_, below)| below >= 0.)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(f, below)| (f, below - f.jet.speed * f.jet.time_to(f.top - f.foot)))
+    }
+
     /// The river node nearest `q` among those `keep` accepts, not in a lake: its point, level
     /// and node.
     pub fn nearest(&self, q: Point, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {
@@ -1502,6 +1519,13 @@ mod tests {
                 }
             }
         }
+        // Down the river below it, how far from where the jet lands; not above the lip, nor on
+        // the other tributary beside it.
+        let landing = fall.jet.speed * fall.jet.time_to(height);
+        let (f2, below) = carve.below_fall(fall.point(30., 1.)).unwrap();
+        assert!(f2.lip == fall.lip && (below - (30. - landing)).abs() < 0.5, "{} {}", below, 30. - landing);
+        assert!(carve.below_fall(fall.point(-5., 0.)).is_none());
+        assert!(carve.below_fall([50., 300.]).is_none());
         // The rapids: down to the main river's level at the junction, never rising.
         assert!((levels[1][100] - 100.).abs() < 1e-9);
         assert!(levels[1].windows(2).all(|w| w[1] <= w[0]));

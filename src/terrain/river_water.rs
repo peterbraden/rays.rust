@@ -260,8 +260,13 @@ const BOIL_SIZE: f64 = 1.5;
 /// rough as flow at a Froude number of 1.5, `roughness`).
 const BOIL_SLOPE: f64 = 0.06;
 const BOIL_RIM: f64 = 0.045;
-/// How wide the foam's lines at the boils' edges are, metres.
+/// How wide the foam's lines at the boils' edges are, metres; how much longer the boils are
+/// drawn out along the flow than across it (sheared by the current, the faster water at the
+/// surface carrying their tops on); and the share of the fall's foam floating in streaks
+/// between them (model choices).
 const BOIL_LINE: f64 = 0.12;
+const BOIL_STRETCH: f64 = 2.;
+const BOIL_STREAKS: f64 = 0.3;
 
 impl Boils {
     /// At a point of a river `station` (`Carve::water_at`) where the fall's effect is `p`.
@@ -269,21 +274,25 @@ impl Boils {
         let Some(station) = station else { return Boils::default() };
         if p.churn <= 1e-3 && p.foam <= 1e-3 { return Boils::default(); }
         let size = BOIL_SIZE * p.depth.max(0.5);
-        let (f1, f2, to) = cells(station[0] / size, station[1] / size, 0x5b01);
+        let (f1, f2, to) = cells(station[0] / (BOIL_STRETCH * size), station[1] / size, 0x5b01);
         let edge = 0.5 * (f2 - f1) * size;
         // The crown slopes away from its centre, steepest towards its edge; the rim is rough.
         let r = f1.min(1.);
-        let tilt = [-to[0] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn, -to[1] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn];
+        let tilt = [-to[0] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn / BOIL_STRETCH, -to[1] / f1.max(1e-6) * r * BOIL_SLOPE * p.churn];
         let rim = 1. - smoothstep(0., 0.25 * size, edge);
         Boils { roughness: BOIL_RIM * p.churn * (0.2 + 0.8 * rim), tilt, edge, foam: p.foam }
     }
 
-    /// The share of the surface white with the foam's lines here, seen by a pixel `width`
-    /// metres across.
-    fn lines(&self, width: f64) -> f64 {
+    /// The share of the surface white with the foam's lines here, at `station` on the river,
+    /// seen by a pixel `width` metres across: the lines broken where the foam is gathered and
+    /// where it has dispersed (by `noise`, along the flow), and their foam thinning as it
+    /// fades (a line as wide as its share of the foam: the foam itself is what thins).
+    fn lines(&self, width: f64, noise: &crate::noise::PerlinNoise, station: [f64; 3]) -> f64 {
         if self.foam <= 1e-3 { return 0.; }
-        let w = BOIL_LINE.max(width);
-        self.foam * (BOIL_LINE / w) * (1. - smoothstep(0.5 * w, w, self.edge))
+        let wide = BOIL_LINE * self.foam.sqrt();
+        let w = wide.max(width);
+        let gathered = smoothstep(0.4, 0.6, noise.fbm(station[0] / 3. + 7.7, station[1] / 1.5, 3.3, 3, 0.5, 2.));
+        self.foam.sqrt() * gathered * (wide / w) * (1. - smoothstep(0.5 * w, w, self.edge))
     }
 }
 
@@ -567,11 +576,12 @@ impl MaterialModel for RiverWater {
             }
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
-        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge);
+        // (The fall's foam floating downstream in streaks too, thinly, as well as in its lines.)
+        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge).max(BOIL_STREAKS * boils.foam);
         let mut foam = foam_at(&self.noise, station[0], station[1], cover, width);
         // The foam the fall left, drawn into lines where the boils meet (as fine as the pixel
         // shows them: wider, their share spread over it).
-        let lines = boils.lines(width);
+        let lines = boils.lines(width, &self.noise, station);
         if lines > foam.share { foam = Foam { share: lines, thick: foam.thick.max(0.5 * boils.foam) }; }
         if above && rand() < 0.95 * foam.share {
             return self.foam_scatter(r, &intersection.point, &foam, s);

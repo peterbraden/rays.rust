@@ -287,16 +287,13 @@ impl Boils {
         Boils { roughness: BOIL_RIM * p.churn * (0.2 + 0.8 * rim), tilt, edge, foam: p.foam }
     }
 
-    /// The share of the surface white with the foam's lines here, at `station` on the river,
-    /// seen by a pixel `width` metres across: the lines broken where the foam is gathered and
-    /// where it has dispersed (by `noise`, along the flow), and their foam thinning as it
-    /// fades (a line as wide as its share of the foam: the foam itself is what thins).
-    fn lines(&self, width: f64, noise: &crate::noise::PerlinNoise, station: [f64; 3]) -> f64 {
+    /// How white with foam the lines where the boils meet are here, at `station` on the river
+    /// (the cover `foam_at` draws as lace): broken where the foam is gathered and where it has
+    /// dispersed (by `noise`, along the flow), and thinning as it fades.
+    fn lines(&self, noise: &crate::noise::PerlinNoise, station: [f64; 3]) -> f64 {
         if self.foam <= 1e-3 { return 0.; }
-        let wide = BOIL_LINE * self.foam.sqrt();
-        let w = wide.max(width);
         let gathered = smoothstep(0.4, 0.6, noise.fbm(station[0] / 3. + 7.7, station[1] / 1.5, 3.3, 3, 0.5, 2.));
-        self.foam.sqrt() * gathered * (wide / w) * (1. - smoothstep(0.5 * w, w, self.edge))
+        self.foam.sqrt() * gathered * (1. - smoothstep(0.3 * BOIL_LINE, BOIL_LINE, self.edge))
     }
 }
 
@@ -580,13 +577,11 @@ impl MaterialModel for RiverWater {
             }
             return self.water(&Node::still(), plunge, &intersection.point).scatter(r, intersection, s);
         };
-        // (The fall's foam floating downstream in streaks too, thinly, as well as in its lines.)
-        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge).max(BOIL_STREAKS * boils.foam);
-        let mut foam = foam_at(&self.noise, station[0], station[1], cover, width);
-        // The foam the fall left, drawn into lines where the boils meet (as fine as the pixel
-        // shows them: wider, their share spread over it).
-        let lines = boils.lines(width, &self.noise, station);
-        if lines > foam.share { foam = Foam { share: lines, thick: foam.thick.max(0.5 * boils.foam) }; }
+        // The fall's foam floating downstream: thinly in streaks, and gathered into lines where
+        // the boils meet, lace as the rest of the river's foam is.
+        let left = (BOIL_STREAKS * boils.foam).max(boils.lines(&self.noise, station));
+        let cover = whitewater(node.froude, 1.5 * node.depth / node.grain.max(1e-4)).max(plunge).max(left);
+        let foam = foam_at(&self.noise, station[0], station[1], cover, width);
         if above && rand() < 0.95 * foam.share {
             return self.foam_scatter(r, &intersection.point, &foam, s);
         }

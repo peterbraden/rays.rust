@@ -2896,8 +2896,25 @@ impl MaterialModel for Land {
             sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
             sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
         }
+        // Wet with a fall's spray, darker by the film (`bed_albedo`), as the baked cover is.
+        let spray = g.spray(&i.point);
+        if spray > 0. {
+            let a = sr.attenuate.rgb;
+            let film = |x: f64| 1. + spray * (wet_factor(x) - 1.);
+            let f = Vector3::new(film(a.x), film(a.y), film(a.z));
+            sr.attenuate = Color { rgb: a.component_mul(&f) };
+            sr.emit = Color { rgb: sr.emit.rgb.component_mul(&f) };
+        }
         sr
     }
+}
+
+/// What a film of water leaves of a surface of albedo `a`, as a factor on it: Ångström's
+/// (1 - x) / (1 - a x) (`bed_albedo`).
+fn wet_factor(a: f64) -> f64 {
+    let a = a.clamp(0., 1.);
+    let w = bed_albedo([a, a, a]).rgb.x;
+    if a > 0. { w / a } else { 1. }
 }
 
 /// How much of bare rock's hue is the cover's rather than its library material's

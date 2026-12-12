@@ -973,12 +973,7 @@ impl Carve {
             // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
             // there stood out in front of the curtain and hid it); beds where it is dry.
             let sheer = 7.5 * FACE * across;
-            // And sheer at its toe: the beds' ledges end a bed or so above the ground below
-            // the cliff. (Carried down to it, its lowest ledges lay on the pool's banks as a
-            // flight of narrow terraces, their edges serrated by the joints, and the water's
-            // edge followed them in a sawtooth.)
-            let toe = smoothstep(0.5 * bed, 1.5 * bed, above - beds - below);
-            sheer + (beds - sheer) * dry * toe
+            sheer + (beds - sheer) * dry
         };
         let drop = drop(rough);
         Some(below.max(above.min(above - drop)))

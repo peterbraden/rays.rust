@@ -1646,12 +1646,11 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
     // the face and the rock above breaks away (Niagara's caprock over its shale is the
     // classic case), leaving blocks heaped beside the pool and in its shallows, where the
     // river can't move them (blocks of a metre or two against its gravel). Where the spray
-    // reaches, on all but sheer ground, but for the jet's own landing, which its plunge keeps
-    // scoured. (Kept out of the water with the rest, none were left: all the ground the
-    // spray reaches is cliff or the river's channel.)
+    // reaches (those in the deep of the pool lie under its water), on all but sheer ground.
+    // (Kept out of the water with the rest, none were left: all the ground the spray reaches
+    // is cliff or the river's channel.)
     let fallen = json!({"node": "multiply", "inputs": [
-        {"node": "field", "field": "spray", "from": 0.15, "to": 0.4},
-        none_on("spray", 0.85, 0.65),
+        {"node": "field", "field": "spray", "from": 0.3, "to": 0.8},
         {"node": "slope", "from": 55, "to": 40},
         {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.6},
         3.]});

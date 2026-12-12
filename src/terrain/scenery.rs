@@ -2700,8 +2700,12 @@ impl Ground {
     /// spray-rain about spillways' plunges thins roughly exponentially with distance, out to
     /// of the order of the drop's height. So: an exponential in the distance from the jet's
     /// landing sheet (beyond its sides, and before it back to the face behind), over the
-    /// splash's reach plus half the fall (a model choice), up to the lip's own height. (Rock
-    /// round the fall was as dry as the hillside, pale beside the water.)
+    /// splash's reach plus half the fall (a model choice), up to the lip's own height. And rock
+    /// is wet or dry, not between: soaked where the spray arrives faster than it dries, so
+    /// wet out to where the spray has thinned to `WET_SPRAY` of its rate at the landing, the
+    /// edge ragged as hollows and overhangs catch more or less of it. (Rock round the fall was
+    /// as dry as the hillside, pale beside the water; then, wetted by the spray's rate, barely
+    /// darker.)
     pub fn spray(&self, p: &Vector3<f64>) -> f64 {
         let (d, h) = self.frame.on_planet(p);
         let Some((q, carve)) = self.layer_at(&d).and_then(|l| l.carve(&d)) else { return 0. };
@@ -2712,10 +2716,17 @@ impl Ground {
             let across = ((dx * f.along[1] - dz * f.along[0]).abs() - 0.5 * f.jet.width).max(0.);
             let u = crate::procedural::waterfall::SPLASH_LAUNCH * f.jet.impact_speed();
             let reach = u * u / 9.81 + 0.5 * (f.top - f.foot).max(0.);
-            (-(ahead * ahead + across * across).sqrt() / reach.max(1.)).exp() * (1. - smoothstep(f.top, f.top + 1., h))
+            let rate = (-(ahead * ahead + across * across).sqrt() / reach.max(1.)).exp();
+            let catch = 0.6 + 0.8 * self.noise.noise(p.x / 4. + 0.3, p.y / 4. + 1.7, p.z / 4. + 5.1);
+            smoothstep(0.5 * WET_SPRAY, WET_SPRAY, rate * catch) * (1. - smoothstep(f.top, f.top + 1., h))
         }).fold(0., f64::max)
     }
 }
+
+/// The share of the spray's rate at a fall's landing that keeps rock wet against its drying
+/// (`Ground::spray`): a model choice, wetting rock out to a little over twice the spray's
+/// reach.
+const WET_SPRAY: f64 = 0.1;
 
 /// A wet film's roughness, as a coat's (`Baked::roughness`): water over rock, smooth but for
 /// the rock's own grain under it.

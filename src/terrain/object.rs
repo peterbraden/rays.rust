@@ -1652,6 +1652,15 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
                 // In patches: a talus apron isn't all blocks.
                 {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
                 1.2]},
+            // Blocks fallen from a fall's face, about its foot: a fall retreats as its pool
+            // undercuts the face and the rock above breaks away (Niagara's caprock over its
+            // shale is the classic case), leaving blocks heaped beside the pool. Where the
+            // spray reaches, on all but sheer ground.
+            {"node": "multiply", "inputs": [
+                {"node": "field", "field": "spray", "from": 0.15, "to": 0.5},
+                {"node": "slope", "from": 55, "to": 40},
+                {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.6},
+                3.]},
             // Boulders on till, in patches.
             {"node": "multiply", "inputs": [
                 none_on("till", 1., 4.),

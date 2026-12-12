@@ -207,6 +207,9 @@ pub enum Field {
     /// full-scale landscape's ground cover draws it (`scenery::Ground::glacier_surface`;
     /// wherever there is ice, read with `ice`); 0 elsewhere.
     Debris,
+    /// How wet the spray of falls keeps the ground, 0 to 1: about a fall's foot, fading with
+    /// distance from where its jet lands (`scenery::Ground::spray`); 0 elsewhere.
+    Spray,
 }
 
 /// The `lava_age` field where no lava has flowed, years.
@@ -245,7 +248,8 @@ impl Field {
             "aa" => Field::Aa,
             "sea" => Field::Sea,
             "debris" => Field::Debris,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, debris, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, sea, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            "spray" => Field::Spray,
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, debris, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, sea, rock, bedrock, hardness, playa, till, sand, spray or canopy", s)),
         })
     }
 }

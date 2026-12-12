@@ -2792,6 +2792,7 @@ impl crate::graph::Fields for Ground {
             // In the sea or beside it (`near_sea`), on the finest layer here.
             Field::Sea => return Some(self.layer_at(&d).map_or(0., |l| if l.near_sea(&d) { 1. } else { 0. })),
             Field::Debris => return Some(self.glacier_surface(&d, h, self.snowline(&d)).1),
+            Field::Spray => return Some(self.spray(p)),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);

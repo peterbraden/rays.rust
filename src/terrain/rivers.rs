@@ -415,12 +415,12 @@ impl Fall {
     }
 }
 
-/// How far a fall's face's blocks stand out or are set back, metres from the most to the
-/// least, and how far apart its joints are, in beds (model choices: rock breaks along joints
-/// about as far apart as its beds are thick, and its blocks fall from the face one by one, so
-/// it stands in blocks of their size, not a smooth wall). Small enough that a joint's face
-/// stays within the face's own steepness.
-const JOINT_SETBACK: f64 = 1.;
+/// How far a fall's face's blocks stand out or are set back, from the most to the least, in
+/// the run of a bed (its thickness over the face's slope), and how far apart its joints are,
+/// in beds (model choices: rock breaks along joints about as far apart as its beds are thick,
+/// and its blocks fall from the face one by one, so it stands in blocks of their size, not a
+/// smooth wall; a joint's face then drops a bed or two, within the face's own height).
+const JOINT_SETBACK: f64 = 1.6;
 const JOINT_SPACING: f64 = 1.5;
 
 /// The block of a face's jointed rock that `q` (patch coordinates) is in, as a number in 0 to 1:
@@ -956,7 +956,7 @@ impl Carve {
         let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
         // Jointed into blocks, each weathered back its own way (`joint_blocks`), where the
         // face is dry.
-        let blocks = JOINT_SETBACK * (joint_blocks(q, JOINT_SPACING * bed) - 0.5) * dry;
+        let blocks = JOINT_SETBACK * bed / FACE * (joint_blocks(q, JOINT_SPACING * bed) - 0.5) * dry;
         let drop = |rough: f64| {
             let across = (ahead - line(r) - rough - blocks) / (1. + slope * slope).sqrt();
             // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
@@ -965,7 +965,11 @@ impl Carve {
             let phase = FACE * across / bed + wander;
             let k = phase.floor();
             let at = 0.25 + 0.5 * crate::noise::worley_hash(k as i64 as u32, 7, 3, 0xbed5);
-            let beds = bed * (k + smoothstep(at - 0.1, at + 0.1, phase - k) - wander);
+            // Each bed as thick as its own: its top and its base moved up or down by up to
+            // three tenths of the mean.
+            let base = |k: f64| k + 0.6 * (crate::noise::worley_hash(k as i64 as u32, 11, 5, 0xbed5) - 0.5);
+            let (top, foot) = (base(k), base(k + 1.));
+            let beds = bed * (top + (foot - top) * smoothstep(at - 0.1, at + 0.1, phase - k) - wander);
             // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
             // there stood out in front of the curtain and hid it); beds where it is dry.
             let sheer = 7.5 * FACE * across;

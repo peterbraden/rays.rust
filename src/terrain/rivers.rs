@@ -677,7 +677,7 @@ const TUCK: (f64, f64) = (0.15, 2.);
 /// bedrock, bars and bends, over a few widths, about the width its discharge sets).
 const BANK_WANDER: f64 = 0.6;
 const BANK_LENGTH: f64 = 3.;
-/// The most the wander widens it, as a factor (for the water's strip, `ribbon`).
+/// The most the wander widens or narrows it, as a factor (for the water's strip, `ribbon`).
 const BANK_MOST: f64 = 1. + 0.5 * BANK_WANDER;
 /// The banks are sampled this far out (fraction of the half width, and metres).
 const BANK_SAMPLE: (f64, f64) = (0.15, 1.);
@@ -703,7 +703,8 @@ impl Segment {
         // Its banks wandering about the hydraulics' width (`BANK_WANDER`).
         if self.banks > 0. {
             let along = l(self.a.along, self.b.along);
-            half *= 1. + self.banks * face_noise([along, 7919. * self.course as f64], BANK_LENGTH * 2. * half);
+            let most = 0.5 * self.banks;
+            half *= 1. + (self.banks * face_noise([along, 7919. * self.course as f64], BANK_LENGTH * 2. * half)).clamp(-most, most);
         }
         if let Some(p) = self.pool {
             let x = l(self.a.along, self.b.along) - p.lip;
@@ -1645,7 +1646,7 @@ mod tests {
         let mut c = course(1, 2, 1., &(0..=300).map(|k| (100. * k as f64, 0.)).collect::<Vec<_>>());
         for (k, n) in c.nodes.iter_mut().enumerate() { n.half = 5. + 10. * k as f64 / 300.; }
         let n = c.nodes.len();
-        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]);
+        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]).with_banks(0.);
         for x in [50., 15_020., 29_950.] {
             let (node, _, s) = carve.water_at([x, 0.]).unwrap();
             let (_, _, t) = carve.water_at([x + 1., 0.]).unwrap();
@@ -1656,10 +1657,25 @@ mod tests {
     }
 
     #[test]
+    fn test_a_rivers_banks_wander_about_its_width() {
+        // A straight river 10 m wide and 2 km long: its width wanders along it, a tenth or so
+        // either way, never past BANK_MOST, its mean the hydraulics'.
+        let c = course(1, 2, 1., &(0..=40).map(|k| (50. * k as f64, 0.)).collect::<Vec<_>>());
+        let carve = Carve::new(&[c], &[vec![100.; 41]], &[vec![104.; 41]], &[vec![Kind::River; 41]], vec![]);
+        let halves: Vec<f64> = (0..2000).map(|x| carve.surface([x as f64, 0.]).unwrap().1).collect();
+        let mean = halves.iter().sum::<f64>() / halves.len() as f64;
+        let (lo, hi) = halves.iter().fold((f64::MAX, 0f64), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+        assert!((mean - 5.).abs() < 0.3 && lo < 4.6 && hi > 5.4 && hi <= 5. * BANK_MOST && lo >= 5. * (2. - BANK_MOST), "{} {} {}", mean, lo, hi);
+        // Without seams: the bank turns no more than some 20° from a metre to the next.
+        let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
+        assert!(jump < 0.35, "{}", jump);
+    }
+
+    #[test]
     fn test_carved_channel() {
         // A straight river along x, level 100, 10 m wide, 1 m deep on average.
         let c = course(1, 2, 1., &[(0., 0.), (50., 0.), (100., 0.)]);
-        let carve = Carve::new(&[c], &[vec![100., 100., 100.]], &[vec![104., 104., 104.]], &[vec![Kind::River; 3]], vec![]);
+        let carve = Carve::new(&[c], &[vec![100., 100., 100.]], &[vec![104., 104., 104.]], &[vec![Kind::River; 3]], vec![]).with_banks(0.);
         let (centre, half) = carve.surface([50., 0.]).unwrap();
         assert_eq!(half, 5.);
         assert!((centre - 98.5).abs() < 1e-9, "{}", centre);

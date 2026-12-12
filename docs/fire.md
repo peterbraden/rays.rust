@@ -171,14 +171,20 @@ domain is made tall enough for Heskestad's flame height for the shape's upper ha
 give the numbers (`{"burning_rate", "heat_of_gasification", "heat_of_combustion",
 "surface_temperature", "smoke_yield"}`, wood's where not given).
 
-Walls are hard on advection's bookkeeping. The cells inside the fuel were a false edge to
-interpolation, no fuel and the wood's heat, which MacCormack's correction took for gas carried
-off and put back: they are given their gas neighbours' values before each step
-(`extend_into_walls`), and within two cells of them the scalars are carried plainly. And
-MacCormack's sharper flow, carried beside the walls, made fuel too, a ball releasing twice the
-heat its fuel held by its second second: with a solid fuel the velocities are carried
-semi-Lagrangian, and a 40 cm ball then releases what it gives off, about 23 kW from 0.2 m² of
-its surface flaming at wood's 10 g/(m² s).
+Walls were hard on advection's bookkeeping. The cells inside the fuel were a false edge to
+interpolation, and MacCormack's sharper flow made fuel beside them, a ball releasing twice the
+heat its fuel held; carrying the velocities plainly kept the fuel to a tenth or so, but smoothed
+the flow so much that a ball's plume rose as a laminar jet, hardly mixing with the air: 1,500 K
+two metres up, at 12 m/s, where Heskestad's plume is about 200 K and 4 m/s. So the gas is now
+carried as finite volumes (`Combustion::transport`): each cell's density and species change only
+by what crosses its faces, the faces into the fuel and the ground closed, so nothing is made or
+lost however sharp the flow, and a uniform mixture stays uniform. The gas's density goes by its
+mass flux and each species by that flux times its share at the face (MUSCL faces with van Leer's
+limiter, over Heun's steps of at most 0.8 of a cell); the reaction has already heated the gas in
+place, which set the flow's divergence, so each cell's expansion is taken back out of it, the
+mass the heat pushed out being in the fluxes to its neighbours. The projection turns the wind
+aside at the fuel's faces too, so it doesn't pile into them. With the scalars conserved, the
+velocities are carried by MacCormack's method away from the walls, and the plume moves.
 
 The soot the simulation forms burns out at the flames' tips, as most of a flame's does, but a
 wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot yield, Tewarson in

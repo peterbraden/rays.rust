@@ -24,8 +24,9 @@
 //!   leaves as smoke.
 //! * **Heat** lifts the gas (buoyancy, g (T - T_a) / T_a) and radiates away (soot's T⁴ loss, a
 //!   share of the heat).
-//! * **Flow.** Semi-Lagrangian advection by MacCormack's method (sharp, so the sheet stays
-//!   thin), vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
+//! * **Flow.** The gas's density and species carried as finite volumes (`transport`), so none
+//!   is made or lost; the velocities by semi-Lagrangian advection with MacCormack's correction
+//!   (sharp, so the sheet stays thin), vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
 //!   H. W. Jensen, "Visual Simulation of Smoke", SIGGRAPH 2001), and a projection periodic across
 //!   the ground and open at the top, by Fourier modes and a tridiagonal solve up each column
 //!   (as `harris_cumulus`); a sponge round the sides and top returns the air to ambient, so the
@@ -70,6 +71,9 @@ const FLAME_REACH: f64 = 0.03;
 /// The points along the surface's normal at which the layer's heat is read, evenly over it
 /// whatever the cells.
 const LAYER_SAMPLES: usize = 8;
+
+/// The most of a cell the flow crosses in a step of `Combustion::transport`.
+const TRANSPORT_COURANT: f64 = 0.8;
 /// The share of a solid fuel's surface given off before it is lit (a pilot, which lights it),
 /// and how long a lit surface stays lit with no flame against it, s (its char glowing, its heat
 /// soaked into the wood).
@@ -501,12 +505,10 @@ pub struct Combustion {
     sources: Vec<(usize, Vector3<f64>, f64)>,
     /// The cells inside the fuel, if it is a wall to the gas (`Fuel::solid`; empty if not).
     solid: Vec<bool>,
-    /// The solid cells beside the gas, each with its open neighbours across a face: given the
-    /// mean of theirs before advection (`Combustion::extend_into_walls`).
-    rim: Vec<(usize, Vec<usize>)>,
     /// How far alight each of a shape's burning surfaces' cells is (`lit`; empty for logs).
     lit: Vec<f64>,
-    /// The cells within two of the solid (`Combustion::advect_traced`; empty if none).
+    /// The cells within two of the solid, where the velocities are carried plainly (`advect`;
+    /// empty if none).
     near_wall: Vec<bool>,
     noise: PerlinNoise,
 }
@@ -535,7 +537,6 @@ impl Combustion {
             soot: centre,
             sources: vec![],
             solid: vec![],
-            rim: vec![],
             lit: vec![],
             near_wall: vec![],
             noise: PerlinNoise::with_seed(params.seed),
@@ -550,15 +551,6 @@ impl Combustion {
         }
         let field = &sim.fuel;
         let solid = &sim.solid;
-        sim.rim = (0..solid.len()).filter(|&n| solid[n]).filter_map(|n| {
-            let (i, j, k) = field.ijk(n);
-            let open: Vec<usize> = [(1, 0, 0), (nx - 1, 0, 0), (0, 0, 1), (0, 0, nz - 1)].iter()
-                .map(|(a, _, c)| field.idx((i + a) % nx, j, (k + c) % nz))
-                .chain((j > 0).then(|| field.idx(i, j - 1, k)))
-                .chain((j + 1 < ny).then(|| field.idx(i, j + 1, k)))
-                .filter(|m| !solid[*m]).collect();
-            (!open.is_empty()).then_some((n, open))
-        }).collect();
         if !solid.is_empty() {
             let (si, sj, sk) = (nx as i64, ny as i64, nz as i64);
             sim.near_wall = (0..solid.len()).into_par_iter().map(|n| {
@@ -569,24 +561,6 @@ impl Combustion {
             }).collect();
         }
         sim
-    }
-
-    /// Gives the solid cells beside the gas the mean of their open neighbours' fuel, oxygen,
-    /// heat and soot, so advection's interpolation near a wall reads the gas's own values: the
-    /// solid's (no fuel, the wood's heat) were a false edge, which MacCormack's correction,
-    /// tracing back into it, took for gas carried off and put back, making fuel and heat. They
-    /// are set to the solid's own again after. Near the walls the correction is left out
-    /// altogether (`near_wall`): even reading the gas's own values there, it made fuel three
-    /// to four times what a ball gave off, where plain semi-Lagrangian advection keeps the
-    /// fuel's mass to a tenth or so.
-    fn extend_into_walls(&mut self) {
-        let (fuel, oxygen, heat, soot, smoke) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data, &mut self.smoke.data);
-        for (n, open) in &self.rim {
-            let k = 1. / open.len() as f64;
-            for f in [&mut *fuel, &mut *oxygen, &mut *heat, &mut *soot, &mut *smoke] {
-                f[*n] = open.iter().map(|m| f[*m]).sum::<f64>() * k;
-            }
-        }
     }
 
     /// The domain's corner in the fire's frame: the grid's origin.
@@ -622,11 +596,6 @@ impl Combustion {
             *out = value;
             *b = (lo, hi);
         });
-        // With a solid fuel the velocities are carried plainly, semi-Lagrangian: MacCormack's
-        // sharper flow, its vortices too fine for the cell-centred traces the scalars follow,
-        // made fuel there (a burning ball released twice the heat its fuel held, by 2 s; with
-        // the velocities carried plainly it released what it held).
-        let plain = !self.solid.is_empty();
         let mut result = forward.clone();
         result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
             if fixed(n) {
@@ -634,7 +603,9 @@ impl Combustion {
             }
             let back = forward.sample(&self.trace(&f.position(n), -dt));
             let (lo, hi) = bounds[n];
-            *out = if self.near_wall.get(n) == Some(&true) || plain {
+            // Beside a solid fuel the velocities are carried plainly, semi-Lagrangian:
+            // MacCormack's correction traces back into the walls.
+            *out = if self.near_wall.get(n) == Some(&true) {
                 forward.data[n]
             } else {
                 (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi)
@@ -651,26 +622,140 @@ impl Combustion {
         }).collect()
     }
 
-    /// A field at the cells' centres carried along `traced` (`traces`) by MacCormack's method.
-    fn advect_traced(&self, f: &Field, traced: &[(Vector3<f64>, Vector3<f64>)]) -> Field {
-        let mut forward = f.clone();
-        let mut bounds = vec![(0., 0.); f.data.len()];
-        forward.data.par_iter_mut().zip(bounds.par_iter_mut()).zip(traced).for_each(|((out, b), (from, _))| {
-            let (value, lo, hi) = f.sample_bounded(from);
-            *out = value;
-            *b = (lo, hi);
-        });
-        let mut result = forward.clone();
-        result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
-            let back = forward.sample(&traced[n].1);
-            let (lo, hi) = bounds[n];
-            *out = if self.near_wall.get(n) == Some(&true) {
-                forward.data[n]
-            } else {
-                (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi)
-            };
-        });
-        result
+    /// The gas's density, fuel, oxygen, soot and smoke carried by the flow for `dt`, as a
+    /// finite volume scheme: each cell's content changes only by what crosses its faces, so
+    /// none is made or lost however sharp the flow (semi-Lagrangian advection, which looks
+    /// each cell's value up where its gas came from, conserves nothing, and its sharper
+    /// variant made a ball's fuel several times over by the flame sheet's strained eddies).
+    /// Returns the fields' new values (fuel, oxygen, temperature above ambient, soot, smoke).
+    ///
+    /// The gas's density relative to ambient, m = T_a / T, is carried by its mass flux, m u
+    /// across each face, and each species (a share by volume, f) by that flux times its share
+    /// there, so a uniform mixture stays uniform. The reaction has already heated or cooled
+    /// the gas where it is (`react`), which set the flow's divergence (the projection), so the
+    /// gas's expansion is taken back out, each cell's content plus itself times the
+    /// divergence (as advective transport, Dm/Dt = 0 but for the reaction): the mass the heat
+    /// pushed out of a cell is in the flux to its neighbours, and the cell, already lighter,
+    /// keeps what it holds. Across the whole domain the two cancel, the expansion being the
+    /// reaction's change of density over the step (`react`).
+    ///
+    /// Values at the faces are the upwind cell's and its slope limited by van Leer's limiter
+    /// (MUSCL), over steps of Heun's method (strong-stability preserving) short enough that
+    /// the flow crosses at most `TRANSPORT_COURANT` of a cell; closed at the solid fuel's
+    /// faces and the ground, open at the top (outflow, or ambient air flowing in), periodic
+    /// across.
+    fn transport(&self, dt: f64) -> [Field; 5] {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let cells = nx * ny * nz;
+        let wind = self.params.wind;
+        let solid = |c: usize| self.solid.get(c) == Some(&true);
+        let id = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
+        // Each cell's faces' velocities, out of it positive on its upper faces: x, y and z,
+        // lower then upper; zero where closed.
+        let faces: Vec<[f64; 6]> = (0..cells).into_par_iter().map(|c| {
+            if solid(c) {
+                return [0.; 6];
+            }
+            let (i, j, k) = (c % nx, c / slab, (c / nx) % nz);
+            let (ip, kp) = ((i + 1) % nx, (k + 1) % nz);
+            let open = |d: usize| !solid(d);
+            [
+                if open(id((i + nx - 1) % nx, j, k)) { self.u.at(i, j, k) + wind.x } else { 0. },
+                if open(id(ip, j, k)) { self.u.at(ip, j, k) + wind.x } else { 0. },
+                if j > 0 && open(id(i, j - 1, k)) { self.v.at(i, j, k) } else { 0. },
+                if j + 1 == ny || open(id(i, j + 1, k)) { self.v.at(i, j + 1, k) } else { 0. },
+                if open(id(i, j, (k + nz - 1) % nz)) { self.w.at(i, j, k) + wind.z } else { 0. },
+                if open(id(i, j, kp)) { self.w.at(i, j, kp) + wind.z } else { 0. },
+            ]
+        }).collect();
+        let courant = faces.par_iter().map(|f| {
+            (f[0].abs().max(f[1].abs()) + f[2].abs().max(f[3].abs()) + f[4].abs().max(f[5].abs())) * dt / h
+        }).reduce(|| 0., f64::max);
+        let steps = (courant / TRANSPORT_COURANT).ceil().max(1.) as usize;
+        let tau = dt / steps as f64;
+        // Primitives: density, then the species' shares.
+        let mut state: Vec<[f64; 5]> = (0..cells).into_par_iter().map(|c| {
+            let e = self.heat.data[c].max(0.);
+            [AMBIENT / (AMBIENT + e), self.fuel.data[c], self.oxygen.data[c], self.soot.data[c], self.smoke.data[c]]
+        }).collect();
+        const AIR: [f64; 5] = [1., 0., 1., 0., 0.];
+        let conserved = |p: &[f64; 5]| [p[0], p[0] * p[1], p[0] * p[2], p[0] * p[3], p[0] * p[4]];
+        let primitive = |c: [f64; 5]| {
+            let m = c[0].clamp(1e-3, 1.);
+            [m, (c[1] / m).clamp(0., 1.), (c[2] / m).clamp(0., 1.), (c[3] / m).max(0.), (c[4] / m).max(0.)]
+        };
+        // What crosses a face at speed `un` from cell `a` (whose own neighbour beyond is `aa`)
+        // to cell `b` (whose neighbour beyond is `bb`): None for a cell that is solid or
+        // outside, outside the top being ambient air for `b`.
+        let limited = |a: f64, b: f64| if a * b <= 0. { 0. } else { 2. * a * b / (a + b) };
+        let flux = |un: f64, aa: Option<&[f64; 5]>, a: &[f64; 5], b: &[f64; 5], bb: Option<&[f64; 5]>| -> [f64; 5] {
+            if un == 0. {
+                return [0.; 5];
+            }
+            let (up, back, down) = if un > 0. { (a, aa, b) } else { (b, bb, a) };
+            let mut face = *up;
+            if let Some(back) = back {
+                for (f, ((u, k), d)) in face.iter_mut().zip(up.iter().zip(back).zip(down)) {
+                    *f = u + 0.5 * limited(u - k, d - u);
+                }
+            }
+            let m = un * face[0].max(0.);
+            [m, m * face[1], m * face[2], m * face[3], m * face[4]]
+        };
+        let rates = |state: &[[f64; 5]]| -> Vec<[f64; 5]> {
+            let get = |c: usize| (!solid(c)).then(|| &state[c]);
+            (0..cells).into_par_iter().map(|c| {
+                if solid(c) {
+                    return [0.; 5];
+                }
+                let (i, j, k) = (c % nx, c / slab, (c / nx) % nz);
+                let f = &faces[c];
+                let me = &state[c];
+                let (xm, xp) = ((i + nx - 1) % nx, (i + 1) % nx);
+                let (zm, zp) = ((k + nz - 1) % nz, (k + 1) % nz);
+                let (xmm, xpp) = ((i + nx - 2) % nx, (i + 2) % nx);
+                let (zmm, zpp) = ((k + nz - 2) % nz, (k + 2) % nz);
+                let below = |d: usize| if j >= d { get(id(i, j - d, k)) } else { None };
+                let above = |d: usize| if j + d < ny { get(id(i, j + d, k)) } else { None };
+                let zero = [0.; 5];
+                let side = |near: Option<&[f64; 5]>| *near.unwrap_or(me);
+                // Lower faces (into this cell) and upper (out of it).
+                let x0 = if f[0] == 0. { zero } else { flux(f[0], get(id(xmm, j, k)), &side(get(id(xm, j, k))), me, get(id(xp, j, k))) };
+                let x1 = if f[1] == 0. { zero } else { flux(f[1], get(id(xm, j, k)), me, &side(get(id(xp, j, k))), get(id(xpp, j, k))) };
+                let y0 = if f[2] == 0. { zero } else { flux(f[2], below(2), &side(below(1)), me, above(1)) };
+                let y1 = if f[3] == 0. { zero } else if j + 1 == ny {
+                    flux(f[3], below(1), me, &AIR, None)
+                } else {
+                    flux(f[3], below(1), me, &side(above(1)), above(2))
+                };
+                let z0 = if f[4] == 0. { zero } else { flux(f[4], get(id(i, j, zmm)), &side(get(id(i, j, zm))), me, get(id(i, j, zp))) };
+                let z1 = if f[5] == 0. { zero } else { flux(f[5], get(id(i, j, zm)), me, &side(get(id(i, j, zp))), get(id(i, j, zpp))) };
+                let divergence = (f[1] - f[0] + f[3] - f[2] + f[5] - f[4]) / h;
+                let held = conserved(me);
+                let mut out = [0.; 5];
+                for q in 0..5 {
+                    out[q] = (x0[q] - x1[q] + y0[q] - y1[q] + z0[q] - z1[q]) / h + held[q] * divergence;
+                }
+                out
+            }).collect()
+        };
+        let advance = |p: &[f64; 5], r: &[f64; 5]| {
+            let c = conserved(p);
+            primitive([c[0] + tau * r[0], c[1] + tau * r[1], c[2] + tau * r[2], c[3] + tau * r[3], c[4] + tau * r[4]])
+        };
+        for _ in 0..steps {
+            let k1 = rates(&state);
+            let s1: Vec<[f64; 5]> = state.par_iter().zip(&k1).map(|(p, r)| advance(p, r)).collect();
+            let k2 = rates(&s1);
+            state = state.par_iter().zip(s1.par_iter().zip(&k2)).map(|(p0, (p1, r))| {
+                let (c0, c2) = (conserved(p0), conserved(&advance(p1, r)));
+                primitive([0.5 * (c0[0] + c2[0]), 0.5 * (c0[1] + c2[1]), 0.5 * (c0[2] + c2[2]), 0.5 * (c0[3] + c2[3]), 0.5 * (c0[4] + c2[4])])
+            }).collect();
+        }
+        let field = |q: usize| Field { data: state.par_iter().map(|p| if q == 0 { AMBIENT * (1. / p[0] - 1.) } else { p[q] }).collect(), ..self.fuel.clone() };
+        [field(1), field(2), field(0), field(3), field(4)]
     }
 
     /// The texture coordinates carried with the gas for `dt` (DD/Dt = -u: looked up where each
@@ -730,30 +815,10 @@ impl Combustion {
         };
         let mut timing = self.timing;
         let (heat0, fuel0) = (self.heat_content(), self.fuel_volume());
-        self.extend_into_walls();
         let (u, v, w) = (self.advect(&self.u, dt, false), self.advect(&self.v, dt, true), self.advect(&self.w, dt, false));
         lap(0, &mut timing);
         let traced = self.traces(&self.fuel, dt);
-        // Heat is carried as the gas's density deficit, 1 - T_a/T: gas mixing at constant
-        // pressure keeps its volume and its enthalpy, so the deficit is what mixes by volume
-        // (ρ c_p ΔT per volume is ρ_a c_p T_a times it), as interpolation mixes. Temperature
-        // itself, mixed by volume, weighs the light hot gas as much as the dense cold, and
-        // the advection's smoothing would make heat: several times the fire's own.
-        let deficit = Field { data: self.heat.data.par_iter().map(|e| { let e = e.max(0.); e / (AMBIENT + e) }).collect(), ..self.heat.clone() };
-        // The gases likewise mix by their mass in a volume, their share by volume times the
-        // gas's density, 1 - q: mixed by volume share alone, hot vapour meeting cold air would
-        // be weighed as much as the dense air and its fuel multiplied (equal volumes of fuel at
-        // 1000 K and air at 290 K mix to 450 K, half fuel by volume: 2.2 times the fuel).
-        let by_mass = |f: &Field| Field { data: f.data.par_iter().zip(&deficit.data).map(|(f, q)| f * (1. - q)).collect(), ..f.clone() };
-        let [fuel, oxygen, soot, smoke] = [&self.fuel, &self.oxygen, &self.soot, &self.smoke].map(|f| self.advect_traced(&by_mass(f), &traced));
-        let mut heat = self.advect_traced(&deficit, &traced);
-        let by_volume = |mut f: Field| {
-            f.data.par_iter_mut().zip(&heat.data).for_each(|(f, q)| *f /= 1. - q.min(0.999));
-            f
-        };
-        let [fuel, oxygen, soot, smoke] = [fuel, oxygen, soot, smoke].map(by_volume);
-        heat.data.par_iter_mut().for_each(|q| *q = AMBIENT * *q / (1. - q.min(0.999)));
-        let [mut fuel, mut oxygen, mut soot, mut smoke] = [fuel, oxygen, soot, smoke];
+        let [mut fuel, mut oxygen, mut heat, mut soot, mut smoke] = self.transport(dt);
         // Inside a solid fuel: no gas, the wood as hot as the vapour it gives off.
         let wood = self.params.source_temperature - AMBIENT;
         for (n, _) in self.solid.iter().enumerate().filter(|(_, s)| **s) {
@@ -1199,7 +1264,20 @@ impl Combustion {
         let fluid = |v: &mut Vec<f64>, solid: &[bool]| v.iter_mut().zip(solid).for_each(|(x, s)| if *s { *x = 0. });
         let dot = |a: &[f64], b: &[f64]| a.par_iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
         // In -A, positive definite.
-        let mut r: Vec<f64> = self.divergence().iter().zip(target).map(|(d, t)| t - d).collect();
+        // The wind (added to the flow uniformly, `velocity`) is stopped at the fuel's faces as
+        // the flow is, so the flow turns it aside: each cell beside the fuel takes its
+        // divergence less the wind's through its closed faces.
+        let (nx, nz) = (self.params.size.0, self.params.size.2);
+        let wind = self.params.wind / self.params.cell;
+        let blocked = |n: usize| {
+            if self.solid[n] {
+                return 0.;
+            }
+            let (i, j, k) = self.fuel.ijk(n);
+            let closed = |i: usize, k: usize| self.solid[self.fuel.idx(i, j, k)] as u8 as f64;
+            wind.x * (closed((i + 1) % nx, k) - closed((i + nx - 1) % nx, k)) + wind.z * (closed(i, (k + 1) % nz) - closed(i, (k + nz - 1) % nz))
+        };
+        let mut r: Vec<f64> = self.divergence().iter().zip(target).enumerate().map(|(n, (d, t))| t + blocked(n) - d).collect();
         fluid(&mut r, &self.solid);
         let scale = dot(&r, &r).sqrt();
         let mut phi = vec![0.; r.len()];
@@ -1600,6 +1678,65 @@ mod tests {
         }
     }
 
+    /// A ball of fuel in a stirred flow, with the walls, for the transport's tests: the flow
+    /// projected to `target` divergence, and fuel in a blob beside the ball, below the top.
+    fn stirred(target: f64) -> Combustion {
+        let origin = Vector3::zeros();
+        let shape = Arc::new(crate::shapes::sphere::Sphere::new(Vector3::new(0., 0.4, 0.), 0.25));
+        let fuel = Fuel::Shape { shape, origin, key: "ball".into() };
+        let mut sim = Combustion::new(CombustionParams { fuel, wind: Vector3::new(0.3, 0., -0.2), ..small() });
+        let noise = PerlinNoise::with_seed(5);
+        for (f, s) in [(&mut sim.u, 0.), (&mut sim.v, 10.), (&mut sim.w, 20.)] {
+            for n in 0..f.data.len() {
+                let p = f.position(n) * 4.;
+                f.data[n] = 2. * noise.noise(p.x + s, p.y, p.z);
+            }
+        }
+        let cells = sim.fuel.data.len();
+        sim.project(&vec![target; cells]);
+        let corner = sim.corner();
+        for n in 0..cells {
+            let p = sim.fuel.position(n) + corner;
+            let blob = (-((p - Vector3::new(0.3, 0.5, 0.1)).norm_squared() / 0.02)).exp();
+            sim.fuel.data[n] = 0.6 * blob;
+            sim.oxygen.data[n] = 1. - 0.6 * blob;
+            sim.heat.data[n] = 900. * blob;
+        }
+        sim
+    }
+
+    /// Carried in flux form, a mixture the same everywhere stays so whatever the flow does,
+    /// the walls and the expansion too.
+    #[test]
+    fn test_transport_keeps_a_uniform_mixture_uniform() {
+        let mut sim = stirred(3.);
+        sim.fuel.data.iter_mut().for_each(|f| *f = 0.3);
+        sim.oxygen.data.iter_mut().for_each(|f| *f = 0.7);
+        let [fuel, oxygen, ..] = sim.transport(0.01);
+        for (n, (f, o)) in fuel.data.iter().zip(&oxygen.data).enumerate() {
+            if sim.solid[n] {
+                continue;
+            }
+            assert!((f - 0.3).abs() < 1e-9 && (o - 0.7).abs() < 1e-9, "{} and {} at {:?}", f, o, sim.fuel.ijk(n));
+        }
+    }
+
+    /// In a flow without divergence the fuel's mass (its share times the gas's density) is
+    /// kept, past the ball's walls; semi-Lagrangian advection gained or lost a tenth.
+    #[test]
+    fn test_transport_keeps_the_fuel() {
+        let mut sim = stirred(0.);
+        let mass = |sim: &Combustion| sim.fuel.data.iter().zip(&sim.heat.data).zip(&sim.solid)
+            .filter(|(_, s)| !**s).map(|((f, e), _)| f * AMBIENT / (AMBIENT + e.max(0.))).sum::<f64>();
+        let before = mass(&sim);
+        for _ in 0..5 {
+            let [fuel, oxygen, heat, soot, smoke] = sim.transport(0.01);
+            (sim.fuel, sim.oxygen, sim.heat, sim.soot, sim.smoke) = (fuel, oxygen, heat, soot, smoke);
+        }
+        let after = mass(&sim);
+        assert!((after / before - 1.).abs() < 2e-3, "{} then {}", before, after);
+    }
+
     #[test]
     fn test_projection_gives_the_divergence_asked() {
         let mut sim = Combustion::new(small());
@@ -1758,26 +1895,6 @@ mod tests {
         let seconds: f64 = std::env::var("RAYS_FIRE_SECONDS").map_or(0.1, |s| s.parse().unwrap());
         let mut sim = Combustion::load(overridden(), std::path::Path::new(&path)).unwrap();
         let (heat, fuel) = (sim.heat_content(), sim.fuel_volume());
-        {
-            // Where one step's advection gains or loses heat, by height.
-            let (nx, ny, nz) = sim.params.size;
-            let dt = sim.stable_step();
-            let traced = sim.traces(&sim.heat, dt);
-            let after = sim.advect_traced(&sim.heat, &traced);
-            let plain = Field { data: (0..sim.heat.data.len()).into_par_iter().map(|n| sim.heat.sample(&traced[n].0)).collect(), ..sim.heat.clone() };
-            let divergence = sim.divergence();
-            let v = sim.params.cell.powi(3);
-            let layer = |f: &Field, j: usize| (0..nx * nz).map(|m| { let e = f.data[j * nx * nz + m].max(0.); heat_capacity(AMBIENT + e) * e }).sum::<f64>() * v;
-            let mut total = 0.;
-            for band in (0..ny).step_by(8) {
-                let gain: f64 = (band..(band + 8).min(ny)).map(|j| layer(&after, j) - layer(&sim.heat, j)).sum();
-                total += gain;
-                let simple: f64 = (band..(band + 8).min(ny)).map(|j| layer(&plain, j) - layer(&sim.heat, j)).sum();
-                let expanding: f64 = (band * nx * nz..(band + 8).min(ny) * nx * nz).map(|n| { let e = sim.heat.data[n].max(0.); divergence[n] * heat_capacity(AMBIENT + e) * e }).sum::<f64>() * v;
-                println!("  semi-Lagrangian alone {:+.1} kW; divergence times content {:+.1} kW", simple / dt / 1e3, expanding / 1e3);
-                println!("advection between {:.2} and {:.2} m: {:+.1} kW, above the ground {:+.1} kW", band as f64 * sim.params.cell, (band + 8) as f64 * sim.params.cell, gain / dt / 1e3, total / dt / 1e3);
-            }
-        }
         sim.advance_to(sim.time + seconds);
         let b = sim.budget;
         let kw = |j: f64| j / b.seconds / 1e3;

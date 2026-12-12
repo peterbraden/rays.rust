@@ -671,12 +671,20 @@ const GORGE_SIDE: f64 = 2.;
 /// in metres, to tuck under the banks: enough that its straight edges between nodes stay under
 /// the banks round a bend (the channel's bed rises beyond the edge, so it is hidden there).
 const TUCK: (f64, f64) = (0.15, 2.);
+/// How much a river's width wanders about the hydraulics' (`Segment::at`): a share of it times
+/// a noise of deviation about 0.16 (so a tenth either way, a quarter at most), over stretches
+/// `BANK_LENGTH` widths long (model choices: a channel narrows and widens along its course at
+/// bedrock, bars and bends, over a few widths, about the width its discharge sets).
+const BANK_WANDER: f64 = 0.6;
+const BANK_LENGTH: f64 = 3.;
+/// The most the wander widens it, as a factor (for the water's strip, `ribbon`).
+const BANK_MOST: f64 = 1. + 0.5 * BANK_WANDER;
 /// The banks are sampled this far out (fraction of the half width, and metres).
 const BANK_SAMPLE: (f64, f64) = (0.15, 1.);
 
 /// A segment of a levelled river.
 #[derive(Clone, Copy, Debug)]
-struct Segment { a: Vertex, b: Vertex, course: u32, pool: Option<Pool> }
+struct Segment { a: Vertex, b: Vertex, course: u32, pool: Option<Pool>, banks: f64 }
 
 /// A fall's plunge pool, for the segments below its lip that it widens (`Fall::pool_half`):
 /// the lip's distance along the course, the pool's length and the bowl's half width.
@@ -692,6 +700,11 @@ impl Segment {
     fn at(&self, t: f64) -> (f64, f64, f64) {
         let l = |x: f64, y: f64| x + (y - x) * t;
         let mut half = l(self.a.node.half, self.b.node.half);
+        // Its banks wandering about the hydraulics' width (`BANK_WANDER`).
+        if self.banks > 0. {
+            let along = l(self.a.along, self.b.along);
+            half *= 1. + self.banks * face_noise([along, 7919. * self.course as f64], BANK_LENGTH * 2. * half);
+        }
         if let Some(p) = self.pool {
             let x = l(self.a.along, self.b.along) - p.lip;
             if (0. ..=p.length).contains(&x) {
@@ -729,7 +742,7 @@ impl Segment {
             rim + FLOODPLAIN * 2. * v.node.half + (v.cut + 2.) / VALLEY_SIDE
         };
         let pool = self.pool.map_or(0., |p| 1.5 * (p.bowl - self.a.node.half.min(self.b.node.half)).max(0.));
-        s(&self.a).max(s(&self.b)) + pool
+        s(&self.a).max(s(&self.b)) * BANK_MOST + pool
     }
 }
 
@@ -808,7 +821,7 @@ impl Carve {
                         let lip = c[f.lip].along;
                         (w[1].along > lip && w[0].along < lip + f.pool).then(|| Pool { lip, length: f.pool, bowl: f.bowl() })
                     });
-                    Segment { a: w[0], b: w[1], course: k as u32, pool }
+                    Segment { a: w[0], b: w[1], course: k as u32, pool, banks: BANK_WANDER }
                 })
             })
             .collect();
@@ -828,6 +841,13 @@ impl Carve {
             }
         }
         Carve { courses, segments, grid, cell, falls }
+    }
+
+    /// With its rivers' banks wandering `banks` times a noise about their width (`BANK_WANDER`;
+    /// 0 for the hydraulics' width alone).
+    pub fn with_banks(mut self, banks: f64) -> Carve {
+        for s in &mut self.segments { s.banks = banks; }
+        self
     }
 
     /// The river segments that may reach `q` (not lakes').
@@ -1101,7 +1121,7 @@ impl Carve {
                 let (a, b) = (c[j.saturating_sub(1)].node.p, c[(j + 1).min(c.len() - 1)].node.p);
                 let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
                 let len = dx.hypot(dz).max(1e-9);
-                let w = bowl(j).map_or(half, |b| b.max(half)) * (1. + TUCK.0) + TUCK.1;
+                let w = bowl(j).map_or(BANK_MOST * half, |b| b.max(BANK_MOST * half)) * (1. + TUCK.0) + TUCK.1;
                 let (nx, nz) = (-dz / len * w, dx / len * w);
                 let p = v.node.p;
                 let k = vertices.len();

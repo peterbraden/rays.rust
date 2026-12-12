@@ -918,11 +918,19 @@ impl FallOptics {
     }
 
     /// How much of the curtain at `p`, `z` below the lip, is water: as `curtain` makes it for
-    /// its break-up there, frayed at its edges (`edge`), and none where the lip is dry.
+    /// its break-up there, frayed at its edges (`edge`), and none where the lip is dry. Each
+    /// lobe's edges, where its water is thin, break up first, so as it falls it narrows to its
+    /// thicker middle, its edges wandering and fraying as the fall's own do (a model choice:
+    /// by its break-up length, water less than half the mean's is gone; cut where the lip is
+    /// dry and no further, the lobes were columns with straight sides).
     fn want(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let y = self.sideways(p);
         let lip = self.lip(y, z);
-        curtain(z, self.breakup_at(y, z)) * self.edge(p, z) * smoothstep(0., 0.15, lip)
+        if self.crest.relief <= 0. { return curtain(z, self.breakup_at(y, z)) * self.edge(p, z); }
+        let frayed = smoothstep(0., self.jet.breakup, z);
+        let wander = (self.noise.fbm(y / 0.6 + 17.9, z / 2. + 3.1, 6.6, 3, 0.5, 2.) - 0.5) / 0.08;
+        let thinned = lip - frayed * (0.5 + 0.15 * wander);
+        curtain(z, self.breakup_at(y, z)) * self.edge(p, z) * smoothstep(0., 0.15, thinned)
     }
 
     /// Whether there is any of the sheet's water at `p` (`cover`): none past where its rope

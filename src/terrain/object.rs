@@ -1642,34 +1642,40 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
     let seed = o["seed"].as_u64().unwrap_or(0);
     use serde_json::json;
     let none_on = |field: &str, from: f64, to: f64| json!({"node": "field", "field": field, "from": from, "to": to});
-    let density = json!({"node": "multiply", "inputs": [
-        {"node": "max", "inputs": [
-            // Fallen blocks on scree, thin sediment below steep ground.
-            {"node": "multiply", "inputs": [
-                {"node": "slope", "from": 18, "to": 30},
-                {"node": "slope", "from": 48, "to": 38},
-                none_on("sediment", 6., 0.3),
-                // In patches: a talus apron isn't all blocks.
-                {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
-                1.2]},
-            // Blocks fallen from a fall's face, about its foot: a fall retreats as its pool
-            // undercuts the face and the rock above breaks away (Niagara's caprock over its
-            // shale is the classic case), leaving blocks heaped beside the pool. Where the
-            // spray reaches, on all but sheer ground.
-            {"node": "multiply", "inputs": [
-                {"node": "field", "field": "spray", "from": 0.15, "to": 0.5},
-                {"node": "slope", "from": 55, "to": 40},
-                {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.6},
-                3.]},
-            // Boulders on till, in patches.
-            {"node": "multiply", "inputs": [
-                none_on("till", 1., 4.),
-                {"node": "fractal", "scale": 60, "smallest": 10, "amplitude": 0.8},
-                3.]}]},
-        none_on("sand", 2., 0.5),
-        none_on("playa", 0.5, 0.1),
-        none_on("water", 0.5, 0.1),
-        none_on("ice", 5., 1.)]});
+    // Blocks fallen from a fall's face, about its foot: a fall retreats as its pool undercuts
+    // the face and the rock above breaks away (Niagara's caprock over its shale is the
+    // classic case), leaving blocks heaped beside the pool and in its shallows, where the
+    // river can't move them (blocks of a metre or two against its gravel). Where the spray
+    // reaches, on all but sheer ground, but for the jet's own landing, which its plunge keeps
+    // scoured. (Kept out of the water with the rest, none were left: all the ground the
+    // spray reaches is cliff or the river's channel.)
+    let fallen = json!({"node": "multiply", "inputs": [
+        {"node": "field", "field": "spray", "from": 0.15, "to": 0.4},
+        none_on("spray", 0.85, 0.65),
+        {"node": "slope", "from": 55, "to": 40},
+        {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.6},
+        3.]});
+    let density = json!({"node": "max", "inputs": [
+        {"node": "multiply", "inputs": [
+            {"node": "max", "inputs": [
+                // Fallen blocks on scree, thin sediment below steep ground.
+                {"node": "multiply", "inputs": [
+                    {"node": "slope", "from": 18, "to": 30},
+                    {"node": "slope", "from": 48, "to": 38},
+                    none_on("sediment", 6., 0.3),
+                    // In patches: a talus apron isn't all blocks.
+                    {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
+                    1.2]},
+                // Boulders on till, in patches.
+                {"node": "multiply", "inputs": [
+                    none_on("till", 1., 4.),
+                    {"node": "fractal", "scale": 60, "smallest": 10, "amplitude": 0.8},
+                    3.]}]},
+            none_on("sand", 2., 0.5),
+            none_on("playa", 0.5, 0.1),
+            none_on("water", 0.5, 0.1),
+            none_on("ice", 5., 1.)]},
+        fallen]});
     let scatter = json!({
         "type": "scatter", "seed": seed.wrapping_add(17), "surface": "landscape",
         "area": {"min": [camera.x - reach, camera.z - reach], "max": [camera.x + reach, camera.z + reach]},

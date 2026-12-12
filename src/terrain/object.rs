@@ -1652,8 +1652,10 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
     let fallen = json!({"node": "multiply", "inputs": [
         {"node": "field", "field": "spray", "from": 0.3, "to": 0.8},
         {"node": "slope", "from": 55, "to": 40},
-        {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.6},
-        3.]});
+        // Heaped where they fell, thinner between (the noise is about zero: as a factor
+        // alone it left half the ground bare, and ten blocks about a pool).
+        {"node": "add", "inputs": [0.7, {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.5}]},
+        4.]});
     let density = json!({"node": "max", "inputs": [
         {"node": "multiply", "inputs": [
             {"node": "max", "inputs": [

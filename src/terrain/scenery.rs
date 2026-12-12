@@ -2684,9 +2684,42 @@ impl Ground {
                 tilt: out.tilt + (tilt - out.tilt) * w,
             };
         }
+        // Ground the falls' spray keeps wet: darker by its film (`bed_albedo`) and glossy.
+        let spray = self.spray(&i.point);
+        if spray > 0. {
+            let a = out.bare.albedo.rgb;
+            let wet = Baked { albedo: bed_albedo([a.x, a.y, a.z]), refractive_index: 1.33, roughness: WET_ROUGHNESS, coat: 1. };
+            out.bare = out.bare.mix(&wet, spray);
+        }
         out
     }
+
+    /// How wet the falls' spray keeps the ground at scene point `p`, 0 to 1. Drops thrown up
+    /// where a jet lands (`waterfall::SPLASH_LAUNCH`) come down within u² / g of it, and the
+    /// finer mist drifts farther, wetting rock about a plunge pool for some distance; the
+    /// spray-rain about spillways' plunges thins roughly exponentially with distance, out to
+    /// of the order of the drop's height. So: an exponential in the distance from the jet's
+    /// landing sheet (beyond its sides, and before it back to the face behind), over the
+    /// splash's reach plus half the fall (a model choice), up to the lip's own height. (Rock
+    /// round the fall was as dry as the hillside, pale beside the water.)
+    pub fn spray(&self, p: &Vector3<f64>) -> f64 {
+        let (d, h) = self.frame.on_planet(p);
+        let Some((q, carve)) = self.layer_at(&d).and_then(|l| l.carve(&d)) else { return 0. };
+        carve.falls.iter().map(|f| {
+            if h > f.top + 1. { return 0.; }
+            let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
+            let ahead = dx * f.along[0] + dz * f.along[1];
+            let across = ((dx * f.along[1] - dz * f.along[0]).abs() - 0.5 * f.jet.width).max(0.);
+            let u = crate::procedural::waterfall::SPLASH_LAUNCH * f.jet.impact_speed();
+            let reach = u * u / 9.81 + 0.5 * (f.top - f.foot).max(0.);
+            (-(ahead * ahead + across * across).sqrt() / reach.max(1.)).exp() * (1. - smoothstep(f.top, f.top + 1., h))
+        }).fold(0., f64::max)
+    }
 }
+
+/// A wet film's roughness, as a coat's (`Baked::roughness`): water over rock, smooth but for
+/// the rock's own grain under it.
+const WET_ROUGHNESS: f64 = 0.15;
 
 impl crate::graph::Fields for Ground {
     /// Round the planet, whose centre is the planet's radius below the scene's origin.

@@ -415,6 +415,33 @@ impl Fall {
     }
 }
 
+/// How far a fall's face's blocks stand out or are set back, metres from the most to the
+/// least, and how far apart its joints are, in beds (model choices: rock breaks along joints
+/// about as far apart as its beds are thick, and its blocks fall from the face one by one, so
+/// it stands in blocks of their size, not a smooth wall). Small enough that a joint's face
+/// stays within the face's own steepness.
+const JOINT_SETBACK: f64 = 1.;
+const JOINT_SPACING: f64 = 1.5;
+
+/// The block of a face's jointed rock that `q` (patch coordinates) is in, as a number in 0 to 1:
+/// Voronoi cells about points jittered on a grid `size` metres across, so the joints run every
+/// way; blended across a joint over a twentieth of the cell, so the ground stays continuous.
+fn joint_blocks(q: Point, size: f64) -> f64 {
+    let (u, v) = (q[0] / size, q[1] / size);
+    let (iu, iv) = (u.floor() as i64, v.floor() as i64);
+    let (mut f1, mut f2, mut id1, mut id2) = (f64::MAX, f64::MAX, 0., 0.);
+    for du in -1..=1 {
+        for dv in -1..=1 {
+            let (cu, cv) = ((iu + du) as u32, (iv + dv) as u32);
+            let h = |s: u32| crate::noise::worley_hash(cu, cv, s, 0x101e);
+            let d = (iu as f64 + du as f64 + h(0) - u).hypot(iv as f64 + dv as f64 + h(1) - v);
+            if d < f1 { (f2, id2, f1, id1) = (f1, id1, d, h(2)); } else if d < f2 { (f2, id2) = (d, h(2)); }
+        }
+    }
+    let w = 0.5 * smoothstep(0., 0.05, f2 - f1);
+    (0.5 + w) * id1 + (0.5 - w) * id2
+}
+
 /// Noise in [-1, 1] at `q` (patch coordinates) on features about `scale` metres across, for
 /// the ragged faces of falls (`Carve::fall_surface`).
 fn face_noise(q: Point, scale: f64) -> f64 {
@@ -906,12 +933,18 @@ impl Carve {
         let dry = smoothstep(0., 0.25 * half + 2., beyond);
         let bed = (height / 5.).clamp(1.5, 6.);
         let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
+        // Jointed into blocks, each weathered back its own way (`joint_blocks`), where the
+        // face is dry.
+        let blocks = JOINT_SETBACK * (joint_blocks(q, JOINT_SPACING * bed) - 0.5) * dry;
         let drop = |rough: f64| {
-            let across = (ahead - line(r) - rough) / (1. + slope * slope).sqrt();
+            let across = (ahead - line(r) - rough - blocks) / (1. + slope * slope).sqrt();
             // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
-            // wandering across the face.
+            // wandering across the face, each bed's riser in its own place, so the ledges are
+            // of uneven widths and the steps of uneven heights.
             let phase = FACE * across / bed + wander;
-            let beds = bed * (phase.floor() + smoothstep(0.4, 0.6, phase - phase.floor()) - wander);
+            let k = phase.floor();
+            let at = 0.25 + 0.5 * crate::noise::worley_hash(k as i64 as u32, 7, 3, 0xbed5);
+            let beds = bed * (k + smoothstep(at - 0.1, at + 0.1, phase - k) - wander);
             // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
             // there stood out in front of the curtain and hid it); beds where it is dry.
             let sheer = 7.5 * FACE * across;

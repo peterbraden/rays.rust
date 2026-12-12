@@ -856,6 +856,21 @@ impl Carve {
         self.near_any(q).filter(|s| s.river())
     }
 
+    /// Each course's segment nearest `q` (within `near`), with where on it `q` is nearest
+    /// (`nearest_on`: the fraction along and the distance). What a course is at `q` is its
+    /// nearest segment's: the least of every segment's (the distance beyond the rim, for one)
+    /// took the segments' ends' too, each segment's own width carried past its end, so the
+    /// edges scalloped, one scallop a segment, where the river widens along them (a fall's
+    /// pool), and the grass beside its banks came down to the water in a sawtooth.
+    fn nearest_each(&self, q: Point) -> impl Iterator<Item = (&Segment, f64, f64)> {
+        let mut nearest: BTreeMap<u32, (&Segment, f64, f64)> = BTreeMap::new();
+        for s in self.near(q) {
+            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+            if nearest.get(&s.course).is_none_or(|n| r < n.2) { nearest.insert(s.course, (s, t, r)); }
+        }
+        nearest.into_values()
+    }
+
     fn near_any(&self, q: Point) -> impl Iterator<Item = &Segment> {
         let key = ((q[0] / self.cell).floor() as i64, (q[1] / self.cell).floor() as i64);
         self.grid.get(&key).into_iter().flatten().map(|&k| &self.segments[k as usize])
@@ -870,8 +885,7 @@ impl Carve {
     /// under the water or bare beside it) and its bankfull level (the rim's), metres. None
     /// beyond the carving's reach.
     pub fn channel(&self, q: Point) -> Option<(f64, f64, f64, f64, f64)> {
-        self.near(q).filter_map(|s| {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+        self.nearest_each(q).filter_map(|(s, t, r)| {
             if r > s.reach() { return None; }
             let (half, level, deepest) = s.at(t);
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
@@ -881,8 +895,7 @@ impl Carve {
 
     /// As `edge`, with the median grain of that river's bed there, metres.
     pub fn nearest_bed(&self, q: Point) -> Option<(f64, f64)> {
-        self.near(q).filter_map(|s| {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+        self.nearest_each(q).filter_map(|(s, t, r)| {
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
             (r <= s.reach()).then(|| ((r - s.at(t).0).max(0.), grain))
         }).min_by(|a, b| a.0.total_cmp(&b.0))
@@ -1019,8 +1032,7 @@ impl Carve {
     /// are).
     pub fn level(&self, q: Point, min_width: f64) -> Option<(f64, f64, f64)> {
         let mut best: Option<(f64, f64, f64)> = None;
-        for s in self.near(q) {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+        for (s, t, r) in self.nearest_each(q) {
             let (half, level, _) = s.at(t);
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
             if r < half.max(min_width / 2.) && best.is_none_or(|b| level < b.0) { best = Some((level, half, grain)); }

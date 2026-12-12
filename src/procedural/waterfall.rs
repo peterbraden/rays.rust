@@ -97,7 +97,10 @@ impl Waterfall {
         let optics = FallOptics {
             frame: frame.clone(), top, jet, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
             lip, across, half: jet.width / 2., absorption: water.0, scattering: water.1, backscattering: water.2,
+            crest: crate::terrain::river_water::Crest::flat(),
         };
+        let crest = crate::terrain::river_water::Crest::new(crate::terrain::river_water::LIP_RELIEF, crate::terrain::river_water::LIP_SCALE, &optics.noise, jet.width / 2., jet.critical_depth);
+        let optics = FallOptics { crest, ..optics };
         Waterfall { lip, along, across, up, height, jet, optics }
     }
 

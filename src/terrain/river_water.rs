@@ -687,6 +687,56 @@ pub struct FallOptics {
     pub absorption: [f64; 3],
     pub scattering: f64,
     pub backscattering: f64,
+    /// The lip's crest, uneven, sharing the water out across it (`Crest`).
+    pub crest: Crest,
+}
+
+/// A fall's lip, as uneven as rock is: its crest's height varying across it by `relief`
+/// (a deviation, metres) over features `scale` metres across, and the water over it shared
+/// out by it as over a weir. Flowing critically over the brink, the water's head over each
+/// point of the crest is its specific energy, 1.5 y_c for the mean critical depth y_c, less
+/// that point's height, and the flow there q ∝ (head)^1.5 (the broad-crested weir's law), so
+/// the low places take most of the water, in lobes, and the high ones little or none, dry
+/// rock between. Thin water breaks up sooner (Castillo's length is in proportion to the brink
+/// depth, q^(2/3)). The flow's mean over the crest (`mean`) keeps the discharge.
+#[derive(Clone, Copy, Debug)]
+pub struct Crest {
+    pub relief: f64,
+    pub scale: f64,
+    pub head: f64,
+    pub mean: f64,
+}
+
+/// How uneven a fall's lip is, metres (a deviation), and how wide its features are, metres
+/// (model choices: rock lips are uneven by decimetres in blocks of metres; it is the same
+/// whatever the river, so small falls run in lobes and great ones as whole sheets).
+pub const LIP_RELIEF: f64 = 0.25;
+pub const LIP_SCALE: f64 = 2.5;
+
+impl Crest {
+    /// A level crest, the water even across it.
+    pub fn flat() -> Crest { Crest { relief: 0., scale: 1., head: 1., mean: 1. } }
+
+    /// A crest `relief` uneven over `scale`, for a jet `half` wide at its lip whose mean
+    /// critical depth is `critical`, by `noise`.
+    pub fn new(relief: f64, scale: f64, noise: &crate::noise::PerlinNoise, half: f64, critical: f64) -> Crest {
+        let mut c = Crest { relief, scale, head: 1.5 * critical, mean: 1. };
+        let n = 512;
+        c.mean = ((0..n).map(|i| c.flow(noise, half * (2. * (i as f64 + 0.5) / n as f64 - 1.))).sum::<f64>() / n as f64).max(1e-9);
+        c
+    }
+
+    /// The crest's height at `y` across the lip, metres about its mean.
+    fn height(&self, noise: &crate::noise::PerlinNoise, y: f64) -> f64 {
+        if self.relief <= 0. { return 0.; }
+        // (Three octaves' noise is near normal about a half, its deviation 0.08.)
+        self.relief * (noise.fbm(y / self.scale + 51.3, 0.77, 9.7, 3, 0.5, 2.) - 0.5) / 0.08
+    }
+
+    /// The flow over the crest at `y`, unnormalised: its head there to the 1.5.
+    fn flow(&self, noise: &crate::noise::PerlinNoise, y: f64) -> f64 {
+        (self.head - self.height(noise, y)).max(0.).powf(1.5)
+    }
 }
 
 /// The light a ray meeting a fall's water at a point meets: what its surface reflects as a
@@ -814,7 +864,7 @@ impl FallOptics {
     /// streamers were torn paper.)
     pub fn cover(&self, p: &Vector3<f64>) -> f64 {
         let z = self.fallen(p);
-        let want = curtain(z, self.jet.breakup) * self.edge(p, z);
+        let want = self.want(p, z);
         if want >= 1. { return 1.; }
         cover_of(want, self.rope(self.sideways(p), z))
     }
@@ -835,9 +885,11 @@ impl FallOptics {
 
     /// `share`, given the rope at `p` when it is needed (`Drops` has it already).
     pub fn share_in(&self, p: &Vector3<f64>, z: f64, rope: impl FnOnce() -> f64) -> f64 {
-        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z);
-        let want = curtain(z, self.jet.breakup) * self.edge(p, z);
+        // (And as much water as the lip lets over there, `Crest`.)
+        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z) * self.lip(self.sideways(p), z);
+        let want = self.want(p, z);
         if want >= 1. { return widening; }
+        if want <= 0. { return 0.; }
         widening * cover_of(want, rope()).powi(4) / rope_mean(1. - want)
     }
 
@@ -845,7 +897,32 @@ impl FallOptics {
     /// (`procedural::waterfall::Drops`): its break-up length, rope by rope, from four fifths
     /// of it to six fifths (so it ends in ropes, not a line across it).
     pub fn breaks_at(&self, y: f64) -> f64 {
-        self.jet.breakup * (0.8 + 0.4 * self.rope(y, self.jet.breakup))
+        self.breakup_at(y, self.jet.breakup) * (0.8 + 0.4 * self.rope(y, self.jet.breakup))
+    }
+
+    /// The water over the lip where the jet `y` across, `z` below it, left it, as a share of
+    /// the mean (`Crest`): the jet spreads as it falls, so that is `y` taken back to the lip's
+    /// width.
+    pub fn lip(&self, y: f64, z: f64) -> f64 {
+        if self.crest.relief <= 0. { return 1.; }
+        let back = self.half / (self.half + crate::terrain::rivers::SPREAD * z.max(0.)).max(1e-6);
+        self.crest.flow(&self.noise, y * back) / self.crest.mean
+    }
+
+    /// How far the jet `y` across falls before breaking up, `z` below the lip: the thinner its
+    /// water there the sooner (as its brink depth, `Crest`), never past the mean's length (the
+    /// sheet and the drops are drawn about that) nor before three quarters of it (where the
+    /// drops begin, `waterfall::Drops`).
+    fn breakup_at(&self, y: f64, z: f64) -> f64 {
+        self.jet.breakup * self.lip(y, z).min(1.).powf(2. / 3.).max(0.75)
+    }
+
+    /// How much of the curtain at `p`, `z` below the lip, is water: as `curtain` makes it for
+    /// its break-up there, frayed at its edges (`edge`), and none where the lip is dry.
+    fn want(&self, p: &Vector3<f64>, z: f64) -> f64 {
+        let y = self.sideways(p);
+        let lip = self.lip(y, z);
+        curtain(z, self.breakup_at(y, z)) * self.edge(p, z) * smoothstep(0., 0.15, lip)
     }
 
     /// Whether there is any of the sheet's water at `p` (`cover`): none past where its rope
@@ -896,7 +973,7 @@ impl FallOptics {
         // the break-up, strings again).
         let strands = self.strands(self.sideways(p), z, 0.) * (1. + STRIATION * (2. * self.striation(self.sideways(p), z) - 1.));
         // Broken up, all of it is drops in air.
-        let aerated = if z >= self.jet.breakup { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands.max(0.6)).min(1.) };
+        let aerated = if z >= self.breakup_at(self.sideways(p), z) { 1. } else { (self.jet.aerated(z, self.turbulence(p, z)) * strands.max(0.6)).min(1.) };
         use crate::terrain::hydraulics::{bubbles_optical_depth, AIR, BUBBLE};
         // The disturbed layer takes in air as it deepens: at first the disturbance only
         // ruffles the surfaces, so its air grows with it, to a self-aerated layer's half once
@@ -1080,12 +1157,43 @@ mod tests {
     }
 
     #[test]
+    fn test_an_uneven_lip_shares_its_water_out_and_keeps_it() {
+        // 8.8 m³/s over a lip 16 m wide (critical depth 0.31 m), its crest uneven by 0.25 m:
+        // the water's mean over the lip is the river's, but it runs in lobes, twice the mean
+        // and more in the low places, with little or none on the high ones.
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(8.8, 16., 18.);
+        let noise = crate::noise::PerlinNoise::shuffled(0xfa11);
+        let crest = Crest::new(LIP_RELIEF, LIP_SCALE, &noise, 8., jet.critical_depth);
+        let optics = FallOptics {
+            frame, top: 0., jet, noise,
+            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 8., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest,
+        };
+        let n = 1600;
+        let shares: Vec<f64> = (0..n).map(|i| optics.lip(8. * (2. * (i as f64 + 0.5) / n as f64 - 1.), 0.)).collect();
+        let mean = shares.iter().sum::<f64>() / n as f64;
+        assert!((mean - 1.).abs() < 0.01, "{}", mean);
+        let most = shares.iter().cloned().fold(0., f64::max);
+        let thin = shares.iter().filter(|&&s| s < 0.25).count() as f64 / n as f64;
+        assert!(most > 2. && thin > 0.03 && thin < 0.5, "{} {}", most, thin);
+        // A level lip is even.
+        let flat = FallOptics { crest: Crest::flat(), ..optics.clone() };
+        assert_eq!(flat.lip(3., 0.), 1.);
+        // The thin water breaks up sooner.
+        let (low, high) = (0..n).map(|i| 8. * (2. * (i as f64 + 0.5) / n as f64 - 1.)).fold((0., f64::MAX), |(lo, hi), y| {
+            let b = optics.breakup_at(y, 0.);
+            (f64::max(lo, b), f64::min(hi, b))
+        });
+        assert!(low == jet.breakup && high < 0.8 * jet.breakup, "{} {}", low, high);
+    }
+
+    #[test]
     fn test_a_broken_curtain_is_water_in_its_share() {
         let frame = Frame::new(0., 0., 6.371e6, 1.);
         let jet = crate::terrain::hydraulics::Jet::new(5., 20., 60.).with_turbulence(0.05, 0.);
         let optics = FallOptics {
             frame, top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
-            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 10., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 10., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest: Crest::flat(),
         };
         for z in [jet.breakup + 5., 55.] {
             let n = 4000;
@@ -1109,7 +1217,7 @@ mod tests {
             for seed in 0..seeds {
                 let o = FallOptics {
                     frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(100 + seed),
-                    lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+                    lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest: Crest::flat(),
                 };
                 for k in 0..n {
                     let y = -half + 2. * half * (k as f64 + 0.5) / n as f64;
@@ -1128,7 +1236,7 @@ mod tests {
         let jet = crate::terrain::hydraulics::Jet::new(3.3, 6., 18.).with_turbulence(0.03, 0.);
         let o = FallOptics {
             frame, top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(5),
-            lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+            lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest: Crest::flat(),
         };
         for k in 0..=60 {
             let y = -2.99 + 5.98 * k as f64 / 60.;
@@ -1147,7 +1255,7 @@ mod tests {
         // strands and some in strands of twice the mean.
         let o = FallOptics {
             frame: Frame::new(0., 0., 6.371e6, 1.), top: 0., jet: crate::terrain::hydraulics::Jet::new(3.3, 6., 18.),
-            noise: crate::noise::PerlinNoise::shuffled(7), lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+            noise: crate::noise::PerlinNoise::shuffled(7), lip: Vector3::zeros(), across: Vector3::x(), half: 3., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest: Crest::flat(),
         };
         let s: Vec<f64> = (0..20000).map(|k| o.strands((k % 200) as f64 * 0.0137, (k / 200) as f64 * 0.173, 0.31)).collect();
         let mean = s.iter().sum::<f64>() / s.len() as f64;
@@ -1171,7 +1279,7 @@ mod tests {
         let jet = crate::terrain::hydraulics::Jet::new(5., 5., 30.);
         let optics = FallOptics {
             frame: frame.clone(), top: 0., jet, noise: crate::noise::PerlinNoise::shuffled(3),
-            lip: Vector3::zeros(), across: Vector3::x(), half: 2.5, absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0.,
+            lip: Vector3::zeros(), across: Vector3::x(), half: 2.5, absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest: Crest::flat(),
         };
         let below = |z: f64| Vector3::new(0., -z, 0.);
         // At the lip: mostly passed straight through, a little reflected, barely diffused.

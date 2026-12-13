@@ -601,12 +601,17 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
         // along the tributary: one running beside the main river for a while, within its
         // floodplain, kept the plain's level there, its water standing metres over the
         // floodplain the main river carved, and its fall hung in the air).
-        let across: Vec<f64> = {
-            let m = &courses[d].nodes;
-            c.nodes.iter().map(|n| (0..m.len().max(2) - 1)
-                .map(|i| nearest_on(m[i].p, m[(i + 1).min(m.len() - 1)].p, n.p).1)
-                .fold(f64::INFINITY, f64::min)).collect()
-        };
+        // The main river is the course leaving the junction and, above it, the other courses
+        // arriving there (a course runs between junctions): a tributary beside the main river
+        // upstream of their junction is in that river's valley, however far it is from the
+        // stretch below.
+        let mains: Vec<&Course> = courses.iter().enumerate()
+            .filter(|&(m, o)| m == d || (m != k && o.end == c.end))
+            .map(|(_, o)| o).collect();
+        let across: Vec<f64> = c.nodes.iter().map(|n| mains.iter().flat_map(|o| {
+            let m = &o.nodes;
+            (0..m.len().max(2) - 1).map(move |i| nearest_on(m[i].p, m[(i + 1).min(m.len() - 1)].p, n.p).1)
+        }).fold(f64::INFINITY, f64::min)).collect();
         let plain = main.half * (1. + 2. * FLOODPLAIN) + 2.;
         let setback = plain + (drop - main.freeboard).max(0.) / VALLEY_SIDE;
         // A tributary hanging so high over a broad valley that its lip would stand far up the
@@ -1630,6 +1635,25 @@ mod tests {
         let beside = 150; // 50 m into the stretch beside the river
         assert!(levels[0][beside] < 106., "{}", levels[0][beside]);
         for fall in &f { assert!(fall.lip < 100, "{}", fall.lip); }
+    }
+
+    #[test]
+    fn test_a_tributary_beside_the_river_above_their_junction_comes_down_to_it() {
+        // As above, but the river it runs beside is the stretch above their junction (another
+        // course ending there), and the stretch below turns away south: it is still in the
+        // river's valley.
+        let mut pts: Vec<(f64, f64)> = (0..=100).map(|x| (x as f64, 120. - x as f64)).collect();
+        pts.extend((1..=200).map(|x| (100. + x as f64, 20.)));
+        let trib = course(1, 9, 1., &pts);
+        let above = course(2, 9, 10., &(0..=300).map(|x| (x as f64, 0.)).collect::<Vec<_>>());
+        let below = course(9, 20, 10., &(0..=300).map(|z| (300., -(z as f64))).collect::<Vec<_>>());
+        let mut levels = vec![vec![112.; pts.len()], (0..=300).map(|x| 100.3 - 0.001 * x as f64).collect(),
+            (0..=300).map(|z| 100. - 0.001 * z as f64).collect()];
+        let mut kind = vec![vec![Kind::River; pts.len()], vec![Kind::River; 301], vec![Kind::River; 301]];
+        let courses = [trib, above, below];
+        let f = falls(&courses, &mut levels, &mut kind);
+        assert!(levels[0][150] < 106., "{}", levels[0][150]);
+        for fall in f.iter().filter(|f| f.course == 0) { assert!(fall.lip < 100, "{}", fall.lip); }
     }
 
     #[test]

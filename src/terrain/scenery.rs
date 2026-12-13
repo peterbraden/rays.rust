@@ -568,8 +568,41 @@ pub(crate) struct Exposure {
 /// - ridges and crests, where soil is shed (the simulation's convexity), and not hollows;
 /// - well above the `treeline`, where frost shatters rock and little holds a soil;
 /// - not where sediment lies metres thick, nor under ice.
+///
+/// Blended between the layers as their surfaces are (`Layer::weight`): each layer judges its
+/// slopes at its own spacing, and a coarser one finds a mountainside gentler, so taking only
+/// the finest layer containing `d` made bare rock, and the crags and couloirs drawn on it
+/// (`Relief::detail`), stop at a patch's edge, in steps of up to hundreds of metres. The
+/// bedrock, which can't be averaged, is the layer's that counts most there.
 pub(crate) fn exposure(layers: &[Layer], radius: f64, d: &Vector3<f64>, treeline: Option<f64>) -> Option<Exposure> {
-    let l = layers.iter().find(|l| l.contains(d))?;
+    let mut rest = 1.;
+    let mut sum: Option<(Exposure, f64)> = None;
+    for l in layers {
+        let w = l.weight(d) * rest;
+        if w > 0. {
+            let Some(e) = layer_exposure(l, radius, d, treeline) else { continue };
+            sum = Some(match sum {
+                None => (Exposure { bare: w * e.bare, surface: w * e.surface, cos: w * e.cos, uphill: w * e.uphill, rock: e.rock }, w),
+                Some((s, most)) => {
+                    let rock = if w > most { e.rock } else { s.rock };
+                    (Exposure { bare: s.bare + w * e.bare, surface: s.surface + w * e.surface, cos: s.cos + w * e.cos, uphill: s.uphill + w * e.uphill, rock }, most.max(w))
+                }
+            });
+            rest -= w;
+        }
+        if rest <= 1e-12 { break; }
+    }
+    let (mut e, _) = sum?;
+    // (Weights that fell short of one, where the globe isn't among the layers, are made up.)
+    let total = 1. - rest.max(0.);
+    if total < 1. && total > 0. { e.bare /= total; e.surface /= total; e.cos /= total; e.uphill /= total; }
+    e.uphill = if e.uphill.norm() > 1e-6 { e.uphill.normalize() } else { Vector3::zeros() };
+    Some(e)
+}
+
+/// `exposure` as layer `l` alone has it.
+fn layer_exposure(l: &Layer, radius: f64, d: &Vector3<f64>, treeline: Option<f64>) -> Option<Exposure> {
+    if !l.contains(d) { return None; }
     let (t1, t2) = Relief::tangents(d);
     let e = l.spacing;
     let at = |a: f64, b: f64| l.simulated(&(d + (t1 * a + t2 * b) / radius).normalize());

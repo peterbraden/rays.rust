@@ -1800,6 +1800,34 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
 mod tests {
     use super::*;
 
+    /// How the rivers of each nested patch of a scene's full-scale landscape meet those of the
+    /// patch around it (`Relief::river_seams`). The scene from `RAYS_SCENE` (by default
+    /// `demo/scenes/landscape.json`; its world from its `cache`, built if not there), the
+    /// surface with detail down to `RAYS_LOCAL` metres (4). Run with
+    /// `cargo test --release measure_river_seams -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_river_seams() {
+        let path = std::env::var("RAYS_SCENE").unwrap_or_else(|_| "demo/scenes/landscape.json".to_string());
+        let local: f64 = std::env::var("RAYS_LOCAL").ok().and_then(|s| s.parse().ok()).unwrap_or(4.);
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut o = doc["objects"].as_array().unwrap().iter().find(|o| o["type"] == "landscape").expect("a landscape").clone();
+        if o.get("camera").is_none() { o["camera"] = doc["camera"].clone(); }
+        let params = full_scale_params(&o).expect("a full-scale landscape");
+        let p = scenery_params(&o);
+        let description = world_description(&o, &params, false);
+        let world = world::build(&description, world_directory(&o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
+        let frame = world.frame.clone();
+        let World { planet, climate, globe, patches, close: close_level, .. } = world;
+        let finest = finest_spacing(&o, &patches);
+        let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
+        let (relief, _) = drawn_relief(&o, &params, &p, layers, &planet, climate, &frame, finest);
+        println!("{}, detail to {} m:", path, local);
+        for seam in relief.river_seams(local, p.min_river_width) {
+            println!("{}", seam);
+        }
+    }
+
     #[test]
     fn test_placement_round_trips() {
         let place = Placement { scale: 1000., exaggeration: 2., centre: Vector3::new(1., 2., 3.) };

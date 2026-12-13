@@ -2961,6 +2961,187 @@ impl LandscapeMedium {
     }
 }
 
+/// Where a river crosses the edge of a patch nested in another, as one of the two simulations
+/// draws it (`Relief::river_seams`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub struct Crossing {
+    /// The finer patch's tangent coordinates, metres.
+    pub p: [f64; 2],
+    /// Flowing into the finer patch (or, for the finer patch's own rivers, starting at its edge).
+    pub inward: bool,
+    pub half: f64,
+    pub discharge: f64,
+    /// The water's level, if levelled there.
+    pub level: Option<f64>,
+}
+
+/// How the rivers of each patch meet those of the patch around it at its edge, where the
+/// drawing hands over from one to the other (`Layer::contains`): see `Relief::river_seams`.
+#[cfg(test)]
+pub struct Seam {
+    /// The two layers' cell spacings, finer first.
+    pub spacings: (f64, f64),
+    /// The coarser patch's rivers crossing the finer one's edge, each with its partner among the
+    /// finer patch's (`fine`), if one is within `REACH` coarse cells: its index there and the
+    /// distance between them.
+    pub coarse: Vec<(Crossing, Option<(usize, f64)>)>,
+    /// The finer patch's rivers that end (or start) within 1.5 of its cells of its edge.
+    pub fine: Vec<Crossing>,
+    /// Along the edge, every `step` metres: the surface's jump across it (just inside less just
+    /// outside, metres), whether a river is within its cleared floor on either side, and whether
+    /// one side is a river's water and the other not.
+    pub jumps: Vec<(f64, bool, bool)>,
+    pub step: f64,
+}
+
+#[cfg(test)]
+impl Seam {
+    /// How far apart, in coarse cells, two crossings may be and still be one river's.
+    pub const REACH: f64 = 2.;
+}
+
+#[cfg(test)]
+impl std::fmt::Display for Seam {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (fs, cs) = self.spacings;
+        writeln!(f, "Seam between the {} m patch and the {} m one around it:", fs, cs)?;
+        let matched: Vec<_> = self.coarse.iter().filter_map(|(c, m)| m.map(|(k, d)| (c, &self.fine[k], d))).collect();
+        writeln!(f, "  the coarse patch's rivers crossing the edge: {} ({} in, {} out), {} with a fine river within {} coarse cells",
+            self.coarse.len(), self.coarse.iter().filter(|c| c.0.inward).count(), self.coarse.iter().filter(|c| !c.0.inward).count(),
+            matched.len(), Seam::REACH)?;
+        writeln!(f, "  the fine patch's rivers reaching its edge: {} ({} starting there, {} ending there)",
+            self.fine.len(), self.fine.iter().filter(|c| c.inward).count(), self.fine.iter().filter(|c| !c.inward).count())?;
+        writeln!(f, "  {:>3} {:>9} {:>9} {:>7} {:>10} {:>10} {:>7} {:>8}", "", "x", "z", "offset", "Q coarse", "Q fine", "w ratio", "dlevel")?;
+        for (c, m) in &self.coarse {
+            let dir = if c.inward { "in" } else { "out" };
+            match m {
+                Some((k, d)) => {
+                    let n = &self.fine[*k];
+                    let dl = c.level.zip(n.level).map_or("-".to_string(), |(a, b)| format!("{:.1}", b - a));
+                    writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7.0} {:>10.2} {:>10.2} {:>7.2} {:>8}", dir, c.p[0], c.p[1], d, c.discharge, n.discharge, n.half / c.half, dl)?;
+                }
+                None => writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7} {:>10.2} {:>10} {:>7} {:>8}", dir, c.p[0], c.p[1], "none", c.discharge, "-", "-", "-")?,
+            }
+        }
+        let smallest = self.coarse.iter().map(|c| c.0.discharge).fold(f64::INFINITY, f64::min);
+        let taken: std::collections::HashSet<usize> = self.coarse.iter().filter_map(|(_, m)| m.map(|(k, _)| k)).collect();
+        let orphans: Vec<&Crossing> = self.fine.iter().enumerate().filter(|(k, _)| !taken.contains(k)).map(|(_, c)| c).collect();
+        writeln!(f, "  fine rivers at the edge with no coarse partner: {}, {} of them carrying more than the smallest coarse crossing ({:.2} m³/s)",
+            orphans.len(), orphans.iter().filter(|c| c.discharge > smallest).count(), smallest)?;
+        if !matched.is_empty() {
+            let mut offsets: Vec<f64> = matched.iter().map(|m| m.2).collect();
+            offsets.sort_by(f64::total_cmp);
+            let mut ratios: Vec<f64> = matched.iter().map(|(c, n, _)| n.discharge / c.discharge.max(1e-9)).collect();
+            ratios.sort_by(f64::total_cmp);
+            writeln!(f, "  matched offset: median {:.0} m ({:.2} fine cells), max {:.0} m; fine/coarse discharge: median {:.2}, min {:.2}, max {:.2}",
+                offsets[offsets.len() / 2], offsets[offsets.len() / 2] / fs, offsets[offsets.len() - 1],
+                ratios[ratios.len() / 2], ratios[0], ratios[ratios.len() - 1])?;
+        }
+        let stats = |keep: &dyn Fn(&(f64, bool, bool)) -> bool| {
+            let mut j: Vec<f64> = self.jumps.iter().filter(|x| keep(x)).map(|x| x.0.abs()).collect();
+            j.sort_by(f64::total_cmp);
+            if j.is_empty() { return "none".to_string(); }
+            let q = |p: f64| j[((j.len() - 1) as f64 * p).round() as usize];
+            format!("{} points, |jump| median {:.2} m, 90% {:.2} m, 99% {:.2} m, max {:.2} m", j.len(), q(0.5), q(0.9), q(0.99), q(1.))
+        };
+        writeln!(f, "  the surface across the edge, every {:.0} m:", self.step)?;
+        writeln!(f, "    away from rivers: {}", stats(&|x| !x.1))?;
+        writeln!(f, "    near rivers:      {}", stats(&|x| x.1))?;
+        writeln!(f, "    water on one side only: {} points", self.jumps.iter().filter(|x| x.2).count())
+    }
+}
+
+#[cfg(test)]
+impl Relief {
+    /// How each patch's rivers meet the rivers of the patch around it where the drawing hands
+    /// over from one to the other, at its edge: which cross there on each side and how far
+    /// apart, how much water each carries, and how far the surface (with detail down to
+    /// `local` metres, the river channels carved as a mesh that fine would) steps across the
+    /// edge. The globe has no rivers, so the coarsest patch has no seam.
+    pub fn river_seams(&self, local: f64, min_width: f64) -> Vec<Seam> {
+        use crate::terrain::rivers::{patch_dir, Course};
+        let mut seams = vec![];
+        for k in 0..self.layers.len().saturating_sub(1) {
+            let (fine, coarse) = (&self.layers[k], &self.layers[k + 1]);
+            let (Some(fr), Some(cr)) = (&fine.rivers, &coarse.rivers) else { continue };
+            let half = fine.half();
+            let to_fine = |l: &Layer, p: [f64; 2]| fine.tangent(&patch_dir(&l.domain, p)).map(|(x, z)| [x, z]);
+            let to_coarse = |p: [f64; 2]| coarse.tangent(&patch_dir(&fine.domain, p)).map(|(x, z)| [x, z]);
+            let inside = |p: [f64; 2]| p[0].abs().max(p[1].abs()) < half;
+            let level = |l: &Layer, q: [f64; 2]| l.rivers.as_ref()?.carve.get()?.level(q, 0.).map(|v| v.0);
+            // The coarse patch's rivers crossing the edge, segment by segment.
+            let mut crossings = vec![];
+            for c in &cr.courses {
+                for w in c.nodes.windows(2) {
+                    let (Some(a), Some(b)) = (to_fine(coarse, w[0].p), to_fine(coarse, w[1].p)) else { continue };
+                    if inside(a) == inside(b) { continue; }
+                    // Where along the segment it leaves the square: by bisection.
+                    let (mut lo, mut hi) = (0., 1.);
+                    for _ in 0..40 {
+                        let m = 0.5 * (lo + hi);
+                        let p = [a[0] + (b[0] - a[0]) * m, a[1] + (b[1] - a[1]) * m];
+                        if inside(p) == inside(a) { lo = m } else { hi = m }
+                    }
+                    let t = 0.5 * (lo + hi);
+                    let lerp = |x: f64, y: f64| x + (y - x) * t;
+                    let q = [lerp(w[0].p[0], w[1].p[0]), lerp(w[0].p[1], w[1].p[1])];
+                    crossings.push(Crossing {
+                        p: [lerp(a[0], b[0]), lerp(a[1], b[1])], inward: !inside(a),
+                        half: lerp(w[0].half, w[1].half), discharge: lerp(w[0].discharge, w[1].discharge), level: level(coarse, q),
+                    });
+                }
+            }
+            // The fine patch's rivers that reach its edge: their ends within 1.5 cells of it.
+            let near_edge = |p: [f64; 2]| half - p[0].abs().max(p[1].abs()) < 1.5 * fine.spacing;
+            let end = |c: &Course, j: usize, inward: bool| {
+                let n = &c.nodes[j];
+                near_edge(n.p).then(|| Crossing { p: n.p, inward, half: n.half, discharge: n.discharge, level: level(fine, n.p) })
+            };
+            let ends: Vec<Crossing> = fr.courses.iter()
+                .flat_map(|c| [end(c, 0, true), end(c, c.nodes.len() - 1, false)]).flatten().collect();
+            let reach = Seam::REACH * coarse.spacing;
+            let coarse_matched = crossings.into_iter().map(|c| {
+                let m = ends.iter().enumerate().filter(|(_, e)| e.inward == c.inward)
+                    .map(|(i, e)| (i, crate::terrain::rivers::dist(e.p, c.p)))
+                    .filter(|m| m.1 < reach).min_by(|a, b| a.1.total_cmp(&b.1));
+                (c, m)
+            }).collect();
+            // The surface just inside and just outside the edge, all the way round.
+            let step = fine.spacing / 4.;
+            let eps = 0.25;
+            let mut points = vec![];
+            let count = (2. * half / step).floor() as usize;
+            for side in 0..4 {
+                for i in 0..count {
+                    let t = -half + (i as f64 + 0.5) * step;
+                    let (p, n) = match side {
+                        0 => ([half, t], [-1., 0.]),
+                        1 => ([-half, t], [1., 0.]),
+                        2 => ([t, half], [0., -1.]),
+                        _ => ([t, -half], [0., 1.]),
+                    };
+                    points.push(([p[0] + n[0] * eps, p[1] + n[1] * eps], [p[0] - n[0] * eps, p[1] - n[1] * eps]));
+                }
+            }
+            use rayon::prelude::*;
+            let jumps = points.par_iter().filter_map(|&(pin, pout)| {
+                let (din, dout) = (patch_dir(&fine.domain, pin), patch_dir(&fine.domain, pout));
+                // Only where the drawing does hand over between these two.
+                let at = |d: &Vector3<f64>| self.layers.iter().position(|l| l.contains(d));
+                if at(&din) != Some(k) || at(&dout) != Some(k + 1) { return None; }
+                let h = |d: &Vector3<f64>| self.height(d, &self.slope(d), local);
+                let qout = to_coarse(pout)?;
+                let near = |r: &crate::terrain::rivers::Rivers, q| r.skeleton.nearest(q).is_some_and(|n| n.edge < crate::terrain::rivers::cleared(n.half));
+                let wet = |l: &Layer, q| l.rivers.as_ref().and_then(|r| r.carve.get()?.level(q, min_width)).is_some();
+                Some((h(&din) - h(&dout), near(fr, pin) || near(cr, qout), wet(fine, pin) != wet(coarse, qout)))
+            }).collect();
+            seams.push(Seam { spacings: (fine.spacing, coarse.spacing), coarse: coarse_matched, fine: ends, jumps, step });
+        }
+        seams
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

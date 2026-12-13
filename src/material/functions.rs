@@ -136,6 +136,18 @@ pub const DEFERRED_MOST: usize = 2;
 
 thread_local! {
     static DEFERRED: std::cell::RefCell<Option<Vec<Deferred>>> = const { std::cell::RefCell::new(None) };
+    static SKY_UNSAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with vertices' direct light leaving out the sky's (`environment`): for a caller that
+/// counts the sky's light itself, as the raycaster's `Shading::Lit` does from its `Ambient`.
+pub fn without_sky_sampling<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { SKY_UNSAMPLED.with(|c| c.set(self.0)); }
+    }
+    let _restore = Restore(SKY_UNSAMPLED.with(|c| c.replace(true)));
+    f()
 }
 
 /// Keep the shadow rays of the sun, the sky and point lights from here on, rather than trace them, up to
@@ -373,7 +385,7 @@ pub fn direct_lighting_mis(bsdf: &dyn BSDF, point: &Vector3<f64>, wo: &Vector3<f
     for sun in s.directional_lights() {
         direct = direct + sun_light_mis(sun, bsdf, point, wo, s);
     }
-    if let Some(env) = &s.environment {
+    if let Some(env) = s.environment.as_ref().filter(|_| !SKY_UNSAMPLED.with(std::cell::Cell::get)) {
         direct = direct + sky_light_mis(env, bsdf, point, wo, s);
     }
     direct + sample_lights_with(point, s, |wi, pdf| {

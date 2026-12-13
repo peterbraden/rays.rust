@@ -362,8 +362,9 @@ struct RaycastArgs {
     #[arg(long)]
     height: Option<usize>,
 
-    ///How hits are shaded: headlight, or lod (levels of detail by colour: red full detail, then orange, yellow, green,
-    ///cyan, blue, violet, magenta)
+    ///How hits are shaded: headlight; lit (towards the path tracer's picture: direct light, the light arriving at the
+    ///eye as ambient, mirrors and glass followed, aerial perspective); or lod (levels of detail by colour: red full
+    ///detail, then orange, yellow, green, cyan, blue, violet, magenta)
     #[arg(long, default_value = "headlight")]
     shading: String,
 
@@ -386,6 +387,15 @@ struct RaycastArgs {
     ///Dice displaced terrain for each frame as a render would, rather than seeing its heightmap's cells (slower)
     #[arg(long)]
     diced: bool,
+
+    ///With --shading lit, cast a ray a pixel to find what hides each surface's ambient light (slower)
+    #[arg(long)]
+    occlusion: bool,
+
+    ///Compare the last frame with a reference image (a render of the scene at any size; .exr keeps it linear), as a
+    ///render's --compare does
+    #[arg(long)]
+    compare: Option<String>,
 }
 
 /// `rays raycast`: build the scene once, then raycast it from each camera of the path.
@@ -419,8 +429,9 @@ fn raycast(a: RaycastArgs) {
     } else if joined {
         fail(format!("{}: a single frame is written as a .png", output));
     }
-    let rc = Raycaster { diced: a.diced, ..Raycaster::new(shading) };
+    let rc = Raycaster { diced: a.diced, occlusion: a.occlusion, ..Raycaster::new(shading) };
     let mut total = 0.;
+    let mut last = None;
     for (k, cam) in path.iter().enumerate() {
         scene.camera = scenefile::SceneFile::parse_camera(cam.clone(), cols as u32, rows as u32);
         rays::shapes::lod::show_view(k);
@@ -434,8 +445,15 @@ fn raycast(a: RaycastArgs) {
         image::save_buffer(&name, &rgba, cols as u32, rows as u32, image::ColorType::Rgba8)
             .unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
         println!("- Frame {}/{}: {}x{} in {:.0} ms, {}", k + 1, path.len(), cols, rows, secs * 1e3, name);
+        last = Some(frame);
     }
     println!("- Raycast {} frames in {:.1} s ({:.0} ms each)", path.len(), total, total * 1e3 / path.len() as f64);
+    if let (Some(reference), Some(frame)) = (&a.compare, &last) {
+        let img = output::LinearImage { width: cols, height: rows, pixels: frame.chunks(3)
+            .map(|c| rays::color::Color::new(c[0] as f64, c[1] as f64, c[2] as f64)).collect() };
+        let name = if a.frames > 1 { format!("{}/frame-{:04}.png", dir, path.len() - 1) } else { output.clone() };
+        compare_with(&img, reference, &name, &scene.output, None);
+    }
     if a.frames > 1 && joined {
         let pattern = format!("{}/frame-%04d.png", dir);
         let mut ffmpeg = std::process::Command::new("ffmpeg");

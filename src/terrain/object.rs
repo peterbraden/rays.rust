@@ -1285,7 +1285,11 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             let up = (lip - frame.centre()).normalize();
             // Its water as the river's: its silt, and the stain of the ground it drains.
             let water = crate::terrain::river_water::FallOptics::of_water(f.node.turbidity, relief.humic(&d));
-            let fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, water, seed);
+            // Seeded by the fall itself, whose crest the carving draws the brink's rock by
+            // (`Fall::crest_height`); across the lip measured as the carving measures it.
+            let mut fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, water, f.seed());
+            let side = frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip;
+            if side.dot(&fall.across) < 0. { fall.optics.crest.flip = -1.; }
             out.extend(fall.objects(seed));
         }
     }

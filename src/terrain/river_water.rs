@@ -705,6 +705,9 @@ pub struct Crest {
     pub scale: f64,
     pub head: f64,
     pub mean: f64,
+    /// 1, or -1 where the fall's frame measures across the lip the other way from its river's
+    /// (`rivers::Fall::point`), so the water and the rock of the brink agree.
+    pub flip: f64,
 }
 
 /// How uneven a fall's lip is, metres (a deviation), and how wide its features are, metres
@@ -715,22 +718,22 @@ pub const LIP_SCALE: f64 = 2.5;
 
 impl Crest {
     /// A level crest, the water even across it.
-    pub fn flat() -> Crest { Crest { relief: 0., scale: 1., head: 1., mean: 1. } }
+    pub fn flat() -> Crest { Crest { relief: 0., scale: 1., head: 1., mean: 1., flip: 1. } }
 
     /// A crest `relief` uneven over `scale`, for a jet `half` wide at its lip whose mean
     /// critical depth is `critical`, by `noise`.
     pub fn new(relief: f64, scale: f64, noise: &crate::noise::PerlinNoise, half: f64, critical: f64) -> Crest {
-        let mut c = Crest { relief, scale, head: 1.5 * critical, mean: 1. };
+        let mut c = Crest { relief, scale, head: 1.5 * critical, mean: 1., flip: 1. };
         let n = 512;
         c.mean = ((0..n).map(|i| c.flow(noise, half * (2. * (i as f64 + 0.5) / n as f64 - 1.))).sum::<f64>() / n as f64).max(1e-9);
         c
     }
 
     /// The crest's height at `y` across the lip, metres about its mean.
-    fn height(&self, noise: &crate::noise::PerlinNoise, y: f64) -> f64 {
+    pub fn height(&self, noise: &crate::noise::PerlinNoise, y: f64) -> f64 {
         if self.relief <= 0. { return 0.; }
         // (Three octaves' noise is near normal about a half, its deviation 0.08.)
-        self.relief * (noise.fbm(y / self.scale + 51.3, 0.77, 9.7, 3, 0.5, 2.) - 0.5) / 0.08
+        self.relief * (noise.fbm(self.flip * y / self.scale + 51.3, 0.77, 9.7, 3, 0.5, 2.) - 0.5) / 0.08
     }
 
     /// The flow over the crest at `y`, unnormalised: its head there to the 1.5.

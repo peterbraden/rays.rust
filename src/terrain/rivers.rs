@@ -346,6 +346,28 @@ pub struct Fall {
     pub approach: f64,
     /// The jet's hydraulics (`hydraulics::Jet`).
     pub jet: crate::terrain::hydraulics::Jet,
+    /// The noise its lip's uneven crest is drawn from (`river_water::Crest`), seeded by where
+    /// it is (`Fall::seed`), so the rock of the brink and the water leaving it agree.
+    pub crest: CrestNoise,
+}
+
+/// A fall's crest's noise (`Fall::crest`).
+#[derive(Clone)]
+pub struct CrestNoise(pub crate::noise::PerlinNoise);
+
+impl std::fmt::Debug for CrestNoise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "CrestNoise") }
+}
+
+impl CrestNoise {
+    /// For a fall seeded `seed`: the noise `procedural::waterfall::Waterfall::new` draws its
+    /// water from for that seed.
+    pub fn new(seed: u64) -> CrestNoise { CrestNoise(crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11))) }
+}
+
+/// A fall's seed from where its lip is, patch point `p`.
+fn fall_seed(p: Point) -> u64 {
+    crate::sobol::hash(crate::sobol::hash(0xfa115eed, p[0].to_bits()), p[1].to_bits())
 }
 
 /// How a fall's jet widens as it falls: its half width grows by this much a metre of fall (a
@@ -381,6 +403,17 @@ impl Fall {
 
     /// The point `x` metres out from the lip along the jet and `y` across it (patch
     /// coordinates).
+    /// Its seed, for drawing its water (`procedural::waterfall::Waterfall::new`): from where
+    /// it is.
+    pub fn seed(&self) -> u64 { fall_seed(self.node.p) }
+
+    /// How high its lip's crest stands at `y` across it (as `point` measures), metres about
+    /// its mean (`river_water::Crest::height`).
+    pub fn crest_height(&self, y: f64) -> f64 {
+        use crate::terrain::river_water::{Crest, LIP_RELIEF, LIP_SCALE};
+        Crest { relief: LIP_RELIEF, scale: LIP_SCALE, head: 1., mean: 1., flip: 1. }.height(&self.crest.0, y)
+    }
+
     pub fn point(&self, x: f64, y: f64) -> Point {
         let (a, n) = (self.along, [-self.along[1], self.along[0]]);
         [self.node.p[0] + a[0] * x + n[0] * y, self.node.p[1] + a[1] * x + n[1] * y]
@@ -514,7 +547,7 @@ fn knickpoints(k: usize, c: &Course, levels: &mut [f64], kind: &[Kind]) -> Vec<F
         let out_to = jet.speed * jet.time_to(height) + 3. + node.half;
         let landing = [node.p[0] + dx / len * out_to, node.p[1] + dz / len * out_to];
         let approach = approach_slope(&along, levels, start, node.half);
-        out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot, landing, pool, approach, jet });
+        out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot, landing, pool, approach, jet, crest: CrestNoise::new(fall_seed(node.p)) });
     }
     out
 }
@@ -578,6 +611,7 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
             course: k, lip, node, along: [dx / len, dz / len], top, foot, landing, pool: back[lip],
             approach: approach_slope(&back.iter().map(|b| back[0] - b).collect::<Vec<_>>(), &levels[k], lip, node.half),
             jet: crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, top - foot),
+            crest: CrestNoise::new(fall_seed(node.p)),
         });
     }
     out
@@ -950,6 +984,14 @@ impl Carve {
         } else {
             (Carve::profile(s, t, r, (half, f.top, deepest), least, widen), below.min(h))
         };
+        // The brink as uneven as the crest the water leaves by (`Fall::crest_height`, which
+        // shares the water out into lobes): its high places standing dry between them, as far
+        // as the water is wide and a crest's features upstream. (Drawn level, the lip was a
+        // plank across the top of the fall, the lobes leaving it from nowhere in particular.)
+        let y = -(q[0] - f.node.p[0]) * f.along[1] + (q[1] - f.node.p[1]) * f.along[0];
+        let brink = smoothstep(-crate::terrain::river_water::LIP_SCALE, 0., ahead)
+            * (1. - smoothstep(f.node.half, f.node.half + 1., y.abs()));
+        let above = above + brink * f.crest_height(y);
         // The face's line: across the pool at the lip, the cliff standing beside the curtain
         // out to the bowl's sides (`Fall::bowl`), and from there turning downstream at once,
         // the pool's walls (a circle about half the water's width across); ragged.

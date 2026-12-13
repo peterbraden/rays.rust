@@ -1488,7 +1488,9 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             // round to either side, near then farther.
             let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
             let candidates = [3. * h + 60., 6. * h + 150.].into_iter().flat_map(|r| [0., 30., -30., 60., -60., 90., -90., 120., -120.].map(|deg: f64| (r, deg.to_radians())));
-            let from = candidates.filter_map(|(r, a)| {
+            let candidates: Vec<(f64, f64)> = candidates.collect();
+            let at_ground = |(r, a): (f64, f64)| { let q = f.point(mx + r * a.cos(), r * a.sin()); frame.to_scene(&patch_dir(&l.domain, q), ground(q) + 2.) };
+            let from = candidates.iter().copied().filter_map(|(r, a)| {
                 let q = f.point(mx + r * a.cos(), r * a.sin());
                 let eye = ground(q) + 2.;
                 let clear = (1..40).all(|k| {
@@ -1497,9 +1499,11 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                     t > 0.9 || ground(p) + 1. < eye + (mh - eye) * t
                 });
                 clear.then(|| frame.to_scene(&patch_dir(&l.domain, q), eye))
-            }).next().unwrap_or(middle);
-            // The rock its face is cut in, halfway down.
-            let rock = l.fields.at(&l.domain, crate::graph::Field::Rock, &patch_dir(&l.domain, f.node.p), f.top - h / 2.)
+            // (None clear: the first, downstream, whatever is in the way. From the fall's own
+            // middle, the camera looked at itself.)
+            }).next().unwrap_or_else(|| at_ground(candidates[0]));
+            // The rock its face is cut in, halfway down (beneath any sediment over it).
+            let rock = l.fields.at(&l.domain, crate::graph::Field::Bedrock, &patch_dir(&l.domain, f.node.p), f.top - h / 2.)
                 .map(|r| crate::terrain::geology::Rock::ALL[(r.round().max(0.) as usize).min(crate::terrain::geology::Rock::ALL.len() - 1)]);
             (h, f.node.discharge, at, middle, from, describe_jet(f), rock)
         })).collect();

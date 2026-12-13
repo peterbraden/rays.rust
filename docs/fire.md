@@ -186,6 +186,18 @@ mass the heat pushed out being in the fluxes to its neighbours. The projection t
 aside at the fuel's faces too, so it doesn't pile into them. With the scalars conserved, the
 velocities are carried by MacCormack's method away from the walls, and the plume moves.
 
+Eddies finer than the grid mix too (`Combustion::mix`), as a large-eddy simulation models them:
+momentum diffused by Smagorinsky's eddy viscosity, (0.17 Δ)² |S| from the resolved strain, and
+heat and the species by it over a turbulent Schmidt number of 0.5, each face's flux weighted by
+the gas's density so they too are kept (at constant pressure ρT is constant, so heat is kept as
+ρT's flux), the heat's change expanding the gas as the reaction's does. It changes little: a
+campfire at 2 cm burns 51 kW either way with its light's 90% below 0.34 m rather than 0.31 m and
+the same rise (4.1 m/s at 0.5 m against McCaffrey's 4.2), and a paraffin ball's plume at 2.5 cm
+is cooler only near the domain's top (600 K above ambient at 2.4 m, from 970 K, fluctuating
+more), still 1,100 K and at 12 m/s below 2 m. The grid already resolves most of the mixing
+(D*/Δ is about 19 there); what keeps that plume hot is its flame running about twice
+Heskestad's height. `CombustionParams::subgrid` scales it (0 for none).
+
 The soot the simulation forms burns out at the flames' tips, as most of a flame's does, but a
 wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot yield, Tewarson in
 the SFPE Handbook). So the simulation carries the smoke as a field of its own (`Combustion::smoke`,

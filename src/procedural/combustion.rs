@@ -26,7 +26,9 @@
 //!   share of the heat).
 //! * **Flow.** The gas's density and species carried as finite volumes (`transport`), so none
 //!   is made or lost; the velocities by semi-Lagrangian advection with MacCormack's correction
-//!   (sharp, so the sheet stays thin), vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
+//!   (sharp, so the sheet stays thin), mixing by eddies finer than the grid (`mix`:
+//!   Smagorinsky's eddy viscosity, and heat and species by it over a turbulent Schmidt number),
+//!   vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
 //!   H. W. Jensen, "Visual Simulation of Smoke", SIGGRAPH 2001), and a projection periodic across
 //!   the ground and open at the top, by Fourier modes and a tridiagonal solve up each column
 //!   (as `harris_cumulus`); a sponge round the sides and top returns the air to ambient, so the

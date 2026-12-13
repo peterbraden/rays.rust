@@ -597,6 +597,16 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
         // river's carving cut the lip away, and the tributary ran down its valley side); the
         // stretch between is the fall's pool, an inlet of the main river.
         let main = courses[d].nodes[j];
+        // How far each node is from the main river's course, across its valley (not back
+        // along the tributary: one running beside the main river for a while, within its
+        // floodplain, kept the plain's level there, its water standing metres over the
+        // floodplain the main river carved, and its fall hung in the air).
+        let across: Vec<f64> = {
+            let m = &courses[d].nodes;
+            c.nodes.iter().map(|n| (0..m.len().max(2) - 1)
+                .map(|i| nearest_on(m[i].p, m[(i + 1).min(m.len() - 1)].p, n.p).1)
+                .fold(f64::INFINITY, f64::min)).collect()
+        };
         let plain = main.half * (1. + 2. * FLOODPLAIN) + 2.;
         let setback = plain + (drop - main.freeboard).max(0.) / VALLEY_SIDE;
         // A tributary hanging so high over a broad valley that its lip would stand far up the
@@ -604,14 +614,15 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
         // from the floodplain's edge up to where they meet its own. (As a fall, its pool, an
         // inlet at the main river's level, was a slot kilometres long and hundreds of metres
         // deep up the tributary, and the falls already found along it hung in the air.)
-        if setback > plain + HANGING {
+        // (And one that never leaves the main valley far enough for a fall.)
+        let lip = (0..n).rev().find(|&i| back[i] >= setback && across[i] >= setback);
+        let Some(lip) = lip.filter(|_| setback <= plain + HANGING) else {
             for i in 0..n {
-                let side = foot + main.freeboard + (back[i] - plain).max(0.) * VALLEY_SIDE;
+                let side = foot + main.freeboard + (across[i].min(back[i]) - plain).max(0.) * VALLEY_SIDE;
                 levels[k][i] = levels[k][i].min(side);
             }
             continue;
-        }
-        let Some(lip) = (0..n).rev().find(|&i| back[i] >= setback) else { continue };
+        };
         // The lip and the stretch beyond it are river, not lake (whose levels mean nothing).
         if kind[k][lip..].iter().any(|&x| x != Kind::River) || levels[k][lip] - foot < FALL { continue; }
         for l in levels[k].iter_mut().skip(lip + 1) { *l = foot; }
@@ -1599,6 +1610,26 @@ mod tests {
         let m = courses[1].nodes[0];
         assert!(l[1000] >= 100. + m.freeboard - 1e-9 && l[1000] < 110., "{}", l[1000]);
         assert!(l[900] > l[1000] + 30., "{} {}", l[900], l[1000]);
+    }
+
+    #[test]
+    fn test_a_tributary_beside_its_river_comes_down_to_it() {
+        // A tributary whose last 200 m run 20 m beside a river 10 m wide (its floodplain 35 m
+        // out), its own level 12 m
+        // above the river's: within the river's floodplain, it comes down to it, its fall (if
+        // any) where it leaves the valley floor, not 200 m back along it where it still runs
+        // beside the river.
+        let mut pts: Vec<(f64, f64)> = (0..=100).map(|x| (x as f64, 120. - x as f64)).collect();
+        pts.extend((1..=200).map(|x| (100. + x as f64, 20.)));
+        let trib = course(1, 9, 1., &pts);
+        let main = course(9, 20, 1., &(0..=300).map(|x| (x as f64, 0.)).collect::<Vec<_>>());
+        let mut levels = vec![vec![112.; pts.len()], (0..=300).map(|x| 100. - 0.001 * x as f64).collect()];
+        let mut kind = vec![vec![Kind::River; pts.len()], vec![Kind::River; 301]];
+        let courses = [trib, main];
+        let f = falls(&courses, &mut levels, &mut kind);
+        let beside = 150; // 50 m into the stretch beside the river
+        assert!(levels[0][beside] < 106., "{}", levels[0][beside]);
+        for fall in &f { assert!(fall.lip < 100, "{}", fall.lip); }
     }
 
     #[test]

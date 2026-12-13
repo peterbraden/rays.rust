@@ -2706,7 +2706,7 @@ impl Ground {
     /// spray-rain about spillways' plunges thins roughly exponentially with distance, out to
     /// of the order of the drop's height. So: an exponential in the distance from the jet's
     /// landing sheet (beyond its sides, and before it back to the face behind), over the
-    /// splash's reach plus half the fall (a model choice), up to the lip's own height. And rock
+    /// splash's reach plus half the fall (a model choice), up to the lip's banks. And rock
     /// is wet or dry, not between: soaked where the spray arrives faster than it dries, so
     /// wet out to where the spray has thinned to `WET_SPRAY` of its rate at the landing, the
     /// edge ragged as hollows and overhangs catch more or less of it. (Rock round the fall was
@@ -2716,7 +2716,10 @@ impl Ground {
         let (d, h) = self.frame.on_planet(p);
         let Some((q, carve)) = self.layer_at(&d).and_then(|l| l.carve(&d)) else { return 0. };
         carve.falls.iter().map(|f| {
-            if h > f.top + 1. { return 0.; }
+            // (Up to the lip's banks: its bare bed beside the water stands up to the bankfull
+            // level, and cut off a metre over the water, it was a pale slab across the top.)
+            let top = f.top + f.node.freeboard.max(0.) + 1.;
+            if h > top { return 0.; }
             let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
             let ahead = dx * f.along[0] + dz * f.along[1];
             let across = ((dx * f.along[1] - dz * f.along[0]).abs() - 0.5 * f.jet.width).max(0.);
@@ -2724,7 +2727,7 @@ impl Ground {
             let reach = u * u / 9.81 + 0.5 * (f.top - f.foot).max(0.);
             let rate = (-(ahead * ahead + across * across).sqrt() / reach.max(1.)).exp();
             let catch = 0.6 + 0.8 * self.noise.noise(p.x / 4. + 0.3, p.y / 4. + 1.7, p.z / 4. + 5.1);
-            smoothstep(0.5 * WET_SPRAY, WET_SPRAY, rate * catch) * (1. - smoothstep(f.top, f.top + 1., h))
+            smoothstep(0.5 * WET_SPRAY, WET_SPRAY, rate * catch) * (1. - smoothstep(top - 1., top, h))
         }).fold(0., f64::max)
     }
 }

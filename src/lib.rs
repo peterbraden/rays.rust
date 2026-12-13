@@ -172,6 +172,7 @@ pub mod procedural {
     pub mod harris_cumulus;
     pub mod space;
 }
+pub mod fluid;
 pub mod participatingmedia;
 pub mod noise;
 pub mod patterns;

@@ -59,6 +59,18 @@ const AIR_HEAT_CAPACITY: f64 = 1206.;
 /// fills in the fire's frame (its low and high corners) and its cells each way.
 pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
 
+/// Below these temperatures (K) the soot drawn fades out (`drawn_soot`).
+const SOOT_FADE: (f64, f64) = (700., 1000.);
+
+/// The soot drawn for a cell's soot (relative) at `t` (K): all of it in the flames, fading out
+/// as it cools below them. The soot's scale is set by its glow (`soot_fraction`: so much soot
+/// that it radiates its share of the heat), not by its mass; what cools unburned would be
+/// drawn at that scale as black smoke, many times the real smoke, which is drawn on its own
+/// from wood's measured yield (`smoke`). So the soot is the flames' only.
+pub fn drawn_soot(soot: f64, t: f64) -> f64 {
+    soot.max(0.) * smoothstep(SOOT_FADE.0, SOOT_FADE.1, t)
+}
+
 /// Smagorinsky's constant, C_s.
 const SMAGORINSKY: f64 = 0.17;
 /// The turbulent Schmidt and Prandtl numbers: eddies carry heat and species twice as readily
@@ -1530,8 +1542,8 @@ impl Combustion {
         }
     }
 
-    /// The soot (relative) and temperature (K) at the cells' centres, for rendering, with the
-    /// box they fill in the fire's frame.
+    /// The soot drawn (relative, `drawn_soot`) and temperature (K) at the cells' centres, for
+    /// rendering, with the box they fill in the fire's frame.
     pub fn grids(&self) -> Grids {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
@@ -1543,8 +1555,9 @@ impl Combustion {
                 for i in 0..nx {
                     let n = i + nx * k + slab * j;
                     let g = i + nx * (j + ny * k);
-                    soot[g] = self.soot.data[n].max(0.) as f32;
-                    kelvin[g] = (AMBIENT + self.heat.data[n].max(0.)) as f32;
+                    let t = AMBIENT + self.heat.data[n].max(0.);
+                    soot[g] = drawn_soot(self.soot.data[n], t) as f32;
+                    kelvin[g] = t as f32;
                 }
             }
         }
@@ -1705,7 +1718,8 @@ impl Combustion {
                 p
             };
             // By B-spline: trilinear reads would crease the fine grid along every cell's faces.
-            (self.soot.sample_smooth(&q).max(0.) as f32, (AMBIENT + self.heat.sample_smooth(&q).max(0.)) as f32)
+            let t = AMBIENT + self.heat.sample_smooth(&q).max(0.);
+            (drawn_soot(self.soot.sample_smooth(&q), t) as f32, t as f32)
         }).collect();
         let (soot, kelvin) = cells.into_iter().unzip();
         let lo = self.corner();

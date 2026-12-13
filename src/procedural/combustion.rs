@@ -2229,6 +2229,7 @@ mod tests {
             p.cell = num("cell", p.cell);
             p.drag = num("drag", p.drag);
             p.entrainment = num("entrainment", p.entrainment);
+            p.subgrid = num("subgrid", p.subgrid);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

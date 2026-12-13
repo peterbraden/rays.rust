@@ -1559,7 +1559,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     });
     let lookup = water.clone();
     let (held, at) = (relief.clone(), frame.clone());
-    let holds: Box<dyn Fn(&Vector3<f64>) -> bool + Send + Sync> = Box::new(move |p| held.holds_water(&at.on_planet(p).0));
+    let holds: Box<dyn Fn(&Vector3<f64>) -> bool + Send + Sync> = Box::new(move |p| { let (d, h) = at.on_planet(p); held.holds_water(&d, h) });
     let surface = crate::terrain::rivers::WaterSurface { mesh, centre: frame.centre(), attenuation: Box::new(move |p| lookup.attenuation(p)), clear: None, holds: Some(holds) };
     Some(SceneObject { geometry: Box::new(surface), medium: Box::new(crate::material::texture::Solid { m: Box::new(ArcMaterial(water)) }) })
 }

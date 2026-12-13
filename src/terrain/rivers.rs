@@ -777,13 +777,25 @@ impl Segment {
             let most = 0.5 * self.banks;
             half *= 1. + (self.banks * face_noise([along, 7919. * self.course as f64], BANK_LENGTH * 2. * half)).clamp(-most, most);
         }
-        if let Some(p) = self.pool {
-            let x = l(self.a.along, self.b.along) - p.lip;
-            if (0. ..=p.length).contains(&x) {
-                half = half.max(half + (p.bowl - half) * (1. - smoothstep(0.5 * p.length, p.length, x)));
-            }
-        }
-        (half, l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+        (self.in_pool(t, half), l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+    }
+
+    /// The half width `half` at fraction `t` along, widened in a fall's plunge pool to its bowl.
+    fn in_pool(&self, t: f64, half: f64) -> f64 {
+        let Some(p) = self.pool else { return half };
+        let x = self.a.along + (self.b.along - self.a.along) * t - p.lip;
+        if !(0. ..=p.length).contains(&x) { return half; }
+        half.max(half + (p.bowl - half) * (1. - smoothstep(0.5 * p.length, p.length, x)))
+    }
+
+    /// The half width the valley floor is laid out from at fraction `t` along: the hydraulics',
+    /// as `at` but for the banks' wander, which moves the channel's banks, not the valley's
+    /// walls. (Laid out from the wandering banks, the valley's side, tens of metres out, swung
+    /// in and out by the floodplain's width with each wander of the bank nearest, and from a
+    /// little way off, where the nearest point sweeps quickly along the bank, it stood in lumps
+    /// metres high a few metres apart.)
+    fn floor_half(&self, t: f64) -> f64 {
+        self.in_pool(t, self.a.node.half + (self.b.node.half - self.a.node.half) * t)
     }
 
     /// How much of a gorge the valley is at fraction `t` along, 0 to 1 (`Vertex::gorge`).
@@ -979,21 +991,34 @@ impl Carve {
     /// As `surface`, the channel at least `least` metres deep at its centre and `widen` metres
     /// wider each side, its bank's toe that far out.
     fn surface_deeper(&self, q: Point, least: f64, widen: f64) -> Option<(f64, f64)> {
+        self.surface_and_face(q, least, widen).map(|(h, half, _)| (h, half))
+    }
+
+    /// How much `q` is on the face of a fall or the walls of the gorge it cut as it retreated
+    /// (`fall_step`), 0 to 1: fresh rock, which the river and its spray strip, too steep for a
+    /// soil (the simulation's slopes, at its cells, know nothing of it).
+    pub fn fall_face(&self, q: Point) -> f64 {
+        self.surface_and_face(q, 0., 0.).map_or(0., |(_, _, face)| face)
+    }
+
+    /// As `surface_deeper`, with how much of the surface there is a fall's face (`fall_face`).
+    fn surface_and_face(&self, q: Point, least: f64, widen: f64) -> Option<(f64, f64, f64)> {
         // Each course's channel from its segment nearest `q` (the lowest of every segment's
         // would scallop the inside of each bend, one scallop a segment, which showed as a row
         // of bank above the water); the lowest of the courses' (where they meet).
-        let mut nearest: BTreeMap<u32, (f64, f64, f64)> = BTreeMap::new();
+        let mut nearest: BTreeMap<u32, (f64, f64, f64, f64)> = BTreeMap::new();
         for s in self.near(q) {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             if r > s.reach() || nearest.get(&s.course).is_some_and(|n| n.0 <= r) { continue; }
             let (half, level, deepest) = s.at(t);
             let mut h = Carve::profile(s, t, r, (half, level, deepest), least, widen);
+            let mut face: f64 = 0.;
             for f in self.falls.iter().filter(|f| f.course == s.course as usize) {
-                if let Some(x) = self.fall_step(f, s, (t, r), q, (least, widen), h) { h = x; }
+                if let Some((x, on)) = self.fall_step(f, s, (t, r), q, (least, widen), h) { h = x; face = face.max(on); }
             }
-            nearest.insert(s.course, (r, h, half));
+            nearest.insert(s.course, (r, h, half, face));
         }
-        nearest.into_values().map(|(_, h, half)| (h, half)).min_by(|a, b| a.0.total_cmp(&b.0))
+        nearest.into_values().map(|(_, h, half, face)| (h, half, face)).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// The ground about fall `f` at `q`, where its course's segment nearest is `s` (`q` at
@@ -1003,7 +1028,8 @@ impl Carve {
     /// face, near vertical (`FACE`), straight across the river and curving downstream either
     /// side of it, the amphitheatre a fall cuts as it retreats, its walls the gorge's below,
     /// ragged with noise.
-    fn fall_step(&self, f: &Fall, s: &Segment, (t, r): (f64, f64), q: Point, (least, widen): (f64, f64), h: f64) -> Option<f64> {
+    /// With how much of the ground there is the face (`fall_face`).
+    fn fall_step(&self, f: &Fall, s: &Segment, (t, r): (f64, f64), q: Point, (least, widen): (f64, f64), h: f64) -> Option<(f64, f64)> {
         let lip = &self.courses[f.course][f.lip];
         let along = s.a.along + (s.b.along - s.a.along) * t;
         let height = f.top - f.foot;
@@ -1039,7 +1065,10 @@ impl Carve {
             beyond * beyond / (2. * radius)
         };
         let beyond = (r - half).max(0.);
-        let rough = (0.25 * height).min(half + 3.) * face_noise(q, (height / 4.).max(2.)) * smoothstep(0., half + 1., beyond);
+        // (Its outline wanders at the scale of the cliff, the joints breaking it into blocks
+        // below that: wandering as far as its own wavelength, a face as steep as this stood in
+        // a row of fins a couple of metres apart, along the whole pool.)
+        let rough = (0.25 * height).min(half + 3.) * face_noise(q, (2. * height).max(8.)) * smoothstep(0., half + 1., beyond);
         // (Across the face's line, not along the river, so the face is as steep where it
         // turns.)
         let slope = (line(r + 0.5) - line((r - 0.5).max(0.))) / (r + 0.5 - (r - 0.5).max(0.));
@@ -1068,7 +1097,9 @@ impl Carve {
             sheer + (beds - sheer) * dry
         };
         let drop = drop(rough);
-        Some(below.max(above.min(above - drop)))
+        // On the face where it has dropped from the top and not yet reached the foot.
+        let face = smoothstep(0.2, 1., drop) * smoothstep(0.2, 1., above - drop - below);
+        Some((below.max(above.min(above - drop)), face))
     }
 
     /// The surface of segment `s`'s channel `r` from its centreline at fraction `t` along (where
@@ -1084,7 +1115,10 @@ impl Carve {
         let freeboard = s.freeboard(t);
         let rim = s.rim(t, wide, deepest);
         let (floodplain, side) = s.valley(t, s.gorge(t));
-        let plain = rim + floodplain;
+        // The floodplain's edge from the valley floor's width, not the wandering banks'; and at
+        // least as far out as the channel's rim.
+        let floor = s.floor_half(t);
+        let plain = (s.rim(t, floor + widen.min(TUCK.0 * floor + 0.5 * TUCK.1), deepest) + floodplain).max(rim);
         if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
             else { level + freeboard + (r - plain).max(0.) * side }
     }
@@ -1826,6 +1860,25 @@ mod tests {
         // Without seams: the bank turns no more than some 20° from a metre to the next.
         let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
         assert!(jump < 0.35, "{}", jump);
+    }
+
+    #[test]
+    fn test_the_valley_side_does_not_wander_with_the_banks() {
+        // A straight river whose banks wander: its channel's width changes along it, but the
+        // valley's side beyond the floodplain stands where it would without the wander.
+        let pts: Vec<(f64, f64)> = (0..=40).map(|k| (10. * k as f64, 0.)).collect();
+        let c = course(1, 2, 1., &pts);
+        let carve = |banks: f64| Carve::new(&[c.clone()], &[vec![100.; 41]], &[vec![104.; 41]], &[vec![Kind::River; 41]], vec![]).with_banks(banks);
+        let (plain, wandering) = (carve(0.), carve(BANK_WANDER));
+        let mut widths = vec![];
+        for k in 0..200 {
+            let x = 100. + k as f64;
+            widths.push(wandering.surface([x, 0.]).unwrap().1);
+            let (a, b) = (plain.surface([x, 45.]).unwrap().0, wandering.surface([x, 45.]).unwrap().0);
+            assert!((a - b).abs() < 1e-9, "at {x}: {a} without the wander, {b} with");
+        }
+        let (lo, hi) = widths.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &w| (lo.min(w), hi.max(w)));
+        assert!(hi - lo > 0.5, "the banks wander: {lo} to {hi}");
     }
 
     #[test]

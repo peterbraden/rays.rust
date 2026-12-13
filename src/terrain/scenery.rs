@@ -2451,7 +2451,12 @@ impl Ground {
             exposure(&self.layers, r, &w, Some(tree))
         };
         let exposed = ex.as_ref().map_or(0., |e| smoothstep(0.35, 0.65, e.bare + 0.6 * (n(90., 0.57) - 0.5)));
-        let bare_rock = exposed.max(1. - smoothstep(0.4, 0.55, flat));
+        // (And the faces of falls and the walls of the gorges they leave: fresh rock, steep
+        // below the simulation's cells. Drawn by their slope there, a plateau's, the walls of a
+        // fall's pool were grassed over, and from afar its lumps of bedded rock stood as a row
+        // of bushes.)
+        let face = self.layer_at(&d).and_then(|l| l.carve(&d)).map_or(0., |(q, c)| c.fall_face(q));
+        let bare_rock = exposed.max(1. - smoothstep(0.4, 0.55, flat)).max(face);
         // Scree below the rock that sheds it: aprons at the foot of cliff bands and cones below
         // gullies, wherever bare rock lies upslope within a few hundred metres, on ground steep
         // enough for it to rest on as it falls.

@@ -2096,6 +2096,10 @@ mod tests {
         // the axis), against McCaffrey's centreline 2.6, 3.7 and 3.8 m/s for a fire of ~30 kW.
         let mut rises = [(0., 0.); 3];
         let mut power = 0.;
+        // The soot that has cooled below 1000 K unburned (dark smoke, when rendered) per unit of
+        // the soot's glow: the render scales the soot to radiate its share of the heat, so this
+        // ratio, not either alone, is how dark the smoke over the flames is.
+        let mut dark = 0.;
         for k in 0..=10 {
             match &cache {
                 Some(dir) => sim = Combustion::cached(p.clone(), 2. + 0.1 * k as f64, Some(dir)),
@@ -2121,10 +2125,16 @@ mod tests {
                 r.0 += v.iter().sum::<f64>() / v.len() as f64 / 11.;
                 r.1 += v[v.len() * 9 / 10] / 11.;
             }
+            let (cold, glow) = sim.soot.data.iter().zip(&sim.heat.data).fold((0., 0.), |(c, g), (s, e)| {
+                let t = AMBIENT + e.max(0.);
+                (c + if t < 1000. { s.max(0.) } else { 0. }, g + s.max(0.) * soot_emission(t))
+            });
+            dark += cold / glow.max(1e-30) / 11.;
             println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
         }
         println!("mean {:.3} m, light {:.3e}", heights.iter().sum::<f64>() / heights.len() as f64, lights.iter().sum::<f64>() / lights.len() as f64);
         println!("heat released {:.1} kW", power / 1e3);
+        println!("cold soot per glow {:.3e} m³/W", dark);
         for (r, z) in rises.iter().zip([0.15, 0.3, 0.5]) {
             println!("rise at {:.2} m: mean {:.2} m/s, 90th percentile {:.2}", z, r.0, r.1);
         }

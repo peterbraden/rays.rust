@@ -1473,7 +1473,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
     // tallest from: downstream and to one side, a little above the ground.
     // Each fall's height, discharge, lip, middle and viewpoint.
-    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>, String);
+    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>, String, Option<crate::terrain::geology::Rock>);
     let falls: Vec<Seen> = relief.layers.iter().filter_map(|l| Some((l, l.rivers.as_ref()?.carve.get()?)))
         .flat_map(|(l, carve)| carve.falls.iter().filter(move |f| {
             // Only where this layer is the finest: elsewhere a finer one's rivers are drawn.
@@ -1498,7 +1498,10 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 });
                 clear.then(|| frame.to_scene(&patch_dir(&l.domain, q), eye))
             }).next().unwrap_or(middle);
-            (h, f.node.discharge, at, middle, from, describe_jet(f))
+            // The rock its face is cut in, halfway down.
+            let rock = l.fields.at(&l.domain, crate::graph::Field::Rock, &patch_dir(&l.domain, f.node.p), f.top - h / 2.)
+                .map(|r| crate::terrain::geology::Rock::ALL[(r.round().max(0.) as usize).min(crate::terrain::geology::Rock::ALL.len() - 1)]);
+            (h, f.node.discharge, at, middle, from, describe_jet(f), rock)
         })).collect();
     if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
         let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
@@ -1507,7 +1510,14 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             falls.len(), tallest.0, tallest.1, v(&tallest.2), (tallest.2 - view.location).norm(), viewpoint(relief, frame, &tallest.4, &tallest.3)));
         say(format!("Landscape: the nearest waterfall, {:.0} m, is {:.0} m away at {}: see it with {}",
             nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), viewpoint(relief, frame, &nearest.4, &nearest.3)));
-        say(format!("Landscape: its jet: {}", nearest.5));
+        say(format!("Landscape: its jet: {}, in {}", nearest.5, nearest.6.map_or("unknown rock", |r| r.name())));
+        // And the nearest in each other rock: the rock shapes and colours its cliffs.
+        for rock in crate::terrain::geology::Rock::ALL {
+            if nearest.6 == Some(rock) { continue; }
+            let Some(f) = falls.iter().filter(|f| f.6 == Some(rock)).min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())) else { continue };
+            say(format!("Landscape: the nearest waterfall in {}, {:.0} m, is {:.0} m away: see it with {}",
+                rock.name(), f.0, (f.2 - view.location).norm(), viewpoint(relief, frame, &f.4, &f.3)));
+        }
     }
     for (which, found) in [("nearest", near), ("largest near", largest)] {
         let Some((distance, at, n, seen)) = found else { continue };

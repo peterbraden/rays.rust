@@ -289,7 +289,7 @@ pub struct Layer {
     /// Width of the band inside a patch's edge over which it blends into what is around it.
     blend: f64,
     /// What the simulation left, for graphs' `field` nodes.
-    fields: crate::terrain::fields::SimFields,
+    pub(crate) fields: crate::terrain::fields::SimFields,
     /// The prevailing wind, a unit vector in the patch's tangent plane at its centre, and the
     /// direction across it there (None for no wind, or a whole planet): the dunes' trend.
     wind: Option<(Vector3<f64>, Vector3<f64>)>,

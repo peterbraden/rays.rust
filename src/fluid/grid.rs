@@ -4,8 +4,8 @@ use crate::na::Vector3;
 use rayon::prelude::*;
 
 /// Values on a grid of `sx` x `sy` x `sz` points, `h` apart, the first at `offset` cells from
-/// the origin; periodic in x and z, clamped in y. Stored in horizontal slabs (x fastest), so
-/// each level is contiguous.
+/// the origin; wrapping along the axes that are `periodic` (by default x and z), clamped along
+/// the others. Stored in horizontal slabs (x fastest), so each level is contiguous.
 #[derive(Clone)]
 pub struct Field {
     pub data: Vec<f64>,
@@ -14,11 +14,19 @@ pub struct Field {
     pub sz: usize,
     pub h: f64,
     pub offset: Vector3<f64>,
+    /// Along x, y and z: whether the values wrap around.
+    pub periodic: [bool; 3],
 }
 
 impl Field {
     pub fn new(sx: usize, sy: usize, sz: usize, h: f64, offset: Vector3<f64>) -> Field {
-        Field { data: vec![0.; sx * sy * sz], sx, sy, sz, h, offset }
+        Field { data: vec![0.; sx * sy * sz], sx, sy, sz, h, offset, periodic: [true, false, true] }
+    }
+
+    /// The same, wrapping along the axes that are `periodic`.
+    pub fn with_periodic(mut self, periodic: [bool; 3]) -> Field {
+        self.periodic = periodic;
+        self
     }
 
     /// At the cells' centres of an `nx` x `ny` x `nz` grid of cells `h` across.
@@ -41,10 +49,12 @@ impl Field {
         self.data[self.idx(i, j, k)]
     }
 
-    /// With wrapping in x and z.
+    /// With wrapping in x and z, where they are periodic (otherwise `i` and `k` must be in
+    /// range).
     #[inline]
     pub fn wrapped(&self, i: i64, j: usize, k: i64) -> f64 {
-        self.at(i.rem_euclid(self.sx as i64) as usize, j, k.rem_euclid(self.sz as i64) as usize)
+        let wrap = |i: i64, n: usize, periodic: bool| if periodic { i.rem_euclid(n as i64) as usize } else { i as usize };
+        self.at(wrap(i, self.sx, self.periodic[0]), j, wrap(k, self.sz, self.periodic[2]))
     }
 
     /// Where the `n`th value is.
@@ -57,12 +67,21 @@ impl Field {
     #[inline]
     pub fn sample_bounded(&self, p: &Vector3<f64>) -> (f64, f64, f64) {
         let g = p / self.h - self.offset;
-        let (x0, z0) = (g.x.floor(), g.z.floor());
-        let (fx, fz) = (g.x - x0, g.z - z0);
-        let (x0, z0) = (x0 as i64, z0 as i64);
-        let gy = g.y.clamp(0., (self.sy - 1) as f64);
-        let y0 = (gy.floor() as usize).min(self.sy - 2);
-        let fy = gy - y0 as f64;
+        // The lower of the two points along an axis, and how far towards the upper.
+        let corner = |g: f64, n: usize, periodic: bool| -> (i64, f64) {
+            if periodic {
+                let g0 = g.floor();
+                (g0 as i64, g - g0)
+            } else {
+                let g = g.clamp(0., (n - 1) as f64);
+                let g0 = (g.floor() as usize).min(n - 2);
+                (g0 as i64, g - g0 as f64)
+            }
+        };
+        let (x0, fx) = corner(g.x, self.sx, self.periodic[0]);
+        let (y0, fy) = corner(g.y, self.sy, false);
+        let (z0, fz) = corner(g.z, self.sz, self.periodic[2]);
+        let y0 = y0 as usize;
         let c = |dx: i64, dy: usize, dz: i64| self.wrapped(x0 + dx, y0 + dy, z0 + dz);
         let v = [c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1)];
         let lx = |a: f64, b: f64| a + (b - a) * fx;
@@ -84,30 +103,5 @@ impl Field {
     pub fn level_means(&self) -> Vec<f64> {
         let slab = self.sx * self.sz;
         self.data.par_chunks(slab).map(|c| c.iter().sum::<f64>() / slab as f64).collect()
-    }
-
-    /// One explicit step of diffusion for `dt`, a cell-centred field's, with a diffusivity of
-    /// `ratio` times `nu` (per cell, m²/s; averaged at each face): fluxes between neighbours,
-    /// none through the bottom or the top. Stable while dt K / h² stays under 1/6.
-    pub fn diffuse(&mut self, nu: &[f64], ratio: f64, dt: f64) {
-        let (nx, ny, nz) = (self.sx, self.sy, self.sz);
-        let slab = nx * nz;
-        let tau = dt / (self.h * self.h);
-        let c = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
-        let half = 0.5 * ratio;
-        let old = self.data.clone();
-        self.data.par_iter_mut().enumerate().for_each(|(n, x)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let here = old[n];
-            let mut change = 0.;
-            let mut flux = |m: usize| change += half * (nu[n] + nu[m]) * (old[m] - here);
-            flux(c((i + 1) % nx, j, k));
-            flux(c((i + nx - 1) % nx, j, k));
-            flux(c(i, j, (k + 1) % nz));
-            flux(c(i, j, (k + nz - 1) % nz));
-            if j + 1 < ny { flux(c(i, j + 1, k)); }
-            if j > 0 { flux(c(i, j - 1, k)); }
-            *x = here + tau * change;
-        });
     }
 }

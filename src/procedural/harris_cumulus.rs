@@ -486,7 +486,7 @@ impl CloudSimulation {
         // Heat and water: fluxes between cells with K = 3ν at the face; none through the
         // ground or the top (the ground's own fluxes come in separately).
         for f in [&mut self.theta, &mut self.vapour, &mut self.cloud] {
-            f.diffuse(&nu, 3., dt);
+            self.flow.diffuse(f, &nu, 3., dt);
         }
     }
 
@@ -647,11 +647,11 @@ impl CloudSimulation {
 
     pub fn step(&mut self, dt: f64) {
         let velocity = self.flow.advected_velocity(dt);
-        let theta = self.flow.advect(&self.theta, dt, false);
-        let vapour = self.flow.advect(&self.vapour, dt, false);
-        let cloud = self.flow.advect(&self.cloud, dt, false);
+        let theta = self.flow.advect(&self.theta, dt);
+        let vapour = self.flow.advect(&self.vapour, dt);
+        let cloud = self.flow.advect(&self.cloud, dt);
         if self.params.rain {
-            self.rain = self.flow.advect(&self.rain, dt, false);
+            self.rain = self.flow.advect(&self.rain, dt);
             self.rain.data.iter_mut().for_each(|q| *q = q.max(0.));
         }
         let texture = self.advect_texture(dt);
@@ -680,7 +680,7 @@ impl CloudSimulation {
             let set = n / 3;
             let phase = 0.5 * set as f64;
             let cycle = |t: f64| (t / period + phase).floor();
-            let mut f = self.flow.advect(&self.texture[n], dt, false);
+            let mut f = self.flow.advect(&self.texture[n], dt);
             if cycle(self.time + dt) > cycle(self.time) {
                 f.data.iter_mut().for_each(|x| *x = 0.);
                 return f;
@@ -1216,7 +1216,7 @@ mod tests {
             x / m
         };
         let before = centroid(&sim);
-        let cloud = sim.flow.advect(&sim.cloud, 4., false);
+        let cloud = sim.flow.advect(&sim.cloud, 4.);
         sim.cloud = cloud;
         assert!((centroid(&sim) - before - 20.).abs() < 1., "{} -> {}", before, centroid(&sim));
         // Nothing new: no negative cloud, no more than there was.

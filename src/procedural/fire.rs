@@ -770,7 +770,8 @@ pub(crate) mod look {
     /// The plume of a fire from a scene file (`RAYS_FIRE_SCENE`, its first fire), from its
     /// state at its `time` (cached as the fire's is) on for `RAYS_FIRE_SECONDS` (1 s): by
     /// height, its width, centreline excess and rise against Heskestad's plume, and how much a
-    /// probe on its axis wanders, for whether it puffs.
+    /// probe on its axis wanders, for whether it puffs. `RAYS_FIRE_SUBGRID` sets the share of
+    /// the mixing below the grid (`CombustionParams::subgrid`).
     #[test]
     #[ignore]
     fn plume_of_a_scene() {
@@ -781,7 +782,10 @@ pub(crate) mod look {
         let geometries = crate::scenefile::GeometryLibrary::new(doc["geometries"].as_object().cloned().unwrap_or_default());
         let o = doc["objects"].as_array().unwrap().iter().find(|o| o["type"] == "fire").unwrap();
         let fire = fire_in(o, &geometries);
-        let p = fire.combustion();
+        let mut p = fire.combustion();
+        if let Ok(s) = std::env::var("RAYS_FIRE_SUBGRID") {
+            p.subgrid = s.parse().unwrap();
+        }
         let mut sim = Combustion::cached(p.clone(), SETTLE + fire.time.max(0.), fire.cache.as_deref());
         let (nx, ny, nz) = p.size;
         let h = p.cell;

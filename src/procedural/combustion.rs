@@ -57,6 +57,11 @@ pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
 
 /// Smagorinsky's constant, C_s.
 const SMAGORINSKY: f64 = 0.17;
+/// The turbulent Schmidt and Prandtl numbers: eddies carry heat and species twice as readily
+/// as momentum, as in jets and plumes (about 0.5 to 0.7; Pope, "Turbulent Flows", ch. 10).
+const TURBULENT_SCHMIDT: f64 = 0.5;
+/// The most of explicit diffusion's stable step taken in each of `Combustion::mix`'s steps.
+const MIX_STABILITY: f64 = 0.4;
 
 /// Conjugate gradients' most iterations for a projection with a solid fuel, and the share of
 /// the divergence it leaves (`Combustion::project_walled`).
@@ -348,6 +353,9 @@ pub struct CombustionParams {
     /// end at their height by the resolved mixing alone since its fuel is given off as fast
     /// as wood's is (`blowing`).
     pub entrainment: f64,
+    /// A share of the mixing by eddies finer than the grid (`Combustion::mix`): 1 for
+    /// Smagorinsky's eddy viscosity, 0 for none.
+    pub subgrid: f64,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
     pub soot_oxidation: f64,
@@ -386,6 +394,7 @@ impl CombustionParams {
             vorticity: 2.5,
             drag: 0.,
             entrainment: 0.,
+            subgrid: 1.,
             soot_formation: 2660.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
@@ -829,6 +838,7 @@ impl Combustion {
         lap(2, &mut timing);
         (self.u, self.v, self.w, self.fuel, self.oxygen, self.heat, self.soot, self.smoke) = (u, v, w, fuel, oxygen, heat, soot, smoke);
         self.texture = texture;
+        let mixed = self.mix(dt);
         let (heat1, fuel1) = (self.heat_content(), self.fuel_volume());
         self.budget.advected += heat1 - heat0;
         self.budget.fuel_advected += fuel1 - fuel0;
@@ -838,8 +848,8 @@ impl Combustion {
         self.budget.injected += heat2 - heat1;
         self.budget.fuel_injected += fuel2 - fuel1;
         let mut expansion = self.react(dt);
-        for (e, i) in expansion.iter_mut().zip(&injected) {
-            *e += i;
+        for ((e, i), m) in expansion.iter_mut().zip(&injected).zip(&mixed) {
+            *e += i + m;
         }
         lap(3, &mut timing);
         self.forces(dt);
@@ -858,6 +868,143 @@ impl Combustion {
         lap(5, &mut timing);
         self.timing = timing;
         self.time += dt;
+    }
+
+    /// Each cell's eddy viscosity, m²/s: Smagorinsky's (C_s Δ)² |S|, |S| = √(2 S:S) from the
+    /// resolved strain at the cells' centres, times `subgrid`; none in a solid fuel.
+    fn eddy_viscosity(&self) -> Vec<f64> {
+        let (nx, ny, nz) = self.params.size;
+        let h = self.params.cell;
+        let scale = self.params.subgrid * (SMAGORINSKY * h).powi(2);
+        let c = Field::new(nx, ny, nz, h, Vector3::zeros());
+        let centre = |i: i64, j: usize, k: i64| {
+            let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
+            let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);
+            Vector3::new(
+                0.5 * (self.u.at(i0, j, k0) + self.u.at(i1, j, k0)),
+                0.5 * (self.v.at(i0, j, k0) + self.v.at(i0, j + 1, k0)),
+                0.5 * (self.w.at(i0, j, k0) + self.w.at(i0, j, k1)),
+            )
+        };
+        (0..nx * ny * nz).into_par_iter().map(|n| {
+            if scale <= 0. || self.solid.get(n) == Some(&true) {
+                return 0.;
+            }
+            let (i, j, k) = c.ijk(n);
+            let (i, k) = (i as i64, k as i64);
+            let (up, down) = ((j + 1).min(ny - 1), j.saturating_sub(1));
+            let ddx = (centre(i + 1, j, k) - centre(i - 1, j, k)) / (2. * h);
+            let ddy = (centre(i, up, k) - centre(i, down, k)) / ((up - down) as f64 * h);
+            let ddz = (centre(i, j, k + 1) - centre(i, j, k - 1)) / (2. * h);
+            let grad = crate::na::Matrix3::from_columns(&[ddx, ddy, ddz]);
+            let s = (grad + grad.transpose()) * 0.5;
+            scale * (2. * s.norm_squared()).sqrt()
+        }).collect()
+    }
+
+    /// The mixing by eddies finer than the grid, over `dt`: as large-eddy simulations model it,
+    /// the momentum diffused by Smagorinsky's eddy viscosity ν_t (`eddy_viscosity`), and heat
+    /// and the species by ν_t over the turbulent Schmidt number, the gas's density weighting
+    /// each face's flux (ρ D ∇Y, ρ c_p D ∇T, at constant pressure ρ T being constant), so none
+    /// is made or lost. The grid resolves a fire's large eddies only coarsely, and its gas mixed
+    /// with the air too little: the flames ran too tall, and the plume above too hot and too
+    /// fast (`plume_of_a_scene` against Heskestad's and McCaffrey's). Returns the expansion of
+    /// the gas heated or cooled, per second (as `react`'s), for the projection.
+    fn mix(&mut self, dt: f64) -> Vec<f64> {
+        let (nx, ny, nz) = self.params.size;
+        let cells = nx * ny * nz;
+        if self.params.subgrid <= 0. {
+            return vec![0.; cells];
+        }
+        let slab = nx * nz;
+        let h = self.params.cell;
+        let nu = self.eddy_viscosity();
+        let solid = |c: usize| self.solid.get(c) == Some(&true);
+        let id = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
+        // Each cell's open neighbours, but solid fuels' and those beyond the ground and top.
+        let neighbours = |c: usize| -> [Option<usize>; 6] {
+            let (i, j, k) = (c % nx, c / slab, (c / nx) % nz);
+            let open = |d: usize| (!solid(d)).then_some(d);
+            [
+                open(id((i + nx - 1) % nx, j, k)), open(id((i + 1) % nx, j, k)),
+                if j > 0 { open(id(i, j - 1, k)) } else { None },
+                if j + 1 < ny { open(id(i, j + 1, k)) } else { None },
+                open(id(i, j, (k + nz - 1) % nz)), open(id(i, j, (k + 1) % nz)),
+            ]
+        };
+        // Scalars: each face's conductance ρ_f D_f / h², shared by both cells, over the cell's
+        // own density for its change.
+        let density: Vec<f64> = self.heat.data.iter().map(|e| AMBIENT / (AMBIENT + e.max(0.))).collect();
+        let links: Vec<[(usize, f64); 6]> = (0..cells).into_par_iter().map(|c| {
+            let mut out = [(c, 0.); 6];
+            if solid(c) {
+                return out;
+            }
+            for (o, d) in out.iter_mut().zip(neighbours(c)) {
+                if let Some(d) = d {
+                    let g = 0.5 * (density[c] + density[d]) * 0.5 * (nu[c] + nu[d]) / TURBULENT_SCHMIDT / (h * h);
+                    *o = (d, g / density[c]);
+                }
+            }
+            out
+        }).collect();
+        let stiffest = links.par_iter().map(|l| l.iter().map(|x| x.1).sum::<f64>()).reduce(|| 0., f64::max);
+        let steps = (stiffest * dt / MIX_STABILITY).ceil().max(1.) as usize;
+        let tau = dt / steps as f64;
+        let diffuse = |f: &mut Field| {
+            for _ in 0..steps {
+                let next: Vec<f64> = (0..cells).into_par_iter().map(|c| {
+                    let x = f.data[c];
+                    x + tau * links[c].iter().map(|&(d, g)| g * (f.data[d] - x)).sum::<f64>()
+                }).collect();
+                f.data = next;
+            }
+        };
+        let before = self.heat.data.clone();
+        for f in [&mut self.fuel, &mut self.oxygen, &mut self.soot, &mut self.smoke, &mut self.heat] {
+            diffuse(f);
+        }
+        let expansion = before.iter().zip(&self.heat.data).map(|(a, b)| (b - a) / dt / (AMBIENT + b.max(0.))).collect();
+        // Momentum: each velocity's Laplacian times the viscosity at its face, the two cells'
+        // either side; free slip at the ground, the top and the solid fuel.
+        let face_nu = |a: usize, b: usize| if solid(a) || solid(b) { 0. } else { 0.5 * (nu[a] + nu[b]) };
+        let stiffest = nu.par_iter().cloned().reduce(|| 0., f64::max) * 6. / (h * h);
+        let steps = (stiffest * dt / MIX_STABILITY).ceil().max(1.) as usize;
+        let tau = dt / steps as f64;
+        // A face's viscosity and its neighbours in its own field (x, y and z, lower then upper).
+        let smooth = |f: &mut Field, axis: usize| {
+            let (sx, sy, sz) = (f.sx, f.sy, f.sz);
+            let fid = |i: usize, j: usize, k: usize| i + sx * (k + sz * j);
+            let rule: Vec<(f64, [Option<usize>; 6])> = (0..f.data.len()).into_par_iter().map(|n| {
+                let (i, j, k) = (n % sx, n / (sx * sz), (n / sx) % sz);
+                let v = match axis {
+                    0 => face_nu(id((i + nx - 1) % nx, j, k), id(i, j, k)),
+                    1 if j == 0 || j == ny => 0.,
+                    1 => face_nu(id(i, j - 1, k), id(i, j, k)),
+                    _ => face_nu(id(i, j, (k + nz - 1) % nz), id(i, j, k)),
+                };
+                (v, [
+                    Some(fid((i + sx - 1) % sx, j, k)), Some(fid((i + 1) % sx, j, k)),
+                    (j > 0).then(|| fid(i, j - 1, k)), (j + 1 < sy).then(|| fid(i, j + 1, k)),
+                    Some(fid(i, j, (k + sz - 1) % sz)), Some(fid(i, j, (k + 1) % sz)),
+                ])
+            }).collect();
+            for _ in 0..steps {
+                let next: Vec<f64> = (0..f.data.len()).into_par_iter().map(|n| {
+                    let (v, near) = &rule[n];
+                    let x = f.data[n];
+                    if *v == 0. {
+                        return x;
+                    }
+                    x + tau * v / (h * h) * near.iter().flatten().map(|&m| f.data[m] - x).sum::<f64>()
+                }).collect();
+                f.data = next;
+            }
+        };
+        smooth(&mut self.u, 0);
+        smooth(&mut self.v, 1);
+        smooth(&mut self.w, 2);
+        expansion
     }
 
     /// No flow into or out of a solid fuel: its cells' faces closed. The projection, by
@@ -1735,6 +1882,27 @@ mod tests {
         }
         let after = mass(&sim);
         assert!((after / before - 1.).abs() < 2e-3, "{} then {}", before, after);
+    }
+
+    /// The eddies finer than the grid spread the fuel and its heat, keeping both: each cell's
+    /// share or temperature times its gas's density, which is its mass (or its heat, ρ T being
+    /// constant at constant pressure) before it expands.
+    #[test]
+    fn test_mixing_keeps_the_fuel_and_heat() {
+        let mut sim = stirred(0.);
+        let density: Vec<f64> = sim.heat.data.iter().map(|e| AMBIENT / (AMBIENT + e.max(0.))).collect();
+        let total = |f: &Field, sim: &Combustion| f.data.iter().zip(&density).zip(&sim.solid)
+            .filter(|(_, s)| !**s).map(|((x, m), _)| x * m).sum::<f64>();
+        let peak = |f: &Field| f.data.iter().cloned().fold(0., f64::max);
+        let (fuel, heat, top) = (total(&sim.fuel, &sim), total(&sim.heat, &sim), peak(&sim.fuel));
+        let expansion = sim.mix(0.05);
+        assert!((total(&sim.fuel, &sim) / fuel - 1.).abs() < 1e-9, "{} then {}", fuel, total(&sim.fuel, &sim));
+        assert!((total(&sim.heat, &sim) / heat - 1.).abs() < 1e-9, "{} then {}", heat, total(&sim.heat, &sim));
+        assert!(peak(&sim.fuel) < top * 0.999, "the blob's peak {} then {}", top, peak(&sim.fuel));
+        // The gas cooled at the blob's middle contracts, and heated about it expands.
+        assert!(expansion.iter().any(|e| *e < 0.) && expansion.iter().any(|e| *e > 0.));
+        let none = Combustion { params: CombustionParams { subgrid: 0., ..sim.params.clone() }, ..stirred(0.) };
+        assert!(none.eddy_viscosity().iter().all(|v| *v == 0.));
     }
 
     #[test]

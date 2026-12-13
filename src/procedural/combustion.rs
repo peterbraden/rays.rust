@@ -2114,6 +2114,9 @@ mod tests {
         // the soot's glow: the render scales the soot to radiate its share of the heat, so this
         // ratio, not either alone, is how dark the smoke over the flames is.
         let mut dark = 0.;
+        // The soot's glow-weighted temperature, and the smoke's thickest optical depth across
+        // the plume at 0.5 m (along x, at 8.7 m²/g).
+        let (mut glowing, mut thickest) = (0., 0.);
         for k in 0..=10 {
             match &cache {
                 Some(dir) => sim = Combustion::cached(p.clone(), 2. + 0.1 * k as f64, Some(dir)),
@@ -2144,11 +2147,20 @@ mod tests {
                 (c + if t < 1000. { s.max(0.) } else { 0. }, g + s.max(0.) * soot_emission(t))
             });
             dark += cold / glow.max(1e-30) / 11.;
+            let weighted: f64 = sim.soot.data.iter().zip(&sim.heat.data).map(|(s, e)| {
+                let t = AMBIENT + e.max(0.);
+                s.max(0.) * soot_emission(t) * t
+            }).sum();
+            glowing += weighted / glow.max(1e-30) / 11.;
+            let j = (0.5 / h) as usize;
+            thickest += (0..nz).map(|kk| (0..nx).map(|i| sim.smoke.data[i + nx * (kk + nz * j)].max(0.)).sum::<f64>() * h * 8.7)
+                .fold(0., f64::max) / 11.;
             println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
         }
         println!("mean {:.3} m, light {:.3e}", heights.iter().sum::<f64>() / heights.len() as f64, lights.iter().sum::<f64>() / lights.len() as f64);
         println!("heat released {:.1} kW", power / 1e3);
         println!("cold soot per glow {:.3e} m³/W", dark);
+        println!("soot's glowing temperature {:.0} K, smoke's optical depth across at 0.5 m {:.2}", glowing, thickest);
         for (r, z) in rises.iter().zip([0.15, 0.3, 0.5]) {
             println!("rise at {:.2} m: mean {:.2} m/s, 90th percentile {:.2}", z, r.0, r.1);
         }

@@ -29,9 +29,11 @@
 //!   (sharp, so the sheet stays thin), mixing by eddies finer than the grid (`mix`:
 //!   Smagorinsky's eddy viscosity, and heat and species by it over a turbulent Schmidt number),
 //!   vorticity confinement for the eddies a coarse grid loses (R. Fedkiw, J. Stam and
-//!   H. W. Jensen, "Visual Simulation of Smoke", SIGGRAPH 2001), and a projection periodic across
-//!   the ground and open at the top, by Fourier modes and a tridiagonal solve up each column
-//!   (as `harris_cumulus`); a sponge round the sides and top returns the air to ambient, so the
+//!   H. W. Jensen, "Visual Simulation of Smoke", SIGGRAPH 2001), and a projection with the gas's
+//!   density varying (∇·(∇φ/ρ), the low-Mach equations', so the pressure draws the heavy air
+//!   in harder than it pushes the flames' light gas) periodic across the ground and open at
+//!   the top, by conjugate gradients preconditioned by Fourier modes and a tridiagonal solve
+//!   up each column (as `harris_cumulus`); a sponge round the sides and top returns the air to ambient, so the
 //!   periodic domain draws fresh air in.
 //!
 //! The simulation is deterministic, and its state at a time can be cached (`cached`), so the

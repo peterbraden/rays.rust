@@ -198,6 +198,30 @@ more), still 1,100 K and at 12 m/s below 2 m. The grid already resolves most of 
 (D*/Δ is about 19 there); what keeps that plume hot is its flame running about twice
 Heskestad's height. `CombustionParams::subgrid` scales it (0 for none).
 
+That was the projection. It took the gas's density as uniform, solving ∇²φ = ∇·u, so the
+pressure that draws air in towards a fire's base pushed the heavy cold air no harder than the
+flames' own gas, four to six times lighter. The low-Mach equations a fire obeys are Du/Dt =
+-∇p/ρ + g (ρ_a - ρ)/ρ, whose buoyancy the simulation already had; their projection is ∇·(∇φ/ρ) =
+∇·u - S, then u -= ∇φ/ρ, each face's 1/ρ from the mean density either side
+(`Combustion::face_weights`). It is solved by conjugate gradients preconditioned by the uniform
+open domain's exact solve (Fourier modes and columns, `poisson`), about a dozen iterations to a
+thousandth of the residual, the solid fuel's faces closed in the same operator. On the paraffin
+ball at 2.5 cm, half a second of each:
+
+| | uniform density | density varying |
+|---|---|---|
+| heat released | 172 kW, steady (rms 8) | 189 kW, puffing (rms 36) |
+| unburned fuel leaving the domain | 10 l/s | 0.4 l/s |
+| plume's rms radius at 1 m, 2 m | 0.12, 0.15 m | 0.19, 0.20 m |
+| centreline excess at 1.4 m, 2.1 m | 1,080, 980 K | 880, 570 K |
+| centreline rise at 1.7 m | 10 m/s, at the 12 m/s cap | 7.6 m/s, under it |
+
+The plume now draws air in, burns its fuel within the flames and puffs; at 2 m it is still
+warmer and faster than Heskestad's (about 200 K and 4 to 5 m/s), at this coarse grid. The
+campfire, whose flames are short, keeps its height and rise (3.7 m/s at 0.5 m, against 3.8)
+and burns the same 51 kW, with about a third less soot glowing. `CombustionParams::
+variable_density` switches it.
+
 The soot the simulation forms burns out at the flames' tips, as most of a flame's does, but a
 wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot yield, Tewarson in
 the SFPE Handbook). So the simulation carries the smoke as a field of its own (`Combustion::smoke`,

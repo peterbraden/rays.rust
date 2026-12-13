@@ -2993,6 +2993,14 @@ pub struct Seam {
     /// one side is a river's water and the other not.
     pub jumps: Vec<(f64, bool, bool)>,
     pub step: f64,
+    /// How many river courses each patch has, finer first.
+    pub courses: (usize, usize),
+    /// The largest jumps: where (the finer patch's coordinates), the heights just inside and
+    /// just outside, and whether each side's cell is the sea.
+    pub worst: Vec<([f64; 2], f64, f64, bool, bool)>,
+    /// At the largest jumps: the large-scale surface (`Relief::base`) and how much is bare,
+    /// steep rock (`Relief::rocky`), inside and outside.
+    pub diag: Vec<([f64; 2], f64, f64, f64, f64)>,
 }
 
 #[cfg(test)]
@@ -3006,6 +3014,7 @@ impl std::fmt::Display for Seam {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let (fs, cs) = self.spacings;
         writeln!(f, "Seam between the {} m patch and the {} m one around it:", fs, cs)?;
+        writeln!(f, "  river courses: {} in the fine patch, {} in the coarse one", self.courses.0, self.courses.1)?;
         let matched: Vec<_> = self.coarse.iter().filter_map(|(c, m)| m.map(|(k, d)| (c, &self.fine[k], d))).collect();
         writeln!(f, "  the coarse patch's rivers crossing the edge: {} ({} in, {} out), {} with a fine river within {} coarse cells",
             self.coarse.len(), self.coarse.iter().filter(|c| c.0.inward).count(), self.coarse.iter().filter(|c| !c.0.inward).count(),
@@ -3048,7 +3057,14 @@ impl std::fmt::Display for Seam {
         writeln!(f, "  the surface across the edge, every {:.0} m:", self.step)?;
         writeln!(f, "    away from rivers: {}", stats(&|x| !x.1))?;
         writeln!(f, "    near rivers:      {}", stats(&|x| x.1))?;
-        writeln!(f, "    water on one side only: {} points", self.jumps.iter().filter(|x| x.2).count())
+        writeln!(f, "    water on one side only: {} points", self.jumps.iter().filter(|x| x.2).count())?;
+        writeln!(f, "  the largest jumps:")?;
+        for (p, a, b, sa, sb) in &self.worst {
+            writeln!(f, "    at [{:.0}, {:.0}]: inside {:.1} m{}, outside {:.1} m{}; base {:.1} / {:.1}, rocky {:.2} / {:.2}", p[0], p[1], a, if *sa { " (sea)" } else { "" }, b, if *sb { " (sea)" } else { "" },
+                self.diag.iter().find(|x| x.0 == *p).map_or(0., |x| x.1), self.diag.iter().find(|x| x.0 == *p).map_or(0., |x| x.2),
+                self.diag.iter().find(|x| x.0 == *p).map_or(0., |x| x.3), self.diag.iter().find(|x| x.0 == *p).map_or(0., |x| x.4))?;
+        }
+        Ok(())
     }
 }
 
@@ -3125,7 +3141,7 @@ impl Relief {
                 }
             }
             use rayon::prelude::*;
-            let jumps = points.par_iter().filter_map(|&(pin, pout)| {
+            let sampled: Vec<Option<(f64, f64, bool, bool, bool, bool)>> = points.par_iter().map(|&(pin, pout)| {
                 let (din, dout) = (patch_dir(&fine.domain, pin), patch_dir(&fine.domain, pout));
                 // Only where the drawing does hand over between these two.
                 let at = |d: &Vector3<f64>| self.layers.iter().position(|l| l.contains(d));
@@ -3134,9 +3150,21 @@ impl Relief {
                 let qout = to_coarse(pout)?;
                 let near = |r: &crate::terrain::rivers::Rivers, q| r.skeleton.nearest(q).is_some_and(|n| n.edge < crate::terrain::rivers::cleared(n.half));
                 let wet = |l: &Layer, q| l.rivers.as_ref().and_then(|r| r.carve.get()?.level(q, min_width)).is_some();
-                Some((h(&din) - h(&dout), near(fr, pin) || near(cr, qout), wet(fine, pin) != wet(coarse, qout)))
+                let sea = |l: &Layer, d: &Vector3<f64>| l.sea[l.domain.cell_at(d)];
+                Some((h(&din), h(&dout), near(fr, pin) || near(cr, qout), wet(fine, pin) != wet(coarse, qout), sea(fine, &din), sea(coarse, &dout)))
             }).collect();
-            seams.push(Seam { spacings: (fine.spacing, coarse.spacing), coarse: coarse_matched, fine: ends, jumps, step });
+            let jumps = sampled.iter().flatten().map(|s| (s.0 - s.1, s.2, s.3)).collect();
+            let mut worst: Vec<([f64; 2], f64, f64, bool, bool)> = points.iter().zip(&sampled)
+                .filter_map(|(p, s)| s.map(|s| (p.0, s.0, s.1, s.4, s.5))).collect();
+            worst.sort_by(|a, b| (b.1 - b.2).abs().total_cmp(&(a.1 - a.2).abs()));
+            worst.truncate(8);
+            let diag = worst.iter().map(|w| {
+                let n = if w.0[0].abs() > w.0[1].abs() { [-w.0[0].signum(), 0.] } else { [0., -w.0[1].signum()] };
+                let (din, dout) = (patch_dir(&fine.domain, [w.0[0] + n[0] * eps, w.0[1] + n[1] * eps]), patch_dir(&fine.domain, [w.0[0] - n[0] * eps, w.0[1] - n[1] * eps]));
+                (w.0, self.base(&din), self.base(&dout), self.rocky(&din, &self.slope(&din)), self.rocky(&dout, &self.slope(&dout)))
+            }).collect();
+            seams.push(Seam { spacings: (fine.spacing, coarse.spacing), coarse: coarse_matched, fine: ends, jumps, step,
+                courses: (fr.courses.len(), cr.courses.len()), worst, diag });
         }
         seams
     }

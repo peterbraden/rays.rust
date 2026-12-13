@@ -825,6 +825,17 @@ impl Relief {
         crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
     }
 
+    /// Whether a river or lake holds water at `d`, where the finest layer draws them: within a
+    /// river's banks as they wander (`Carve::water_at`, a plunge pool's bowl included) or over
+    /// a lake's cells; anywhere without rivers. (`WaterSurface::holds`: the river's strip is
+    /// wider than the river.)
+    pub fn holds_water(&self, d: &Vector3<f64>) -> bool {
+        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return true };
+        let Some(rivers) = l.rivers.as_ref() else { return true };
+        let Some(q) = l.carve_point(d) else { return true };
+        rivers.carve.get().is_some_and(|c| c.water_at(q).is_some()) || rivers.basins.get().is_some_and(|b| b.water_level(q).is_some())
+    }
+
     /// What a fall plunging into the water at `d` makes of it (`Plunge`), from each fall's jet
     /// (`hydraulics::Jet::plunge` and `churn`) in its pool as `Carve::fall_step` scours it
     /// (`Fall::scour_depth`), the water leaving at the river's speed there.

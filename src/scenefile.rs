@@ -4524,6 +4524,7 @@ impl SceneFile {
                     mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
                     attenuation: Box::new(move |_| attenuation),
                     clear: Some(Box::new(move |p| bubbles.clear(p))),
+                    holds: None,
                 }),
                 medium: Box::new(Solid { m: Box::new(water) }),
             }));

@@ -1498,6 +1498,9 @@ pub struct WaterSurface {
     /// The share of light passing a point of the surface unscattered by what is in it (a
     /// stream's bubbles: `stream::StreamWater::clear`); all of it if none.
     pub clear: Option<Box<dyn Fn(&Vector3<f64>) -> f64 + Send + Sync>>,
+    /// Where the water is (`scenery::Relief::holds_water`), if the mesh reaches beyond it:
+    /// hits elsewhere are passed through. All of it if none.
+    pub holds: Option<Box<dyn Fn(&Vector3<f64>) -> bool + Send + Sync>>,
 }
 
 /// The water's attenuation at a point (`WaterSurface`).
@@ -1510,14 +1513,42 @@ impl WaterSurface {
             h
         })
     }
+
+    /// The nearest hit on the water between `min` and `max` along `r`: on the mesh where it
+    /// `holds` water. (A river's strip is drawn wider than the river so its edges tuck under
+    /// the banks; where the ground beside the river drops below its level, as about a fall's
+    /// amphitheatre, that margin hung in the air, black from below, sloping from the lip.)
+    fn hit(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> {
+        use crate::shapes::geometry::Geometry as _;
+        let Some(holds) = &self.holds else { return self.mesh.intersects_range(r, min, max) };
+        let mut from = min;
+        for _ in 0..8 {
+            let h = self.mesh.intersects_range(r, from, max)?;
+            if holds(&h.point) { return Some(h); }
+            from = h.dist + 1e-4 * h.dist.max(1.);
+        }
+        None
+    }
 }
 
 impl crate::shapes::geometry::Geometry for WaterSurface {
-    fn intersects(&self, r: &crate::ray::Ray) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects(r)) }
-    fn intersects_beyond(&self, r: &crate::ray::Ray, min: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects_beyond(r, min)) }
-    fn intersects_range(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects_range(r, min, max)) }
-    fn occludes(&self, r: &crate::ray::Ray, min: f64, max: f64) -> bool { self.mesh.occludes(r, min, max) }
-    fn fast_intersects(&self, r: &crate::ray::Ray) -> bool { self.mesh.fast_intersects(r) }
+    fn intersects(&self, r: &crate::ray::Ray) -> Option<crate::intersection::RawIntersection> {
+        if self.holds.is_none() { return self.up(self.mesh.intersects(r)); }
+        self.up(self.hit(r, 0., f64::INFINITY))
+    }
+    fn intersects_beyond(&self, r: &crate::ray::Ray, min: f64) -> Option<crate::intersection::RawIntersection> {
+        if self.holds.is_none() { return self.up(self.mesh.intersects_beyond(r, min)); }
+        self.up(self.hit(r, min, f64::INFINITY))
+    }
+    fn intersects_range(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.hit(r, min, max)) }
+    fn occludes(&self, r: &crate::ray::Ray, min: f64, max: f64) -> bool {
+        if self.holds.is_none() { return self.mesh.occludes(r, min, max); }
+        self.hit(r, min, max).is_some()
+    }
+    fn fast_intersects(&self, r: &crate::ray::Ray) -> bool {
+        if self.holds.is_none() { return self.mesh.fast_intersects(r); }
+        self.hit(r, 0., f64::INFINITY).is_some()
+    }
     fn bounds(&self) -> crate::shapes::bbox::BBox { self.mesh.bounds() }
     fn primitives(&self) -> u64 { self.mesh.primitives() }
     fn kind(&self) -> &'static str { "river water" }
@@ -1533,7 +1564,7 @@ impl crate::shapes::geometry::Geometry for WaterSurface {
     /// blocked (what is under water is reached through the surface's own shading).
     fn transmittance_color(&self, r: &crate::ray::Ray, min: f64, max: f64) -> crate::color::Color {
         use crate::color::Color;
-        let Some(hit) = self.up(self.mesh.intersects_range(r, min, max)) else { return Color::white() };
+        let Some(hit) = self.up(self.hit(r, min, max)) else { return Color::white() };
         let rd = r.rd.normalize();
         let cos_air = rd.dot(&hit.normal);
         if cos_air <= 0. { return Color::black(); }
@@ -1567,6 +1598,29 @@ pub fn patch_dir(domain: &Domain, p: Point) -> Vector3<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_water_surface_is_only_where_it_holds_water() {
+        use crate::shapes::geometry::Geometry;
+        // A strip 20 m wide at y = 0, the water only on its half x < 0.
+        let mesh = crate::shapes::mesh::SmoothMesh::from_indexed(&[crate::shapes::mesh::IndexedMesh {
+            positions: vec![Vector3::new(-10., 0., -10.), Vector3::new(10., 0., -10.), Vector3::new(10., 0., 10.), Vector3::new(-10., 0., 10.)],
+            normals: vec![], triangles: vec![[0, 2, 1], [0, 3, 2]], texcoords: vec![],
+        }]);
+        let water = WaterSurface { mesh, centre: Vector3::new(0., -100., 0.), attenuation: Box::new(|_| crate::color::Color::black()), clear: None,
+            holds: Some(Box::new(|p| p.x < 0.)) };
+        let down = |x: f64| crate::ray::Ray { ro: Vector3::new(x, 5., 0.), rd: Vector3::new(0., -1., 0.) };
+        assert!(water.intersects(&down(-3.)).is_some_and(|h| (h.dist - 5.).abs() < 1e-9));
+        assert!(water.intersects(&down(3.)).is_none());
+        assert!(!water.occludes(&down(3.), 0., 10.) && water.occludes(&down(-3.), 0., 10.));
+        // A sheet hanging over the water where none is held: passed through to the water.
+        let mesh = crate::shapes::mesh::SmoothMesh::from_indexed(&[0., 2.].map(|y| crate::shapes::mesh::IndexedMesh {
+            positions: vec![Vector3::new(-10., y, -10.), Vector3::new(10., y, -10.), Vector3::new(10., y, 10.), Vector3::new(-10., y, 10.)],
+            normals: vec![], triangles: vec![[0, 2, 1], [0, 3, 2]], texcoords: vec![],
+        }));
+        let water = WaterSurface { holds: Some(Box::new(|p| p.y < 1.)), mesh, ..water };
+        assert!(water.intersects(&down(3.)).is_some_and(|h| h.point.y.abs() < 1e-9));
+    }
 
     fn node(x: f64, z: f64) -> Node { Node { p: [x, z], half: 5., depth: 1., freeboard: 0.5, bed: 0., slope: 1e-3, meanders: false, grain: 0.01, turbidity: 0., froude: 0.3, discharge: 1. } }
 

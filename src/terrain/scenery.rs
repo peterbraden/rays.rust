@@ -2054,7 +2054,13 @@ impl Ground {
             let (x, z) = self.frame.tangent(&d);
             c.local(x, z).is_some_and(|s| s < half)
         });
-        self.layer_at(&d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced))
+        match self.layer_at(&d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced)) {
+            // A bar the falls' spray soaks is wet (`spray`): the pool's banks beside the
+            // fall, and the brink beside the jet, scoured to rock and splashed (drawn as a
+            // dry bar, it stood as a pale slab across the top of the fall).
+            RiverAt::Bar(grain) if self.spray(p) > 0.5 => RiverAt::Bed(grain),
+            r => r,
+        }
     }
 
     /// The shore at `p` (`h` metres above sea level), where the sea's waves wash it, up to the

@@ -358,6 +358,9 @@ pub struct CombustionParams {
     /// A share of the mixing by eddies finer than the grid (`Combustion::mix`): 1 for
     /// Smagorinsky's eddy viscosity, 0 for none.
     pub subgrid: f64,
+    /// Whether the projection takes the gas's density as it is, light where hot
+    /// (`Combustion::project_walled`), or as uniform.
+    pub variable_density: bool,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
     pub soot_oxidation: f64,
@@ -397,6 +400,7 @@ impl CombustionParams {
             drag: 0.,
             entrainment: 0.,
             subgrid: 1.,
+            variable_density: true,
             soot_formation: 2660.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
@@ -1312,12 +1316,43 @@ impl Combustion {
     /// and φ zero above the top, which lets the gas out. With a solid fuel, no flow through its
     /// faces either (`project_walled`).
     fn project(&mut self, target: &[f64]) {
-        if !self.solid.is_empty() {
+        if !self.solid.is_empty() || self.params.variable_density {
             return self.project_walled(target);
         }
         let rhs: Vec<f64> = self.divergence().iter().zip(target).map(|(d, t)| d - t).collect();
         let phi = self.poisson(&rhs);
-        self.subtract_gradient(&phi);
+        self.subtract_gradient(&phi, None);
+    }
+
+    /// Each face's 1/ρ relative to the ambient air's, by the mean of the density either side
+    /// (`variable_density`; 1 without it), and zero where the face is closed by the solid fuel
+    /// or the ground: on the u, v and w faces as the velocities are laid out. The top faces
+    /// take their cell's.
+    fn face_weights(&self) -> [Vec<f64>; 3] {
+        let (nx, ny, nz) = self.params.size;
+        let slab = nx * nz;
+        let varying = self.params.variable_density;
+        let density = |c: usize| if varying { AMBIENT / (AMBIENT + self.heat.data[c].max(0.)) } else { 1. };
+        let solid = |c: usize| self.solid.get(c) == Some(&true);
+        let between = |a: usize, b: usize| if solid(a) || solid(b) { 0. } else { 2. / (density(a) + density(b)) };
+        let id = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
+        let u = (0..self.u.data.len()).into_par_iter().map(|n| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            between(id((i + nx - 1) % nx, j, k), id(i, j, k))
+        }).collect();
+        let w = (0..self.w.data.len()).into_par_iter().map(|n| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            between(id(i, j, (k + nz - 1) % nz), id(i, j, k))
+        }).collect();
+        let v = (0..self.v.data.len()).into_par_iter().map(|n| {
+            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
+            match j {
+                0 => 0.,
+                j if j == ny => { let c = id(i, ny - 1, k); if solid(c) { 0. } else { 1. / density(c) } },
+                j => between(id(i, j - 1, k), id(i, j, k)),
+            }
+        }).collect();
+        [u, v, w]
     }
 
     /// φ where ∇²φ = `rhs`, with the domain's boundaries (`project`) and no walls.
@@ -1347,19 +1382,21 @@ impl Combustion {
         spectrum.into_iter().map(|c| c.re).collect()
     }
 
-    /// Subtracts φ's gradient from the flow on the cells' faces.
-    fn subtract_gradient(&mut self, phi: &[f64]) {
+    /// Subtracts φ's gradient from the flow on the cells' faces, times each face's weight
+    /// (`face_weights`) if given.
+    fn subtract_gradient(&mut self, phi: &[f64], weights: Option<&[Vec<f64>; 3]>) {
+        let weight = |a: usize, n: usize| weights.map_or(1., |w| w[a][n]);
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
         let h = self.params.cell;
         let phi = |i: usize, j: usize, k: usize| phi[i + nx * (k + nz * j)];
         self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            *u -= (phi(i, j, k) - phi((i + nx - 1) % nx, j, k)) / h;
+            *u -= weight(0, n) * (phi(i, j, k) - phi((i + nx - 1) % nx, j, k)) / h;
         });
         self.w.data.par_iter_mut().enumerate().for_each(|(n, w)| {
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            *w -= (phi(i, j, k) - phi(i, j, (k + nz - 1) % nz)) / h;
+            *w -= weight(2, n) * (phi(i, j, k) - phi(i, j, (k + nz - 1) % nz)) / h;
         });
         self.v.data.par_iter_mut().enumerate().for_each(|(n, v)| {
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
@@ -1368,50 +1405,61 @@ impl Combustion {
             }
             // Above the top, φ is minus the top cell's (zero on the top face).
             let above = if j < ny { phi(i, j, k) } else { -phi(i, ny - 1, k) };
-            *v -= (above - phi(i, j - 1, k)) / h;
+            *v -= weight(1, n) * (above - phi(i, j - 1, k)) / h;
         });
     }
 
-    /// ∇·(M ∇φ) at each cell outside the solid fuel, M closing the faces of its cells: the
-    /// Laplacian `project_walled` inverts (zero in the solid).
-    fn walled_laplacian(&self, phi: &[f64]) -> Vec<f64> {
+    /// ∇·(β ∇φ) at each cell outside the solid fuel, β each face's weight (`face_weights`:
+    /// 1/ρ, and zero closing the fuel's faces): the operator `project_walled` inverts (zero in
+    /// the solid).
+    fn walled_laplacian(&self, phi: &[f64], weights: &[Vec<f64>; 3]) -> Vec<f64> {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
         let s = 1. / (self.params.cell * self.params.cell);
+        let [bu, bv, bw] = weights;
         (0..phi.len()).into_par_iter().map(|n| {
-            if self.solid[n] {
+            if self.solid.get(n) == Some(&true) {
                 return 0.;
             }
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
             let here = phi[n];
-            let mut sum = 0.;
-            let mut open = |m: usize| if !self.solid[m] { sum += phi[m] - here; };
-            open((i + 1) % nx + nx * (k + nz * j));
-            open((i + nx - 1) % nx + nx * (k + nz * j));
-            open(i + nx * ((k + 1) % nz + nz * j));
-            open(i + nx * ((k + nz - 1) % nz + nz * j));
+            let ip = (i + 1) % nx + nx * (k + nz * j);
+            let im = (i + nx - 1) % nx + nx * (k + nz * j);
+            let kp = i + nx * ((k + 1) % nz + nz * j);
+            let km = i + nx * ((k + nz - 1) % nz + nz * j);
+            let mut sum = bu[ip] * (phi[ip] - here) + bu[n] * (phi[im] - here)
+                + bw[kp] * (phi[kp] - here) + bw[n] * (phi[km] - here);
             if j > 0 {
-                open(n - slab);
+                sum += bv[n] * (phi[n - slab] - here);
             }
+            // The face above is the v face j + 1, at the cell's own index plus a slab.
             if j + 1 < ny {
-                open(n + slab);
+                sum += bv[n + slab] * (phi[n + slab] - here);
             } else {
                 // φ zero on the top face: minus the top cell's above it.
-                sum -= 2. * here;
+                sum -= 2. * bv[n + slab] * here;
             }
             sum * s
         }).collect()
     }
 
-    /// `project` with the solid fuel's faces closed: φ where ∇·(M ∇φ) = ∇·(M u) - target
-    /// outside the fuel, by conjugate gradients preconditioned by the open domain's exact
-    /// solve (`poisson`), which differs from it only beside the fuel, so a few iterations
-    /// do. Then the flow is M (u - ∇φ): divergence-free (but for `target`) and still at
-    /// the fuel's faces.
+    /// `project` with the solid fuel's faces closed and the gas's density varying: φ where
+    /// ∇·(β ∇φ) = ∇·u - target outside the fuel, β each face's 1/ρ and zero where closed
+    /// (`face_weights`), by conjugate gradients preconditioned by the open, uniform domain's
+    /// exact solve (`poisson`). Then the flow is u - β ∇φ: divergence-free (but for `target`)
+    /// and still at the fuel's faces.
+    ///
+    /// With the density varying, the pressure accelerates light hot gas more than the heavy
+    /// air about it, as it does in a fire (the low-Mach equations: Du/Dt = -∇p/ρ + g (ρ_a -
+    /// ρ)/ρ, whose buoyancy is `forces`'). A projection taking the density as uniform pushed
+    /// the air in towards the flames no harder than the flames' own gas, and they drew in too
+    /// little of it.
     fn project_walled(&mut self, target: &[f64]) {
         self.walls();
         let fluid = |v: &mut Vec<f64>, solid: &[bool]| v.iter_mut().zip(solid).for_each(|(x, s)| if *s { *x = 0. });
-        let dot = |a: &[f64], b: &[f64]| a.par_iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        // Summed in a fixed order, so the simulation is deterministic.
+        let dot = |a: &[f64], b: &[f64]| a.par_chunks(4096).zip(b.par_chunks(4096))
+            .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>()).collect::<Vec<f64>>().iter().sum::<f64>();
         // In -A, positive definite.
         // The wind (added to the flow uniformly, `velocity`) is stopped at the fuel's faces as
         // the flow is, so the flow turns it aside: each cell beside the fuel takes its
@@ -1419,13 +1467,14 @@ impl Combustion {
         let (nx, nz) = (self.params.size.0, self.params.size.2);
         let wind = self.params.wind / self.params.cell;
         let blocked = |n: usize| {
-            if self.solid[n] {
+            if self.solid.get(n) == Some(&true) {
                 return 0.;
             }
             let (i, j, k) = self.fuel.ijk(n);
-            let closed = |i: usize, k: usize| self.solid[self.fuel.idx(i, j, k)] as u8 as f64;
+            let closed = |i: usize, k: usize| self.solid.get(self.fuel.idx(i, j, k)).map_or(0., |s| *s as u8 as f64);
             wind.x * (closed((i + 1) % nx, k) - closed((i + nx - 1) % nx, k)) + wind.z * (closed(i, (k + 1) % nz) - closed(i, (k + nz - 1) % nz))
         };
+        let weights = self.face_weights();
         let mut r: Vec<f64> = self.divergence().iter().zip(target).enumerate().map(|(n, (d, t))| t + blocked(n) - d).collect();
         fluid(&mut r, &self.solid);
         let scale = dot(&r, &r).sqrt();
@@ -1441,7 +1490,7 @@ impl Combustion {
             let mut p = z.clone();
             let mut rz = dot(&r, &z);
             for _ in 0..WALL_ITERATIONS {
-                let ap: Vec<f64> = self.walled_laplacian(&p).into_iter().map(|x| -x).collect();
+                let ap: Vec<f64> = self.walled_laplacian(&p, &weights).into_iter().map(|x| -x).collect();
                 let alpha = rz / dot(&p, &ap);
                 phi.par_iter_mut().zip(&p).for_each(|(f, p)| *f += alpha * p);
                 r.par_iter_mut().zip(&ap).for_each(|(r, a)| *r -= alpha * a);
@@ -1456,7 +1505,7 @@ impl Combustion {
             }
         }
         // -A φ = target - ∇·Mu: A φ = ∇·Mu - target, as `project`'s.
-        self.subtract_gradient(&phi);
+        self.subtract_gradient(&phi, Some(&weights));
         self.walls();
     }
 
@@ -1923,6 +1972,29 @@ mod tests {
         assert!(worst < 1e-8, "{}", worst);
     }
 
+    /// With the gas's density varying, hot by a factor of four in a blob beside the ball, the
+    /// projection still gives the divergence asked: its conjugate gradients converge though
+    /// their preconditioner takes the density as uniform.
+    #[test]
+    fn test_projection_with_the_density_varying() {
+        let hot = |variable_density: bool| {
+            let mut sim = stirred(0.);
+            sim.heat.data.iter_mut().for_each(|e| *e *= 1000. / 900.);
+            sim.params.variable_density = variable_density;
+            sim
+        };
+        let (mut sim, mut uniform) = (hot(true), hot(false));
+        let cells = sim.fuel.data.len();
+        let target: Vec<f64> = (0..cells).map(|n| if sim.heat.data[n] > 100. { 5. } else { 0. }).collect();
+        sim.project(&target);
+        uniform.project(&target);
+        // The same divergence as the uniform projection's (which beside the ball is the
+        // target's less the wind's through its faces).
+        let worst = sim.divergence().iter().zip(&uniform.divergence()).zip(&sim.solid).filter(|(_, s)| !**s)
+            .map(|((d, t), _)| (d - t).abs()).fold(0., f64::max);
+        assert!(worst < 0.05, "{}", worst);
+    }
+
     #[test]
     fn test_a_fire_burns_in_a_sheet_and_rises() {
         let mut sim = Combustion::new(small());
@@ -2232,6 +2304,7 @@ mod tests {
             p.drag = num("drag", p.drag);
             p.entrainment = num("entrainment", p.entrainment);
             p.subgrid = num("subgrid", p.subgrid);
+            p.variable_density = o["variable_density"].as_bool().unwrap_or(p.variable_density);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

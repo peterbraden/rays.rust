@@ -1486,12 +1486,16 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             let (mx, mh) = (f.jet.speed * f.jet.time_to(h / 2.), f.top - h / 2.);
             // A viewpoint that sees the fall's middle over the relief: downstream first, then
             // round to either side, near then farther.
-            let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
+            // (The surface, water included, which the report's heights are above: by the bed
+            // alone a viewpoint in the pool stood under its water.)
+            let ground = |q: crate::terrain::channel::Point| relief.surface(&patch_dir(&l.domain, q));
+            let dry = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.surface(&d) <= relief.height(&d, &relief.slope(&d), 1.) + 0.05 };
             let candidates = [3. * h + 60., 6. * h + 150.].into_iter().flat_map(|r| [0., 30., -30., 60., -60., 90., -90., 120., -120.].map(|deg: f64| (r, deg.to_radians())));
             let candidates: Vec<(f64, f64)> = candidates.collect();
             let at_ground = |(r, a): (f64, f64)| { let q = f.point(mx + r * a.cos(), r * a.sin()); frame.to_scene(&patch_dir(&l.domain, q), ground(q) + 2.) };
             let from = candidates.iter().copied().filter_map(|(r, a)| {
                 let q = f.point(mx + r * a.cos(), r * a.sin());
+                if !dry(q) { return None; }
                 let eye = ground(q) + 2.;
                 let clear = (1..40).all(|k| {
                     let t = k as f64 / 40.;

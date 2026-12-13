@@ -165,6 +165,7 @@ pub mod procedural {
     pub mod cumulonimbus;
     pub mod fractus;
     pub mod plume;
+    pub mod smoke;
     pub mod arcus;
     pub mod lightning;
     pub mod valley_fog;

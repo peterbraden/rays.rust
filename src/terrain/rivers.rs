@@ -597,7 +597,20 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
         // river's carving cut the lip away, and the tributary ran down its valley side); the
         // stretch between is the fall's pool, an inlet of the main river.
         let main = courses[d].nodes[j];
-        let setback = main.half * (1. + 2. * FLOODPLAIN) + 2. + (drop - main.freeboard).max(0.) / VALLEY_SIDE;
+        let plain = main.half * (1. + 2. * FLOODPLAIN) + 2.;
+        let setback = plain + (drop - main.freeboard).max(0.) / VALLEY_SIDE;
+        // A tributary hanging so high over a broad valley that its lip would stand far up the
+        // valley's side comes down that side instead, as steep rapids: its levels the side's,
+        // from the floodplain's edge up to where they meet its own. (As a fall, its pool, an
+        // inlet at the main river's level, was a slot kilometres long and hundreds of metres
+        // deep up the tributary, and the falls already found along it hung in the air.)
+        if setback > plain + HANGING {
+            for i in 0..n {
+                let side = foot + main.freeboard + (back[i] - plain).max(0.) * VALLEY_SIDE;
+                levels[k][i] = levels[k][i].min(side);
+            }
+            continue;
+        }
         let Some(lip) = (0..n).rev().find(|&i| back[i] >= setback) else { continue };
         // The lip and the stretch beyond it are river, not lake (whose levels mean nothing).
         if kind[k][lip..].iter().any(|&x| x != Kind::River) || levels[k][lip] - foot < FALL { continue; }
@@ -614,8 +627,16 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
             crest: CrestNoise::new(fall_seed(node.p)),
         });
     }
+    // Only the falls whose lips still stand at their tops: a confluence's pool or a
+    // tributary's descent of the valley side lowers the levels along a stretch, and falls
+    // found there before no longer are.
+    out.retain(|f| (levels[f.course][f.lip] - f.top).abs() < 1e-6);
     out
 }
+
+/// How far up a main valley's side a confluence's fall's lip may stand beyond the floodplain,
+/// metres (a model choice): farther, the tributary runs down the valley's side.
+const HANGING: f64 = 100.;
 
 /// A river vertex with its level, and how far below the drawn ground that is; or in a lake.
 /// With how far it is along its course, metres, and how many pool-riffle sequences
@@ -1555,6 +1576,29 @@ mod tests {
         assert_eq!(l[1], vec![9., 7., 7.]);
         // The main stem starts no higher than the lower tributary arrives.
         assert_eq!(l[2], vec![7., 6., 6.]);
+    }
+
+    #[test]
+    fn test_a_tributary_hanging_high_over_a_broad_valley_runs_down_its_side() {
+        // A tributary 1 km long, with a fall of its own 300 m from its end, arriving 400 m
+        // above a river 5 m wide: its lip would stand 800 m up the valley's side.
+        let pts: Vec<(f64, f64)> = (0..=1000).map(|x| (x as f64, 0.)).collect();
+        let high = course(1, 9, 1., &pts);
+        let main = course(9, 20, 5., &[(1000., 0.), (1100., 0.)]);
+        let mut levels = vec![(0..=1000).map(|i| if i < 700 { 520. } else { 500. }).collect::<Vec<f64>>(), vec![100., 99.]];
+        let mut kind = vec![vec![Kind::River; 1001], vec![Kind::River; 2]];
+        let courses = [high, main];
+        let f = falls(&courses, &mut levels, &mut kind);
+        // No fall into a pool kilometres long, nor the knickpoint along the stretch it would have
+        // flooded: the tributary comes down the valley's side, never below its foot plus the
+        // freeboard, its levels never rising downstream.
+        assert!(f.iter().all(|f| (levels[f.course][f.lip] - f.top).abs() < 1e-9), "{:?}", f.iter().map(|f| (f.lip, f.top)).collect::<Vec<_>>());
+        assert!(f.iter().all(|f| f.top - f.foot < 100.), "{:?}", f.iter().map(|f| f.top - f.foot).collect::<Vec<_>>());
+        let l = &levels[0];
+        assert!(l.windows(2).all(|w| w[1] <= w[0] + 1e-9));
+        let m = courses[1].nodes[0];
+        assert!(l[1000] >= 100. + m.freeboard - 1e-9 && l[1000] < 110., "{}", l[1000]);
+        assert!(l[900] > l[1000] + 30., "{} {}", l[900], l[1000]);
     }
 
     #[test]

@@ -4041,3 +4041,62 @@ Each: what is known, why it matters, and a suggestion. All pending a decision.
   from the deployed page, which needs the allowed origins decided.
 - Whether a resumed render must be bit-identical (bugs 3, 6) or only statistically the same;
   the documentation promises the first.
+
+## 29. Fluids: one solver for smoke, fog and water (December 2026)
+
+Status: steps 1 and 2 built (`src/fluid/`); the rest is a plan. Goal: whatever in a scene moves
+as a fluid (smoke from a stack, fog draining down a valley, water in a channel) simulated by
+one incompressible solver, fast enough to run at render time, its results handed to the
+renderer as media or surfaces.
+
+### Known: what exists
+
+- The cumulus (`procedural::harris_cumulus`): Stam's stable fluids, Boussinesq, on a periodic
+  MAC grid, with MacCormack advection, vorticity confinement, Smagorinsky diffusion and an
+  exact FFT and tridiagonal projection. It was the only Navier-Stokes solver, written into the
+  cloud's thermodynamics.
+- Everything else that flows is drawn, not simulated: the cottage's smoke is an `expr` plume,
+  lava lakes' plumes follow Briggs' plume rise, valley fog fills to a level, rivers follow
+  hydraulics' closed forms, and the breaker is two-dimensional potential flow by boundary
+  elements.
+- The renderer takes a voxel grid of density as a medium (`volume::grid`: delta tracking with
+  a majorant grid), which is how a simulation's smoke or fog will reach a picture.
+
+### Done
+
+1. **The flow, pulled out** (`src/fluid/`: `Field`, `Flow`, `pressure`): the grid, advection,
+   confinement, eddy viscosity, forces and projection, shared; `CloudSimulation` keeps its
+   thermodynamics and drives a `Flow`. Its state is unchanged bit for bit (the ignored
+   `write_reference_state` writes a short simulation's state to compare across changes).
+2. **Walls, open sides and solid cells** (`flow::Sides`, `Flow::set_solid`), and the
+   projection around them by multigrid-preconditioned conjugate gradients
+   (`pressure::Poisson`, after McAdams, Sifakis and Teran 2010): 15 to 20 iterations whatever
+   the grid's size, 64³ in 0.2 s and 128³ in 1.3 s on four cores (`measure_projection`);
+   deterministic whatever the threads.
+
+### Next
+
+3. **Smoke** (`"smoke"`): a source of heat and soot (a chimney, a fire, the lava lakes'
+   plumes) in a box of open air over the scene's solids, buoyancy from temperature, soot
+   advected and dissipating; simulated to the scene's `time` and cached by key as the cumulus
+   is; its soot handed to the renderer as a voxel-grid medium (absorbing, its temperature as
+   blackbody emission for fire). Test against a plume's rise and spread (Morton, Taylor and
+   Turner's entrainment: the plume's radius grows as 6α/5 times its height).
+4. **Fog that drains**: cold air over the landscape's ground (solid below the surface),
+   heavier than the air above, flowing downhill and pooling, its saturation and droplets as
+   `boundary_layer`'s; the `valley_fog` object's pools then found by simulation rather than
+   filled to a level.
+5. **Speed**: f32 fields, buffers reused rather than allocated each step, trilinear transfers
+   in the multigrid, and then the solver as kernels on the GPU (the projection's sweeps,
+   advection and forces are all stencils). The bar: a 128³ step in well under a second.
+6. **Water**: a free surface, a level set or FLIP particles (Zhu and Bridson 2005) with the
+   cells above the surface open, for water in channels, over weirs and down falls where the
+   heightfields of section 24 can't go. A narrow band of FLIP about the surface keeps it
+   affordable (Ferstl et al. 2016).
+
+### Open questions
+
+- Whether smoke and fog simulate on the CPU at scene load (as the cumulus does, cached), or on
+  the GPU when there is one.
+- Saved simulations resume identically only if they keep the projection's potential
+  (`Flow::potential`), which iterative solves start from.

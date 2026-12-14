@@ -1844,6 +1844,19 @@ mod tests {
         let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
         let (relief, _) = drawn_relief(&o, &params, &p, layers, &planet, climate, &frame, finest);
         println!("{}, detail to {} m:", path, local);
+        // A profile along a line of the scene (`RAYS_PROFILE`: x0,z0,x1,z1): the large-scale
+        // surface, the ground before and after rivers' channels are carved, and which patch counts most.
+        if let Some(v) = std::env::var("RAYS_PROFILE").ok().map(|s| s.split(',').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<f64>>()) {
+            for k in 0..=60 {
+                let u = k as f64 / 60.;
+                let (x, z) = (v[0] + (v[2] - v[0]) * u, v[1] + (v[3] - v[1]) * u);
+                let (d, _) = frame.on_planet(&Vector3::new(x, 0., z));
+                let slope = relief.slope(&d);
+                println!("  profile [{:.0}, {:.0}]: base {:.1}, uncarved {:.1}, carved {:.1}, river {:?}",
+                    x, z, relief.base(&d), relief.uncarved(&d, &slope, local), relief.height(&d, &slope, local),
+                    relief.river_at(&d).map(|r| (r.0.half.round(), r.0.discharge.round())));
+            }
+        }
         for seam in relief.river_seams(local, p.min_river_width) {
             println!("{}", seam);
             // Where the largest jumps are in the scene, to look at them.

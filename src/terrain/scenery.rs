@@ -558,6 +558,16 @@ pub(crate) struct Exposure {
     pub uphill: Vector3<f64>,
 }
 
+/// How far beyond a river's edge, metres, the valley floor at its simulation's bed fades back
+/// into the drawn surface (`Relief::base`), for a river of half width `half` on a layer of
+/// cells `spacing` apart: a cell, but within the distance rivers are looked for
+/// (`rivers::CLEAR`, `Skeleton::nearest`). A coarse layer's cell is kilometres, and its floor,
+/// cut off where the nearest river was no longer found, stood hundreds of metres below the
+/// ground there in a wall along each side of the valley.
+fn floor_reach(half: f64, spacing: f64) -> f64 {
+    spacing.min(0.9 * crate::terrain::rivers::CLEAR - half).max(0.1 * crate::terrain::rivers::CLEAR)
+}
+
 /// The layers that count at `d`, finest first, each with its share of the surface there: as
 /// the heights are blended (`Relief::splined`), each its weight times what the finer ones left.
 /// The shares add up to one where the globe is among the layers.
@@ -836,7 +846,7 @@ impl Relief {
         let mut pull = 0.;
         for (w, l) in shares(&self.layers, d) {
             let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) else { continue };
-            pull += w * (1. - smoothstep(n.half, n.half + l.spacing, n.centre)) * (n.bed - h);
+            pull += w * (1. - smoothstep(n.half, n.half + floor_reach(n.half, l.spacing), n.centre)) * (n.bed - h);
         }
         h + pull
     }

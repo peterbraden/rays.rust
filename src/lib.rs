@@ -165,6 +165,7 @@ pub mod procedural {
     pub mod cumulonimbus;
     pub mod fractus;
     pub mod plume;
+    pub mod smoke;
     pub mod arcus;
     pub mod lightning;
     pub mod valley_fog;
@@ -172,6 +173,7 @@ pub mod procedural {
     pub mod harris_cumulus;
     pub mod space;
 }
+pub mod fluid;
 pub mod participatingmedia;
 pub mod noise;
 pub mod patterns;

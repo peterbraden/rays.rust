@@ -458,8 +458,12 @@ const JOINT_SPACING: f64 = 1.5;
 
 /// The block of a face's jointed rock that `q` (patch coordinates) is in, as a number in 0 to 1:
 /// Voronoi cells about points jittered on a grid `size` metres across, so the joints run every
-/// way; blended across a joint over a twentieth of the cell, so the ground stays continuous.
-fn joint_blocks(q: Point, size: f64) -> f64 {
+/// way; blended across a joint over a twentieth of the cell, so the ground stays continuous,
+/// and over at least `blur` metres either side of it: two of the spacings of the mesh drawing
+/// it (`Carve::carved`). (Blended over a fifth of a metre, a joint was a step a couple of
+/// metres high within one cell of the mesh about it, which drew it as a comb of teeth a cell
+/// wide wherever the joint ran across the grid.)
+fn joint_blocks(q: Point, size: f64, blur: f64) -> f64 {
     let (u, v) = (q[0] / size, q[1] / size);
     let (iu, iv) = (u.floor() as i64, v.floor() as i64);
     let (mut f1, mut f2, mut id1, mut id2) = (f64::MAX, f64::MAX, 0., 0.);
@@ -471,7 +475,8 @@ fn joint_blocks(q: Point, size: f64) -> f64 {
             if d < f1 { (f2, id2, f1, id1) = (f1, id1, d, h(2)); } else if d < f2 { (f2, id2) = (d, h(2)); }
         }
     }
-    let w = 0.5 * smoothstep(0., 0.05, f2 - f1);
+    // (f2 - f1 is about twice the distance from the joint, in cells.)
+    let w = 0.5 * smoothstep(0., (0.05f64).max(2. * blur / size), f2 - f1);
     (0.5 + w) * id1 + (0.5 - w) * id2
 }
 
@@ -1077,7 +1082,7 @@ impl Carve {
         let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
         // Jointed into blocks, each weathered back its own way (`joint_blocks`), where the
         // face is dry.
-        let blocks = JOINT_SETBACK * bed / FACE * (joint_blocks(q, JOINT_SPACING * bed) - 0.5) * dry;
+        let blocks = JOINT_SETBACK * bed / FACE * (joint_blocks(q, JOINT_SPACING * bed, 2. * widen) - 0.5) * dry;
         let drop = |rough: f64| {
             let across = (ahead - line(r) - rough - blocks) / (1. + slope * slope).sqrt();
             // Down the face in beds: each a near vertical riser and a ledge, the beds' edges

@@ -1826,6 +1826,12 @@ mod tests {
         println!("{}, detail to {} m:", path, local);
         for seam in relief.river_seams(local, p.min_river_width) {
             println!("{}", seam);
+            // Where the largest jumps are in the scene, to look at them.
+            let Some(l) = relief.layers.iter().find(|l| l.spacing == seam.spacings.0) else { continue };
+            for (q, inside, ..) in &seam.worst {
+                let at = frame.to_scene(&crate::terrain::rivers::patch_dir(&l.domain, *q), *inside);
+                println!("    [{:.0}, {:.0}] is at scene [{:.0}, {:.0}, {:.0}]", q[0], q[1], at.x, at.y, at.z);
+            }
         }
     }
 

@@ -6096,6 +6096,13 @@
           "min": 0
         },
         {
+          "name": "courant",
+          "kind": "number",
+          "default": 2,
+          "doc": "How many cells the fastest air may cross in a time step: larger is quicker, smaller follows the flow's turns more closely.",
+          "min": 0.1
+        },
+        {
           "name": "seed",
           "kind": "integer",
           "default": 0,

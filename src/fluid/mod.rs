@@ -1,8 +1,8 @@
 //! # Fluids
 //!
 //! Incompressible flow on a grid, for whatever in a scene is simulated rather than drawn: the
-//! air a cumulus grows in (`procedural::harris_cumulus`, the first user), and to come, smoke
-//! from a chimney, fog draining down a valley, and water.
+//! air a cumulus grows in (`procedural::harris_cumulus`, the first user), smoke from a chimney
+//! (`procedural::smoke`), and to come, fog draining down a valley, and water.
 //!
 //! The method is J. Stam's "Stable Fluids" (SIGGRAPH 1999) as graphics has refined it since
 //! (R. Bridson, "Fluid Simulation for Computer Graphics", 2nd ed., 2015, is the reference for
@@ -26,8 +26,12 @@
 //!   and without iterating where the box is periodic across with walls above and below and
 //!   nothing solid in it (an FFT across and a tridiagonal solve up each column); otherwise by
 //!   conjugate gradients preconditioned with a multigrid V-cycle (`pressure::Poisson`), in some
-//!   fifteen to twenty iterations whatever the grid's size: 64³ in 0.2 s, 128³ in 1.3 s on
-//!   four cores (`measure_projection`).
+//!   seven to twelve iterations whatever the grid's size: 64³ in 0.06 s, 128³ in 0.35 s on
+//!   four cores (`measure_projection`, `pressure::tests::measure_multigrid`).
+//!
+//! Advection is most of a step's work: each point's path traced back and forth through the
+//! flow, which fields stored at the same points share (`Flow::advect_all`). Steps may carry the
+//! fastest air across more than a cell (`Flow::stable_step`'s `courant`): the smoke takes two.
 //!
 //! What a simulation adds (heat, water, smoke, the forces they make) is its own: it holds a
 //! `Flow` and its scalar `Field`s, and each step advects them with the flow, applies its
@@ -37,8 +41,9 @@
 //!
 //! Smoke and fog need simulations of their own over this (a source of heat and soot; cold air
 //! over the scene's ground), handing their density to the renderer as a voxel grid
-//! (`volume::grid`). Water needs a free surface (a level set, or FLIP particles, with the
-//! surface's cells open). Speed is next: f32, and the GPU's kernels.
+//! (`volume::grid`); smoke has one (`procedural::smoke`). Water needs a free surface (a level
+//! set, or FLIP particles, with the surface's cells open). For more speed: f32, and the GPU's
+//! kernels.
 
 pub mod flow;
 pub mod grid;

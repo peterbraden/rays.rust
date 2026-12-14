@@ -229,33 +229,68 @@ impl Flow {
     /// forward, one back, and half the round trip's error corrected, clamped to the values
     /// the forward step interpolated between (so no new extremes).
     pub fn advect(&self, f: &Field, dt: f64) -> Field {
-        self.advect_where(f, dt, |_| false)
+        self.advect_where(&[f], dt, |_| false).pop().unwrap()
     }
 
-    /// As `advect`, the values where `fixed` held at zero.
-    fn advect_where(&self, f: &Field, dt: f64, fixed: impl Fn(usize) -> bool + Sync) -> Field {
-        let mut forward = f.clone();
-        let mut bounds = vec![(0., 0.); f.data.len()];
-        forward.data.par_iter_mut().zip(bounds.par_iter_mut()).enumerate().for_each(|(n, (out, b))| {
-            if fixed(n) {
-                *out = 0.;
-                *b = (0., 0.);
-                return;
+    /// Several fields carried along the flow for `dt`, as by `advect`; fields stored at the same
+    /// points share the paths traced back and forth from them, most of the work.
+    pub fn advect_all(&self, fields: &[&Field], dt: f64) -> Vec<Field> {
+        let mut out: Vec<Option<Field>> = vec![None; fields.len()];
+        let mut done = vec![false; fields.len()];
+        for a in 0..fields.len() {
+            if done[a] {
+                continue;
             }
-            let (value, lo, hi) = f.sample_bounded(&self.trace(&f.position(n), dt));
-            *out = value;
-            *b = (lo, hi);
-        });
-        let mut result = forward.clone();
-        result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
-            if fixed(n) {
-                return;
+            let group: Vec<usize> = (a..fields.len()).filter(|&b| !done[b] && same_points(fields[a], fields[b])).collect();
+            let advected = self.advect_where(&group.iter().map(|&b| fields[b]).collect::<Vec<_>>(), dt, |_| false);
+            for (b, f) in group.into_iter().zip(advected) {
+                done[b] = true;
+                out[b] = Some(f);
             }
-            let back = forward.sample(&self.trace(&f.position(n), -dt));
-            let (lo, hi) = bounds[n];
-            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
-        });
-        result
+        }
+        out.into_iter().map(|f| f.unwrap()).collect()
+    }
+
+    /// As `advect_all` for fields all stored at the same points, the values where `fixed` held
+    /// at zero.
+    fn advect_where(&self, fields: &[&Field], dt: f64, fixed: impl Fn(usize) -> bool + Sync) -> Vec<Field> {
+        let f = fields[0];
+        let count = f.data.len();
+        // Where each point's fluid was dt ago, and where it will be dt on.
+        let (from, to): (Vec<Vector3<f64>>, Vec<Vector3<f64>>) = (0..count).into_par_iter().map(|n| {
+            if fixed(n) {
+                return (Vector3::zeros(), Vector3::zeros());
+            }
+            let p = f.position(n);
+            // Both traces start with the velocity here: as `trace`, it found once.
+            let v = self.velocity(&p);
+            let along = |dt: f64| p - self.velocity(&(p - v * (0.5 * dt))) * dt;
+            (along(dt), along(-dt))
+        }).unzip();
+        fields.par_iter().map(|f| {
+            let mut forward = (*f).clone();
+            let mut bounds = vec![(0., 0.); count];
+            forward.data.par_iter_mut().zip(bounds.par_iter_mut()).enumerate().for_each(|(n, (out, b))| {
+                if fixed(n) {
+                    *out = 0.;
+                    *b = (0., 0.);
+                    return;
+                }
+                let (value, lo, hi) = f.sample_bounded(&from[n]);
+                *out = value;
+                *b = (lo, hi);
+            });
+            let mut result = forward.clone();
+            result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
+                if fixed(n) {
+                    return;
+                }
+                let back = forward.sample(&to[n]);
+                let (lo, hi) = bounds[n];
+                *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+            });
+            result
+        }).collect()
     }
 
     /// The velocities carried along by themselves for `dt` (to be set with `set_velocity` once
@@ -263,7 +298,7 @@ impl Flow {
     pub fn advected_velocity(&self, dt: f64) -> (Field, Field, Field) {
         let along = |a: usize| {
             let f = self.component(a);
-            self.advect_where(f, dt, |n| self.held(a, f.ijk(n)))
+            self.advect_where(&[f], dt, |n| self.held(a, f.ijk(n))).pop().unwrap()
         };
         (along(0), along(1), along(2))
     }
@@ -509,14 +544,21 @@ impl Flow {
         }).collect()
     }
 
-    /// A step short enough that nothing crosses more than a cell, and no longer than `max_step`.
-    pub fn stable_step(&self, max_step: f64) -> f64 {
+    /// A step in which nothing crosses more than `courant` cells, and no longer than
+    /// `max_step`. The advection is stable at any step (MacCormack's, clamped), but the further
+    /// a step carries the fluid the less the paths traced through it follow its turns.
+    pub fn stable_step(&self, max_step: f64, courant: f64) -> f64 {
         let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
         let speed = (fastest(&self.u) + self.wind.x.abs())
             .max(fastest(&self.v))
             .max(fastest(&self.w) + self.wind.y.abs());
-        max_step.min(self.cell / speed.max(1e-9))
+        max_step.min(courant * self.cell / speed.max(1e-9))
     }
+}
+
+/// Whether two fields' values are at the same points.
+fn same_points(a: &Field, b: &Field) -> bool {
+    (a.sx, a.sy, a.sz, a.h, a.offset, a.periodic) == (b.sx, b.sy, b.sz, b.h, b.offset, b.periodic)
 }
 
 /// |S|² = 2 S_ij S_ij from the velocity gradient g[a][b] = d u_b / d x_a.

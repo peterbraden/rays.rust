@@ -2697,7 +2697,8 @@ impl SceneFile {
     /// other side. `solids` are boxes (`[{"min", "max"}]`, scene coordinates) the smoke goes
     /// around; `wind` ([x, z] m/s) carries it; `vorticity` (confinement, 0.2), `mixing` (the
     /// eddy diffusivity of heat and soot over the eddy viscosity, 1.4), `dissipation` and
-    /// `cooling` (1/s), `soot_weight`, `max_step` (s) and `seed` set the simulation, run for
+    /// `cooling` (1/s), `soot_weight`, `max_step` (s), `courant` (cells the fastest air crosses
+    /// in a step) and `seed` set the simulation, run for
     /// `time` seconds and kept in `cache` as the cumulus's are.
     ///
     /// For rendering, a voxel-grid medium of the soot: `density` (extinction per metre where the
@@ -2721,6 +2722,7 @@ impl SceneFile {
         p.cooling = num("cooling", p.cooling).max(0.);
         p.mixing = num("mixing", p.mixing).max(0.);
         p.max_step = num("max_step", p.max_step).max(1e-4);
+        p.courant = num("courant", p.courant).max(0.1);
         p.seed = SceneFile::parse_seed(o).unwrap_or(0);
         let s = &o["source"];
         let d = p.source;

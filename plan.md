@@ -4044,7 +4044,8 @@ Each: what is known, why it matters, and a suggestion. All pending a decision.
 
 ## 29. Fluids: one solver for smoke, fog and water (December 2026)
 
-Status: steps 1 and 2 built (`src/fluid/`); the rest is a plan. Goal: whatever in a scene moves
+Status: steps 1 to 3 built (`src/fluid/`, `procedural::smoke`) and step 5 begun; the rest is a
+plan. Goal: whatever in a scene moves
 as a fluid (smoke from a stack, fog draining down a valley, water in a channel) simulated by
 one incompressible solver, fast enough to run at render time, its results handed to the
 renderer as media or surfaces.
@@ -4070,25 +4071,35 @@ renderer as media or surfaces.
    `write_reference_state` writes a short simulation's state to compare across changes).
 2. **Walls, open sides and solid cells** (`flow::Sides`, `Flow::set_solid`), and the
    projection around them by multigrid-preconditioned conjugate gradients
-   (`pressure::Poisson`, after McAdams, Sifakis and Teran 2010): 15 to 20 iterations whatever
-   the grid's size, 64³ in 0.2 s and 128³ in 1.3 s on four cores (`measure_projection`);
+   (`pressure::Poisson`, after McAdams, Sifakis and Teran 2010): 7 to 12 iterations whatever
+   the grid's size, 64³ in 0.06 s and 128³ in 0.35 s on four cores (`measure_projection`);
    deterministic whatever the threads.
+3. **Smoke** (`"smoke"`, `procedural::smoke`): a source of heat and soot in a box of open air
+   over the scene's solids, buoyancy from temperature, a wind kept at the sides; simulated to
+   the scene's `time` and cached by key as the cumulus is; its soot handed to the renderer as a
+   voxel-grid medium, its temperature as blackbody emission for fire. The grid alone leaves the
+   plume laminar (spreading 0.03 a metre up); a Prandtl mixing length growing with the distance
+   from the source makes it spread as Papanicolaou and List measured (0.11).
+
+### Begun
+
+5. **Speed**, first round: the multigrid's sweeps in place and fused with the restriction, two
+   a level (half the iterations), scratch kept across a solve, small grids on one thread (128³
+   projected 3.7 times faster); the paths traced through the flow shared by the fields stored
+   at the same points, and by each point's two traces (the cumulus unchanged bit for bit); the
+   smoke's steps two cells long (`courant`). A 20 s chimney on 64 x 80 x 32 cells: 77 s to
+   21 s. Still to do: f32 fields, the first stage of each trace from the grid's own values
+   rather than interpolated, and the GPU.
 
 ### Next
 
-3. **Smoke** (`"smoke"`): a source of heat and soot (a chimney, a fire, the lava lakes'
-   plumes) in a box of open air over the scene's solids, buoyancy from temperature, soot
-   advected and dissipating; simulated to the scene's `time` and cached by key as the cumulus
-   is; its soot handed to the renderer as a voxel-grid medium (absorbing, its temperature as
-   blackbody emission for fire). Test against a plume's rise and spread (Morton, Taylor and
-   Turner's entrainment: the plume's radius grows as 6α/5 times its height).
 4. **Fog that drains**: cold air over the landscape's ground (solid below the surface),
    heavier than the air above, flowing downhill and pooling, its saturation and droplets as
    `boundary_layer`'s; the `valley_fog` object's pools then found by simulation rather than
    filled to a level.
-5. **Speed**: f32 fields, buffers reused rather than allocated each step, trilinear transfers
-   in the multigrid, and then the solver as kernels on the GPU (the projection's sweeps,
-   advection and forces are all stencils). The bar: a 128³ step in well under a second.
+5. **Speed**, the rest: f32 fields, and then the solver as kernels on the GPU (the
+   projection's sweeps, advection and forces are all stencils). The bar: a 128³ step in well
+   under a second.
 6. **Water**: a free surface, a level set or FLIP particles (Zhu and Bridson 2005) with the
    cells above the surface open, for water in channels, over weirs and down falls where the
    heightfields of section 24 can't go. A narrow band of FLIP about the surface keeps it

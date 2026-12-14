@@ -82,8 +82,16 @@ impl Field {
         let (y0, fy) = corner(g.y, self.sy, false);
         let (z0, fz) = corner(g.z, self.sz, self.periodic[2]);
         let y0 = y0 as usize;
-        let c = |dx: i64, dy: usize, dz: i64| self.wrapped(x0 + dx, y0 + dy, z0 + dz);
-        let v = [c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1)];
+        let v = if x0 >= 0 && z0 >= 0 && (x0 as usize) + 1 < self.sx && (z0 as usize) + 1 < self.sz {
+            // Clear of the wrapped edges: the eight by strides.
+            let (sx, slab) = (self.sx, self.sx * self.sz);
+            let b = self.idx(x0 as usize, y0, z0 as usize);
+            let d = &self.data;
+            [d[b], d[b + 1], d[b + slab], d[b + slab + 1], d[b + sx], d[b + sx + 1], d[b + slab + sx], d[b + slab + sx + 1]]
+        } else {
+            let c = |dx: i64, dy: usize, dz: i64| self.wrapped(x0 + dx, y0 + dy, z0 + dz);
+            [c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1)]
+        };
         let lx = |a: f64, b: f64| a + (b - a) * fx;
         let (a, b) = (lx(v[0], v[1]), lx(v[2], v[3]));
         let (c0, d) = (lx(v[4], v[5]), lx(v[6], v[7]));

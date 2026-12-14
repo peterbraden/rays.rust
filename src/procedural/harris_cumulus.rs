@@ -642,19 +642,24 @@ impl CloudSimulation {
 
     /// A step short enough that nothing crosses more than a cell.
     pub fn stable_step(&self) -> f64 {
-        self.flow.stable_step(self.params.max_step)
+        self.flow.stable_step(self.params.max_step, 1.)
     }
 
     pub fn step(&mut self, dt: f64) {
         let velocity = self.flow.advected_velocity(dt);
-        let theta = self.flow.advect(&self.theta, dt);
-        let vapour = self.flow.advect(&self.vapour, dt);
-        let cloud = self.flow.advect(&self.cloud, dt);
+        // Every scalar at once, as they share the paths traced through the flow.
+        let mut fields = vec![&self.theta, &self.vapour, &self.cloud];
         if self.params.rain {
-            self.rain = self.flow.advect(&self.rain, dt);
+            fields.push(&self.rain);
+        }
+        fields.extend(self.texture.iter());
+        let mut advected = self.flow.advect_all(&fields, dt).into_iter();
+        let (theta, vapour, cloud) = (advected.next().unwrap(), advected.next().unwrap(), advected.next().unwrap());
+        if self.params.rain {
+            self.rain = advected.next().unwrap();
             self.rain.data.iter_mut().for_each(|q| *q = q.max(0.));
         }
-        let texture = self.advect_texture(dt);
+        let texture = self.advect_texture(advected.collect(), dt);
         self.flow.set_velocity(velocity);
         (self.theta, self.vapour, self.cloud) = (theta, vapour, cloud);
         self.texture = texture;
@@ -672,15 +677,14 @@ impl CloudSimulation {
         self.steps += 1;
     }
 
-    /// The texture coordinates' displacements carried along the flow for `dt` (DD/Dt = -u), each
-    /// set renewed when its period comes round.
-    fn advect_texture(&self, dt: f64) -> Vec<Field> {
+    /// The texture coordinates' displacements carried along the flow for `dt` (DD/Dt = -u), from
+    /// them `advected`, each set renewed when its period comes round.
+    fn advect_texture(&self, advected: Vec<Field>, dt: f64) -> Vec<Field> {
         let period = self.params.texture_period;
-        (0..6).map(|n| {
+        advected.into_iter().enumerate().map(|(n, mut f)| {
             let set = n / 3;
             let phase = 0.5 * set as f64;
             let cycle = |t: f64| (t / period + phase).floor();
-            let mut f = self.flow.advect(&self.texture[n], dt);
             if cycle(self.time + dt) > cycle(self.time) {
                 f.data.iter_mut().for_each(|x| *x = 0.);
                 return f;
@@ -1459,7 +1463,7 @@ mod tests {
         let mut sim = CloudSimulation::new(p);
         for _ in 0..30 {
             let t0 = sim.time;
-            sim.texture = sim.advect_texture(2.5);
+            sim.texture = sim.advect_texture(sim.flow.advect_all(&sim.texture.iter().collect::<Vec<_>>(), 2.5), 2.5);
             sim.time += 2.5;
             let (wa, wb) = sim.texture_weights();
             assert!((wa + wb - 1.).abs() < 1e-9);
@@ -1485,7 +1489,7 @@ mod tests {
         }
         for (n, x) in sim.flow.u.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 9, 2, 3) - 0.5) * 8.; }
         for (n, x) in sim.flow.w.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 4, 9, 6) - 0.5) * 8.; }
-        sim.texture = sim.advect_texture(5.);
+        sim.texture = sim.advect_texture(sim.flow.advect_all(&sim.texture.iter().collect::<Vec<_>>(), 5.), 5.);
         sim.time = 37.;
         let f = HarrisCumulus::with_turbulence(&sim, 10., Vector2::zeros(), 1., 3);
         let moved = (0..500).filter(|k| {

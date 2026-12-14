@@ -77,6 +77,8 @@ pub struct SmokeParams {
     /// The mixing length per metre from the source (`SmokeSimulation::eddy_viscosity`).
     pub mixing_length: f64,
     pub max_step: f64,
+    /// How many cells the fastest air may cross in a step (`Flow::stable_step`).
+    pub courant: f64,
     pub seed: u64,
 }
 
@@ -98,6 +100,7 @@ impl Default for SmokeParams {
             mixing: 1.4,
             mixing_length: 0.025,
             max_step: 0.1,
+            courant: 2.,
             seed: 0,
         }
     }
@@ -215,8 +218,7 @@ impl SmokeSimulation {
     pub fn step(&mut self, dt: f64) {
         self.feed();
         let velocity = self.flow.advected_velocity(dt);
-        let temperature = self.flow.advect(&self.temperature, dt);
-        let soot = self.flow.advect(&self.soot, dt);
+        let [temperature, soot]: [Field; 2] = self.flow.advect_all(&[&self.temperature, &self.soot], dt).try_into().ok().unwrap();
         self.flow.set_velocity(velocity);
         (self.temperature, self.soot) = (temperature, soot);
         let nu = self.eddy_viscosity(dt);
@@ -237,9 +239,9 @@ impl SmokeSimulation {
         self.steps += 1;
     }
 
-    /// A step short enough that nothing crosses more than a cell.
+    /// A step in which nothing crosses more than `courant` cells.
     pub fn stable_step(&self) -> f64 {
-        self.flow.stable_step(self.params.max_step)
+        self.flow.stable_step(self.params.max_step, self.params.courant)
     }
 
     /// Runs to `time` (s), reporting every simulated second.
@@ -415,13 +417,12 @@ mod tests {
         assert!(sim.flow.divergence().iter().all(|d| d.abs() < 1e-3));
     }
 
-    #[test]
-    fn test_a_plume_widens_with_height() {
-        // Morton, Taylor and Turner: a plume's radius grows in proportion to its height, by
-        // about 0.11 a metre for its soot (Papanicolaou and List). The soot's spread about the
-        // source's axis, level by level, averaged over a few seconds.
+    /// The spread of a plume's soot about the source's axis per metre up, between 4 and 9 m,
+    /// averaged over a few seconds, at steps crossing `courant` cells.
+    fn plume_spread(courant: f64) -> f64 {
         let mut p = still((24, 48, 24), 0.25);
         p.source.radius = 0.5;
+        p.courant = courant;
         let mut sim = SmokeSimulation::new(p);
         sim.advance_to(7., |_| {});
         let (nx, ny, nz) = sim.params.size;
@@ -438,8 +439,28 @@ mod tests {
         let width = |j: usize| (moment[j] / total[j].max(1e-12)).sqrt();
         let (low, high) = (16, 36);
         let spread = (width(high) - width(low)) / ((high - low) as f64 * sim.params.cell);
-        eprintln!("spreading {:.3} a metre up ({:.2} m wide at {} m, {:.2} m at {} m)", spread, width(low), low / 4, width(high), high / 4);
+        eprintln!("courant {}: spreading {:.3} a metre up ({:.2} m wide at {} m, {:.2} m at {} m), {} steps",
+            courant, spread, width(low), low / 4, width(high), high / 4, sim.steps);
+        spread
+    }
+
+    #[test]
+    fn test_a_plume_widens_with_height() {
+        // Morton, Taylor and Turner: a plume's radius grows in proportion to its height, by
+        // about 0.11 a metre for its soot (Papanicolaou and List).
+        let spread = plume_spread(SmokeParams::default().courant);
         assert!((0.08..0.15).contains(&spread), "spreads by {:.3} a metre up", spread);
+    }
+
+    /// The plume's spread at longer steps (`RAYS_COURANT="1,2,3"`).
+    #[test]
+    #[ignore]
+    fn measure_spread_by_step() {
+        for c in std::env::var("RAYS_COURANT").unwrap_or("1,2,3,4".into()).split(',') {
+            let start = web_time::Instant::now();
+            plume_spread(c.parse().unwrap());
+            eprintln!("  {:.1} s", start.elapsed().as_secs_f64());
+        }
     }
 
     #[test]
@@ -490,5 +511,60 @@ mod tests {
             }
             eprintln!("{:5.2} m: soot {:8.2}, rms radius {:.2} m, fastest {:.2} m/s", (j as f64 + 0.5) * cell, total, (moment / total.max(1e-12)).sqrt(), rise);
         }
+    }
+
+    /// Where a step's time goes, stage by stage (`RAYS_SMOKE_SIZE="nx,ny,nz,cell"`, steps).
+    #[test]
+    #[ignore]
+    fn measure_step_stages() {
+        let v: Vec<f64> = std::env::var("RAYS_SMOKE_SIZE").unwrap_or("64,80,32,0.15,40".into()).split(',').map(|x| x.parse().unwrap()).collect();
+        let size = (v[0] as usize, v[1] as usize, v[2] as usize);
+        let mut p = still(size, v[3]);
+        p.wind = Vector2::new(1.2, 0.);
+        p.source.centre.x = size.0 as f64 * v[3] / 4.;
+        let mut sim = SmokeSimulation::new(p);
+        sim.advance_to(2., |_| {});
+        let mut times = [0f64; 8];
+        let names = ["advect", "viscosity", "diffuse", "decay+buoyancy", "confinement", "forces", "wind", "project"];
+        let mut iterations = 0;
+        let start = web_time::Instant::now();
+        for _ in 0..v[4] as usize {
+            let dt = sim.stable_step();
+            let mut t = web_time::Instant::now();
+            let mut lap = |k: usize, t: &mut web_time::Instant| { times[k] += t.elapsed().as_secs_f64(); *t = web_time::Instant::now(); };
+            sim.feed();
+            let velocity = sim.flow.advected_velocity(dt);
+            let [temperature, soot]: [Field; 2] = sim.flow.advect_all(&[&sim.temperature, &sim.soot], dt).try_into().ok().unwrap();
+            sim.flow.set_velocity(velocity);
+            (sim.temperature, sim.soot) = (temperature, soot);
+            lap(0, &mut t);
+            let nu = sim.eddy_viscosity(dt);
+            lap(1, &mut t);
+            sim.flow.diffuse_momentum(&nu, dt);
+            sim.flow.diffuse(&mut sim.temperature, &nu, sim.params.mixing, dt);
+            sim.flow.diffuse(&mut sim.soot, &nu, sim.params.mixing, dt);
+            lap(2, &mut t);
+            let p = &sim.params;
+            let buoyancy: Vec<f64> = sim.temperature.data.par_iter().zip(sim.soot.data.par_iter())
+                .map(|(t, s)| GRAVITY * t / p.ambient - p.soot_weight * s).collect();
+            lap(3, &mut t);
+            let confinement = sim.flow.vorticity_confinement(p.vorticity);
+            lap(4, &mut t);
+            sim.flow.apply_forces(dt, Some(&buoyancy), &confinement);
+            lap(5, &mut t);
+            sim.restore_wind(dt);
+            lap(6, &mut t);
+            sim.flow.project();
+            iterations += sim.flow.iterations;
+            lap(7, &mut t);
+            sim.time += dt;
+            sim.steps += 1;
+        }
+        let total = start.elapsed().as_secs_f64();
+        for (n, t) in names.iter().zip(times) {
+            eprintln!("{:>16} {:7.3} s {:5.1}%", n, t, 100. * t / total);
+        }
+        eprintln!("{} steps in {:.2} s, {:.1} ms a step, {:.1} iterations a projection, time {:.2} s",
+            v[4], total, 1e3 * total / v[4], iterations as f64 / v[4], sim.time);
     }
 }

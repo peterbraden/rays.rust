@@ -14,7 +14,8 @@
 //!   wander over it with time (`inject`), as real logs flame from spots and cracks rather than
 //!   evenly.
 //! * **Burning.** Fuel and oxygen react, one unit of fuel with `stoichiometry` of oxygen, at
-//!   `burn_rate` times the reactants where the gas is above `ignition`: a fast reaction, so it
+//!   `burn_rate` times the reactants where the gas is above `ignition`, or as fast as eddies
+//!   finer than the grid mix them where that is slower (`mixing_rates`): a fast reaction, so it
 //!   happens where fuel meets air, a sheet about the fuel (a diffusion flame, as Burke and
 //!   Schumann's). The heat it releases raises the temperature.
 //! * **Expansion.** Heated gas expands: the flow's divergence is (1/T) DT/Dt from the reaction
@@ -92,6 +93,9 @@ const FLAME_REACH: f64 = 0.03;
 /// The points along the surface's normal at which the layer's heat is read, evenly over it
 /// whatever the cells.
 const LAYER_SAMPLES: usize = 8;
+
+/// FDS's constant for the sub-grid eddies' mixing time, C_u Δ² / ν_t (`Combustion::mixing_rates`).
+const MIXING_CONSTANT: f64 = 0.4;
 
 /// The most of a cell the flow crosses in a step of `Combustion::transport`.
 const TRANSPORT_COURANT: f64 = 0.8;
@@ -364,8 +368,13 @@ pub struct CombustionParams {
     pub patch: f64,
     /// Below this the gas doesn't burn, K.
     pub ignition: f64,
-    /// The reaction's rate per second, per unit of fuel and oxygen.
+    /// The reaction's rate per second, per unit of fuel and oxygen: the chemistry's, its most,
+    /// where the gas is mixed finer than the grid (`mixing_limited`).
     pub burn_rate: f64,
+    /// Whether a cell's fuel and air burn only as fast as eddies finer than the grid mix them
+    /// (`Combustion::mixing_rates`), as FDS's eddy dissipation concept has them; otherwise at
+    /// `burn_rate` wherever they share a cell, as if mixed through it.
+    pub mixing_limited: bool,
     /// Oxygen per unit of fuel.
     pub stoichiometry: f64,
     /// The temperature rise per unit of fuel burned, K: 9,500 makes a stoichiometric mixture
@@ -430,6 +439,7 @@ impl CombustionParams {
             patch: 0.2,
             ignition: 650.,
             burn_rate: 60.,
+            mixing_limited: true,
             stoichiometry: 4.,
             heat: 9500.,
             cooling: 2.5,
@@ -1150,9 +1160,33 @@ impl Combustion {
 
     /// Burns fuel in oxygen, forms and burns soot, and radiates heat; returns the flow's
     /// divergence at each cell, (1/T) DT/Dt from these.
+    /// Each cell's reaction rate, per second: the chemistry's `burn_rate`, or where the fuel
+    /// and air in a cell aren't yet mixed below the grid, the rate at which they are mixed,
+    /// 1/τ_mix (`mixing_limited`). A 2 cm cell holding both doesn't hold them mixed: they meet
+    /// in pockets eddies stir together, so burning every cell's at once, as a fast reaction
+    /// does, burned the campfire's fuel within 0.2 m of the logs, its flames half the height
+    /// of Heskestad's. After FDS's eddy dissipation concept (K. McGrattan et al., "Fire Dynamics
+    /// Simulator Technical Reference Guide", NIST SP 1018, 6th ed., ch. 5): τ_mix the shorter
+    /// of the sub-grid eddies' turnover, C_u Δ² / ν_t (C_u 0.4, ν_t the Smagorinsky viscosity),
+    /// and the time buoyancy takes to stir a cell Δ across, √(2Δ / g); so on finer cells the
+    /// reaction is faster, as the mixing they resolve leaves less below them.
+    fn mixing_rates(&self) -> Vec<f64> {
+        let p = &self.params;
+        if !p.mixing_limited {
+            return vec![p.burn_rate; self.fuel.data.len()];
+        }
+        let h = p.cell;
+        let buoyant = (2. * h / 9.81).sqrt();
+        let nu = if p.subgrid > 0. { self.eddy_viscosity() } else { vec![0.; self.fuel.data.len()] };
+        nu.par_iter().map(|nu| {
+            let eddies = if *nu > 0. { MIXING_CONSTANT * h * h / nu } else { f64::INFINITY };
+            p.burn_rate.min(1. / eddies.min(buoyant))
+        }).collect()
+    }
+
     fn react(&mut self, dt: f64) -> Vec<f64> {
         let p = self.params.clone();
-        let burn = 1. - (-p.burn_rate * dt).exp();
+        let rates = self.mixing_rates();
         let (fuel, oxygen, heat, soot, smoke) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data, &mut self.smoke.data);
         // The smoke made per unit of fuel's share burned, g/m³ at ambient: the heat it releases
         // per m³ (ρ_a c_p times its rise) over the heat of combustion, times the yield.
@@ -1160,14 +1194,14 @@ impl Combustion {
         let chunk = self.params.size.0 * self.params.size.2;
         // Each slab's divergence, and its part of the budget: heat released, radiated and
         // entrained, fuel burned and entrained.
-        let slabs: Vec<(Vec<f64>, [f64; 6])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk)).zip(smoke.par_chunks_mut(chunk))
-            .map(|((((fs, os), es), ss), ks)| {
+        let slabs: Vec<(Vec<f64>, [f64; 6])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk)).zip(smoke.par_chunks_mut(chunk)).zip(rates.par_chunks(chunk))
+            .map(|(((((fs, os), es), ss), ks), rs)| {
             let mut sums = [0.; 6];
-            let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).zip(ks.iter_mut()).map(|((((f, o), e), s), k)| {
+            let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).zip(ks.iter_mut()).zip(rs).map(|(((((f, o), e), s), k), rate)| {
                 let t = AMBIENT + *e;
                 let mut raised = 0.;
                 if t > p.ignition && *f > 0. && *o > 0. {
-                    let r = burn * f.min(*o / p.stoichiometry);
+                    let r = (1. - (-rate * dt).exp()) * f.min(*o / p.stoichiometry);
                     *f -= r;
                     *o -= r * p.stoichiometry;
                     // Measured as given off by the fire (it escapes the flames' tips, as the
@@ -1663,7 +1697,7 @@ impl Combustion {
         let p = &self.params;
         let (nx, ny, nz) = p.size;
         let slab = nx * nz;
-        let rate = (1. - (-p.burn_rate * p.max_step).exp()) / p.max_step;
+        let rates = self.mixing_rates();
         let mut out = vec![0f32; nx * ny * nz];
         for j in 0..ny {
             for k in 0..nz {
@@ -1674,6 +1708,7 @@ impl Combustion {
                     if t <= p.ignition || f <= 0. || o <= 0. {
                         continue;
                     }
+                    let rate = (1. - (-rates[n] * p.max_step).exp()) / p.max_step;
                     let warming = rate * f.min(o / p.stoichiometry) * p.heat;
                     out[i + nx * (j + ny * k)] = (AIR_HEAT_CAPACITY * AMBIENT / t * warming) as f32;
                 }
@@ -2418,6 +2453,7 @@ mod tests {
             p.subgrid = num("subgrid", p.subgrid);
             p.variable_density = o["variable_density"].as_bool().unwrap_or(p.variable_density);
             p.multigrid = o["multigrid"].as_bool().unwrap_or(p.multigrid);
+            p.mixing_limited = o["mixing_limited"].as_bool().unwrap_or(p.mixing_limited);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

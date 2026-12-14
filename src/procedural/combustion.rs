@@ -2123,6 +2123,25 @@ mod tests {
     /// How tall the flames are: the height below which 90% of their light lies (soot times a
     /// blackbody's luminance at its temperature), every 0.1 s from 2 to 3 s, and its mean:
     /// `RAYS_FIRE_PARAMS='{"cell": 0.02, "n": 64}' cargo test --release flame_height -- --ignored --nocapture`.
+    /// The campfire's first half second (or `RAYS_FIRE_PARAMS`'s), its projection
+    /// preconditioned by the multigrid and by the exact solve for the box without the fuel: the
+    /// seconds in each part of the steps (advecting the velocity, the species, the texture;
+    /// injecting and reacting; forces; projecting) and the iterations a projection.
+    #[test]
+    #[ignore]
+    fn measure_projection() {
+        let seconds: f64 = std::env::var("RAYS_FIRE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.5);
+        for multigrid in [true, false] {
+            let mut sim = Combustion::new(CombustionParams { multigrid, ..overridden() });
+            let start = web_time::Instant::now();
+            sim.advance_to(seconds);
+            let (solves, iterations) = sim.iterations;
+            println!("multigrid {}: {:.1} s, parts {:.1?}, {:.1} iterations a projection over {} projections, heat {:.1} kW",
+                multigrid, start.elapsed().as_secs_f64(), sim.timing, iterations as f64 / solves.max(1) as f64, solves,
+                sim.heat_release().iter().map(|q| *q as f64).sum::<f64>() * sim.params.cell.powi(3) / 1e3);
+        }
+    }
+
     #[test]
     #[ignore]
     fn flame_height() {

@@ -300,111 +300,16 @@ impl Default for SimulationParams {
     }
 }
 
-/// Values on a grid of `sx` x `sy` x `sz` points, `h` apart, the first at `offset` cells from
-/// the origin; periodic in x and z, clamped in y. Stored in horizontal slabs (x fastest), so
-/// each level is contiguous.
-#[derive(Clone)]
-pub struct Field {
-    pub data: Vec<f64>,
-    pub sx: usize,
-    pub sy: usize,
-    pub sz: usize,
-    pub h: f64,
-    pub offset: Vector3<f64>,
-}
-
-impl Field {
-    pub fn new(sx: usize, sy: usize, sz: usize, h: f64, offset: Vector3<f64>) -> Field {
-        Field { data: vec![0.; sx * sy * sz], sx, sy, sz, h, offset }
-    }
-
-    #[inline]
-    pub fn idx(&self, i: usize, j: usize, k: usize) -> usize {
-        i + self.sx * (k + self.sz * j)
-    }
-
-    #[inline]
-    pub fn ijk(&self, n: usize) -> (usize, usize, usize) {
-        (n % self.sx, n / (self.sx * self.sz), (n / self.sx) % self.sz)
-    }
-
-    #[inline]
-    pub fn at(&self, i: usize, j: usize, k: usize) -> f64 {
-        self.data[self.idx(i, j, k)]
-    }
-
-    pub fn position(&self, n: usize) -> Vector3<f64> {
-        let (i, j, k) = self.ijk(n);
-        (Vector3::new(i as f64, j as f64, k as f64) + self.offset) * self.h
-    }
-
-    /// Trilinear interpolation at `p`, with the smallest and largest of the values used.
-    #[inline]
-    pub fn sample_bounded(&self, p: &Vector3<f64>) -> (f64, f64, f64) {
-        let g = p / self.h - self.offset;
-        let (x0, z0) = (g.x.floor(), g.z.floor());
-        let (fx, fz) = (g.x - x0, g.z - z0);
-        let (x0, z0) = (x0 as i64, z0 as i64);
-        let gy = g.y.clamp(0., (self.sy - 1) as f64);
-        let y0 = (gy.floor() as usize).min(self.sy - 2);
-        let fy = gy - y0 as f64;
-        // The corners' columns and rows, wrapped once each.
-        let (sx, sz) = (self.sx as i64, self.sz as i64);
-        let (xa, xb) = (x0.rem_euclid(sx) as usize, (x0 + 1).rem_euclid(sx) as usize);
-        let (za, zb) = (z0.rem_euclid(sz) as usize, (z0 + 1).rem_euclid(sz) as usize);
-        let (ra, rb) = (self.sx * (za + self.sz * y0), self.sx * (zb + self.sz * y0));
-        let up = self.sx * self.sz;
-        let d = &self.data;
-        let v = [d[xa + ra], d[xb + ra], d[xa + ra + up], d[xb + ra + up], d[xa + rb], d[xb + rb], d[xa + rb + up], d[xb + rb + up]];
-        let lx = |a: f64, b: f64| a + (b - a) * fx;
-        let (a, b) = (lx(v[0], v[1]), lx(v[2], v[3]));
-        let (c0, d) = (lx(v[4], v[5]), lx(v[6], v[7]));
-        let near = a + (b - a) * fy;
-        let far = c0 + (d - c0) * fy;
-        let lo = v.iter().cloned().fold(f64::MAX, f64::min);
-        let hi = v.iter().cloned().fold(f64::MIN, f64::max);
-        (near + (far - near) * fz, lo, hi)
-    }
-
-    #[inline]
-    pub fn sample(&self, p: &Vector3<f64>) -> f64 {
-        self.sample_bounded(p).0
-    }
-
-    /// Quadratic B-spline interpolation at `p` (as `volume::grid::Grid::smooth`): its
-    /// gradient continuous, where trilinear interpolation's creases along every cell's faces
-    /// show when the field is resampled finer and drawn close up. Wrapped across x and z,
-    /// clamped up y, as `sample` is.
-    pub fn sample_smooth(&self, p: &Vector3<f64>) -> f64 {
-        let g = p / self.h - self.offset;
-        let c = g.map(|v| v.round());
-        let weights = |t: f64| [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)];
-        let (wx, wy, wz) = (weights(g.x - c.x), weights(g.y - c.y), weights(g.z - c.z));
-        let (sx, sy, sz) = (self.sx as i64, self.sy as i64, self.sz as i64);
-        let (x, y, z) = (c.x as i64 - 1, c.y as i64 - 1, c.z as i64 - 1);
-        let mut sum = 0.;
-        for (j, wy) in wy.iter().enumerate() {
-            let jj = (y + j as i64).clamp(0, sy - 1) as usize;
-            for (k, wz) in wz.iter().enumerate() {
-                let row = self.sx * ((z + k as i64).rem_euclid(sz) as usize + self.sz * jj);
-                let w = wy * wz;
-                for (i, wx) in wx.iter().enumerate() {
-                    sum += w * wx * self.data[row + (x + i as i64).rem_euclid(sx) as usize];
-                }
-            }
-        }
-        sum
-    }
-}
+pub use crate::fluid::Field;
+use crate::fluid::flow::{strain_rate, Flow};
 
 pub struct CloudSimulation {
     pub params: SimulationParams,
     pub time: f64,
     pub steps: u64,
-    /// Velocities on the faces of the cells (x, y, z), perturbations from the steady wind.
-    pub u: Field,
-    pub v: Field,
-    pub w: Field,
+    /// The air's flow (`fluid::Flow`): velocities on the faces of the cells, perturbations from
+    /// the steady wind, which it carries too.
+    pub flow: Flow,
     /// Potential temperature (K), vapour and cloud water (kg/kg), at the cells' centres.
     pub theta: Field,
     pub vapour: Field,
@@ -437,13 +342,12 @@ impl CloudSimulation {
         let pressure: Vec<f64> = (0..ny).map(|j| pressure_at(height(j), sounding.surface_pressure)).collect();
         let seed = params.seed as u32;
         let patches = PerlinNoise::shuffled(params.seed.wrapping_mul(5).wrapping_add(3));
+        let flow = Flow::new(params.size, h, params.wind);
         let mut sim = CloudSimulation {
             params,
             time: 0.,
             steps: 0,
-            u: Field::new(nx, ny, nz, h, Vector3::new(0., 0.5, 0.5)),
-            v: Field::new(nx, ny + 1, nz, h, Vector3::new(0.5, 0., 0.5)),
-            w: Field::new(nx, ny, nz, h, Vector3::new(0.5, 0.5, 0.)),
+            flow,
             theta: Field::new(nx, ny, nz, h, half),
             vapour: Field::new(nx, ny, nz, h, half),
             cloud: Field::new(nx, ny, nz, h, half),
@@ -478,49 +382,6 @@ impl CloudSimulation {
             }
         }
         sim
-    }
-
-    /// The wind at `p`: the grid's velocities plus the steady wind.
-    #[inline]
-    fn velocity(&self, p: &Vector3<f64>) -> Vector3<f64> {
-        Vector3::new(self.u.sample(p) + self.params.wind.x, self.v.sample(p), self.w.sample(p) + self.params.wind.y)
-    }
-
-    /// Where the air at `p` was `dt` ago (second-order Runge-Kutta).
-    #[inline]
-    fn trace(&self, p: &Vector3<f64>, dt: f64) -> Vector3<f64> {
-        let mid = p - self.velocity(p) * (0.5 * dt);
-        p - self.velocity(&mid) * dt
-    }
-
-    /// `f` carried along the flow for `dt`, by MacCormack's method: a semi-Lagrangian step
-    /// forward, one back, and half the round trip's error corrected, clamped to the values
-    /// the forward step interpolated between (so no new extremes). `walls` keeps the first and
-    /// last levels at zero (the vertical velocity at the ground and the top).
-    fn advect(&self, f: &Field, dt: f64, walls: bool) -> Field {
-        let fixed = |g: &Field, n: usize| walls && { let j = g.ijk(n).1; j == 0 || j == g.sy - 1 };
-        let mut forward = f.clone();
-        let mut bounds = vec![(0., 0.); f.data.len()];
-        forward.data.par_iter_mut().zip(bounds.par_iter_mut()).enumerate().for_each(|(n, (out, b))| {
-            if fixed(f, n) {
-                *out = 0.;
-                *b = (0., 0.);
-                return;
-            }
-            let (value, lo, hi) = f.sample_bounded(&self.trace(&f.position(n), dt));
-            *out = value;
-            *b = (lo, hi);
-        });
-        let mut result = forward.clone();
-        result.data.par_iter_mut().enumerate().for_each(|(n, out)| {
-            if fixed(f, n) {
-                return;
-            }
-            let back = forward.sample(&self.trace(&f.position(n), -dt));
-            let (lo, hi) = bounds[n];
-            *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
-        });
-        result
     }
 
     /// Heat and moisture from the ground into the lowest level, in patches.
@@ -612,31 +473,6 @@ impl CloudSimulation {
         });
     }
 
-    /// Velocity gradients at the cells' centres, from the centred velocity: [d/dx, d/dy, d/dz]
-    /// of (u, v, w).
-    fn velocity_gradients(&self) -> Vec<[Vector3<f64>; 3]> {
-        let (nx, ny, nz) = self.params.size;
-        let h = self.params.cell;
-        let centre = |i: i64, j: usize, k: i64| {
-            let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
-            let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);
-            Vector3::new(
-                0.5 * (self.u.at(i0, j, k0) + self.u.at(i1, j, k0)),
-                0.5 * (self.v.at(i0, j, k0) + self.v.at(i0, j + 1, k0)),
-                0.5 * (self.w.at(i0, j, k0) + self.w.at(i0, j, k1)),
-            )
-        };
-        (0..nx * ny * nz).into_par_iter().map(|n| {
-            let (i, j, k) = ((n % nx) as i64, n / (nx * nz), ((n / nx) % nz) as i64);
-            let (up, down) = ((j + 1).min(ny - 1), j.saturating_sub(1));
-            [
-                (centre(i + 1, j, k) - centre(i - 1, j, k)) / (2. * h),
-                (centre(i, up, k) - centre(i, down, k)) / ((up - down) as f64 * h),
-                (centre(i, j, k + 1) - centre(i, j, k - 1)) / (2. * h),
-            ]
-        }).collect()
-    }
-
     /// Turbulence finer than the grid (Smagorinsky's model): an eddy viscosity
     /// ν = (C_s Δ)² |S|, from the strain rate |S| = √(2 S_ij S_ij), diffuses momentum, and heat
     /// and water (three times as fast: a turbulent Prandtl number of 1/3). It takes away the
@@ -645,85 +481,13 @@ impl CloudSimulation {
     /// (Lilly's correction), as real turbulence does: otherwise it would diffuse the boundary
     /// layer's moisture up into the dry air above it.
     fn subgrid(&mut self, dt: f64) {
-        let (nx, ny, nz) = self.params.size;
-        let h = self.params.cell;
-        let slab = nx * nz;
-        let grads = self.velocity_gradients();
-        // Stable for explicit diffusion: dt K / h² under 1/6 for the scalars' K = 3ν.
-        let limit = h * h / (6. * 3. * dt);
-        // The buoyancy frequency N², from θ above and below.
-        let theta = &self.theta;
-        let stability = |n: usize| {
-            let j = n / slab;
-            let (up, down) = ((j + 1).min(ny - 1), j.saturating_sub(1));
-            let (a, b) = (theta.data[n % slab + up * slab], theta.data[n % slab + down * slab]);
-            GRAVITY / theta.data[n] * (a - b) / ((up - down).max(1) as f64 * h)
-        };
-        let nu: Vec<f64> = grads.par_iter().enumerate().map(|(n, g)| {
-            // g[a][b] = d u_b / d x_a.
-            let mut s2 = 0.;
-            for a in 0..3 {
-                for b in 0..3 {
-                    let sab = 0.5 * (g[a][b] + g[b][a]);
-                    s2 += sab * sab;
-                }
-            }
-            // Lilly's correction: stable air damps the turbulence, and above a Richardson
-            // number Ri = N² / |S|² of the Prandtl number (1/3) there is none.
-            let strain2 = 2. * s2;
-            let damping = (1. - 3. * stability(n) / strain2.max(1e-12)).max(0.).sqrt();
-            ((SMAGORINSKY * h).powi(2) * strain2.sqrt() * damping).min(limit)
-        }).collect();
-        let c = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
-        let tau = dt / (h * h);
-        // Momentum: ν (at the face) times the Laplacian; free slip at the ground and the top.
-        let diffuse_velocity = |f: &Field, nu_face: &(dyn Fn(usize, usize, usize) -> f64 + Sync), vertical: bool| -> Vec<f64> {
-            (0..f.data.len()).into_par_iter().map(|n| {
-                let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-                let x = f.data[n];
-                if vertical && (j == 0 || j == ny) {
-                    return x;
-                }
-                let at = |i: usize, j: usize, k: usize| f.data[i + nx * (k + nz * j)];
-                let (ip, im, kp, km) = ((i + 1) % nx, (i + nx - 1) % nx, (k + 1) % nz, (k + nz - 1) % nz);
-                let (jp, jm) = ((j + 1).min(f.sy - 1), j.saturating_sub(1));
-                let lap = at(ip, j, k) + at(im, j, k) + at(i, j, kp) + at(i, j, km) + at(i, jp, k) + at(i, jm, k) - 6. * x;
-                x + tau * nu_face(i, j, k) * lap
-            }).collect()
-        };
-        let nu_u = |i: usize, j: usize, k: usize| 0.5 * (nu[c((i + nx - 1) % nx, j, k)] + nu[c(i, j, k)]);
-        let nu_w = |i: usize, j: usize, k: usize| 0.5 * (nu[c(i, j, (k + nz - 1) % nz)] + nu[c(i, j, k)]);
-        let nu_v = |i: usize, j: usize, k: usize| 0.5 * (nu[c(i, j - 1, k)] + nu[c(i, j.min(ny - 1), k)]);
-        let u = diffuse_velocity(&self.u, &nu_u, false);
-        let w = diffuse_velocity(&self.w, &nu_w, false);
-        let v = diffuse_velocity(&self.v, &nu_v, true);
-        self.u.data = u;
-        self.v.data = v;
-        self.w.data = w;
+        let nu = self.eddy_viscosity_limited(Some(dt));
+        self.flow.diffuse_momentum(&nu, dt);
         // Heat and water: fluxes between cells with K = 3ν at the face; none through the
         // ground or the top (the ground's own fluxes come in separately).
         for f in [&mut self.theta, &mut self.vapour, &mut self.cloud] {
-            let old = f.data.clone();
-            f.data.par_iter_mut().enumerate().for_each(|(n, x)| {
-                let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-                let here = old[n];
-                let mut change = 0.;
-                let mut flux = |m: usize| change += 1.5 * (nu[n] + nu[m]) * (old[m] - here);
-                flux(c((i + 1) % nx, j, k));
-                flux(c((i + nx - 1) % nx, j, k));
-                flux(c(i, j, (k + 1) % nz));
-                flux(c(i, j, (k + nz - 1) % nz));
-                if j + 1 < ny { flux(c(i, j + 1, k)); }
-                if j > 0 { flux(c(i, j - 1, k)); }
-                *x = here + tau * change;
-            });
+            self.flow.diffuse(f, &nu, 3., dt);
         }
-    }
-
-    /// Each level's mean of `f`.
-    fn level_means(&self, f: &Field) -> Vec<f64> {
-        let slab = f.sx * f.sz;
-        f.data.par_chunks(slab).map(|c| c.iter().sum::<f64>() / slab as f64).collect()
     }
 
     /// Brings each cell to saturation: vapour beyond it condenses, cloud water in unsaturated
@@ -835,12 +599,11 @@ impl CloudSimulation {
     fn forces(&mut self, dt: f64) {
         let (nx, ny, nz) = self.params.size;
         let slab = nx * nz;
-        let h = self.params.cell;
         // Buoyancy at the cells' centres, against each level's mean (a horizontally uniform
         // part would only be balanced by pressure).
-        let (theta_mean, vapour_mean, cloud_mean) = (self.level_means(&self.theta), self.level_means(&self.vapour), self.level_means(&self.cloud));
+        let (theta_mean, vapour_mean, cloud_mean) = (self.theta.level_means(), self.vapour.level_means(), self.cloud.level_means());
         // Rain's weight drags the air down with the cloud water's.
-        let rain_mean = if self.params.rain { self.level_means(&self.rain) } else { vec![0.; ny] };
+        let rain_mean = if self.params.rain { self.rain.level_means() } else { vec![0.; ny] };
         let buoyancy: Vec<f64> = (0..nx * ny * nz).into_par_iter().map(|n| {
             let j = n / slab;
             GRAVITY * ((self.theta.data[n] - theta_mean[j]) / theta_mean[j]
@@ -849,78 +612,17 @@ impl CloudSimulation {
         }).collect();
         // Vorticity confinement: a force pushing along N x ω, N the direction in which the
         // vorticity's magnitude grows.
-        let eps = self.params.vorticity;
-        let confinement: Vec<Vector3<f64>> = if eps > 0. {
-            // Only for its indexing.
-            let c = Field::new(nx, 1, nz, h, Vector3::zeros());
-            let centre = |i: i64, j: usize, k: i64| {
-                let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
-                let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);
-                Vector3::new(
-                    0.5 * (self.u.at(i0, j, k0) + self.u.at(i1, j, k0)),
-                    0.5 * (self.v.at(i0, j, k0) + self.v.at(i0, j + 1, k0)),
-                    0.5 * (self.w.at(i0, j, k0) + self.w.at(i0, j, k1)),
-                )
-            };
-            let up = |j: usize| (j + 1).min(ny - 1);
-            let down = |j: usize| j.saturating_sub(1);
-            let omega: Vec<Vector3<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
-                let (i, j, k) = c.ijk(n);
-                let (i, k) = (i as i64, k as i64);
-                let dy = (up(j) - down(j)) as f64 * h;
-                let ddx = (centre(i + 1, j, k) - centre(i - 1, j, k)) / (2. * h);
-                let ddy = (centre(i, up(j), k) - centre(i, down(j), k)) / dy;
-                let ddz = (centre(i, j, k + 1) - centre(i, j, k - 1)) / (2. * h);
-                Vector3::new(ddy.z - ddz.y, ddz.x - ddx.z, ddx.y - ddy.x)
-            }).collect();
-            let mag = |i: i64, j: usize, k: i64| omega[c.idx(i.rem_euclid(nx as i64) as usize, j, k.rem_euclid(nz as i64) as usize)].norm();
-            (0..nx * ny * nz).into_par_iter().map(|n| {
-                let (i, j, k) = c.ijk(n);
-                let (i, k) = (i as i64, k as i64);
-                let dy = (up(j) - down(j)) as f64 * h;
-                let grad = Vector3::new(
-                    (mag(i + 1, j, k) - mag(i - 1, j, k)) / (2. * h),
-                    (mag(i, up(j), k) - mag(i, down(j), k)) / dy,
-                    (mag(i, j, k + 1) - mag(i, j, k - 1)) / (2. * h),
-                );
-                let norm = grad.norm();
-                if norm < 1e-12 {
-                    return Vector3::zeros();
-                }
-                (grad / norm).cross(&omega[n]) * (eps * h)
-            }).collect()
-        } else {
-            vec![Vector3::zeros(); nx * ny * nz]
-        };
-        // Onto the faces.
-        let centre_idx = |i: usize, j: usize, k: usize| i + nx * (k + nz * j);
-        self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let a = centre_idx((i + nx - 1) % nx, j, k);
-            *u += dt * 0.5 * (confinement[a].x + confinement[centre_idx(i, j, k)].x);
-        });
-        self.w.data.par_iter_mut().enumerate().for_each(|(n, w)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let a = centre_idx(i, j, (k + nz - 1) % nz);
-            *w += dt * 0.5 * (confinement[a].z + confinement[centre_idx(i, j, k)].z);
-        });
-        self.v.data.par_iter_mut().enumerate().for_each(|(n, v)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            if j == 0 || j == ny {
-                return;
-            }
-            let (a, b) = (centre_idx(i, j - 1, k), centre_idx(i, j, k));
-            *v += dt * 0.5 * (buoyancy[a] + buoyancy[b] + confinement[a].y + confinement[b].y);
-        });
+        let confinement = self.flow.vorticity_confinement(self.params.vorticity);
+        self.flow.apply_forces(dt, Some(&buoyancy), &confinement);
         // The sponge: the top fifth relaxes towards each level's mean, faster further up.
         let start = (ny as f64 * 0.8) as usize;
         for j in start..ny {
             let s = (j - start + 1) as f64 / (ny - start) as f64;
             let keep = (-dt * s * s / 60.).exp();
             for n in j * slab..(j + 1) * slab {
-                self.u.data[n] *= keep;
-                self.w.data[n] *= keep;
-                self.v.data[n + slab] *= keep;
+                self.flow.u.data[n] *= keep;
+                self.flow.w.data[n] *= keep;
+                self.flow.v.data[n + slab] *= keep;
                 self.theta.data[n] = theta_mean[j] + (self.theta.data[n] - theta_mean[j]) * keep;
                 self.vapour.data[n] = vapour_mean[j] + (self.vapour.data[n] - vapour_mean[j]) * keep;
                 self.cloud.data[n] = cloud_mean[j] + (self.cloud.data[n] - cloud_mean[j]) * keep;
@@ -928,89 +630,38 @@ impl CloudSimulation {
         }
     }
 
-    /// Makes the velocity divergence-free: subtracts the gradient of φ, where ∇²φ = ∇·u.
-    /// Periodic in x and z, so in Fourier modes there; each mode's φ up the column then solves
-    /// a tridiagonal system, with no flow through the ground or the top.
+    /// Makes the velocity divergence-free (`Flow::project`).
     pub fn project(&mut self) {
-        let (nx, ny, nz) = self.params.size;
-        let slab = nx * nz;
-        let h = self.params.cell;
-        let mut spectrum: Vec<Complex<f64>> = (0..nx * ny * nz).into_par_iter().map(|n| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let du = self.u.at((i + 1) % nx, j, k) - self.u.at(i, j, k);
-            let dv = self.v.at(i, j + 1, k) - self.v.at(i, j, k);
-            let dw = self.w.at(i, j, (k + 1) % nz) - self.w.at(i, j, k);
-            Complex::new((du + dv + dw) / h, 0.)
-        }).collect();
-        spectrum.par_chunks_mut(slab).for_each(|s| crate::glare::fft2d(s, nx, nz, false));
-        // Up each column, mode by mode.
-        let columns: Vec<Vec<Complex<f64>>> = (0..slab).into_par_iter().map(|m| {
-            let (a, b) = (m % nx, m / nx);
-            let lambda = (2. * (std::f64::consts::TAU * a as f64 / nx as f64).cos() - 2.
-                + 2. * (std::f64::consts::TAU * b as f64 / nz as f64).cos() - 2.) / (h * h);
-            let rhs: Vec<Complex<f64>> = (0..ny).map(|j| spectrum[j * slab + m]).collect();
-            solve_column(&rhs, lambda, h)
-        }).collect();
-        let norm = 1. / slab as f64;
-        spectrum.par_chunks_mut(slab).enumerate().for_each(|(j, s)| {
-            for (m, c) in s.iter_mut().enumerate() {
-                *c = columns[m][j];
-            }
-            crate::glare::fft2d(s, nx, nz, true);
-            for c in s.iter_mut() {
-                *c *= norm;
-            }
-        });
-        let phi = |i: usize, j: usize, k: usize| spectrum[i + nx * (k + nz * j)].re;
-        self.u.data.par_iter_mut().enumerate().for_each(|(n, u)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            *u -= (phi(i, j, k) - phi((i + nx - 1) % nx, j, k)) / h;
-        });
-        self.w.data.par_iter_mut().enumerate().for_each(|(n, w)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            *w -= (phi(i, j, k) - phi(i, j, (k + nz - 1) % nz)) / h;
-        });
-        self.v.data.par_iter_mut().enumerate().for_each(|(n, v)| {
-            let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            if j > 0 && j < ny {
-                *v -= (phi(i, j, k) - phi(i, j - 1, k)) / h;
-            }
-        });
+        self.flow.project();
     }
 
     /// The divergence at each cell's centre (for tests).
     pub fn divergence(&self) -> Vec<f64> {
-        let (nx, ny, nz) = self.params.size;
-        let h = self.params.cell;
-        (0..nx * ny * nz).map(|n| {
-            let (i, j, k) = (n % nx, n / (nx * nz), (n / nx) % nz);
-            (self.u.at((i + 1) % nx, j, k) - self.u.at(i, j, k) + self.v.at(i, j + 1, k) - self.v.at(i, j, k)
-                + self.w.at(i, j, (k + 1) % nz) - self.w.at(i, j, k)) / h
-        }).collect()
+        self.flow.divergence()
     }
 
     /// A step short enough that nothing crosses more than a cell.
     pub fn stable_step(&self) -> f64 {
-        let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
-        let speed = (fastest(&self.u) + self.params.wind.x.abs())
-            .max(fastest(&self.v))
-            .max(fastest(&self.w) + self.params.wind.y.abs());
-        self.params.max_step.min(self.params.cell / speed.max(1e-9))
+        self.flow.stable_step(self.params.max_step, 1.)
     }
 
     pub fn step(&mut self, dt: f64) {
-        let u = self.advect(&self.u, dt, false);
-        let v = self.advect(&self.v, dt, true);
-        let w = self.advect(&self.w, dt, false);
-        let theta = self.advect(&self.theta, dt, false);
-        let vapour = self.advect(&self.vapour, dt, false);
-        let cloud = self.advect(&self.cloud, dt, false);
+        let velocity = self.flow.advected_velocity(dt);
+        // Every scalar at once, as they share the paths traced through the flow.
+        let mut fields = vec![&self.theta, &self.vapour, &self.cloud];
         if self.params.rain {
-            self.rain = self.advect(&self.rain, dt, false);
+            fields.push(&self.rain);
+        }
+        fields.extend(self.texture.iter());
+        let mut advected = self.flow.advect_all(&fields, dt).into_iter();
+        let (theta, vapour, cloud) = (advected.next().unwrap(), advected.next().unwrap(), advected.next().unwrap());
+        if self.params.rain {
+            self.rain = advected.next().unwrap();
             self.rain.data.iter_mut().for_each(|q| *q = q.max(0.));
         }
-        let texture = self.advect_texture(dt);
-        (self.u, self.v, self.w, self.theta, self.vapour, self.cloud) = (u, v, w, theta, vapour, cloud);
+        let texture = self.advect_texture(advected.collect(), dt);
+        self.flow.set_velocity(velocity);
+        (self.theta, self.vapour, self.cloud) = (theta, vapour, cloud);
         self.texture = texture;
         self.subgrid(dt);
         self.surface_fluxes(dt);
@@ -1026,22 +677,21 @@ impl CloudSimulation {
         self.steps += 1;
     }
 
-    /// The texture coordinates' displacements carried along the flow for `dt` (DD/Dt = -u), each
-    /// set renewed when its period comes round.
-    fn advect_texture(&self, dt: f64) -> Vec<Field> {
+    /// The texture coordinates' displacements carried along the flow for `dt` (DD/Dt = -u), from
+    /// them `advected`, each set renewed when its period comes round.
+    fn advect_texture(&self, advected: Vec<Field>, dt: f64) -> Vec<Field> {
         let period = self.params.texture_period;
-        (0..6).map(|n| {
+        advected.into_iter().enumerate().map(|(n, mut f)| {
             let set = n / 3;
             let phase = 0.5 * set as f64;
             let cycle = |t: f64| (t / period + phase).floor();
-            let mut f = self.advect(&self.texture[n], dt, false);
             if cycle(self.time + dt) > cycle(self.time) {
                 f.data.iter_mut().for_each(|x| *x = 0.);
                 return f;
             }
             let axis = n % 3;
             let positions: Vec<Vector3<f64>> = (0..f.data.len()).map(|m| f.position(m)).collect();
-            f.data.par_iter_mut().zip(positions.par_iter()).for_each(|(x, p)| *x -= self.velocity(p)[axis] * dt);
+            f.data.par_iter_mut().zip(positions.par_iter()).for_each(|(x, p)| *x -= self.flow.velocity(p)[axis] * dt);
             f
         }).collect()
     }
@@ -1059,10 +709,18 @@ impl CloudSimulation {
     /// The eddy viscosity of the turbulence too small for the grid, per cell (m²/s): Smagorinsky's,
     /// with Lilly's correction for stable air (as `subgrid` uses, before its limit for stability).
     pub fn eddy_viscosity(&self) -> Vec<f64> {
+        self.eddy_viscosity_limited(None)
+    }
+
+    /// Smagorinsky's ν = (C_s Δ)² |S| with Lilly's correction, capped (given a step `dt`) where
+    /// explicit diffusion of the scalars, K = 3ν, would be unstable: dt K / h² under 1/6.
+    fn eddy_viscosity_limited(&self, dt: Option<f64>) -> Vec<f64> {
         let (nx, ny, nz) = self.params.size;
         let h = self.params.cell;
         let slab = nx * nz;
-        let grads = self.velocity_gradients();
+        let grads = self.flow.velocity_gradients();
+        let limit = dt.map(|dt| h * h / (6. * 3. * dt));
+        // The buoyancy frequency N², from θ above and below.
         let theta = &self.theta;
         let stability = |n: usize| {
             let j = n / slab;
@@ -1071,17 +729,13 @@ impl CloudSimulation {
             GRAVITY / theta.data[n] * (a - b) / ((up - down).max(1) as f64 * h)
         };
         grads.par_iter().enumerate().map(|(n, g)| {
-            let mut s2 = 0.;
-            for a in 0..3 {
-                for b in 0..3 {
-                    let sab = 0.5 * (g[a][b] + g[b][a]);
-                    s2 += sab * sab;
-                }
-            }
-            let strain2 = 2. * s2;
+            // Lilly's correction: stable air damps the turbulence, and above a Richardson
+            // number Ri = N² / |S|² of the Prandtl number (1/3) there is none.
+            let strain2 = strain_rate(g);
             let damping = (1. - 3. * stability(n) / strain2.max(1e-12)).max(0.).sqrt();
-            (SMAGORINSKY * h).powi(2) * strain2.sqrt() * damping
-        }).collect::<Vec<f64>>().into_iter().take(nx * ny * nz).collect()
+            let nu = (SMAGORINSKY * h).powi(2) * strain2.sqrt() * damping;
+            limit.map_or(nu, |l| nu.min(l))
+        }).collect()
     }
 
     /// Runs to `time`, reporting progress every simulated minute.
@@ -1108,11 +762,11 @@ impl CloudSimulation {
 
     /// Writes the state to `path` (raw little-endian floats after a short header).
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut bytes = Vec::with_capacity(8 * (2 + 6 * self.theta.data.len() + self.v.data.len()));
+        let mut bytes = Vec::with_capacity(8 * (2 + 6 * self.theta.data.len() + self.flow.v.data.len()));
         bytes.extend_from_slice(&self.time.to_le_bytes());
         bytes.extend_from_slice(&self.steps.to_le_bytes());
         let rain = if self.params.rain { Some(&self.rain) } else { None };
-        for f in [&self.u, &self.v, &self.w, &self.theta, &self.vapour, &self.cloud].into_iter().chain(self.texture.iter()).chain(rain) {
+        for f in [&self.flow.u, &self.flow.v, &self.flow.w, &self.theta, &self.vapour, &self.cloud].into_iter().chain(self.texture.iter()).chain(rain) {
             for x in &f.data {
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
@@ -1127,7 +781,7 @@ impl CloudSimulation {
         let mut sim = CloudSimulation::new(params);
         let bytes = std::fs::read(path)?;
         let fields = if sim.params.rain { 10 } else { 9 };
-        let expected = 8 * (2 + sim.u.data.len() + sim.v.data.len() + sim.w.data.len() + fields * sim.theta.data.len());
+        let expected = 8 * (2 + sim.flow.u.data.len() + sim.flow.v.data.len() + sim.flow.w.data.len() + fields * sim.theta.data.len());
         if bytes.len() != expected {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
         }
@@ -1135,7 +789,7 @@ impl CloudSimulation {
         sim.time = f64::from_le_bytes(words.next().unwrap());
         sim.steps = u64::from_le_bytes(words.next().unwrap());
         let rain = if sim.params.rain { Some(&mut sim.rain) } else { None };
-        for f in [&mut sim.u, &mut sim.v, &mut sim.w, &mut sim.theta, &mut sim.vapour, &mut sim.cloud].into_iter().chain(sim.texture.iter_mut()).chain(rain) {
+        for f in [&mut sim.flow.u, &mut sim.flow.v, &mut sim.flow.w, &mut sim.theta, &mut sim.vapour, &mut sim.cloud].into_iter().chain(sim.texture.iter_mut()).chain(rain) {
             for x in f.data.iter_mut() {
                 *x = f64::from_le_bytes(words.next().unwrap());
             }
@@ -1217,39 +871,6 @@ fn adjust_phase(theta: f64, vapour: f64, cloud: f64, exner: f64, pressure: f64, 
         condensed = condensed.max(-cloud);
     }
     (-condensed, condensed, latent / (CP * exner) * condensed)
-}
-
-/// Solves (φ[j-1] - 2φ[j] + φ[j+1]) / h² + λ φ[j] = d[j] up a column, with zero flux through
-/// the ends (φ[-1] = φ[0], φ[n] = φ[n-1]); for λ = 0, where φ is only defined up to a
-/// constant, with φ[0] = 0.
-fn solve_column(d: &[Complex<f64>], lambda: f64, h: f64) -> Vec<Complex<f64>> {
-    let n = d.len();
-    let h2 = h * h;
-    let off = 1. / h2;
-    let diag = |j: usize| {
-        let ends = if j == 0 || j == n - 1 { -1. } else { -2. };
-        ends / h2 + lambda
-    };
-    let pinned = lambda.abs() < 1e-12 / h2;
-    // Thomas' algorithm.
-    let mut c = vec![0.; n];
-    let mut r = vec![Complex::new(0., 0.); n];
-    let (b0, c0, d0) = if pinned { (1., 0., Complex::new(0., 0.)) } else { (diag(0), off, d[0]) };
-    c[0] = c0 / b0;
-    r[0] = d0 / b0;
-    for j in 1..n {
-        let a = off;
-        let cj = if j < n - 1 { off } else { 0. };
-        let m = diag(j) - a * c[j - 1];
-        c[j] = cj / m;
-        r[j] = (d[j] - r[j - 1] * a) / m;
-    }
-    let mut x = vec![Complex::new(0., 0.); n];
-    x[n - 1] = r[n - 1];
-    for j in (0..n - 1).rev() {
-        x[j] = r[j] - x[j + 1] * c[j];
-    }
-    x
 }
 
 /// The simulated clouds, for rendering: cloud water turned into extinction, with eroded detail
@@ -1589,10 +1210,10 @@ mod tests {
     #[test]
     fn test_projection_removes_divergence() {
         let mut sim = CloudSimulation::new(small((16, 12, 8), 50.));
-        for (n, x) in sim.u.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 1, 2, 3) - 0.5; }
-        for (n, x) in sim.w.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 4, 5, 6) - 0.5; }
+        for (n, x) in sim.flow.u.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 1, 2, 3) - 0.5; }
+        for (n, x) in sim.flow.w.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 4, 5, 6) - 0.5; }
         let ny = 12;
-        for (n, x) in sim.v.data.iter_mut().enumerate() {
+        for (n, x) in sim.flow.v.data.iter_mut().enumerate() {
             let j = n / (16 * 8);
             *x = if j == 0 || j == ny { 0. } else { worley_hash(n as u32, 7, 8, 9) - 0.5 };
         }
@@ -1601,9 +1222,9 @@ mod tests {
         let worst = sim.divergence().iter().fold(0f64, |m, d| m.max(d.abs()));
         assert!(worst < 1e-10, "{}", worst);
         // Projecting again changes nothing.
-        let before = sim.u.data.clone();
+        let before = sim.flow.u.data.clone();
         sim.project();
-        assert!(sim.u.data.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-10));
+        assert!(sim.flow.u.data.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-10));
     }
 
     #[test]
@@ -1625,7 +1246,7 @@ mod tests {
             x / m
         };
         let before = centroid(&sim);
-        let cloud = sim.advect(&sim.cloud, 4., false);
+        let cloud = sim.flow.advect(&sim.cloud, 4.);
         sim.cloud = cloud;
         assert!((centroid(&sim) - before - 20.).abs() < 1., "{} -> {}", before, centroid(&sim));
         // Nothing new: no negative cloud, no more than there was.
@@ -1808,7 +1429,7 @@ mod tests {
         p.forcing = Forcing::steady(0., 0.);
         p.sounding = Sounding { theta: Profile::constant(300.), water: Profile::constant(1e-3), surface_pressure: 1e5 };
         let mut sim = CloudSimulation::new(p);
-        let start_theta = sim.level_means(&sim.theta);
+        let start_theta = sim.theta.level_means();
         let height = |s: &CloudSimulation| {
             let (mut m, mut y) = (0., 0.);
             for n in 0..s.theta.data.len() {
@@ -1868,7 +1489,7 @@ mod tests {
         let mut sim = CloudSimulation::new(p);
         for _ in 0..30 {
             let t0 = sim.time;
-            sim.texture = sim.advect_texture(2.5);
+            sim.texture = sim.advect_texture(sim.flow.advect_all(&sim.texture.iter().collect::<Vec<_>>(), 2.5), 2.5);
             sim.time += 2.5;
             let (wa, wb) = sim.texture_weights();
             assert!((wa + wb - 1.).abs() < 1e-9);
@@ -1892,9 +1513,9 @@ mod tests {
         for (n, q) in sim.cloud.data.iter_mut().enumerate() {
             *q = (worley_hash(n as u32, 0, 0, 1) - 0.8).max(0.) * 3e-3;
         }
-        for (n, x) in sim.u.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 9, 2, 3) - 0.5) * 8.; }
-        for (n, x) in sim.w.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 4, 9, 6) - 0.5) * 8.; }
-        sim.texture = sim.advect_texture(5.);
+        for (n, x) in sim.flow.u.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 9, 2, 3) - 0.5) * 8.; }
+        for (n, x) in sim.flow.w.data.iter_mut().enumerate() { *x = (worley_hash(n as u32, 4, 9, 6) - 0.5) * 8.; }
+        sim.texture = sim.advect_texture(sim.flow.advect_all(&sim.texture.iter().collect::<Vec<_>>(), 5.), 5.);
         sim.time = 37.;
         let f = HarrisCumulus::with_turbulence(&sim, 10., Vector2::zeros(), 1., 3);
         let moved = (0..500).filter(|k| {
@@ -1975,7 +1596,7 @@ mod diagnostics {
         let cover = (0..slab).filter(|n| (0..ny).any(|j| sim.cloud.data[j * slab + n] > 1e-5)).count() as f64 / slab as f64;
         let top = (0..ny).rev().find(|j| sim.cloud.data[j * slab..(j + 1) * slab].iter().filter(|q| **q > 1e-5).count() * 100 >= slab)
             .map(|j| (j as f64 + 0.5) * sim.params.cell);
-        let wmax = sim.v.data.iter().cloned().fold(f64::MIN, f64::max);
+        let wmax = sim.flow.v.data.iter().cloned().fold(f64::MIN, f64::max);
         eprintln!("t {:5.2} h: cover {:.2} base {:?} top {:?} w {:.1} qc {:.2} g/kg", sim.time / 3600., cover, sim.cloud_base(), top, wmax,
             sim.cloud.data.iter().cloned().fold(0., f64::max) * 1e3);
     }
@@ -1995,7 +1616,7 @@ mod diagnostics {
             let mean = |f: &Field| f.data[r.clone()].iter().sum::<f64>() / slab as f64;
             let cloudy = sim.cloud.data[r.clone()].iter().filter(|q| **q > 1e-5).count() as f64 / slab as f64;
             let qs = saturation_mixing_ratio(mean(&sim.theta) * sim.exner[j], sim.pressure[j]);
-            let wmax = sim.v.data[r.clone()].iter().cloned().fold(f64::MIN, f64::max);
+            let wmax = sim.flow.v.data[r.clone()].iter().cloned().fold(f64::MIN, f64::max);
             eprintln!("z {:5.0}  θ {:.2}  qv {:.2} g/kg  RH {:.2}  cloud {:.2}  qc max {:.2} g/kg  w max {:.1}",
                 (j as f64 + 0.5) * sim.params.cell, mean(&sim.theta), mean(&sim.vapour) * 1e3,
                 mean(&sim.vapour) / qs, cloudy, sim.cloud.data[r.clone()].iter().cloned().fold(0., f64::max) * 1e3, wmax);
@@ -2018,7 +1639,7 @@ mod diagnostics {
             if quarters % 4 == 0 {
                 let (nx, ny, nz) = sim.params.size;
                 let slab = nx * nz;
-                let (theta, vapour) = (sim.level_means(&sim.theta), sim.level_means(&sim.vapour));
+                let (theta, vapour) = (sim.theta.level_means(), sim.vapour.level_means());
                 for j in (0..ny.min(30)).step_by(3) {
                     let r = j * slab..(j + 1) * slab;
                     let rh_max = r.clone().map(|n| sim.vapour.data[n] / saturation_mixing_ratio(sim.theta.data[n] * sim.exner[j], sim.pressure[j]))
@@ -2047,15 +1668,41 @@ mod dry_convection {
             let mut sim = CloudSimulation::new(p);
             for minutes in [10., 20., 30., 45., 60.] {
                 sim.advance_to(minutes * 60., |_| {});
-                let means = sim.level_means(&sim.theta);
+                let means = sim.theta.level_means();
                 // Mixed layer top: where θ first exceeds the surface layer's mean by 0.5 K... use the
                 // height of the largest θ gradient above the lowest levels.
                 let zi = (2..means.len() - 1).max_by(|a, b| (means[a + 1] - means[*a]).partial_cmp(&(means[b + 1] - means[*b])).unwrap()).unwrap() as f64 * 100.;
-                let wmax = sim.v.data.iter().cloned().fold(f64::MIN, f64::max);
-                let rms = (sim.v.data.iter().map(|v| v * v).sum::<f64>() / sim.v.data.len() as f64).sqrt();
+                let wmax = sim.flow.v.data.iter().cloned().fold(f64::MIN, f64::max);
+                let rms = (sim.flow.v.data.iter().map(|v| v * v).sum::<f64>() / sim.flow.v.data.len() as f64).sqrt();
                 let wstar = (GRAVITY / 300. * 150. / (AIR_DENSITY * CP) * zi).cbrt();
                 eprintln!("vort {} patch {} t {:2.0} min: zi {:.0} w* {:.2} w max {:.2} rms {:.2} steps {}", vort, patch, minutes, zi, wstar, wmax, rms, sim.steps);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reference_state {
+    use super::*;
+    /// Writes a short simulation's state (rain, ice, a bubble, a hot spot, wind, vorticity) to
+    /// `RAYS_REF_STATE`: run it before and after a change to `fluid` that shouldn't alter the
+    /// results, and compare the files byte for byte.
+    #[test]
+    #[ignore]
+    fn write_reference_state() {
+        let mut p = SimulationParams::default();
+        p.size = (16, 12, 16);
+        p.cell = 250.;
+        p.sounding = Sounding::weisman_klemp(14e-3);
+        p.ice = true;
+        p.rain = true;
+        p.wind = Vector2::new(3., -2.);
+        p.vorticity = 0.02;
+        p.hot_spot = Some((Vector2::new(2000., 2000.), 800., 1.));
+        p.bubble = Some(Bubble { centre: Vector3::new(2000., 1200., 2000.), radius: 1200., height: 1000., warmth: 3., supersaturation: 0.2 });
+        p.texture_period = 30.;
+        let mut sim = CloudSimulation::new(p);
+        sim.advance_to(240., |_| {});
+        sim.save(std::path::Path::new(&std::env::var("RAYS_REF_STATE").unwrap())).unwrap();
     }
 }

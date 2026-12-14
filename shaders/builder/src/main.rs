@@ -1,4 +1,5 @@
-//! Builds the path tracer's shader crate to SPIR-V, copied to `src/gpu/pathtrace.spv` for
+//! Builds the fluid solver's kernels (`shaders/fluid`) to `src/gpu/fluid.spv` and `.wgsl`
+//! (`cargo run -p builder fluid` builds only these), then the path tracer's shader crate to SPIR-V, copied to `src/gpu/pathtrace.spv` for
 //! native GPUs, and translates it with naga to WGSL, `src/gpu/pathtrace.wgsl`, for WebGPU in
 //! browsers (which take only WGSL) and for native backends other than Vulkan. The translation
 //! is validated with WebGPU's baseline capabilities, so a shader a browser would reject fails
@@ -14,6 +15,10 @@ use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    build_fluid(here)?;
+    if std::env::args().nth(1).as_deref() == Some("fluid") {
+        return Ok(());
+    }
     let result = SpirvBuilder::new(here.join("../pathtrace"), "spirv-unknown-vulkan1.1")
         .shader_panic_strategy(ShaderPanicStrategy::SilentExit)
         .build()?;
@@ -78,6 +83,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(&out, &wgsl)?;
     native().validate(&naga::front::wgsl::parse_str(&wgsl).map_err(|e| e.emit_to_string(&wgsl))?)
         .map_err(|e| format!("{} (written to {}, which the error's spans are in)", e.emit_to_string(&wgsl), out.display()))?;
+    println!("wrote {} ({} KB, {} loops folded)", out.display(), wgsl.len() / 1024, folded);
+    Ok(())
+}
+
+/// The fluid solver's kernels, as SPIR-V for Vulkan and WGSL for the other backends (and
+/// browsers), validated as WebGPU's.
+fn build_fluid(here: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let result = SpirvBuilder::new(here.join("../fluid"), "spirv-unknown-vulkan1.1")
+        .shader_panic_strategy(ShaderPanicStrategy::SilentExit)
+        .build()?;
+    let out = here.join("../../src/gpu/fluid.spv");
+    std::fs::copy(result.module.unwrap_single(), &out)?;
+    let bytes = std::fs::read(&out)?;
+    let mut module = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default())?;
+    let folded = fold_continuing_blocks(&mut module)?;
+    let webgpu = || naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+    let info = webgpu().validate(&module).map_err(|e| {
+        if let naga::valid::ValidationError::Type { handle, .. } = e.as_inner() {
+            eprintln!("naga refuses the type {:?}: {:?}", handle, module.types[*handle]);
+            if let naga::TypeInner::Struct { members, .. } = &module.types[*handle].inner {
+                for m in members {
+                    eprintln!("  its member {:?}: {:?}", m.ty, module.types[m.ty]);
+                }
+            }
+            for (h, f) in module.functions.iter() {
+                if f.local_variables.iter().any(|(_, v)| v.ty == *handle) || f.result.as_ref().is_some_and(|r| r.ty == *handle) {
+                    eprintln!("  used by {:?} {:?}", h, f.name);
+                }
+            }
+        }
+        format!("{:?}", e)
+    })?;
+    let wgsl = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())?;
+    webgpu().validate(&naga::front::wgsl::parse_str(&wgsl)?)?;
+    let out = here.join("../../src/gpu/fluid.wgsl");
+    std::fs::write(&out, &wgsl)?;
     println!("wrote {} ({} KB, {} loops folded)", out.display(), wgsl.len() / 1024, folded);
     Ok(())
 }

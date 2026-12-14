@@ -213,12 +213,14 @@ impl RiverWaves {
         if speed <= 0.01 { return (0., 0.); }
         let lambda = stationary_wavelength(speed, node.depth);
         let bin = ((2. * lambda.log2()).round() as i32 - LOWEST).clamp(0, BINS as i32 - 1);
-        let field = self.fields[bin as usize].get_or_init(|| {
+        // (Built when first shaded, so apart from the render's threads, as it measures its
+        // slopes in parallel: `geometry::build_apart`.)
+        let field = self.fields[bin as usize].get_or_init(|| crate::geometry::build_apart(|| {
             let peak = 2f64.powf((bin + LOWEST) as f64 / 2.);
             let scale = (25. * peak / 487.).min(1.);
             crate::ocean::WaveField::sea(nalgebra::Vector2::new(speed, 0.), 0., self.seed.wrapping_add(bin as u64),
                 crate::ocean::SeaState { peak: Some(peak), scale, choppiness: 0., resolved: Some(1.), ..Default::default() })
-        });
+        }));
         let wanted = (roughness(node.froude) - RIPPLES).max(0.);
         if field.mean_square_slope <= 0. { return (0., 0.); }
         let k = (wanted / field.mean_square_slope).sqrt();
@@ -279,10 +281,11 @@ impl LakeWaves {
         if self.wind.norm() < 0.1 { return None; }
         let fetch = (RIVER_FETCH * width).max(10.);
         let bin = ((2. * fetch.log2()).round() as i32 - RIVER_BINS.0).clamp(0, RIVER_BINS.1 as i32 - 1);
-        let field = self.rivers[bin as usize].get_or_init(|| {
+        // (Apart from the render's threads, as `RiverWaves::slopes`'s.)
+        let field = self.rivers[bin as usize].get_or_init(|| crate::geometry::build_apart(|| {
             let fetch = 2f64.powf((bin + RIVER_BINS.0) as f64 / 2.);
             crate::ocean::WaveField::lake(self.wind, fetch, 0., self.seed.wrapping_add(0x5717 + bin as u64))
-        });
+        }));
         let w = field.at(p.x, p.z);
         Some((w.y, w.z))
     }
@@ -530,6 +533,32 @@ mod tests {
         assert!(along > 2. * across, "{} {}", along, across);
         // Still water: none.
         assert_eq!(waves.slopes(&Node::still(), [3., 1.]), (0., 0.));
+    }
+
+    #[test]
+    fn test_waves_built_while_shading_leave_the_renders_threads_to_their_paths() {
+        // A batch of paths shading river waves, built when first asked, with other batches
+        // queued for the pool. Built on the render's threads, the build's thread would take up a
+        // queued batch while it waited for its parallel work, over its own path's state, which
+        // `path::Batch` catches.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut node = Node::still();
+        node.depth = 0.29;
+        node.froude = 0.57;
+        let waves = RiverWaves::new(7);
+        pool.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                let _tracing = crate::path::Batch::begin();
+                let (a, c) = waves.slopes(&node, [0.37, 0.11]);
+                assert!(a.is_finite() && c.is_finite());
+            });
+            for _ in 0..400 {
+                scope.spawn(|_| {
+                    let _tracing = crate::path::Batch::begin();
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                });
+            }
+        });
     }
 
     #[test]

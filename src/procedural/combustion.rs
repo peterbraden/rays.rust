@@ -41,7 +41,7 @@
 
 use crate::na::Vector3;
 use crate::noise::PerlinNoise;
-use crate::procedural::harris_cumulus::Field;
+use crate::fluid::Field;
 use crate::shapes::geometry::Geometry;
 use std::sync::Arc;
 use rayon::prelude::*;
@@ -907,7 +907,7 @@ impl Combustion {
         let (nx, ny, nz) = self.params.size;
         let h = self.params.cell;
         let scale = self.params.subgrid * (SMAGORINSKY * h).powi(2);
-        let c = Field::new(nx, ny, nz, h, Vector3::zeros());
+        let c: Field = Field::new(nx, ny, nz, h, Vector3::zeros());
         let centre = |i: i64, j: usize, k: i64| {
             let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
             let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);
@@ -1219,7 +1219,7 @@ impl Combustion {
             f.data.par_iter_mut().for_each(|x| *x *= calm);
         }
         let eps = self.params.vorticity;
-        let c = Field::new(nx, ny, nz, h, Vector3::zeros());
+        let c: Field = Field::new(nx, ny, nz, h, Vector3::zeros());
         let centre = |i: i64, j: usize, k: i64| {
             let (i0, k0) = (i.rem_euclid(nx as i64) as usize, k.rem_euclid(nz as i64) as usize);
             let (i1, k1) = ((i0 + 1) % nx, (k0 + 1) % nz);

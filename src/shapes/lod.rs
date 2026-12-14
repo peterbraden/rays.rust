@@ -817,13 +817,14 @@ pub fn consolidate_with(triangles: &[Arc<Tagged<Triangle>>], size: f64, albedo: 
                 Card { corner: single(&t.v0), u: single(&(t.v1 - t.v0)), v: single(&(t.v2 - t.v0)), data: m.face | TRIANGLE }
             }).collect());
         }
-        match card(&members) {
+        let measured = measure(&members);
+        match measured.as_ref().and_then(card_of) {
             Some((corner, u, v)) => {
                 let all: Vec<(Vector3<f64>, f64, u32)> = members.iter().map(|m| {
                     let t = &m.item;
                     (t.normal, 0.5 * (t.v1 - t.v0).cross(&(t.v2 - t.v0)).norm(), m.face)
                 }).collect();
-                let planes = if members.len() >= crossed_from() { crossed(&members) } else { None }
+                let planes = if members.len() >= crossed_from() { measured.as_ref().and_then(crossed) } else { None }
                     .unwrap_or_else(|| vec![(corner, u, v)]);
                 // A crossed cluster's own leaves shadow a ray leaving it, since it passes the
                 // cluster's other cards.
@@ -1267,18 +1268,38 @@ fn frame(members: &[&Tagged<Triangle>]) -> Option<Frame> {
     Some(Frame { normal, across: e1, a1, a2, mid, w, h, below, above })
 }
 
+/// A cluster measured for its cards: its frame, and the area its leaves cover (`covered_area`)
+/// seen along each of the directions over its hemisphere (`coverage_directions`), which `card`
+/// and `crossed` both fit to, so a cluster is rasterised once for both.
+struct Measured {
+    f: Frame,
+    dirs: Vec<Vector3<f64>>,
+    covered: Vec<f64>,
+}
+
+fn measure(members: &[&Tagged<Triangle>]) -> Option<Measured> {
+    let f = frame(members)?;
+    let dirs = coverage_directions(&f.normal, &f.across);
+    let covered = dirs.iter().map(|d| covered_area(members, d)).collect();
+    Some(Measured { f, dirs, covered })
+}
+
 /// The card for a cluster: its corner and edges (see the module's notes).
 fn card(members: &[&Tagged<Triangle>]) -> Option<(Vector3<f64>, Vector3<f64>, Vector3<f64>)> {
-    let f = frame(members)?;
+    card_of(&measure(members)?)
+}
+
+fn card_of(m: &Measured) -> Option<(Vector3<f64>, Vector3<f64>, Vector3<f64>)> {
+    let f = &m.f;
     // The area the leaves cover, measured by rasterising them seen along directions over the
     // hemisphere; the card is made as large as gives the same cross-section on average over
     // those directions (a flat card's shrinks as |n·d|). Pieces of a
     // cluster aren't scattered at random: a leaf's own triangles never overlap, and leaves on a
     // twig spread out, so a random-overlap estimate would undercount what they cover.
     let (mut leaves, mut flat) = (0., 0.);
-    for d in coverage_directions(&f.normal, &f.across) {
-        leaves += covered_area(members, &d);
-        flat += f.normal.dot(&d).abs();
+    for (d, covered) in m.dirs.iter().zip(&m.covered) {
+        leaves += covered;
+        flat += f.normal.dot(d).abs();
     }
     if leaves <= 0. {
         return None;
@@ -1324,8 +1345,8 @@ fn crossed_from() -> usize {
 /// leaves from every direction: the area the leaves cover (`covered_area`), against the cards'
 /// cross-sections `Σ C |e·d|` (a zonotope of three generators), by non-negative least squares,
 /// then refitted for what crossed cards hide of each other. `None` if one card does.
-fn crossed(members: &[&Tagged<Triangle>]) -> Option<Vec<Plane>> {
-    let f = frame(members)?;
+fn crossed(m: &Measured) -> Option<Vec<Plane>> {
+    let f = &m.f;
     let thick = f.above - f.below;
     let side = f.mid + f.normal * (0.5 * (f.below + f.above));
     let faces = [
@@ -1333,10 +1354,9 @@ fn crossed(members: &[&Tagged<Triangle>]) -> Option<Vec<Plane>> {
         (f.a1, f.a2 * f.h, f.normal * thick, side),
         (f.a2, f.a1 * f.w, f.normal * thick, side),
     ];
-    let dirs = coverage_directions(&f.normal, &f.across);
-    let target: Vec<f64> = dirs.iter().map(|d| covered_area(members, d)).collect();
+    let (dirs, target) = (&m.dirs[..], &m.covered[..]);
     let alone = nnls(&dirs.iter().map(|d| vec![f.normal.dot(d).abs()]).collect::<Vec<_>>(), &target)[0];
-    let miss = dirs.iter().zip(&target).map(|(d, t)| (alone * f.normal.dot(d).abs() - t).powi(2)).sum::<f64>();
+    let miss = dirs.iter().zip(target).map(|(d, t)| (alone * f.normal.dot(d).abs() - t).powi(2)).sum::<f64>();
     if miss.sqrt() <= CARD_TOLERANCE * target.iter().map(|t| t * t).sum::<f64>().sqrt() {
         return None;
     }
@@ -1372,7 +1392,7 @@ fn crossed(members: &[&Tagged<Triangle>]) -> Option<Vec<Plane>> {
         ]).collect();
         let planes: Vec<&Tagged<Triangle>> = planes.iter().collect();
         let rows: Vec<Vec<f64>> = dirs.iter().map(|d| keep.iter().map(|&i| faces[i].0.dot(d).abs()).collect()).collect();
-        let goal: Vec<f64> = dirs.iter().zip(&target).zip(&rows).map(|((d, t), row)| {
+        let goal: Vec<f64> = dirs.iter().zip(target).zip(&rows).map(|((d, t), row)| {
             let sum: f64 = row.iter().zip(&keep).map(|(r, &i)| r * areas[i]).sum();
             let union = covered_area(&planes, d);
             if union > 0. { t * sum / union } else { *t }

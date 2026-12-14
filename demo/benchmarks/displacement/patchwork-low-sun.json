@@ -1,0 +1,157 @@
+{
+ "description": "The same ground under a low sun: the cobbles' shadows are long, so they should stay finely diced; the smooth ground can still coarsen.",
+ "width": 480,
+ "height": 270,
+ "supersamples": 16,
+ "chunk_size": 32,
+ "samples_per_chunk": 4,
+ "max_depth": 5,
+ "output": {
+  "exposure": 1.8,
+  "tonemap": "filmic"
+ },
+ "camera": {
+  "location": [
+   0,
+   16,
+   -16
+  ],
+  "lookat": [
+   0,
+   0,
+   4
+  ],
+  "up": [
+   0,
+   1,
+   0
+  ],
+  "angle": 0.6
+ },
+ "sun": {
+  "intensity": 1
+ },
+ "materials": {
+  "SMOOTH": {
+   "type": "lambertian",
+   "albedo": [
+    0.42,
+    0.36,
+    0.25
+   ]
+  },
+  "ROUGH": {
+   "type": "lambertian",
+   "albedo": [
+    0.55,
+    0.55,
+    0.52
+   ]
+  },
+  "GROUND": {
+   "type": "mix",
+   "materials": [
+    "SMOOTH",
+    "ROUGH"
+   ],
+   "amount": {
+    "node": "smoothstep",
+    "from": -0.15,
+    "to": 0.0,
+    "input": {
+     "node": "fractal",
+     "plan": true,
+     "scale": 25,
+     "smallest": 4,
+     "seed": 5
+    }
+   }
+  }
+ },
+ "geometries": {
+  "land": {
+   "type": "terrain",
+   "heightmap": {
+    "type": "noise",
+    "min": [
+     -40,
+     -40
+    ],
+    "max": [
+     40,
+     40
+    ],
+    "cell_size": 1,
+    "amplitude": 3,
+    "scale": 40,
+    "seed": 9
+   },
+   "displacement": {
+    "node": "blend",
+    "a": {
+     "node": "fractal",
+     "scale": 0.5,
+     "smallest": 0.01,
+     "amplitude": 0.003,
+     "seed": 1
+    },
+    "b": {
+     "node": "add",
+     "inputs": [
+      {
+       "node": "multiply",
+       "inputs": [
+        0.35,
+        {
+         "node": "cells",
+         "style": "stones",
+         "scale": 0.6,
+         "seed": 2
+        }
+       ]
+      },
+      {
+       "node": "fractal",
+       "style": "billow",
+       "scale": 0.3,
+       "smallest": 0.01,
+       "amplitude": 0.04,
+       "seed": 3
+      }
+     ]
+    },
+    "mask": {
+     "node": "smoothstep",
+     "from": -0.15,
+     "to": 0.0,
+     "input": {
+      "node": "fractal",
+      "plan": true,
+      "scale": 25,
+      "smallest": 4,
+      "seed": 5
+     }
+    }
+   },
+   "displacement_detail": {
+    "pixels": 1,
+    "max_level": 8
+   }
+  }
+ },
+ "objects": [
+  {
+   "type": "skysphere",
+   "sun_direction": [
+    1,
+    0.22,
+    0.3
+   ]
+  },
+  {
+   "type": "transform",
+   "item": "land",
+   "material": "GROUND"
+  }
+ ]
+}

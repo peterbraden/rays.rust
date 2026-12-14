@@ -116,6 +116,58 @@ const SWEEP: usize = 16;
 /// of the items, if that is more).
 const PARALLEL_BUILD: usize = 4096;
 
+/// `items` in the order `order` gives (a permutation of their indices), moved in parallel.
+fn permuted<T: Send + Sync>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    assert_eq!(items.len(), order.len());
+    if items.len() * std::mem::size_of::<T>() < IN_PLACE_BYTES {
+        return permuted_copy(items, order);
+    }
+    permuted_in_place(items, order)
+}
+
+/// Items larger than this in all are permuted in place (`permuted_in_place`), sequentially;
+/// smaller, into a copy, in parallel.
+const IN_PLACE_BYTES: usize = 256 << 20;
+
+/// `permuted` in place, cycle by cycle, so the items are never held twice (a landscape's ten
+/// million primitives are nearly 2 GB; 2 s slower for them than the copy): along a cycle,
+/// position j takes the item at `order[j]`, and the one it held moves on to that position,
+/// until the cycle closes.
+fn permuted_in_place<T>(mut items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut done = vec![0u64; items.len().div_ceil(64)];
+    for k in 0 .. items.len() {
+        if done[k / 64] >> (k % 64) & 1 != 0 {
+            continue;
+        }
+        let mut j = k;
+        loop {
+            done[j / 64] |= 1 << (j % 64);
+            let from = order[j];
+            if from == k {
+                break;
+            }
+            items.swap(j, from);
+            j = from;
+        }
+    }
+    items
+}
+
+/// `permuted` into a new `Vec`, in parallel.
+fn permuted_copy<T: Send + Sync>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    struct Source<T>(*const T);
+    // (Read from several threads, each item once.)
+    unsafe impl<T: Send> Sync for Source<T> {}
+    let mut items = std::mem::ManuallyDrop::new(items);
+    let source = Source(items.as_ptr());
+    let source = &source;
+    // Each index appears in `order` once, so each item is read once, and owned by the new
+    // `Vec`; the old one is freed without dropping them.
+    let moved = order.par_iter().map(|&i| unsafe { std::ptr::read(source.0.add(i)) }).collect();
+    unsafe { items.set_len(0); std::mem::ManuallyDrop::drop(&mut items); }
+    moved
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Node {
     bounds: BBox,
@@ -180,6 +232,26 @@ fn surface_area(b: &BBox) -> f64 {
 }
 
 impl BinaryBvh {
+    /// Free the nodes once a copy of them is all that is traversed (the kernels' on the CPU,
+    /// `kernels::Buffers`); the tree is then empty.
+    pub fn release(&mut self) {
+        self.nodes = Vec::new();
+    }
+
+    /// How many nodes; and one as `export` gives it, without copying the rest.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn node(&self, i: usize) -> (BBox, u32, u32) {
+        let n = &self.nodes[i];
+        (n.bounds, n.offset, n.count)
+    }
+
     /// The nodes as data, for uploading to a GPU (`gpu`): each node's bounds, then for a leaf
     /// the index of its first item and how many, for an interior node the index of its second
     /// child (the first follows it) and 0.
@@ -189,24 +261,22 @@ impl BinaryBvh {
 
     /// Build a tree over `items`, returning it with the items reordered into leaf order: the
     /// indices the tree passes to callers index the returned `Vec`.
-    pub fn build<T: Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync) -> (BinaryBvh, Vec<T>) {
+    pub fn build<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync) -> (BinaryBvh, Vec<T>) {
         let bounds: Vec<BBox> = items.par_iter().map(&bounds_of).collect();
-        let centroids: Vec<Vector3<f64>> = bounds.iter().map(|b| b.mid()).collect();
+        let centroids: Vec<Vector3<f64>> = bounds.par_iter().map(|b| b.mid()).collect();
         let mut order: Vec<usize> = (0 .. items.len()).collect();
         let mut nodes = if items.is_empty() { Vec::new() } else { BinaryBvh::build_parallel(&bounds, &centroids, &mut order) };
         // Kept for the whole render, and grown by pushing: give back the slack.
         nodes.shrink_to_fit();
+        drop((bounds, centroids));
 
-        // Permute the items into leaf order.
-        let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-        let items = order.iter().map(|&i| slots[i].take().unwrap()).collect();
-        (BinaryBvh { nodes }, items)
+        (BinaryBvh { nodes }, permuted(items, &order))
     }
 
     /// As `build`, with every subtree of at most `leaf` items made one leaf: for items so cheap
     /// to test that visiting a node costs more, such as the cards of `shapes::lod`, it saves most
     /// of the nodes, which are larger than the items (a card is 40 bytes, a node 56).
-    pub fn build_with_leaves<T: Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync, leaf: usize) -> (BinaryBvh, Vec<T>) {
+    pub fn build_with_leaves<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync, leaf: usize) -> (BinaryBvh, Vec<T>) {
         let (bvh, items) = BinaryBvh::build(items, bounds_of);
         (bvh.collapsed(leaf), items)
     }
@@ -334,12 +404,21 @@ impl BinaryBvh {
     /// partitioned so the first `mid` items go to one child and the rest to the other. `depth` is
     /// the node's depth in the tree.
     fn partition(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], depth: usize) -> (BBox, Option<usize>) {
-        let node_bounds = order.iter().fold(BBox::empty(), |b, &i| b.union(&bounds[i]));
+        // The top of a large tree is built before its subtrees are built in parallel: its nodes'
+        // passes over their items are made in parallel too, where they can be. (The unions are
+        // the same in any order.)
+        let large = order.len() >= 4 * PARALLEL_BUILD;
+        let (node_bounds, centroid_bounds) = if large {
+            order.par_chunks(PARALLEL_BUILD)
+                .map(|items| items.iter().fold((BBox::empty(), BBox::empty()), |(b, c), &i| (b.union(&bounds[i]), c.union_point(&centroids[i]))))
+                .reduce(|| (BBox::empty(), BBox::empty()), |(b, c), (b2, c2)| (b.union(&b2), c.union(&c2)))
+        } else {
+            (order.iter().fold(BBox::empty(), |b, &i| b.union(&bounds[i])), order.iter().fold(BBox::empty(), |b, &i| b.union_point(&centroids[i])))
+        };
         if order.len() <= 1 {
             return (node_bounds, None);
         }
 
-        let centroid_bounds = order.iter().fold(BBox::empty(), |b, &i| b.union_point(&centroids[i]));
         let extent = centroid_bounds.size();
         let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 };
         let width = extent[axis];
@@ -377,7 +456,7 @@ impl BinaryBvh {
         };
         // The top of a large tree is built before its subtrees are built in parallel: bin its
         // nodes' items in parallel too. (The sums and unions are the same in any order.)
-        let (counts, bin_bounds) = if order.len() >= 4 * PARALLEL_BUILD {
+        let (counts, bin_bounds) = if large {
             order.par_chunks(PARALLEL_BUILD).map(bin).reduce(|| ([[0; BINS]; 3], [[BBox::empty(); BINS]; 3]), |(mut c, mut b), (c2, b2)| {
                 for a in 0..3 {
                     for k in 0..BINS {
@@ -421,9 +500,12 @@ impl BinaryBvh {
 
         // Partition: bins up to `split` first. Both sides are non-empty, as the lowest and highest
         // centroids fall in the first and last bins.
+        // (Which side each item goes found first, in parallel for a large node: the swaps, in
+        // order, are what's left.)
+        let first: Vec<bool> = if large { order.par_iter().map(|&i| bin_of(i, axis) <= split).collect() } else { Vec::new() };
         let mut mid = 0;
         for j in 0 .. order.len() {
-            if bin_of(order[j], axis) <= split {
+            if if large { first[j] } else { bin_of(order[j], axis) <= split } {
                 order.swap(j, mid);
                 mid += 1;
             }
@@ -491,7 +573,6 @@ impl BinaryBvh {
         (cost, leaves)
     }
 
-    #[cfg(test)]
     /// The nearest hit at least `min` and less than `max` along the ray, with the index of the
     /// item hit. `hit(i, best)` intersects the ray with item `i`; `best` is the distance of the
     /// nearest hit so far, which an item may use to give up early. Hits outside `[min, best)` are
@@ -510,7 +591,6 @@ impl BinaryBvh {
         })
     }
 
-    #[cfg(test)]
     /// As `nearest`, but `leaf(items, best)` searches a whole leaf's items at once (as
     /// `triangle::may_hit` does, several at a time), returning the nearest hit among them in
     /// `[min, best)`.
@@ -755,7 +835,7 @@ impl WideRay {
 impl Bvh {
     /// Build a tree over `items`, returning it with the items reordered into leaf order: the
     /// indices the tree passes to callers index the returned `Vec`.
-    pub fn build<T: Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync) -> (Bvh, Vec<T>) {
+    pub fn build<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync) -> (Bvh, Vec<T>) {
         let (binary, items) = BinaryBvh::build(items, bounds_of);
         (Bvh::from_binary(&binary), items)
     }
@@ -763,7 +843,7 @@ impl Bvh {
     /// As `build`, with every subtree of at most `leaf` items made one leaf: for items so cheap
     /// to test that visiting a node costs more, such as the cards of `shapes::lod`, it saves most
     /// of the nodes, which are larger than the items.
-    pub fn build_with_leaves<T: Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync, leaf: usize) -> (Bvh, Vec<T>) {
+    pub fn build_with_leaves<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync, leaf: usize) -> (Bvh, Vec<T>) {
         let (binary, items) = BinaryBvh::build_with_leaves(items, bounds_of, leaf);
         (Bvh::from_binary(&binary), items)
     }
@@ -1012,7 +1092,7 @@ pub struct GeometryBvh<T> {
 }
 
 impl<T: Geometry> GeometryBvh<T> {
-    pub fn new(items: Vec<T>) -> GeometryBvh<T> {
+    pub fn new(items: Vec<T>) -> GeometryBvh<T> where T: Send {
         let (bvh, items) = Bvh::build(items, |x| x.bounds());
         GeometryBvh { bvh, items }
     }
@@ -1045,6 +1125,23 @@ mod tests {
             Vector3::new(rng.random_range(-10.0..10.), rng.random_range(-10.0..10.), rng.random_range(-10.0..10.)),
             rng.random_range(0.05..1.5),
         )).collect()
+    }
+
+    /// Items permuted in place are where the order says, each once (owned, so a double read
+    /// or a lost item would show).
+    #[test]
+    fn test_permuted_puts_each_item_where_the_order_says() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for n in [0, 1, 2, 63, 64, 65, 1000] {
+            let mut order: Vec<usize> = (0 .. n).collect();
+            for i in (1 .. n).rev() {
+                order.swap(i, rng.random_range(0 ..= i));
+            }
+            let items: Vec<String> = (0 .. n).map(|i| i.to_string()).collect();
+            let expected: Vec<String> = order.iter().map(|&i| items[i].clone()).collect();
+            assert_eq!(permuted_in_place(items.clone(), &order), expected);
+            assert_eq!(permuted_copy(items, &order), expected);
+        }
     }
 
     fn random_ray(rng: &mut StdRng) -> Ray {

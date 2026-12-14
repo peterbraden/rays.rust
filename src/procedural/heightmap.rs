@@ -776,6 +776,9 @@ pub struct HeightGrid {
     heights: Vec<f64>,
     /// Lowest and highest corner of each cell, row by row.
     ranges: Vec<(f64, f64)>,
+    /// The same of each block of `BLOCK` cells a side, row by row: a ray that can't reach a
+    /// block's heights passes its cells untested (`Terrain::nearest`).
+    blocks: Vec<(f64, f64)>,
     /// Lowest and highest point of the whole surface.
     pub y_range: (f64, f64),
 }
@@ -811,7 +814,16 @@ impl HeightGrid {
                 y_range = (y_range.0.min(lo), y_range.1.max(hi));
             }
         }
-        HeightGrid { min, cell, nx, nz, heights, ranges, y_range }
+        let (bx, bz) = (nx.div_ceil(BLOCK), nz.div_ceil(BLOCK));
+        let mut blocks = vec![(f64::INFINITY, f64::NEG_INFINITY); bx * bz];
+        for iz in 0 .. nz {
+            for ix in 0 .. nx {
+                let (lo, hi) = ranges[iz * nx + ix];
+                let b = &mut blocks[(iz / BLOCK) * bx + ix / BLOCK];
+                *b = (b.0.min(lo), b.1.max(hi));
+            }
+        }
+        HeightGrid { min, cell, nx, nz, heights, ranges, blocks, y_range }
     }
 
     /// Parse a heightmap object (see the module documentation) and sample it.
@@ -1151,6 +1163,9 @@ pub fn ray_spans(r: &Ray, t0: f64, t1: f64, lo: f64, hi: f64) -> bool {
     y0.min(y1) <= hi && y0.max(y1) >= lo
 }
 
+/// Cells a side of the blocks whose height ranges a ray is first checked against.
+const BLOCK: usize = 8;
+
 /// The rendered surface of a `HeightGrid`.
 pub struct Terrain {
     pub grid: Arc<HeightGrid>,
@@ -1166,8 +1181,28 @@ impl Terrain {
         let len = r.rd.norm();
         let (from, to) = (min / len, max / len);
         let mut hit = None;
+        // The block the walk is in, and whether the ray can reach its heights there.
+        let blocks = g.nx.div_ceil(BLOCK);
+        let mut block = (usize::MAX, true);
         // Slightly loose bounds: a ray along the flat top of the terrain is still inside.
         walk_grid_within(&grid, g.y_range.0 - 1e-6, g.y_range.1 + 1e-6, r, from, to, |ix, iz, t0, t1| {
+            // Where the ray can't reach a block's heights over the rest of the block (from this,
+            // its first cell the walk is in, to where it leaves), none of its cells is tested:
+            // as their own ranges would say. (The stretch is taken a little longer than it is,
+            // so that the walk's own arithmetic, a sum of steps, can't place a cell beyond it.)
+            let b = (iz / BLOCK) * blocks + ix / BLOCK;
+            if b != block.0 {
+                let (bx, bz) = ((ix / BLOCK * BLOCK) as f64, (iz / BLOCK * BLOCK) as f64);
+                let leave = |o: f64, d: f64, lo: f64| if d > 0. { (lo + BLOCK as f64 * g.cell - o) / d } else if d < 0. { (lo - o) / d } else { f64::INFINITY };
+                let out = leave(r.ro.x, r.rd.x, g.min.0 + bx * g.cell).min(leave(r.ro.z, r.rd.z, g.min.1 + bz * g.cell));
+                let slack = 1e-9 * (1. + t0.abs().max(out.abs()));
+                let (lo, hi) = g.blocks[b];
+                let y_slack = 1e-9 * (1. + lo.abs().max(hi.abs()));
+                block = (b, ray_spans(r, t0 - slack, out + slack, lo - y_slack, hi + y_slack));
+            }
+            if !block.1 {
+                return false;
+            }
             let (lo, hi) = g.ranges[iz * g.nx + ix];
             let eps = 1e-9 * (1. + t1.abs());
             if ray_spans(r, t0, t1, lo, hi) {

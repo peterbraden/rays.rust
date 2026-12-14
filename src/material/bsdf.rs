@@ -315,4 +315,31 @@ pub(crate) mod tests {
         let rough = OrenNayarBSDF { albedo: Color::white(), normal: n, sigma: 0.5 };
         assert!(rough.eval(&back, &light).rgb.x > 1.3 * rough.eval(&forward, &light).rgb.x);
     }
+
+    #[test]
+    fn test_the_kernels_oren_nayar_is_the_renderers() {
+        // A diffuse lobe with a roughness (`pathtrace::Lobe::sigma`, the kernels' covered
+        // ground), at directions all about the normal, is `OrenNayarBSDF`; without one, Lambertian.
+        use pathtrace::glam::Vec3;
+        let n = Vector3::new(0.2, 0.9, -0.3).normalize();
+        let v = |x: &Vector3<f64>| Vec3::new(x.x as f32, x.y as f32, x.z as f32);
+        let mut lobe = pathtrace::Lobe::new(0, v(&n));
+        lobe.albedo = Vec3::new(0.2, 0.5, 0.9);
+        let mut rng = Pcg32::new(5, 9);
+        let mut direction = || {
+            let d = point_on_unit_sphere(rng.next_f64(), rng.next_f64());
+            if d.dot(&n) < 0. { -d } else { d }
+        };
+        for sigma in [0., 0.3, 30f64.to_radians(), 1.] {
+            lobe.sigma = sigma as f32;
+            let rough = OrenNayarBSDF { albedo: Color::new(0.2, 0.5, 0.9), normal: n, sigma };
+            for _ in 0..200 {
+                let (wo, wi) = (direction(), direction());
+                let (theirs, ours) = (rough.eval(&wo, &wi), lobe.eval(v(&wo), v(&wi)));
+                for (a, b) in [(theirs.rgb.x, ours.x), (theirs.rgb.y, ours.y), (theirs.rgb.z, ours.z)] {
+                    assert!((a - b as f64).abs() < 1e-5 * (1. + a), "σ {} at {:?}, {:?}: {} against {}", sigma, wo, wi, b, a);
+                }
+            }
+        }
+    }
 }

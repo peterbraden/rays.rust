@@ -110,6 +110,117 @@ pub struct Node {
 /// or infinite one, by the slab test.)
 pub const NO_CHILD: u32 = 0xffff_ffff;
 
+/// On a CPU, the tree four children to a node (`widen`): a binary node's children, or where one
+/// is an interior node, that node's children in its place, their boxes in SIMD lanes by axis,
+/// so a ray tests four at once and descends two levels a step. Only the binary nodes a
+/// traversal visits have one, the roots' and every other level below, laid out depth first
+/// with each node's children together.
+#[cfg(not(target_arch = "spirv"))]
+#[derive(Copy, Clone)]
+#[repr(C, align(16))]
+pub struct Wide {
+    /// Each child's box: x, y and z lanes of the minima, then of the maxima.
+    pub min: [[f32; 4]; 3],
+    pub max: [[f32; 4]; 3],
+    /// Each child as the traversal's stack holds it (`child`, an interior one by its wide
+    /// node's index), or `NO_CHILD`.
+    pub child: [u32; 4],
+}
+
+/// The tree four children to a node (`Wide`), from the binary one; and each binary node's
+/// wide node (`NO_CHILD` for one that has none), by which an instance's root
+/// (`instance_record`) is found.
+#[cfg(not(target_arch = "spirv"))]
+pub fn widen(nodes: &[Node]) -> (Vec<Wide>, Vec<u32>) {
+    let slots = |n: &Node| [(n.amin, n.amax, n.a, n.a_count), (n.bmin, n.bmax, n.b, n.b_count)];
+    // The roots: the scene's tree's, and each prototype's, which no node has as a child.
+    let mut referenced = vec![false; nodes.len()];
+    for n in nodes {
+        for (_, _, c, count) in slots(n) {
+            if c != NO_CHILD && count == 0 {
+                referenced[c as usize] = true;
+            }
+        }
+    }
+    let mut index = vec![NO_CHILD; nodes.len()];
+    let mut wide: Vec<Wide> = vec![];
+    let empty = Wide { min: [[0.0; 4]; 3], max: [[0.0; 4]; 3], child: [NO_CHILD; 4] };
+    let mut stack: Vec<u32> = vec![];
+    for root in 0..nodes.len() {
+        if referenced[root] {
+            continue;
+        }
+        index[root] = wide.len() as u32;
+        wide.push(empty);
+        stack.push(root as u32);
+        while let Some(i) = stack.pop() {
+            let mut w = empty;
+            let mut k = 0;
+            let mut later: [u32; 4] = [NO_CHILD; 4];
+            for (min, max, c, count) in slots(&nodes[i as usize]) {
+                if c == NO_CHILD {
+                    continue;
+                }
+                let pieces = if count > 0 { [(min, max, c, count), (min, max, NO_CHILD, 0)] } else { slots(&nodes[c as usize]) };
+                let pieces = if count > 0 { &pieces[..1] } else { &pieces[..] };
+                for &(min, max, g, count) in pieces {
+                    if g == NO_CHILD {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        w.min[axis][k] = min[axis];
+                        w.max[axis][k] = max[axis];
+                    }
+                    w.child[k] = if count > 0 {
+                        child(g, count)
+                    } else {
+                        // Its wide node, made after this one's other children are placed.
+                        index[g as usize] = wide.len() as u32;
+                        wide.push(empty);
+                        later[k] = g;
+                        index[g as usize]
+                    };
+                    k += 1;
+                }
+            }
+            wide[index[i as usize] as usize] = w;
+            for &g in later.iter().rev() {
+                if g != NO_CHILD {
+                    stack.push(g);
+                }
+            }
+        }
+    }
+    (wide, index)
+}
+
+/// Where the ray enters each of a wide node's boxes before `tmax`, or `INF`: `box_entry`'s
+/// arithmetic in each lane, so the same distances to the bit.
+#[cfg(not(target_arch = "spirv"))]
+#[inline(always)]
+fn wide_entry(w: &Wide, ro: Vec3, inv: Vec3, tmax: f32) -> [f32; 4] {
+    let axis = |k: usize, o: f32, i: f32| {
+        let (o, i) = (Vec4::splat(o), Vec4::splat(i));
+        let t1 = (Vec4::from_array(w.min[k]) - o) * i;
+        let t2 = (Vec4::from_array(w.max[k]) - o) * i;
+        let nan = t1.cmpne(t1) | t2.cmpne(t2);
+        (Vec4::select(nan, Vec4::splat(-INF), t1.min(t2)), Vec4::select(nan, Vec4::splat(INF), t2.max(t1)))
+    };
+    let (lx, hx) = axis(0, ro.x, inv.x);
+    let (ly, hy) = axis(1, ro.y, inv.y);
+    let (lz, hz) = axis(2, ro.z, inv.z);
+    let near = lx.max(ly).max(lz);
+    let far = hx.min(hy).min(hz);
+    let miss = far.cmplt(Vec4::ZERO) | near.cmpgt(far) | near.cmpgt(Vec4::splat(tmax));
+    let mut t = Vec4::select(miss, Vec4::splat(INF), near).to_array();
+    for k in 0..4 {
+        if w.child[k] == NO_CHILD {
+            t[k] = INF;
+        }
+    }
+    t
+}
+
 /// A child as the traversal's stack holds it: an interior node's index, or for a leaf, this
 /// bit, its count less one in the next `LEAF_COUNT_BITS` and its first item in the rest.
 pub const LEAF: u32 = 0x8000_0000;
@@ -532,16 +643,25 @@ pub fn rock_at(s: &Scene, block: u32, point: Vec3, rd: Vec3, ns: Vec3) -> (Vec3,
 }
 pub const NO_MATERIAL: u32 = u32::MAX;
 /// A ground's block: snow's albedo settled and firn (3 each), ice's white and blue (3 each),
-/// ice's refractive index, its roughness white and blue, and where the covers are (bits).
+/// ice's refractive index, its roughness white and blue, where the covers are (bits) and bare
+/// ground's diffuse roughness.
 pub const GROUND_SNOW: u32 = 0;
 pub const GROUND_ICE: u32 = 6;
 pub const GROUND_ICE_INDEX: u32 = 12;
 pub const GROUND_ICE_ROUGHNESS: u32 = 13;
 pub const GROUND_COVERS: u32 = 15;
+/// How rough bare ground's diffuse surface is (Oren and Nayar's σ, radians: the renderer's
+/// `GROUND_ROUGHNESS`), after where the covers are.
+pub const GROUND_DIFFUSE_SIGMA: u32 = 16;
 /// A vertex's cover: the bare ground's albedo (3), refractive index, roughness and coated share;
 /// the shares of snow, the snow's age, of ice, the ice's blueness, and of water; and how the
 /// bare ground's relief tilts the normal (3, `COVER_TILT`: the renderer's `Covered::tilt`).
 pub const COVER_SIZE: u32 = 14;
+/// Marks a triangle's first corner's cover (`v0.w`) as of a coarse bake (the flattening's
+/// `bake_seen`: what no camera ray met, or too large on the screen), which serves paths after a
+/// diffuse or glossy bounce only; a sharp path (`PATH_SPECULAR`: from the camera, or through
+/// glass or water) that meets one leaves it to the host, which shades it at the hit.
+pub const COVER_COARSE: u32 = 1 << 31;
 pub const COVER_TILT: u32 = 11;
 /// Water's refractive index.
 pub const WATER_INDEX: f32 = 1.333;
@@ -628,6 +748,13 @@ pub struct Scene<'a> {
     /// On the CPU, the shapes the kernels have no test for (`PRIM_HOST`), for shadow rays.
     #[cfg(not(target_arch = "spirv"))]
     pub host: Option<&'a dyn HostShapes>,
+    /// On the CPU, the tree four children to a node (`widen`), which the traversal takes in
+    /// place of `nodes` where it is given; empty, it takes `nodes`.
+    #[cfg(not(target_arch = "spirv"))]
+    pub wide: &'a [Wide],
+    /// Each binary node's wide node (`widen`), for instances' roots.
+    #[cfg(not(target_arch = "spirv"))]
+    pub wide_index: &'a [u32],
     /// Whether the scene has tori, cones or curves (`PRIM_TORUS`, `PRIM_CONE`, `PRIM_CURVE`): on
     /// the GPU a pipeline-overridable constant (`ANALYTIC_SHAPES`, set as the pipeline is made),
     /// so a scene without them has kernels without their code, which slowed every path through
@@ -917,21 +1044,41 @@ fn whole_prim(s: &Scene, i: u32) -> Prim {
 /// vertices as the shader's f32, so the test computes what it did from the vertices.
 #[cfg(not(target_arch = "spirv"))]
 pub fn pack_prims(prims: &[Prim]) -> Vec<Vec4> {
-    let mut packed = Vec::with_capacity(prims.len() * (PRIM_TEST + PRIM_SHADING) as usize);
-    for p in prims {
-        let triangle = p.info.x == PRIM_TRIANGLE;
-        let e1 = if triangle { p.v1.xyz() - p.v0.xyz() } else { Vec3::ZERO };
-        let e2 = if triangle { p.v2.xyz() - p.v0.xyz() } else { Vec3::ZERO };
-        packed.extend([p.v0, e1.extend(p.info.x as f32), e2.extend(0.0)]);
-    }
-    for p in prims {
-        packed.extend([p.v1.xyz().extend(p.info.y as f32), p.v2.xyz().extend(p.info.z as f32), p.n0.xyz().extend(p.info.w as f32), p.n1, p.n2]);
+    let count = prims.len();
+    let mut packed = vec![Vec4::ZERO; count * (PRIM_TEST + PRIM_SHADING) as usize];
+    let (test, shading) = packed.split_at_mut(count * PRIM_TEST as usize);
+    for ((t, sh), p) in test.chunks_mut(PRIM_TEST as usize).zip(shading.chunks_mut(PRIM_SHADING as usize)).zip(prims) {
+        pack_prim(p, t, sh);
     }
     packed
 }
 
+/// One primitive's two records (`pack_prims`), written into its places: `test` its
+/// `PRIM_TEST` vectors, `shading` its `PRIM_SHADING`.
+#[cfg(not(target_arch = "spirv"))]
+pub fn pack_prim(p: &Prim, test: &mut [Vec4], shading: &mut [Vec4]) {
+    let triangle = p.info.x == PRIM_TRIANGLE;
+    let e1 = if triangle { p.v1.xyz() - p.v0.xyz() } else { Vec3::ZERO };
+    let e2 = if triangle { p.v2.xyz() - p.v0.xyz() } else { Vec3::ZERO };
+    test.copy_from_slice(&[p.v0, e1.extend(p.info.x as f32), e2.extend(0.0)]);
+    shading.copy_from_slice(&[p.v1.xyz().extend(p.info.y as f32), p.v2.xyz().extend(p.info.z as f32), p.n0.xyz().extend(p.info.w as f32), p.n1, p.n2]);
+}
+
+/// The records `pack_prims` packed, whole again: exactly, as their v1.w, v2.w and n0.w,
+/// which the packing doesn't keep, are always zero, and their indices are under
+/// `MAX_PACKED_INDEX`.
+#[cfg(not(target_arch = "spirv"))]
+pub fn unpack_prims(packed: &[Vec4]) -> Vec<Prim> {
+    let count = packed.len() / (PRIM_TEST + PRIM_SHADING) as usize;
+    let (test, shading) = packed.split_at(count * PRIM_TEST as usize);
+    test.chunks(PRIM_TEST as usize).zip(shading.chunks(PRIM_SHADING as usize)).map(|(t, s)| Prim {
+        v0: t[0], v1: s[0].xyz().extend(0.0), v2: s[1].xyz().extend(0.0), n0: s[2].xyz().extend(0.0), n1: s[3], n2: s[4],
+        info: UVec4::new(t[1].w as u32, s[0].w as u32, s[1].w as u32, s[2].w as u32),
+    }).collect()
+}
+
 /// (t, b1, b2, 1) for a hit within (tmin, tmax), else zero.
-fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
+pub fn intersect_prim(s: &Scene, i: u32, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32) -> Vec4 {
     // The test's own record (`PRIM_TEST` vectors), not the whole primitive.
     let v0 = at(s.prims, PRIM_TEST * i);
     let e1 = at(s.prims, PRIM_TEST * i + 1);
@@ -1495,6 +1642,16 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
     let here = Vec2::new(x, z);
     let mut p = here;
     let mut jacobian = Vec3::ZERO;
+    // (On the CPU, a sea's hit inverts the map for its normal and then for its foam at the same
+    // point: the foam's takes the normal's, `last_source`.)
+    #[cfg(not(target_arch = "spirv"))]
+    let key = (s.tables.as_ptr() as usize, o.base, x.to_bits(), z.to_bits());
+    #[cfg(not(target_arch = "spirv"))]
+    if !gradient && o.lambda != 0.0 {
+        if let Some(p) = last_source::take(key) {
+            return (p, jacobian);
+        }
+    }
     if o.lambda != 0.0 {
         let rounds = if gradient { 4 } else { 3 };
         let mut round = 0;
@@ -1514,8 +1671,33 @@ fn wave_source(s: &Scene, o: &Ocean, x: f32, z: f32, gradient: bool) -> (Vec2, V
             }
             round += 1;
         }
+        #[cfg(not(target_arch = "spirv"))]
+        if gradient {
+            last_source::put(key, p);
+        }
     }
     (p, jacobian)
+}
+
+/// The last source `wave_source` found with its gradient on this thread, by the scene's tables,
+/// the sea and the point (bits), taken by the next call at the same point without it.
+#[cfg(not(target_arch = "spirv"))]
+mod last_source {
+    use glam::Vec2;
+    use std::cell::Cell;
+    type Key = (usize, u32, u32, u32);
+    thread_local! {
+        static LAST: Cell<Option<(Key, Vec2)>> = const { Cell::new(None) };
+    }
+    pub fn put(key: Key, p: Vec2) {
+        LAST.with(|c| c.set(Some((key, p))));
+    }
+    pub fn take(key: Key) -> Option<Vec2> {
+        LAST.with(|c| match c.take() {
+            Some((k, p)) if k == key => Some(p),
+            _ => None,
+        })
+    }
 }
 
 /// `WaveField::at`: the height of the tiles that displace, and the slopes of all; the choppy
@@ -1677,8 +1859,50 @@ fn ocean_normal(s: &Scene, p: Vec3) -> Vec3 {
     (up - east * w.y - north * w.z).normalize()
 }
 
+/// A triangle whose shading normal is read from a bump map (`info.w`): its corners' map
+/// coordinates in `n0.xy`, `n1.xy`, `n2.xy`, and in `n0.z` where its map is in `tables`:
+/// the map's size `m` (texels a side less one), a 3 by 3 matrix taking the map's normals
+/// to the world's, row by row, and `(m + 1)^2` texels, octahedral normals in 16 bits a
+/// coordinate; read bilinearly, as `BumpMap::normal`.
+pub const SMOOTH_BUMPED: u32 = 3;
+
+/// The normal a bump map gives a triangle's hit, or its geometric normal where the map's
+/// would face away from it.
+fn bump_normal(s: &Scene, p: &Prim, h: Vec4, g: Vec3) -> Vec3 {
+    let b0 = 1.0 - h.y - h.z;
+    let u = p.n0.x * b0 + p.n1.x * h.y + p.n2.x * h.z;
+    let v = p.n0.y * b0 + p.n1.y * h.y + p.n2.y * h.z;
+    let rec = p.n0.z.to_bits();
+    let m = at(s.tables, rec).to_bits();
+    let size = m as f32;
+    let x = (u * size).clamp(0.0, size);
+    let y = (v * size).clamp(0.0, size);
+    let a = (x as u32).min(m.max(1) - 1);
+    let b = (y as u32).min(m.max(1) - 1);
+    let (fx, fy) = (x - a as f32, y - b as f32);
+    let t = rec + 10 + b * (m + 1) + a;
+    let local = (bump_texel(s, t) * (1.0 - fx) + bump_texel(s, t + 1) * fx) * (1.0 - fy)
+        + (bump_texel(s, t + m + 1) * (1.0 - fx) + bump_texel(s, t + m + 2) * fx) * fy;
+    let n = Vec3::new(bump_row(s, rec + 1).dot(local), bump_row(s, rec + 4).dot(local), bump_row(s, rec + 7).dot(local));
+    if n.dot(n) > 0.0 && n.dot(g) > 0.0 {
+        n.normalize()
+    } else {
+        g
+    }
+}
+
+/// A bump map's texel at `i` in `tables`.
+fn bump_texel(s: &Scene, i: u32) -> Vec3 {
+    decode_octahedral(at(s.tables, i).to_bits())
+}
+
+/// A row of a bump map's matrix, from `i` in `tables`.
+fn bump_row(s: &Scene, i: u32) -> Vec3 {
+    Vec3::new(at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2))
+}
+
 /// The geometric and shading normals of a hit.
-fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
+pub fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
     let p = whole_prim(s, i);
     let kind = p.info.x;
     if kind == PRIM_TRIANGLE {
@@ -1692,6 +1916,8 @@ fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         } else if p.info.w == 2 {
             // The sea's triangles: the waves' normal where it is hit, as the march's.
             n = ocean_normal(s, ro + rd * h.x);
+        } else if p.info.w == SMOOTH_BUMPED {
+            n = bump_normal(s, &p, h, g);
         }
         // A prototype's triangle, in an instance: its normals out of the prototype's space.
         let k = hit_instance(h);
@@ -1857,6 +2083,10 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, 
                     inv = Vec3::ONE / rd;
                     instance = k;
                     node = root;
+                    #[cfg(not(target_arch = "spirv"))]
+                    if !s.wide.is_empty() {
+                        node = s.wide_index[root as usize];
+                    }
                     end = j;
                     continue;
                 }
@@ -1903,6 +2133,39 @@ fn traverse(s: &Scene, ro: Vec3, rd: Vec3, tmin: f32, tmax: f32, any_hit: bool, 
         if next & LEAF != 0 {
             j = next & (MAX_LEAF_ITEMS - 1);
             end = j + ((next & !LEAF) >> (31 - LEAF_COUNT_BITS)) + 1;
+            continue;
+        }
+        #[cfg(not(target_arch = "spirv"))]
+        if !s.wide.is_empty() {
+            let w = &s.wide[next as usize];
+            let mut t = wide_entry(w, ro, inv, best.t);
+            let mut c = w.child;
+            // Nearest first: sorted by where the ray enters (ties keep their order), the
+            // nearest visited next and the rest it enters on the stack, the nearer on top.
+            // (By selects, not branches on distances as good as random.)
+            let mut order = |i: usize, j: usize| {
+                let swap = t[j] < t[i];
+                let (ti, tj, ci, cj) = (t[i], t[j], c[i], c[j]);
+                t[i] = if swap { tj } else { ti };
+                t[j] = if swap { ti } else { tj };
+                c[i] = if swap { cj } else { ci };
+                c[j] = if swap { ci } else { cj };
+            };
+            order(0, 1);
+            order(2, 3);
+            order(0, 2);
+            order(1, 3);
+            order(1, 2);
+            for k in (1..4).rev() {
+                if t[k] < INF && sp < STACK {
+                    stack[sp] = c[k];
+                    entered[sp] = t[k];
+                    sp += 1;
+                }
+            }
+            if t[0] < INF {
+                node = c[0];
+            }
             continue;
         }
         let n = at(s.nodes, next);
@@ -2921,6 +3184,9 @@ pub struct Lobe {
     pub n: Vec3,
     pub t: Vec3,
     pub b: Vec3,
+    /// A diffuse lobe's roughness: Oren and Nayar's σ in radians (`bsdf::OrenNayarBSDF`), 0
+    /// for Lambertian.
+    pub sigma: f32,
 }
 
 /// `ocean::fresnel`: the reflectance of unpolarised light from air onto water.
@@ -2955,7 +3221,7 @@ fn basis(n: Vec3) -> (Vec3, Vec3) {
 impl Lobe {
     pub fn new(kind: u32, n: Vec3) -> Lobe {
         let (t, b) = basis(n);
-        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b }
+        Lobe { kind, fresnel: 0, alpha: 1.0, ior: 1.5, albedo: Vec3::ZERO, k: Vec3::ZERO, base: Vec3::ZERO, n, t, b, sigma: 0.0 }
     }
 
     fn local(&self, v: Vec3) -> Vec3 {
@@ -3037,6 +3303,28 @@ impl Lobe {
         if c <= 0.0 { Vec3::ZERO } else { albedo * (c / PI) }
     }
 
+    /// Oren and Nayar's factor on a Lambertian lobe (`bsdf::OrenNayarBSDF::factor`): A + B
+    /// max(0, cos(φ_i - φ_o)) sin α tan β; 1 where `sigma` is 0.
+    fn oren_nayar(&self, wo: Vec3, wi: Vec3) -> f32 {
+        if self.sigma <= 0.0 {
+            return 1.0;
+        }
+        let s2 = self.sigma * self.sigma;
+        let a = 1.0 - s2 / (2.0 * (s2 + 0.33));
+        let b = 0.45 * s2 / (s2 + 0.09);
+        let n = self.n;
+        let (cos_i, cos_o) = (wi.dot(n).clamp(-1.0, 1.0), wo.dot(n).clamp(-1.0, 1.0));
+        let (sin_i, sin_o) = ((1.0 - cos_i * cos_i).max(0.0).sqrt(), (1.0 - cos_o * cos_o).max(0.0).sqrt());
+        let (pi, po) = (wi - n * cos_i, wo - n * cos_o);
+        let cos_phi = if sin_i > 1e-4 && sin_o > 1e-4 { (pi.dot(po) / (sin_i * sin_o)).max(0.0) } else { 0.0 };
+        let (sin_alpha, tan_beta) = if cos_i.abs() > cos_o.abs() {
+            (sin_o, sin_i / cos_i.abs().max(1e-9))
+        } else {
+            (sin_i, sin_o / cos_o.abs().max(1e-9))
+        };
+        a + b * cos_phi * sin_alpha * tan_beta
+    }
+
     fn coat_share(&self, wo: Vec3) -> f32 {
         fresnel_reflectance(wo.dot(self.n).max(0.0), 1.0 / self.ior, self.ior)
     }
@@ -3047,7 +3335,7 @@ impl Lobe {
         let c = wi.dot(self.n);
         let cos_pdf = c.max(0.0) / PI;
         if self.kind == 0 {
-            return (self.lambert_eval(self.albedo, wi), cos_pdf);
+            return (self.lambert_eval(self.albedo, wi) * self.oren_nayar(wo, wi), cos_pdf);
         }
         let (f, pdf) = self.ggx_eval_pdf(wo, wi);
         if self.kind == 1 {
@@ -3119,13 +3407,13 @@ fn coated_field(s: &Scene, covers: u32, c: UVec4, w: Vec3, k: u32) -> f32 {
 /// triangle's corners' covers by the hit's barycentric weights (`h.y`, `h.z`), and one of water,
 /// snow (Lambertian of its spherical albedo, settled or firn by its age), ice (white or blue, a
 /// rough dielectric over its body: a plastic) or bare ground (a plastic for its coated share,
-/// else Lambertian) chosen by their shares. And for bare ground, how its relief tilts the
+/// else rough diffuse, Oren and Nayar's) chosen by their shares. And for bare ground, how its relief tilts the
 /// shading normal (`COVER_TILT`; zero for the rest).
 pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u32) -> (Material, Vec3) {
     let block = g.a;
     let covers = at(s.tables, block + GROUND_COVERS).to_bits();
     let pr = whole_prim(s, prim);
-    let c = UVec4::new(pr.v0.w.to_bits(), pr.n1.w.to_bits(), pr.n2.w.to_bits(), 0);
+    let c = UVec4::new(pr.v0.w.to_bits() & !COVER_COARSE, pr.n1.w.to_bits(), pr.n2.w.to_bits(), 0);
     let w = Vec3::new(1.0 - h.y - h.z, h.y, h.z);
     let mut m = Material { kind: MAT_DIFFUSE, a: 0, b: 0, pad: 0, c0: Vec4::ZERO, c1: Vec4::ZERO, p: Vec4::ZERO };
     let water = cover_field(s, covers, c, w, 10);
@@ -3148,6 +3436,9 @@ pub fn ground_material(s: &Scene, g: &Material, prim: u32, h: Vec4, rng: &mut u3
         if rand(rng) < cover_field(s, covers, c, w, 5) {
             m.kind = MAT_PLASTIC;
             m.p = Vec4::new(coated_field(s, covers, c, w, 3), coated_field(s, covers, c, w, 4), 0.0, 0.0);
+        } else {
+            // Rough and matte (Oren and Nayar's, `p.z`), as the renderer's covered ground.
+            m.p.z = at(s.tables, block + GROUND_DIFFUSE_SIGMA);
         }
         tilt = Vec3::new(cover_field(s, covers, c, w, COVER_TILT), cover_field(s, covers, c, w, COVER_TILT + 1), cover_field(s, covers, c, w, COVER_TILT + 2));
     }
@@ -4422,7 +4713,10 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         let prim = whole_prim(s, hit.prim);
         let m = resolve_material(s, prim.info.y, point);
         mat = at(s.materials, m);
-        if C::ROCK && mat.kind == MAT_GROUND {
+        if C::ROCK && mat.kind == MAT_GROUND && specular && prim.v0.w.to_bits() & COVER_COARSE != 0 {
+            // A coarse bake is for blurred paths only: a sharp one is shaded at its hit.
+            mat.kind = MAT_HOST;
+        } else if C::ROCK && mat.kind == MAT_GROUND {
             let (m, tilt) = ground_material(s, &mat, hit.prim, p.hit, &mut rng);
             mat = m;
             // Tilted by the bare ground's relief, as the renderer's `Covered::tilt` (not past
@@ -4536,6 +4830,7 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         // (Its lobe is set.)
     } else if C::SURFACE && mat.kind == MAT_DIFFUSE {
         lobe.albedo = mat.c0.xyz();
+        lobe.sigma = mat.p.z;
         // A wet rock's film of water, reflecting by water's Fresnel factor, blurred a little
         // (`Rock::scatter`): what goes into the surface is lost.
         if rock && wetness > 0.0 {

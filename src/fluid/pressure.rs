@@ -464,8 +464,8 @@ impl Poisson {
 
     /// One V-cycle: an approximation to A⁻¹ `r` into `z` (A the grid's h² times -∇², with its
     /// walls, open sides and solid cells), symmetric and positive definite: a preconditioner for
-    /// a caller's own conjugate gradients, such as the fire's, whose faces are weighted by the
-    /// gas's density.
+    /// a caller's own conjugate gradients, such as the fire's (`procedural::combustion`), whose
+    /// faces are weighted by the gas's density.
     pub fn approximate(&self, r: &[f64], z: &mut [f64]) {
         let mut scratch: Vec<Scratch> = self.levels[1..].iter().map(|l| Scratch { b: vec![0.; l.len()], x: vec![0.; l.len()] }).collect();
         self.precondition(r, z, &mut scratch);

@@ -2,7 +2,7 @@
 
 Flames that move and light what is around them: a procedural flame field of time
 (`src/procedural/fire.rs`), drawn as a glowing medium (`src/volume/emission.rs`) that is
-sampled as a light (`src/volume/light.rs`). The plan and reading are in `plan.md`, section 28.
+sampled as a light (`src/volume/light.rs`). The plan and reading are in `plan.md`, section 30.
 
 ```json
 { "type": "fire", "position": [0, 0, 0], "style": "campfire", "time": 0.25 }

@@ -1754,6 +1754,12 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
         let joined = Joined { surface: &surface, outer: outer.as_ref().map(|o| &*o.1), min, max, band: 3. * cell };
         let grid = Arc::new(HeightGrid::sample(&joined, min, max, cell));
         let mut displacement = SceneFile::parse_displacement(d, &po);
+        // Its graphs read the landscape's fields, which it is given only once built
+        // (`with_fields`): the relief sampled to choose levels by parallax would be the
+        // fieldless graph's, so its levels are chosen by parallax once it has them. The sun is
+        // the scene's, so turned into the patch's frame.
+        let parallax = displacement.detail.parallax.take();
+        let sun = displacement.detail.light.take().map(|l| local.axes.transpose() * l);
         let falloff = if k == n - 1 {
             // The rings are coarsest at the outermost patch's corners.
             let coarsest = [min, (min.0, max.1), (max.0, min.1), max].iter().map(|&(x, z)| {
@@ -1772,8 +1778,11 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
         let terrain = DisplacedTerrain::of(grid.clone(), displacement, inner, nest)
             .unwrap_or_else(|e| panic!("{}", e))
             .placed(local.origin, local.axes)
-            .with_fields(ground.clone())
-            .tighten();
+            .with_fields(ground.clone());
+        let terrain = match parallax {
+            Some(tolerance) => terrain.with_parallax(tolerance, sun),
+            None => terrain,
+        }.tighten();
         let terrain = Arc::new(terrain);
         parts.push(Box::new(crate::shapes::transform::Transform::new(terrain.clone() as Arc<dyn Geometry + Sync + Send>, placement)));
         if k == n - 1 {

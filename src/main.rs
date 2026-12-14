@@ -138,6 +138,16 @@ fn save_state(path: &str, bytes: &[u8]) {
     }
 }
 
+/// Give the allocator's free memory back to the system. glibc keeps what a phase freed (a
+/// landscape's dicing, the flat tree) in its arenas, counted in the process's footprint until
+/// reused: 0.6 GB of the aerial landscape's after flattening (plan.md section 20).
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The process's peak resident memory so far, in bytes: large meshes and their acceleration
 /// structures are the main use. `getrusage` reports `ru_maxrss` in bytes on macOS and in
 /// kilobytes on Linux and the BSDs.
@@ -525,6 +535,7 @@ fn main() {
         println!("- This build has no GPU support (build with --features gpu); rendering with the wavefront integrator");
         refuse(&mut run, "gpu", "this build has no GPU support".into());
     }
+    release_free_memory();
     // Without the GPU the kernels run here, over the same buffers.
     report::enter("kernel buffers");
     let buffers_start = Instant::now();
@@ -546,6 +557,13 @@ fn main() {
     };
     if flat.is_some() && !on_gpu {
         lap(&mut run, "kernel buffers", buffers_start);
+    }
+    // The kernels traverse their own copy of the tree; nothing builds buffers from it again.
+    // Nor the f64 primitives: the host reads the kernels' (`FlatScene::share_prims`).
+    if let (Some(f), Some(b)) = (flat.as_mut(), buffers.as_ref()) {
+        f.bvh.release();
+        f.share_prims(b.prims.clone(), b.origin);
+        release_free_memory();
     }
     if !on_gpu && buffers.is_none() {
         eprintln!("Nothing can render this scene");
@@ -699,6 +717,9 @@ fn main() {
     }
     if rc.samples_rendered > 0 {
         save_state(&state_path, &rc.encode_state(key));
+    }
+    if let Some(diced) = rays::shapes::displaced::diced_summary() {
+        println!("- {}", diced);
     }
     if s.render.adaptive.is_some() {
         println!("- {:.1} samples per pixel on average, from {} to {}; more can be added with --add-samples",

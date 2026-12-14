@@ -417,14 +417,19 @@ pub(crate) fn space_record(tables: &mut Vec<f32>, space: &crate::procedural::spa
 /// The depth of an exported BVH (`Bvh::export`), leaves included: one for a lone leaf. The
 /// shader's stack needs an entry for each level of interior nodes, which is one fewer.
 pub(crate) fn bvh_depth(nodes: &[(crate::shapes::bbox::BBox, u32, u32)]) -> usize {
-    if nodes.is_empty() {
+    bvh_depth_by(nodes.len(), |i| nodes[i])
+}
+
+/// As `bvh_depth`, over `len` nodes given by `node`.
+fn bvh_depth_by(len: usize, node: impl Fn(usize) -> (crate::shapes::bbox::BBox, u32, u32)) -> usize {
+    if len == 0 {
         return 0;
     }
     let mut deepest = 0;
     let mut stack = vec![(0usize, 1usize)];
     while let Some((i, d)) = stack.pop() {
         deepest = deepest.max(d);
-        let (_, offset, count) = nodes[i];
+        let (_, offset, count) = node(i);
         if count == 0 {
             stack.push((i + 1, d + 1));
             stack.push((offset as usize, d + 1));
@@ -437,42 +442,50 @@ pub(crate) fn bvh_depth(nodes: &[(crate::shapes::bbox::BBox, u32, u32)]) -> usiz
 /// boxes (`pathtrace::Node`), the root first. A tree that is a single leaf gets a root with
 /// that leaf as its only child; no tree at all, a root no ray enters.
 pub(crate) fn gpu_nodes(exported: &[(crate::shapes::bbox::BBox, u32, u32)]) -> Result<Vec<GpuNode>, String> {
+    gpu_nodes_by(exported.len(), |i| exported[i])
+}
+
+/// As `gpu_nodes`, over `len` nodes given by `node`: a landscape's tree read where it is,
+/// rather than copied first.
+fn gpu_nodes_by(len: usize, node: impl Fn(usize) -> (crate::shapes::bbox::BBox, u32, u32)) -> Result<Vec<GpuNode>, String> {
     use pathtrace::glam::Vec3;
     // Children that aren't there.
     let none = pathtrace::NO_CHILD;
     let empty = GpuNode { amin: Vec3::ZERO, a: none, amax: Vec3::ZERO, a_count: 0, bmin: Vec3::ZERO, b: none, bmax: Vec3::ZERO, b_count: 0 };
     let corners = |b: &crate::shapes::bbox::BBox| (Vec3::new(b.min.x as f32, b.min.y as f32, b.min.z as f32), Vec3::new(b.max.x as f32, b.max.y as f32, b.max.z as f32));
-    let Some((root_bounds, root_offset, root_count)) = exported.first() else {
+    if len == 0 {
         return Ok(vec![empty]);
-    };
-    if *root_count > 0 {
-        let (amin, amax) = corners(root_bounds);
-        return Ok(vec![GpuNode { amin, amax, a: *root_offset, a_count: *root_count, ..empty }]);
+    }
+    let (root_bounds, root_offset, root_count) = node(0);
+    if root_count > 0 {
+        let (amin, amax) = corners(&root_bounds);
+        return Ok(vec![GpuNode { amin, amax, a: root_offset, a_count: root_count, ..empty }]);
     }
     // Each interior node's index among the interior nodes, in the same (depth-first) order.
-    let mut index = vec![u32::MAX; exported.len()];
+    let mut index = vec![u32::MAX; len];
     let mut interior = 0;
-    for (i, (_, _, count)) in exported.iter().enumerate() {
-        if *count == 0 {
-            index[i] = interior;
+    for (i, at) in index.iter_mut().enumerate() {
+        if node(i).2 == 0 {
+            *at = interior;
             interior += 1;
         }
     }
     // A child as a node holds it: (first item, count) for a leaf, (index, 0) otherwise.
     let child = |i: usize| -> Result<(Vec3, Vec3, u32, u32), String> {
-        let (bounds, offset, count) = &exported[i];
-        let (min, max) = corners(bounds);
-        if *count > pathtrace::MAX_LEAF {
+        let (bounds, offset, count) = node(i);
+        let (min, max) = corners(&bounds);
+        if count > pathtrace::MAX_LEAF {
             return Err(format!("a BVH leaf of {} primitives (the shader's hold {})", count, pathtrace::MAX_LEAF));
         }
-        Ok(if *count > 0 { (min, max, *offset, *count) } else { (min, max, index[i], 0) })
+        Ok(if count > 0 { (min, max, offset, count) } else { (min, max, index[i], 0) })
     };
     let mut nodes = Vec::with_capacity(interior as usize);
-    for (i, (_, second, count)) in exported.iter().enumerate() {
-        if *count == 0 {
+    for i in 0 .. len {
+        let (_, second, count) = node(i);
+        if count == 0 {
             // An interior node's first child is the next node; its second, at `offset`.
             let (amin, amax, a, a_count) = child(i + 1)?;
-            let (bmin, bmax, b, b_count) = child(*second as usize)?;
+            let (bmin, bmax, b, b_count) = child(second as usize)?;
             nodes.push(GpuNode { amin, a, amax, a_count, bmin, b, bmax, b_count });
         }
     }
@@ -482,9 +495,9 @@ pub(crate) fn gpu_nodes(exported: &[(crate::shapes::bbox::BBox, u32, u32)]) -> R
 /// The shader's inputs, built on the CPU (`Buffers::build`).
 pub struct Buffers {
     pub params: Params,
-    /// The primitives as the shader reads them (`pathtrace::pack_prims`), and as records.
-    pub prims: Vec<pathtrace::glam::Vec4>,
-    pub prim_records: Vec<GpuPrim>,
+    /// The primitives as the shader reads them (`pathtrace::pack_prims`); as records,
+    /// `records`.
+    pub prims: std::sync::Arc<Vec<pathtrace::glam::Vec4>>,
     pub nodes: Vec<GpuNode>,
     pub materials: Vec<GpuMaterial>,
     pub lights: Vec<GpuLight>,
@@ -497,6 +510,9 @@ pub struct Buffers {
     pub unported: Vec<String>,
     /// The render's origin in the world (`origin`), which every position here is relative to.
     pub origin: Vector3<f64>,
+    /// The tree four children to a node, which the CPU traverses (`pathtrace::widen`): made
+    /// the first time it renders, so a device's buffers don't pay for it.
+    pub wide: std::sync::OnceLock<(Vec<pathtrace::Wide>, Vec<u32>)>,
 }
 
 /// The render's origin for a scene: at the camera, to the nearest whole number a float holds
@@ -513,10 +529,23 @@ pub fn origin(s: &Scene) -> Vector3<f64> {
 }
 
 impl Buffers {
+    /// The primitives as records (`pathtrace::unpack_prims`), for the GPU's set-up: made when
+    /// asked, as the CPU never needs them.
+    pub fn records(&self) -> Vec<GpuPrim> {
+        pathtrace::unpack_prims(&self.prims)
+    }
+
+    /// The tree four children to a node, which the CPU traverses (`pathtrace::widen`); none
+    /// with `RAYS_BINARY_BVH`, which keeps to the binary tree the GPU traverses.
+    fn wide(&self) -> &(Vec<pathtrace::Wide>, Vec<u32>) {
+        self.wide.get_or_init(|| if std::env::var_os("RAYS_BINARY_BVH").is_some() { (vec![], vec![]) } else { pathtrace::widen(&self.nodes) })
+    }
+
     /// The buffers as the kernels' functions take them, on the CPU; `host` answers shadow
     /// rays for the shapes the kernels can't test.
     pub fn scene<'a>(&'a self, host: Option<&'a dyn pathtrace::HostShapes>) -> pathtrace::Scene<'a> {
-        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host, analytic: true }
+        pathtrace::Scene { params: &self.params, prims: &self.prims, nodes: &self.nodes, materials: &self.materials, lights: &self.lights, tables: &self.tables, host, analytic: true,
+            wide: &self.wide().0, wide_index: &self.wide().1 }
     }
 }
 
@@ -553,6 +582,7 @@ impl Buffers {
     /// `build`, about `origin`: every position in the buffers is relative to it
     /// (`pathtrace::Params::origin`).
     pub fn build_at(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>) -> Result<Buffers, String> {
+        assert!(flat.shared.is_none(), "a flat scene's primitives were given up for buffers already built (`FlatScene::share_prims`)");
         // A shape its own code intersects needs a kernel of its kind: there is one for the
         // sea (`pathtrace::ocean_hit`), of which the kernels take one. The rest are the
         // host's (`pathtrace::PRIM_HOST`), where the device can ask it.
@@ -626,8 +656,8 @@ impl Buffers {
         // curves' segments, in theirs (`pathtrace::CURVE_SIZE`).
         let analytic: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Torus { .. } | Prim::Cone { .. })).collect();
         let curves: Vec<&Prim> = flat.prims.iter().filter(|p| matches!(p, Prim::Curve { .. })).collect();
-        let curve_of: std::collections::HashMap<*const Prim, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
-        let record_of: std::collections::HashMap<*const Prim, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim, k as u32)).collect();
+        let curve_of: std::collections::HashMap<usize, u32> = curves.iter().enumerate().map(|(k, t)| (*t as *const Prim as usize, k as u32)).collect();
+        let record_of: std::collections::HashMap<usize, u32> = analytic.iter().enumerate().map(|(k, t)| (*t as *const Prim as usize, k as u32)).collect();
         let to_gpu = |p: &Prim, m: u32, emitter: u32, ground: Option<(u32, [u32; 3])>, face: u32| -> GpuPrim {
             let mut g = GpuPrim::zeroed();
             g.info = UVec4::new(pathtrace::PRIM_TRIANGLE, ground.map_or(material_index[m as usize], |g| g.0), emitter, 0);
@@ -645,6 +675,21 @@ impl Buffers {
                         g.n1.w = f32::from_bits(face);
                     }
                 },
+                // A bumped triangle (`pathtrace::bump_normal`): where each vertex is on its face
+                // in its normals' place, and its map (its place in `flat.bump_maps` until the
+                // tables are laid out, then its record's) in n0.z.
+                Prim::Bumped { v, uv, map, .. } => {
+                    g.v0 = v4(&(v[0] - origin), 0.); g.v1 = v4(&(v[1] - origin), 0.); g.v2 = v4(&(v[2] - origin), 0.);
+                    g.n0 = Vec4::new(uv[0][0], uv[0][1], f32::from_bits(*map), 0.);
+                    g.n1 = Vec4::new(uv[1][0], uv[1][1], 0., 0.);
+                    g.n2 = Vec4::new(uv[2][0], uv[2][1], 0., 0.);
+                    g.info.w = pathtrace::SMOOTH_BUMPED;
+                    if let Some((_, c)) = ground {
+                        (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
+                    } else {
+                        g.n1.w = f32::from_bits(face);
+                    }
+                },
                 Prim::Sphere { center, radius } => { g.v0 = v4(&(center - origin), *radius as f32); g.info.x = pathtrace::PRIM_SPHERE; },
                 Prim::Plane { y } => { g.v0 = Vec4::new((*y - origin.y) as f32, 0., 0., 0.); g.info.x = pathtrace::PRIM_PLANE; },
                 Prim::Instance { index, .. } => { g.v0 = Vec4::new(f32::from_bits(*index), 0., 0., 0.); g.info.x = pathtrace::PRIM_INSTANCE; },
@@ -653,9 +698,9 @@ impl Buffers {
                 // boxes (`gpu::rt`).
                 Prim::Torus { .. } | Prim::Cone { .. } | Prim::Curve { .. } => {
                     let (k, kind) = match p {
-                        Prim::Torus { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_TORUS),
-                        Prim::Cone { .. } => (record_of[&(p as *const Prim)], pathtrace::PRIM_CONE),
-                        _ => (curve_of[&(p as *const Prim)], pathtrace::PRIM_CURVE),
+                        Prim::Torus { .. } => (record_of[&(p as *const Prim as usize)], pathtrace::PRIM_TORUS),
+                        Prim::Cone { .. } => (record_of[&(p as *const Prim as usize)], pathtrace::PRIM_CONE),
+                        _ => (curve_of[&(p as *const Prim as usize)], pathtrace::PRIM_CURVE),
                     };
                     g.v0 = Vec4::new(f32::from_bits(k), 0., 0., 0.);
                     g.info.x = kind;
@@ -667,18 +712,29 @@ impl Buffers {
             }
             g
         };
-        let mut prims: Vec<GpuPrim> = flat.prims.iter().enumerate().map(|(i, p)| {
-            to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32))
-        }).collect();
-        // The sea's triangles take their normal from the waves (`pathtrace::normals`).
-        if let Some((_, m)) = flat.sea {
-            for (i, g) in prims.iter_mut().enumerate() {
-                if flat.prim_material[i] == m && g.info.x == pathtrace::PRIM_TRIANGLE {
-                    g.info.w = 2;
-                }
+        // Packed as they are made (`pathtrace::pack_prim`), never all held as records too: the
+        // bounded primitives, the planes, the shapes, then the prototypes' triangles; a scene
+        // with none has one, empty (a buffer may not be).
+        let count = (flat.prims.len() + flat.planes.len() + flat.shapes.len() + flat.prototypes.iter().map(|p| p.prims.len()).sum::<usize>()).max(1);
+        let (test_size, shading_size) = (pathtrace::PRIM_TEST as usize, pathtrace::PRIM_SHADING as usize);
+        let mut packed = vec![Vec4::ZERO; count * (test_size + shading_size)];
+        let (test, shading) = packed.split_at_mut(count * test_size);
+        test.par_chunks_mut(test_size).zip(shading.par_chunks_mut(shading_size)).zip(flat.prims.par_iter().enumerate()).for_each(|((t, sh), (i, p))| {
+            let mut g = to_gpu(p, flat.prim_material[i], flat.emitter_index[i].map_or(0, |e| e + 1), ground_of(i, flat.prim_material[i]), flat.face(i as u32));
+            // The sea's triangles take their normal from the waves (`pathtrace::normals`).
+            if flat.sea.is_some_and(|(_, m)| flat.prim_material[i] == m) && g.info.x == pathtrace::PRIM_TRIANGLE {
+                g.info.w = 2;
             }
+            pathtrace::pack_prim(&g, t, sh);
+        });
+        let mut next = flat.prims.len();
+        let mut put = |g: &GpuPrim| {
+            pathtrace::pack_prim(g, &mut test[next * test_size .. (next + 1) * test_size], &mut shading[next * shading_size .. (next + 1) * shading_size]);
+            next += 1;
+        };
+        for (p, m) in &flat.planes {
+            put(&to_gpu(p, *m, 0, None, 0));
         }
-        prims.extend(flat.planes.iter().map(|(p, m)| to_gpu(p, *m, 0, None, 0)));
         // The shapes, after the planes and tested as they are, outside the tree: the sea by
         // its kernel, the others never (the host's, as their vertices are: `MAT_HOST`).
         let ocean = sea.map(|k| (flat.shapes[k].0.geometry.ocean().expect("the sea"), flat.shapes[k].1));
@@ -693,7 +749,7 @@ impl Buffers {
             } else {
                 UVec4::new(pathtrace::PRIM_HOST, host_material, 0, 0)
             };
-            prims.push(g);
+            put(&g);
         }
         // The prototypes' triangles, in their own space (`pathtrace::PRIM_INSTANCE`).
         let mut prototype_prims = 0usize;
@@ -715,20 +771,20 @@ impl Buffers {
                 }
                 // Its face, for a leaf's state (`pathtrace::leaf_face`).
                 g.n1.w = f32::from_bits(p.faces[local]);
-                prims.push(g);
+                put(&g);
             }
             prototype_prims += p.prims.len();
         }
-        if prims.is_empty() {
-            prims.push(GpuPrim::zeroed());
-        }
         // The shader's traversal stack holds at most one child per level of interior nodes.
-        let exported: Vec<_> = flat.bvh.export().into_iter()
-            .map(|(b, x, y)| (crate::shapes::bbox::BBox::new(b.min.coords - origin, b.max.coords - origin), x, y)).collect();
+        // (Read node by node, relative to the origin, rather than copied: `gpu_nodes_by`.)
+        let tree = |i: usize| {
+            let (b, x, y) = flat.bvh.node(i);
+            (crate::shapes::bbox::BBox::new(b.min.coords - origin, b.max.coords - origin), x, y)
+        };
         // (Into an instance, the traversal keeps two more entries, and goes as deep again as
         // its prototype's tree.)
         let prototype_depth = flat.prototypes.iter().map(|p| bvh_depth(&p.bvh.export()) + 2).max().unwrap_or(0);
-        let depth = bvh_depth(&exported) + prototype_depth;
+        let depth = bvh_depth_by(flat.bvh.len(), tree) + prototype_depth;
         if depth > pathtrace::STACK {
             return Err(format!("a BVH {} levels deep (the shader's stack holds {})", depth, pathtrace::STACK));
         }
@@ -738,14 +794,14 @@ impl Buffers {
         if flat.instances.len() >= pathtrace::MAX_PACKED_INDEX as usize {
             return Err(format!("{} instances (a hit names one in a float, exact to {})", flat.instances.len(), pathtrace::MAX_PACKED_INDEX));
         }
-        if prims.len() > pathtrace::MAX_LEAF_ITEMS as usize {
-            return Err(format!("{} primitives (the shader's traversal counts to {})", prims.len(), pathtrace::MAX_LEAF_ITEMS));
+        if count > pathtrace::MAX_LEAF_ITEMS as usize {
+            return Err(format!("{} primitives (the shader's traversal counts to {})", count, pathtrace::MAX_LEAF_ITEMS));
         }
         // The packed buffer keeps a primitive's material and emitter as floats.
-        if prims.len().max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
-            return Err(format!("{} primitives or materials (the shader's buffers count to {})", prims.len().max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
+        if count.max(flat.materials.len()) >= pathtrace::MAX_PACKED_INDEX as usize {
+            return Err(format!("{} primitives or materials (the shader's buffers count to {})", count.max(flat.materials.len()), pathtrace::MAX_PACKED_INDEX));
         }
-        let mut nodes = gpu_nodes(&exported)?;
+        let mut nodes = gpu_nodes_by(flat.bvh.len(), tree)?;
         // Each prototype's tree after the scene's, its interior nodes' indices and its leaves'
         // first triangles moved to where they are now; its root where its instances go in.
         let mut roots = Vec::with_capacity(flat.prototypes.len());
@@ -781,7 +837,7 @@ impl Buffers {
                 let rgb = |c: &crate::color::Color| [c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32];
                 tables.extend(rgb(&g.snow[0])); tables.extend(rgb(&g.snow[1]));
                 tables.extend(rgb(&g.ice[0])); tables.extend(rgb(&g.ice[1]));
-                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at)]);
+                tables.extend([g.ice_index as f32, g.ice_roughness[0] as f32, g.ice_roughness[1] as f32, f32::from_bits(covers_at), g.diffuse_sigma as f32]);
                 materials[*material as usize].a = block;
             }
         }
@@ -844,6 +900,28 @@ impl Buffers {
                 tables.extend((0..4).map(|c| m[(row, c)] as f32));
             }
             tables.extend(own);
+        }
+        // The bump maps of bumped triangles (`pathtrace::bump_normal`): each its quads a side,
+        // the matrix (row by row) that turns its normals into the scene's, then its texels,
+        // folded onto the octahedron, 16 bits a coordinate; and each bumped triangle given its
+        // map's record.
+        let mut bump_records = Vec::with_capacity(flat.bump_maps.len());
+        for b in &flat.bump_maps {
+            bump_records.push(tables.len() as u32);
+            tables.push(f32::from_bits(b.n as u32));
+            for row in 0 .. 3 {
+                tables.extend((0 .. 3).map(|c| b.to_world[(row, c)] as f32));
+            }
+            tables.extend(b.texels.iter().map(|t| f32::from_bits(((t[0] as u16 as u32) << 16) | t[1] as u16 as u32)));
+        }
+        if !bump_records.is_empty() {
+            // (In the packed buffer: the kind in the test's second vector's w, n0 the shading's third.)
+            let (test, shading) = packed.split_at_mut(count * test_size);
+            for (t, sh) in test.chunks(test_size).zip(shading.chunks_mut(shading_size)) {
+                if t[1].w as u32 == pathtrace::PRIM_TRIANGLE && sh[2].w as u32 == pathtrace::SMOOTH_BUMPED {
+                    sh[2].z = f32::from_bits(bump_records[sh[2].z.to_bits() as usize]);
+                }
+            }
         }
         // The clusters of leaves cards stand for (`pathtrace::card_leaf`): each its first
         // constituent and how many, how much light its own leaves let through and whether a ray
@@ -996,7 +1074,7 @@ impl Buffers {
             shadows: UVec4::new(s.lights.len() as u32 + flat.media.iter().filter_map(|m| m.oz.map(|o| o.octaves)).max().unwrap_or(1).max(1) + 2, prototype_prims as u32, instances_off, tori_off),
             cards: UVec4::new(clusters_off, flat.clusters.len() as u32, curves_off, 0),
         };
-        Ok(Buffers { params, prims: pathtrace::pack_prims(&prims), prim_records: prims, nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin })
+        Ok(Buffers { params, prims: std::sync::Arc::new(packed), nodes, materials, lights, tables, hosts: hosts > 0, host_shapes, unported, origin: *origin, wide: Default::default() })
     }
 }
 
@@ -1655,7 +1733,7 @@ mod ground_tests {
 
     /// As `resolve`, with the tilt of the shading normal there.
     fn resolve_tilted(covers: [[f32; 14]; 3], h: Vec4, seed: u32) -> (GpuMaterial, Vec3) {
-        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(16)];
+        let mut tables: Vec<f32> = vec![0.8, 0.8, 0.8, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 1.31, 0.1, 0.2, f32::from_bits(17), 0.5];
         for c in covers { tables.extend(c); }
         let mut prim = GpuPrim::zeroed();
         prim.info = UVec4::new(pathtrace::PRIM_TRIANGLE, 0, 0, 0);
@@ -1665,7 +1743,7 @@ mod ground_tests {
         let materials = [GpuMaterial { kind: pathtrace::MAT_GROUND, a: 0, b: 1, ..GpuMaterial::zeroed() }, water];
         let mut params = pathtrace::Params::zeroed();
         params.counts.x = 1;
-        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None, analytic: true };
+        let s = pathtrace::Scene { params: &params, prims: &prims, nodes: &[], materials: &materials, lights: &[], tables: &tables, host: None, analytic: true, wide: &[], wide_index: &[] };
         let mut rng = seed;
         pathtrace::ground_material(&s, &materials[0], 0, h, &mut rng)
     }
@@ -1683,6 +1761,8 @@ mod ground_tests {
         let bare = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], middle, 1);
         assert_eq!(bare.kind, pathtrace::MAT_DIFFUSE);
         assert!((bare.c0.x - 0.4).abs() < 1e-6, "{:?}", bare.c0);
+        // Rough, by the ground's diffuse roughness (`GROUND_DIFFUSE_SIGMA`).
+        assert_eq!(bare.p.z, 0.5);
         // At a corner, that corner's.
         let corner = resolve([cover(0.1, 0., 1., 0., 0., 0.), cover(0.4, 0., 1., 0., 0., 0.), cover(0.7, 0., 1., 0., 0., 0.)], Vec4::new(1., 1., 0., 1.), 1);
         assert!((corner.c0.x - 0.4).abs() < 1e-6);
@@ -1694,7 +1774,7 @@ mod ground_tests {
         // All snow: Lambertian of the snow's albedo (settled, its age 0); all ice: the plastic of
         // white ice; all water: the ground's water.
         let snow = resolve([cover(0.2, 0., 1., 1., 0., 0.); 3], middle, 1);
-        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6);
+        assert!(snow.kind == pathtrace::MAT_DIFFUSE && (snow.c0.x - 0.8).abs() < 1e-6 && snow.p.z == 0.);
         let ice = resolve([cover(0.2, 0., 1., 0., 1., 0.); 3], middle, 1);
         assert!(ice.kind == pathtrace::MAT_PLASTIC && (ice.c0.x - 0.3).abs() < 1e-6 && (ice.p.x - 1.31).abs() < 1e-6 && (ice.p.y - 0.1).abs() < 1e-6);
         let water = resolve([cover(0.2, 0., 1., 0., 0., 1.); 3], middle, 1);
@@ -1719,6 +1799,97 @@ mod analytic_tests {
     use crate::ray::Ray;
     use crate::wavefront::flat::{FlatScene, Prim};
     use pathtrace::glam::Vec3;
+
+    /// The CPU's tree four children to a node (`pathtrace::widen`) finds what the binary one
+    /// the GPU traverses finds, ray by ray: the same primitive at the same distance, nearest or
+    /// any, through forests of instances at full detail and as cards.
+    /// The primitives are packed as they are made, and the records the GPU's set-up wants are
+    /// unpacked from them: packing those again gives the same buffer bit for bit, through
+    /// triangles, planes, instances, prototypes and cards.
+    #[test]
+    fn test_the_records_unpack_from_the_packed_primitives() {
+        for lod in ["false", r#"{ "pixels": 16 }"#] {
+            let s = crate::wavefront::integrator::tests::autumn_scene(lod);
+            let flat = FlatScene::build(&s).unwrap();
+            let b = crate::kernels::Buffers::build(&s, &flat).unwrap();
+            let again = pathtrace::pack_prims(&b.records());
+            assert_eq!(again.len(), b.prims.len());
+            assert!(again.iter().zip(b.prims.iter()).all(|(a, p)| a.to_array().map(f32::to_bits) == p.to_array().map(f32::to_bits)));
+        }
+    }
+
+    /// The flat scene's primitives read from the kernels' packed buffer, once shared, are its
+    /// own to single precision about the origin: triangles (smooth or flat) rebuilt, the
+    /// rest kept.
+    #[test]
+    fn test_shared_primitives_are_the_flat_scenes() {
+        use crate::wavefront::flat::Prim;
+        // (A terrain's smooth triangles, a mesh's flat ones and a sphere, away from the origin.)
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 64, "height": 64, "background": [0, 0, 0],
+            "camera": { "location": [1000, 6, -6], "lookat": [1000, 0, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [{ "type": "terrain", "material": "M",
+                "heightmap": { "type": "noise", "min": [996, -4], "max": [1004, 4], "cell_size": 0.25, "amplitude": 1, "scale": 4, "seed": 3 } },
+                { "type": "box", "min": [999, 0, 0], "max": [1001, 1, 1], "material": "M" },
+                { "type": "sphere", "location": [1000, 2, 0], "radius": 0.5, "material": "M" }]
+        }"#.to_string());
+        let mut flat = FlatScene::build(&s).unwrap();
+        let b = crate::kernels::Buffers::build(&s, &flat).unwrap();
+        let own = flat.prims.clone();
+        flat.share_prims(b.prims.clone(), b.origin);
+        assert!(flat.prims.is_empty() && flat.prim_count() == own.len());
+        let near = |a: &Vector3<f64>, b: &Vector3<f64>, of: f64| (a - b).norm() <= 1e-6 * (of + 1.);
+        let (mut triangles, mut smooth) = (0, 0);
+        for (i, p) in own.iter().enumerate() {
+            match (p, flat.prim(i as u32)) {
+                (Prim::Triangle { v, n }, Prim::Triangle { v: w, n: m }) => {
+                    for k in 0..3 {
+                        assert!(near(&v[k], &w[k], (v[k] - b.origin).norm()), "{} {:?} {:?}", i, v, w);
+                    }
+                    assert_eq!(n.is_some(), m.is_some());
+                    if let (Some(n), Some(m)) = (n, m) {
+                        (0..3).for_each(|k| assert!(near(&n[k], &m[k], 0.)));
+                        smooth += 1;
+                    }
+                    triangles += 1;
+                },
+                (Prim::Triangle { .. }, other) => panic!("{} a triangle became {:?}", i, other),
+                (p, q) => assert_eq!(format!("{:?}", p), format!("{:?}", q)),
+            }
+        }
+        assert!(triangles > 1000 && smooth > 0, "{} triangles, {} smooth", triangles, smooth);
+    }
+
+    #[test]
+    fn test_the_wide_tree_finds_what_the_binary_one_does() {
+        for lod in ["false", r#"{ "pixels": 16 }"#] {
+            let s = crate::wavefront::integrator::tests::autumn_scene(lod);
+            let flat = FlatScene::build(&s).unwrap();
+            let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+            let wide = b.scene(None);
+            assert!(!wide.wide.is_empty(), "no wide tree");
+            let binary = pathtrace::Scene { wide: &[], wide_index: &[], ..b.scene(None) };
+            let mut rng = crate::geometry::Pcg32::new(3, 7);
+            let mut hits = 0;
+            for _ in 0..20000 {
+                let from = Vec3::new(rng.next_f64() as f32 * 20. - 10., rng.next_f64() as f32 * 6., rng.next_f64() as f32 * 16. - 6.);
+                let d = crate::geometry::point_on_unit_sphere(rng.next_f64(), rng.next_f64());
+                let d = Vec3::new(d.x as f32, d.y as f32, d.z as f32);
+                for any in [false, true] {
+                    let (t, prim) = pathtrace::nearest(&binary, from, d, 1e-4, 1e30, any);
+                    let (tw, primw) = pathtrace::nearest(&wide, from, d, 1e-4, 1e30, any);
+                    if any {
+                        assert_eq!(prim != u32::MAX, primw != u32::MAX, "any hit from {:?} along {:?}", from, d);
+                    } else {
+                        assert_eq!((t, prim), (tw, primw), "nearest from {:?} along {:?}", from, d);
+                        hits += (prim != u32::MAX) as usize;
+                    }
+                }
+            }
+            assert!(hits > 5000, "only {} hits", hits);
+        }
+    }
 
     /// The kernels' own analytic shapes in `objects` (as the scene file's) found as the
     /// renderer's own code (`Prim::intersect`, in f64) finds them, ray by ray: whether there is
@@ -1822,6 +1993,52 @@ mod analytic_tests {
             { "points": [[-1, -1, -0.5], [-0.3, -0.6, -0.4], [0.3, -1.2, -0.6], [1, -0.8, -0.5]], "width": 0.12, "normals": [[0, 1, 0], [0, 0.5, 1]] } ] }"#;
         let fur = r#"{ "type": "fur", "center": [0, 1.2, -1], "radius": 0.1, "count": 30, "length": 0.15, "width": [0.01, 0.004], "droop": 0.15, "curl": 0.35, "kind": "flat", "seed": 0, "material": "M" }"#;
         agrees_ray_by_ray(&format!("{flat}, {round}, {ribbon}, {fur}"), 2 * 4 + 2 * 8 + 4 + 30 * 4, 2000);
+    }
+
+    /// A displaced terrain diced coarsely with its finer relief bumped flattens to triangles
+    /// carrying its bump maps (`Prim::Bumped`), and the kernels' normal at each hit
+    /// (`pathtrace::bump_normal`) is the host's (`FlatScene::bumped`, by `refine`).
+    #[test]
+    fn test_the_kernels_bump_maps_are_the_hosts() {
+        // (A bumped triangle is no larger than a smooth one, so no scene's primitives grow.)
+        assert!(std::mem::size_of::<Prim>() <= 160, "a primitive is {} bytes", std::mem::size_of::<Prim>());
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 64, "height": 64, "background": [0, 0, 0],
+            "camera": { "location": [0, 6, -6], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.6 },
+            "materials": { "M": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [{ "type": "terrain", "material": "M",
+                "heightmap": { "type": "noise", "min": [-4, -4], "max": [4, 4], "cell_size": 1, "amplitude": 1, "scale": 4, "seed": 3 },
+                "displacement": { "node": "fractal", "scale": 0.5, "smallest": 0.01, "amplitude": 0.1, "seed": 1 },
+                "displacement_detail": { "pixels": 1, "max_level": 2, "bump": true } }]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        let bumped = flat.prims.iter().filter(|p| matches!(p, Prim::Bumped { .. })).count();
+        assert!(bumped > 1000 && flat.shapes.is_empty() && !flat.bump_maps.is_empty(),
+            "{} bumped triangles, {} maps, {} host shapes", bumped, flat.bump_maps.len(), flat.shapes.len());
+        let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+        let shader = b.scene(None);
+        let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let mut rng = crate::geometry::Pcg32::new(7, 1);
+        let (mut hits, mut bent, mut worst) = (0, 0, 0f64);
+        for _ in 0 .. 4000 {
+            let ro = Vector3::new(0., 6., -6.);
+            let target = Vector3::new(rng.next_f64() * 6. - 3., 0., rng.next_f64() * 6. - 3.);
+            let r = Ray { ro, rd: (target - ro).normalize() };
+            let (t, prim) = pathtrace::nearest(&shader, v(r.ro), v(r.rd), 0., f32::MAX, false);
+            if prim == u32::MAX { continue }
+            let h = pathtrace::intersect_prim(&shader, prim, v(r.ro), v(r.rd), 0., f32::MAX);
+            let (_, kernels) = pathtrace::normals(&shader, prim, v(r.ro), v(r.rd), h);
+            let host = flat.refine(prim, &r, t as f64).unwrap();
+            let k = Vector3::new(kernels.x as f64, kernels.y as f64, kernels.z as f64);
+            worst = worst.max(k.dot(&host.shading).clamp(-1., 1.).acos());
+            hits += 1;
+            if host.shading.dot(&host.geometric) < 0.9999 {
+                bent += 1;
+            }
+        }
+        eprintln!("{} hits, {} bent by their maps, the kernels' normals at most {:e} rad from the host's", hits, bent, worst);
+        assert!(hits > 3000 && bent as f64 > 0.9 * hits as f64, "{} of {} hits bent", bent, hits);
+        assert!(worst < 2e-3, "the kernels' normal {} rad from the host's", worst);
     }
 }
 

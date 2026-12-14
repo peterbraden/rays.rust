@@ -38,4 +38,6 @@ Cargo.lock
 /src/gpu/pathtrace.wgsl
 /src/gpu/pathtrace-rq.wgsl
 /src/gpu/pathtrace.spv.sources
+/src/gpu/fluid.spv
+/src/gpu/fluid.wgsl
 __pycache__/

@@ -925,6 +925,16 @@ impl SceneFile {
          let reuse = KEEP_OBJECTS.get();
          let previous = if reuse { KEPT_OBJECTS.take().unwrap_or_default() } else { HashMap::new() };
          let mut kept: HashMap<String, Vec<Arc<SceneObject>>> = HashMap::new();
+         // A tree grows mostly on one thread, and needs nothing built before it: the scene's
+         // trees are grown at once, first, each with how long it took. (Not where objects are
+         // kept between builds, where most are found already built.)
+         let mut grown: HashMap<usize, (Vec<Arc<SceneObject>>, f64)> = if reuse { HashMap::new() } else {
+             objs.par_iter().enumerate().filter(|(_, o)| o["type"] == "tree").map(|(i, o)| {
+                 let start = web_time::Instant::now();
+                 let built = SceneFile::parse_tree(o, materials, media);
+                 (i, (built, start.elapsed().as_secs_f64()))
+             }).collect()
+         };
          for (i, mut obj) in objs.into_iter().enumerate() {
             if SceneFile::on_the_ground(&obj) {
                 continue;
@@ -957,7 +967,10 @@ impl SceneFile {
             crate::report::enter(format!("build: objects[{}] ({})", i, name));
             // A glowing medium is sampled as a light (`volume::light`) unless `"light": false`.
             let lit = obj["light"].as_bool() != Some(false);
-            let built: Vec<Arc<SceneObject>> = if obj["type"] == "tree" {
+            let ahead = grown.remove(&i);
+            let built: Vec<Arc<SceneObject>> = if let Some((built, _)) = &ahead {
+                built.clone()
+            } else if obj["type"] == "tree" {
                 SceneFile::parse_tree(&obj, materials, media)
             } else if obj["type"] == "cottage" {
                 SceneFile::parse_cottage(&obj, materials)
@@ -1039,7 +1052,7 @@ impl SceneFile {
             }
             objects.extend(built.iter().map(|x| (i, x.clone())));
             if reusable { kept.insert(key, built); }
-            let t = start.elapsed().as_secs_f64();
+            let t = ahead.map_or(start.elapsed().as_secs_f64(), |(_, t)| t);
             if t >= 0.1 {
                 SceneFile::say(format!("- Built {} in {:.2} s", name, t));
             }
@@ -1434,6 +1447,10 @@ impl SceneFile {
             return Some(Arc::new(SceneFile::parse_harris_cumulus(&o)));
         }
 
+        if t == "smoke" {
+            return Some(Arc::new(SceneFile::parse_smoke(&o)));
+        }
+
         if t == "precipitation" {
             return Some(Arc::new(SceneFile::parse_precipitation(&o)));
         }
@@ -1649,8 +1666,8 @@ impl SceneFile {
             }
         }
 
-        // Grow them one at a time, each made at the levels of detail its placements need (in
-        // parallel), so only one tree is ever held in full: what's kept is far smaller. With a
+        // Grow them two at a time, each made at the levels of detail its placements need (in
+        // parallel), so only two trees are ever held in full: what's kept is far smaller. With a
         // `"cache"`, a tree's levels are kept on disk and read back, and a tree whose header is
         // there isn't grown at all (`tree_cache`).
         // Each placement's level, position, yaw and scale; each part's geometry by level.
@@ -1660,8 +1677,9 @@ impl SceneFile {
         // And each distinct tree's species and variant, and its crown's radius.
         type Crowned = (Grown, ((usize, usize), f64));
         let cache = o["cache"].as_str().map(crate::procedural::tree_cache::TreeCache::new);
-        let (mut read, mut made) = (0usize, 0usize);
-        let grown: Vec<Crowned> = distinct.iter().map(|(k, here, p, tree_seed)| {
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        // Two at a time so one tree's growth, which is serial, overlaps the other's levels.
+        let grown: Vec<Crowned> = distinct.chunks(2).flat_map(|pair| pair.par_iter().map(|(k, here, p, tree_seed)| {
             let entry = &entries[*k];
             // On a slope, sink the trunk so its downhill side meets the ground.
             let base_radius = p.scale * p.stems[0].length * p.ratio * p.trunk_scale * (1. + 0.99 * p.flare);
@@ -1717,11 +1735,13 @@ impl SceneFile {
                 }).collect();
                 (geometries, medium)
             }).collect();
-            if shape.get().is_some() { made += 1 } else { read += 1 }
+            if shape.get().is_some() { made.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             // Its crown's radius seen from above, unscaled: half its mean width.
             let crown = 0.25 * ((bounds.max.x - bounds.min.x) + (bounds.max.z - bounds.min.z));
             ((parts, places), ((*k, here[0].variant), crown))
-        }).collect();
+        }).collect::<Vec<_>>()).collect();
+        let made = made.into_inner();
+        let read = distinct.len() - made;
         let (grown, crowns): (Vec<Grown>, std::collections::HashMap<(usize, usize), f64>) = grown.into_iter().unzip();
         let claims: Vec<(Vector3<f64>, f64, f64)> = placements.iter()
             .map(|p| (p.position, clear(p), crowns.get(&(p.species, p.variant)).copied().unwrap_or(0.) * p.scale)).collect();
@@ -2091,6 +2111,10 @@ impl SceneFile {
                 assert_eq!(n.len(), 16, "displacement_instances are 4 x 4 matrices, row by row");
                 Affine3::from_matrix_unchecked(Matrix4::from_row_slice(&n))
             }).collect()),
+            bump: v["bump"].as_bool().unwrap_or(false),
+            parallax: v["parallax"].as_f64(),
+            // The scene's sun, which `from_scenefile` gives the camera it hands the terrain.
+            light: camera.get("sun").map(SceneFile::parse_vec3),
         };
         let vertical = match o["displacement_direction"].as_str() {
             None | Some("normal") => false,
@@ -2698,6 +2722,86 @@ impl SceneFile {
         );
         let (bounds, field) = SceneFile::curved(o, bounds, Arc::new(layer));
         create_volume(bounds, field, SceneFile::parse_scattering(o, 0.85))
+    }
+
+    /// Smoke, simulated (`procedural::smoke`): `{"type": "smoke", "source": {"position": [x, y, z],
+    /// "radius": 0.2, "temperature": 150, "soot": 1, "speed": 1.5, "flicker": 0.3}, "time": 20}`.
+    /// The source's air is `temperature` K above the `ambient` (273 K) and leaves upwards at
+    /// `speed` m/s. The simulation's box is `grid` cells ([48, 96, 48]) of `cell` m (0.125),
+    /// its least corner at `min` (by default the source a quarter of the way in from its upwind
+    /// side and a little above its floor, which is a wall: the ground, or a roof); open on every
+    /// other side. `solids` are boxes (`[{"min", "max"}]`, scene coordinates) the smoke goes
+    /// around; `wind` ([x, z] m/s) carries it; `vorticity` (confinement, 0.2), `mixing` (the
+    /// eddy diffusivity of heat and soot over the eddy viscosity, 1.4), `dissipation` and
+    /// `cooling` (1/s), `soot_weight`, `max_step` (s), `courant` (cells the fastest air crosses
+    /// in a step) and `seed` set the simulation, run for
+    /// `time` seconds and kept in `cache` as the cumulus's are; on the GPU (`fluid::gpu`) where
+    /// there is a hardware one (`"device": "auto"`), or `"gpu"` (a software one too) or `"cpu"`.
+    ///
+    /// For rendering, a voxel-grid medium of the soot: `density` (extinction per metre where the
+    /// soot is the source's, default 6), `albedo` (default 0.6: wood smoke), the phase (`g`),
+    /// and `"fire": {"scale": 1, "cutoff": 800}` for the hot air's blackbody glow (luminance
+    /// `scale` at the hottest, none below `cutoff` K).
+    pub fn parse_smoke(o: &Value) -> SceneObject {
+        use crate::procedural::smoke::{SmokeParams, SmokeSimulation, Source};
+        let num = |k: &str, d: f64| SceneFile::parse_number(&o[k], d);
+        let mut p = SmokeParams::default();
+        if let Some(g) = o["grid"].as_array() {
+            let n = |i: usize, d: usize| g.get(i).and_then(|v| v.as_u64()).map_or(d, |v| v as usize);
+            p.size = (n(0, p.size.0), n(1, p.size.1), n(2, p.size.2));
+        }
+        p.cell = num("cell", p.cell).max(1e-3);
+        p.wind = SceneFile::parse_vec2_def(o, "wind", p.wind);
+        p.ambient = num("ambient", p.ambient).max(1.);
+        p.soot_weight = num("soot_weight", p.soot_weight);
+        p.vorticity = num("vorticity", p.vorticity).max(0.);
+        p.dissipation = num("dissipation", p.dissipation).max(0.);
+        p.cooling = num("cooling", p.cooling).max(0.);
+        p.mixing = num("mixing", p.mixing).max(0.);
+        p.max_step = num("max_step", p.max_step).max(1e-4);
+        p.courant = num("courant", p.courant).max(0.1);
+        p.seed = SceneFile::parse_seed(o).unwrap_or(0);
+        p.gpu = match o["device"].as_str().unwrap_or("auto") {
+            "cpu" => false,
+            "gpu" => SmokeSimulation::gpu_available(true),
+            _ => SmokeSimulation::gpu_available(false),
+        };
+        let s = &o["source"];
+        let d = p.source;
+        let position = SceneFile::parse_vec3_def(s, "position", Vector3::zeros());
+        let source = Source {
+            centre: Vector3::zeros(),
+            radius: SceneFile::parse_number(&s["radius"], d.radius).max(1e-3),
+            temperature: SceneFile::parse_number(&s["temperature"], d.temperature).max(0.),
+            soot: SceneFile::parse_number(&s["soot"], d.soot).max(0.),
+            speed: SceneFile::parse_number(&s["speed"], d.speed).max(0.),
+            flicker: SceneFile::parse_number(&s["flicker"], d.flicker).clamp(0., 1.),
+        };
+        let (nx, ny, nz) = p.size;
+        let extent = Vector3::new(nx as f64, ny as f64, nz as f64) * p.cell;
+        // By default the source a quarter of the way in from the upwind side, its middle where
+        // there's no wind, and over the floor by its radius and two cells.
+        let upwind = if p.wind.norm() > 0. { -p.wind.normalize() * 0.25 } else { Vector2::zeros() };
+        let inside = Vector3::new(extent.x * (0.5 + upwind.x), source.radius + 2. * p.cell, extent.z * (0.5 + upwind.y));
+        let min = SceneFile::parse_vec3_def(o, "min", position - inside);
+        p.source = Source { centre: position - min, ..source };
+        p.solids = o["solids"].as_array().map_or(vec![], |list| list.iter()
+            .map(|b| (SceneFile::parse_vec3(&b["min"]) - min, SceneFile::parse_vec3(&b["max"]) - min)).collect());
+        let time = num("time", 20.).max(0.);
+        let cache = o["cache"].as_str().map(std::path::PathBuf::from);
+        let sim = SmokeSimulation::cached(p, time, cache.as_deref());
+        let bounds = BBox::new(min, min + extent);
+        let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(sim.soot_grid()), num("density", 6.).max(0.)));
+        let mut scattering = SceneFile::parse_scattering(o, 0.);
+        if o.get("albedo").is_none() {
+            scattering.albedo = Color::new(0.6, 0.6, 0.6);
+        }
+        if let Some(f) = o.get("fire") {
+            let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(sim.temperature_grid()), 1.));
+            scattering.emission = Some(VolumeEmission::temperature(temperature, SceneFile::parse_number(&f["cutoff"], 800.),
+                SceneFile::parse_number(&f["scale"], 1.)));
+        }
+        create_volume(bounds, density, scattering)
     }
 
     /// Cumulus grown by simulating a sunny day (see `procedural::harris_cumulus`):
@@ -5166,6 +5270,8 @@ impl SceneFile {
                 g["camera"] = s.camera.clone();
                 g["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 g["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                // For the shadows its relief casts (`displacement_detail`'s `parallax`).
+                if let Some(sun) = &sun { g["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]); }
             }
         }
         let geometries = GeometryLibrary::new(named);
@@ -5186,6 +5292,10 @@ impl SceneFile {
                 // Its displacement is diced to the camera's pixels.
                 o["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 o["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                // For the shadows its relief casts (`displacement_detail`'s `parallax`).
+                if let Some(sun) = &sun {
+                    o["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]);
+                }
             }
             // A moon draws craters down to the camera's pixels, and orbits the scene's planet.
             if matches!(o["type"].as_str(), Some("moon") | Some("gas_giant")) {
@@ -5205,6 +5315,9 @@ impl SceneFile {
                 o["camera"] = s.camera.clone();
                 o["camera"]["image_height"] = serde_json::json!(SceneFile::parse_int(&s.height, 480));
                 o["camera"]["image_width"] = serde_json::json!(SceneFile::parse_int(&s.width, 640));
+                if displaced && let Some(sun) = &sun {
+                    o["camera"]["sun"] = serde_json::json!([sun.direction.x, sun.direction.y, sun.direction.z]);
+                }
             }
         }
         // Weather becomes its families of cloud, which know the sky's sun and the landscape.

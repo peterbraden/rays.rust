@@ -1,5 +1,6 @@
-//! With `--features gpu`, builds the GPU path tracer's shader (`shaders/pathtrace`) before the
-//! renderer that includes it: `scripts/build-shaders.sh` writes `src/gpu/pathtrace.spv` and
+//! With `--features gpu`, builds the GPU path tracer's shader (`shaders/pathtrace`), and the
+//! fluid solver's kernels (`shaders/fluid`, to `src/gpu/fluid.spv` and `.wgsl`), before the
+//! renderer that includes them: `scripts/build-shaders.sh` writes `src/gpu/pathtrace.spv` and
 //! `.wgsl`, and `pathtrace-rq.wgsl` (traced by ray queries, for devices with ray tracing
 //! hardware) with rust-gpu, on the nightly the shaders' workspace pins (rustup installs it on
 //! first use; the first build of rust-gpu's codegen backend takes a few minutes, later ones
@@ -16,6 +17,7 @@ fn main() {
     }
     for path in [
         "shaders/pathtrace",
+        "shaders/fluid",
         "shaders/shared",
         "shaders/builder",
         "shaders/Cargo.toml",
@@ -34,6 +36,8 @@ fn main() {
         && Path::new("src/gpu/pathtrace.spv").exists()
         && Path::new("src/gpu/pathtrace.wgsl").exists()
         && Path::new("src/gpu/pathtrace-rq.wgsl").exists()
+        && Path::new("src/gpu/fluid.spv").exists()
+        && Path::new("src/gpu/fluid.wgsl").exists()
     {
         return;
     }

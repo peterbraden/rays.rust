@@ -108,10 +108,12 @@ impl Default for SmokeParams {
 
 pub struct SmokeSimulation {
     pub params: SmokeParams,
-    pub flow: Flow,
+    /// In f32: a step's work is mostly reading the fields, and the temperature is kept as its
+    /// excess over the ambient, so seven digits are ample.
+    pub flow: Flow<f32>,
     /// The excess temperature (K) and soot at the cells' centres.
-    pub temperature: Field,
-    pub soot: Field,
+    pub temperature: Field<f32>,
+    pub soot: Field<f32>,
     pub time: f64,
     pub steps: u64,
     /// The source's cells.
@@ -120,7 +122,7 @@ pub struct SmokeSimulation {
 
 impl SmokeSimulation {
     pub fn new(params: SmokeParams) -> SmokeSimulation {
-        let mut flow = Flow::with_sides(params.size, params.cell, Vector2::zeros(), OPEN_AIR);
+        let mut flow: Flow<f32> = Flow::with_sides(params.size, params.cell, Vector2::zeros(), OPEN_AIR);
         let temperature = flow.centred_field();
         let soot = flow.centred_field();
         let solid: Vec<bool> = (0..flow.cells()).map(|n| {
@@ -132,19 +134,19 @@ impl SmokeSimulation {
         let mut sim = SmokeSimulation { params, flow, temperature, soot, time: 0., steps: 0, source };
         // The wind everywhere, then made to go around the solids.
         let wind = sim.params.wind;
-        sim.flow.u.data.iter_mut().for_each(|u| *u = wind.x);
-        sim.flow.w.data.iter_mut().for_each(|w| *w = wind.y);
+        sim.flow.u.data.iter_mut().for_each(|u| *u = wind.x as f32);
+        sim.flow.w.data.iter_mut().for_each(|w| *w = wind.y as f32);
         sim.flow.project();
         sim
     }
 
     /// The smoke's centre of mass, m from the box's corner (for tests).
     pub fn centroid(&self) -> Option<Vector3<f64>> {
-        let total: f64 = self.soot.data.iter().sum();
+        let total: f64 = self.soot.data.iter().map(|x| *x as f64).sum();
         if total <= 0. {
             return None;
         }
-        Some((0..self.soot.data.len()).map(|n| self.soot.position(n) * self.soot.data[n]).sum::<Vector3<f64>>() / total)
+        Some((0..self.soot.data.len()).map(|n| self.soot.position(n) * self.soot.data[n] as f64).sum::<Vector3<f64>>() / total)
     }
 
     /// Feeds the source: its cells at least as hot and sooty as it, rising at least as fast.
@@ -156,13 +158,13 @@ impl SmokeSimulation {
             // Each cell flickers on its own too, so the plume isn't a perfect cylinder.
             let local = 1. + s.flicker * (2. * worley_hash(n as u32, self.steps as u32, 3, self.params.seed as u32) - 1.);
             let f = (flicker * local).max(0.);
-            self.temperature.data[n] = self.temperature.data[n].max(s.temperature * f);
-            self.soot.data[n] = self.soot.data[n].max(s.soot * f);
+            self.temperature.data[n] = self.temperature.data[n].max((s.temperature * f) as f32);
+            self.soot.data[n] = self.soot.data[n].max((s.soot * f) as f32);
             let (i, j, k) = (n % nx, n / (nx * nz), (n / nx) % nz);
             for face in [j, j + 1] {
                 let m = self.flow.v.idx(i, face, k);
                 if face > 0 {
-                    self.flow.v.data[m] = self.flow.v.data[m].max(s.speed * f);
+                    self.flow.v.data[m] = self.flow.v.data[m].max((s.speed * f) as f32);
                 }
             }
         }
@@ -209,7 +211,7 @@ impl SmokeSimulation {
                 let (i, k) = (m % sx, (m / sx) % sz);
                 let a = weight(i, sx - 1).max(weight(k, sz - 1));
                 if a > 0. {
-                    *x += (target - *x) * a;
+                    *x += ((target - *x as f64) * a) as f32;
                 }
             });
         }
@@ -218,7 +220,7 @@ impl SmokeSimulation {
     pub fn step(&mut self, dt: f64) {
         self.feed();
         let velocity = self.flow.advected_velocity(dt);
-        let [temperature, soot]: [Field; 2] = self.flow.advect_all(&[&self.temperature, &self.soot], dt).try_into().ok().unwrap();
+        let [temperature, soot]: [Field<f32>; 2] = self.flow.advect_all(&[&self.temperature, &self.soot], dt).try_into().ok().unwrap();
         self.flow.set_velocity(velocity);
         (self.temperature, self.soot) = (temperature, soot);
         let nu = self.eddy_viscosity(dt);
@@ -226,11 +228,11 @@ impl SmokeSimulation {
         self.flow.diffuse(&mut self.temperature, &nu, self.params.mixing, dt);
         self.flow.diffuse(&mut self.soot, &nu, self.params.mixing, dt);
         let (cool, thin) = ((-self.params.cooling * dt).exp(), (-self.params.dissipation * dt).exp());
-        self.temperature.data.par_iter_mut().for_each(|t| *t *= cool);
-        self.soot.data.par_iter_mut().for_each(|s| *s = (*s * thin).max(0.));
+        self.temperature.data.par_iter_mut().for_each(|t| *t = (*t as f64 * cool) as f32);
+        self.soot.data.par_iter_mut().for_each(|s| *s = ((*s as f64 * thin) as f32).max(0.));
         let p = &self.params;
         let buoyancy: Vec<f64> = self.temperature.data.par_iter().zip(self.soot.data.par_iter())
-            .map(|(t, s)| GRAVITY * t / p.ambient - p.soot_weight * s).collect();
+            .map(|(t, s)| GRAVITY * *t as f64 / p.ambient - p.soot_weight * *s as f64).collect();
         let confinement = self.flow.vorticity_confinement(p.vorticity);
         self.flow.apply_forces(dt, Some(&buoyancy), &confinement);
         self.restore_wind(dt);
@@ -258,7 +260,7 @@ impl SmokeSimulation {
     }
 
     /// A field as a voxel grid for the renderer (`Grid`'s order: x fastest, then y, then z).
-    fn grid_of(&self, f: &Field) -> Grid {
+    fn grid_of(&self, f: &Field<f32>) -> Grid {
         let (nx, ny, nz) = self.params.size;
         let values = (0..nx * ny * nz).map(|g| {
             let (i, j, k) = (g % nx, (g / nx) % ny, g / (nx * ny));
@@ -275,7 +277,7 @@ impl SmokeSimulation {
     /// The air's temperature (K, ambient plus excess), as a voxel grid over the box.
     pub fn temperature_grid(&self) -> Grid {
         let mut t = self.temperature.clone();
-        t.data.iter_mut().for_each(|x| *x += self.params.ambient);
+        t.data.iter_mut().for_each(|x| *x += self.params.ambient as f32);
         self.grid_of(&t)
     }
 
@@ -285,16 +287,20 @@ impl SmokeSimulation {
         Vector3::new(nx as f64, ny as f64, nz as f64) * self.params.cell
     }
 
-    /// Writes the state to `path` (raw little-endian floats after a short header): all a
-    /// resumed simulation needs to carry on as this one would, the projection's potential too.
+    /// Writes the state to `path` (raw little-endian floats after a short header: the fields'
+    /// in f32, the potential in f64): all a resumed simulation needs to carry on as this one
+    /// would, the projection's potential too.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut bytes = vec![];
         bytes.extend_from_slice(&self.time.to_le_bytes());
         bytes.extend_from_slice(&self.steps.to_le_bytes());
-        for f in [&self.flow.u.data, &self.flow.v.data, &self.flow.w.data, &self.temperature.data, &self.soot.data, &self.flow.potential] {
+        for f in [&self.flow.u.data, &self.flow.v.data, &self.flow.w.data, &self.temperature.data, &self.soot.data] {
             for x in f.iter() {
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
+        }
+        for x in self.flow.potential.iter() {
+            bytes.extend_from_slice(&x.to_le_bytes());
         }
         let tmp = path.with_extension("partial");
         std::fs::write(&tmp, bytes)?;
@@ -305,17 +311,23 @@ impl SmokeSimulation {
     pub fn load(params: SmokeParams, path: &std::path::Path) -> std::io::Result<SmokeSimulation> {
         let mut sim = SmokeSimulation::new(params);
         let bytes = std::fs::read(path)?;
-        let lengths = [sim.flow.u.data.len(), sim.flow.v.data.len(), sim.flow.w.data.len(), sim.temperature.data.len(), sim.soot.data.len(), sim.flow.potential.len()];
-        if bytes.len() != 8 * (2 + lengths.iter().sum::<usize>()) {
+        let fields: usize = [sim.flow.u.data.len(), sim.flow.v.data.len(), sim.flow.w.data.len(), sim.temperature.data.len(), sim.soot.data.len()].iter().sum();
+        if bytes.len() != 16 + 4 * fields + 8 * sim.flow.potential.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong size"));
         }
-        let mut words = bytes.chunks_exact(8).map(|c| <[u8; 8]>::try_from(c).unwrap());
-        sim.time = f64::from_le_bytes(words.next().unwrap());
-        sim.steps = u64::from_le_bytes(words.next().unwrap());
-        for f in [&mut sim.flow.u.data, &mut sim.flow.v.data, &mut sim.flow.w.data, &mut sim.temperature.data, &mut sim.soot.data, &mut sim.flow.potential] {
+        let word = |at: usize| <[u8; 8]>::try_from(&bytes[at..at + 8]).unwrap();
+        sim.time = f64::from_le_bytes(word(0));
+        sim.steps = u64::from_le_bytes(word(8));
+        let mut at = 16;
+        for f in [&mut sim.flow.u.data, &mut sim.flow.v.data, &mut sim.flow.w.data, &mut sim.temperature.data, &mut sim.soot.data] {
             for x in f.iter_mut() {
-                *x = f64::from_le_bytes(words.next().unwrap());
+                *x = f32::from_le_bytes(<[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap());
+                at += 4;
             }
+        }
+        for x in sim.flow.potential.iter_mut() {
+            *x = f64::from_le_bytes(word(at));
+            at += 8;
         }
         Ok(sim)
     }
@@ -412,7 +424,7 @@ mod tests {
         let solid = sim.flow.solid().unwrap().to_vec();
         assert!(solid.iter().zip(&sim.soot.data).all(|(s, x)| !s || *x == 0.), "smoke inside the slab");
         // Some has got above it, beside it, and none straight through.
-        let above: f64 = (0..sim.soot.data.len()).filter(|n| sim.soot.position(*n).y > 3.5).map(|n| sim.soot.data[n]).sum();
+        let above: f64 = (0..sim.soot.data.len()).filter(|n| sim.soot.position(*n).y > 3.5).map(|n| sim.soot.data[n] as f64).sum();
         assert!(above > 0.1, "{} above the slab", above);
         assert!(sim.flow.divergence().iter().all(|d| d.abs() < 1e-3));
     }
@@ -432,8 +444,8 @@ mod tests {
             for n in 0..nx * ny * nz {
                 let q = sim.soot.position(n) - sim.params.source.centre;
                 let j = n / (nx * nz);
-                total[j] += sim.soot.data[n];
-                moment[j] += sim.soot.data[n] * (q.x * q.x + q.z * q.z);
+                total[j] += sim.soot.data[n] as f64;
+                moment[j] += sim.soot.data[n] as f64 * (q.x * q.x + q.z * q.z);
             }
         }
         let width = |j: usize| (moment[j] / total[j].max(1e-12)).sqrt();
@@ -504,8 +516,8 @@ mod tests {
                 for i in 0..nx {
                     let m = sim.soot.idx(i, j, k);
                     let q = sim.soot.position(m) - sim.params.source.centre;
-                    total += sim.soot.data[m];
-                    moment += sim.soot.data[m] * (q.x * q.x + q.z * q.z);
+                    total += sim.soot.data[m] as f64;
+                    moment += sim.soot.data[m] as f64 * (q.x * q.x + q.z * q.z);
                     rise = f64::max(rise, sim.flow.v.at(i, j, k));
                 }
             }
@@ -534,7 +546,7 @@ mod tests {
             let mut lap = |k: usize, t: &mut web_time::Instant| { times[k] += t.elapsed().as_secs_f64(); *t = web_time::Instant::now(); };
             sim.feed();
             let velocity = sim.flow.advected_velocity(dt);
-            let [temperature, soot]: [Field; 2] = sim.flow.advect_all(&[&sim.temperature, &sim.soot], dt).try_into().ok().unwrap();
+            let [temperature, soot]: [Field<f32>; 2] = sim.flow.advect_all(&[&sim.temperature, &sim.soot], dt).try_into().ok().unwrap();
             sim.flow.set_velocity(velocity);
             (sim.temperature, sim.soot) = (temperature, soot);
             lap(0, &mut t);
@@ -546,7 +558,7 @@ mod tests {
             lap(2, &mut t);
             let p = &sim.params;
             let buoyancy: Vec<f64> = sim.temperature.data.par_iter().zip(sim.soot.data.par_iter())
-                .map(|(t, s)| GRAVITY * t / p.ambient - p.soot_weight * s).collect();
+                .map(|(t, s)| GRAVITY * *t as f64 / p.ambient - p.soot_weight * *s as f64).collect();
             lap(3, &mut t);
             let confinement = sim.flow.vorticity_confinement(p.vorticity);
             lap(4, &mut t);

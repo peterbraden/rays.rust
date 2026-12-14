@@ -2,7 +2,7 @@
 //! kept divergence-free, in a box whose sides wrap round, are walls or are open, with solid
 //! cells inside it.
 
-use crate::fluid::grid::Field;
+use crate::fluid::grid::{Field, Value};
 use crate::fluid::pressure::{self, Poisson};
 use crate::na::{Vector2, Vector3};
 use rayon::prelude::*;
@@ -42,7 +42,7 @@ pub const OPEN_AIR: Sides = [
 /// steady `wind` carrying everything as well, and cells that are `solid` (obstacles, the ground
 /// under a valley) in it.
 #[derive(Clone)]
-pub struct Flow {
+pub struct Flow<V: Value = f64> {
     pub size: (usize, usize, usize),
     pub cell: f64,
     /// The steady wind, m/s along x and z, added to the grid's velocities.
@@ -54,9 +54,9 @@ pub struct Flow {
     /// cells across x, `v` on those between levels, `w` across z. Along an axis that isn't
     /// periodic there is one more face than cells, the first and last on the box's sides.
     /// Faces on a wall or beside a solid cell are held at zero.
-    pub u: Field,
-    pub v: Field,
-    pub w: Field,
+    pub u: Field<V>,
+    pub v: Field<V>,
+    pub w: Field<V>,
     /// The last projection's potential (iterative solves start from it, so a saved simulation
     /// that is to resume identically keeps it).
     pub potential: Vec<f64>,
@@ -68,14 +68,14 @@ pub struct Flow {
     poisson: Option<Arc<Poisson>>,
 }
 
-impl Flow {
+impl<V: Value> Flow<V> {
     /// Still air (but for the wind), periodic across and walled above and below.
-    pub fn new(size: (usize, usize, usize), cell: f64, wind: Vector2<f64>) -> Flow {
+    pub fn new(size: (usize, usize, usize), cell: f64, wind: Vector2<f64>) -> Flow<V> {
         Flow::with_sides(size, cell, wind, PERIODIC_ACROSS)
     }
 
     /// Still air in a box with `sides`.
-    pub fn with_sides(size: (usize, usize, usize), cell: f64, wind: Vector2<f64>, sides: Sides) -> Flow {
+    pub fn with_sides(size: (usize, usize, usize), cell: f64, wind: Vector2<f64>, sides: Sides) -> Flow<V> {
         let (nx, ny, nz) = size;
         for (a, s) in sides.iter().enumerate() {
             assert!((s[0] == Boundary::Periodic) == (s[1] == Boundary::Periodic), "fluid: a periodic side needs a periodic opposite");
@@ -145,7 +145,7 @@ impl Flow {
     }
 
     /// A field at the cells' centres, zero.
-    pub fn centred_field(&self) -> Field {
+    pub fn centred_field(&self) -> Field<V> {
         let (nx, ny, nz) = self.size;
         Field::centred(nx, ny, nz, self.cell).with_periodic([self.periodic(0), false, self.periodic(2)])
     }
@@ -180,7 +180,7 @@ impl Flow {
         }
     }
 
-    fn component(&self, a: usize) -> &Field {
+    fn component(&self, a: usize) -> &Field<V> {
         [&self.u, &self.v, &self.w][a]
     }
 
@@ -208,7 +208,7 @@ impl Flow {
             let field = self.component(a);
             let held: Vec<bool> = (0..field.data.len()).into_par_iter().map(|n| self.held(a, field.ijk(n))).collect();
             let f = match a { 0 => &mut self.u, 1 => &mut self.v, _ => &mut self.w };
-            f.data.par_iter_mut().zip(held.par_iter()).for_each(|(x, h)| if *h { *x = 0. });
+            f.data.par_iter_mut().zip(held.par_iter()).for_each(|(x, h)| if *h { *x = V::default() });
         }
     }
 
@@ -228,14 +228,14 @@ impl Flow {
     /// `f` carried along the flow for `dt`, by MacCormack's method: a semi-Lagrangian step
     /// forward, one back, and half the round trip's error corrected, clamped to the values
     /// the forward step interpolated between (so no new extremes).
-    pub fn advect(&self, f: &Field, dt: f64) -> Field {
+    pub fn advect<W: Value>(&self, f: &Field<W>, dt: f64) -> Field<W> {
         self.advect_where(&[f], dt, |_| false).pop().unwrap()
     }
 
     /// Several fields carried along the flow for `dt`, as by `advect`; fields stored at the same
     /// points share the paths traced back and forth from them, most of the work.
-    pub fn advect_all(&self, fields: &[&Field], dt: f64) -> Vec<Field> {
-        let mut out: Vec<Option<Field>> = vec![None; fields.len()];
+    pub fn advect_all<W: Value>(&self, fields: &[&Field<W>], dt: f64) -> Vec<Field<W>> {
+        let mut out: Vec<Option<Field<W>>> = vec![None; fields.len()];
         let mut done = vec![false; fields.len()];
         for a in 0..fields.len() {
             if done[a] {
@@ -253,7 +253,7 @@ impl Flow {
 
     /// As `advect_all` for fields all stored at the same points, the values where `fixed` held
     /// at zero.
-    fn advect_where(&self, fields: &[&Field], dt: f64, fixed: impl Fn(usize) -> bool + Sync) -> Vec<Field> {
+    fn advect_where<W: Value>(&self, fields: &[&Field<W>], dt: f64, fixed: impl Fn(usize) -> bool + Sync) -> Vec<Field<W>> {
         let f = fields[0];
         let count = f.data.len();
         // Where each point's fluid was dt ago, and where it will be dt on.
@@ -269,15 +269,15 @@ impl Flow {
         }).unzip();
         fields.par_iter().map(|f| {
             let mut forward = (*f).clone();
-            let mut bounds = vec![(0., 0.); count];
+            let mut bounds = vec![(0f64, 0f64); count];
             forward.data.par_iter_mut().zip(bounds.par_iter_mut()).enumerate().for_each(|(n, (out, b))| {
                 if fixed(n) {
-                    *out = 0.;
+                    *out = W::default();
                     *b = (0., 0.);
                     return;
                 }
                 let (value, lo, hi) = f.sample_bounded(&from[n]);
-                *out = value;
+                *out = W::put(value);
                 *b = (lo, hi);
             });
             let mut result = forward.clone();
@@ -287,7 +287,7 @@ impl Flow {
                 }
                 let back = forward.sample(&to[n]);
                 let (lo, hi) = bounds[n];
-                *out = (forward.data[n] + 0.5 * (f.data[n] - back)).clamp(lo, hi);
+                *out = W::put((forward.data[n].get() + 0.5 * (f.data[n].get() - back)).clamp(lo, hi));
             });
             result
         }).collect()
@@ -295,7 +295,7 @@ impl Flow {
 
     /// The velocities carried along by themselves for `dt` (to be set with `set_velocity` once
     /// whatever else the same flow carries has been advected).
-    pub fn advected_velocity(&self, dt: f64) -> (Field, Field, Field) {
+    pub fn advected_velocity(&self, dt: f64) -> (Field<V>, Field<V>, Field<V>) {
         let along = |a: usize| {
             let f = self.component(a);
             self.advect_where(&[f], dt, |n| self.held(a, f.ijk(n))).pop().unwrap()
@@ -303,7 +303,7 @@ impl Flow {
         (along(0), along(1), along(2))
     }
 
-    pub fn set_velocity(&mut self, (u, v, w): (Field, Field, Field)) {
+    pub fn set_velocity(&mut self, (u, v, w): (Field<V>, Field<V>, Field<V>)) {
         (self.u, self.v, self.w) = (u, v, w);
     }
 
@@ -344,7 +344,7 @@ impl Flow {
     pub fn diffuse_momentum(&mut self, nu: &[f64], dt: f64) {
         let h = self.cell;
         let tau = dt / (h * h);
-        let diffuse = |a: usize| -> Vec<f64> {
+        let diffuse = |a: usize| -> Vec<V> {
             let f = self.component(a);
             let dims = [f.sx, f.sy, f.sz];
             // Along axis b from coordinate x: wrapping round, or held at the ends.
@@ -359,11 +359,11 @@ impl Flow {
             };
             (0..f.data.len()).into_par_iter().map(|n| {
                 let (i, j, k) = f.ijk(n);
-                let x = f.data[n];
+                let x = f.data[n].get();
                 if self.held(a, (i, j, k)) {
-                    return x;
+                    return f.data[n];
                 }
-                let at = |i: usize, j: usize, k: usize| f.data[f.idx(i, j, k)];
+                let at = |i: usize, j: usize, k: usize| f.at(i, j, k);
                 let (ip, im, kp, km) = (step(i, 0, true), step(i, 0, false), step(k, 2, true), step(k, 2, false));
                 let (jp, jm) = (step(j, 1, true), step(j, 1, false));
                 let lap = at(ip, j, k) + at(im, j, k) + at(i, j, kp) + at(i, j, km) + at(i, jp, k) + at(i, jm, k) - 6. * x;
@@ -378,7 +378,7 @@ impl Flow {
                     (Some(x), None) | (None, Some(x)) => cell(x),
                     (None, None) => 0.,
                 };
-                x + tau * nu_face * lap
+                V::put(x + tau * nu_face * lap)
             }).collect()
         };
         let u = diffuse(0);
@@ -393,7 +393,7 @@ impl Flow {
     /// of `ratio` times `nu` (per cell, m²/s; averaged at each face): fluxes between neighbours,
     /// none through the box's sides (but those that wrap round) or into solid cells. Stable
     /// while dt K / h² stays under 1/6.
-    pub fn diffuse(&self, f: &mut Field, nu: &[f64], ratio: f64, dt: f64) {
+    pub fn diffuse<W: Value>(&self, f: &mut Field<W>, nu: &[f64], ratio: f64, dt: f64) {
         let (nx, ny, nz) = self.size;
         let slab = nx * nz;
         let tau = dt / (f.h * f.h);
@@ -406,16 +406,16 @@ impl Flow {
                 return;
             }
             let (i, j, k) = (n % nx, n / slab, (n / nx) % nz);
-            let here = old[n];
+            let here = old[n].get();
             let mut change = 0.;
-            let mut flux = |m: usize| if !self.is_solid(m) { change += half * (nu[n] + nu[m]) * (old[m] - here) };
+            let mut flux = |m: usize| if !self.is_solid(m) { change += half * (nu[n] + nu[m]) * (old[m].get() - here) };
             if px { flux(c((i + 1) % nx, j, k)); } else if i + 1 < nx { flux(c(i + 1, j, k)); }
             if px { flux(c((i + nx - 1) % nx, j, k)); } else if i > 0 { flux(c(i - 1, j, k)); }
             if pz { flux(c(i, j, (k + 1) % nz)); } else if k + 1 < nz { flux(c(i, j, k + 1)); }
             if pz { flux(c(i, j, (k + nz - 1) % nz)); } else if k > 0 { flux(c(i, j, k - 1)); }
             if j + 1 < ny { flux(c(i, j + 1, k)); }
             if j > 0 { flux(c(i, j - 1, k)); }
-            *x = here + tau * change;
+            *x = W::put(here + tau * change);
         });
     }
 
@@ -456,7 +456,7 @@ impl Flow {
     /// Accelerates the flow for `dt` by forces per unit mass at the cells' centres, averaged
     /// onto the faces: `force`, and `buoyancy` upwards if given.
     pub fn apply_forces(&mut self, dt: f64, buoyancy: Option<&[f64]>, force: &[Vector3<f64>]) {
-        let updated = |a: usize| -> Vec<f64> {
+        let updated = |a: usize| -> Vec<V> {
             let f = self.component(a);
             (0..f.data.len()).into_par_iter().map(|n| {
                 let (i, j, k) = f.ijk(n);
@@ -474,10 +474,10 @@ impl Flow {
                     (Some(x), None) | (None, Some(x)) => (cell(x), cell(x)),
                     (None, None) => return x,
                 };
-                x + dt * 0.5 * match (a, buoyancy) {
+                V::put(x.get() + dt * 0.5 * match (a, buoyancy) {
                     (1, Some(b)) => b[lo] + b[hi] + force[lo].y + force[hi].y,
                     _ => force[lo][a] + force[hi][a],
-                }
+                })
             }).collect()
         };
         let (u, v, w) = (updated(0), updated(1), updated(2));
@@ -504,13 +504,13 @@ impl Flow {
             let poisson = self.poisson.clone().unwrap();
             self.iterations = poisson.solve(&divergence, h, &mut self.potential, self.tolerance, 200);
         }
-        let subtract = |a: usize| -> Vec<f64> {
+        let subtract = |a: usize| -> Vec<V> {
             let f = self.component(a);
             let phi = &self.potential;
             (0..f.data.len()).into_par_iter().map(|n| {
                 let (i, j, k) = f.ijk(n);
                 if self.held(a, (i, j, k)) {
-                    return 0.;
+                    return V::default();
                 }
                 let cell = |x: Option<usize>| x.map_or(0., |x| {
                     let mut c = [i, j, k];
@@ -518,7 +518,7 @@ impl Flow {
                     phi[self.cell_idx(c[0], c[1], c[2])]
                 });
                 let (lo, hi) = self.beside([i, j, k][a], a);
-                f.data[n] - (cell(hi) - cell(lo)) / h
+                V::put(f.data[n].get() - (cell(hi) - cell(lo)) / h)
             }).collect()
         };
         let (u, v, w) = (subtract(0), subtract(1), subtract(2));
@@ -548,7 +548,7 @@ impl Flow {
     /// `max_step`. The advection is stable at any step (MacCormack's, clamped), but the further
     /// a step carries the fluid the less the paths traced through it follow its turns.
     pub fn stable_step(&self, max_step: f64, courant: f64) -> f64 {
-        let fastest = |f: &Field| f.data.par_iter().map(|v| v.abs()).reduce(|| 0., f64::max);
+        let fastest = |f: &Field<V>| f.data.par_iter().map(|v| v.get().abs()).reduce(|| 0., f64::max);
         let speed = (fastest(&self.u) + self.wind.x.abs())
             .max(fastest(&self.v))
             .max(fastest(&self.w) + self.wind.y.abs());
@@ -557,7 +557,7 @@ impl Flow {
 }
 
 /// Whether two fields' values are at the same points.
-fn same_points(a: &Field, b: &Field) -> bool {
+fn same_points<W: Value>(a: &Field<W>, b: &Field<W>) -> bool {
     (a.sx, a.sy, a.sz, a.h, a.offset, a.periodic) == (b.sx, b.sy, b.sz, b.h, b.offset, b.periodic)
 }
 
@@ -581,7 +581,7 @@ mod tests {
     use crate::noise::worley_hash;
 
     fn stirred(size: (usize, usize, usize)) -> Flow {
-        let mut flow = Flow::new(size, 10., Vector2::zeros());
+        let mut flow: Flow = Flow::new(size, 10., Vector2::zeros());
         for (n, x) in flow.u.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 1, 2, 3) - 0.5; }
         for (n, x) in flow.w.data.iter_mut().enumerate() { *x = worley_hash(n as u32, 4, 5, 6) - 0.5; }
         let (nx, ny, nz) = size;
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn test_the_wind_carries_a_field_without_spreading_its_total() {
-        let mut flow = Flow::new((32, 4, 8), 1., Vector2::new(2., 0.));
+        let mut flow: Flow = Flow::new((32, 4, 8), 1., Vector2::new(2., 0.));
         let mut f = flow.centred_field();
         for k in 0..8 { for j in 0..4 { for i in 4..8 { let n = f.idx(i, j, k); f.data[n] = 1.; } } }
         let total: f64 = f.data.iter().sum();
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn test_confinement_pushes_across_a_vortex_not_along_it() {
         // A vortex tube along z: the force lies in x-y.
-        let mut flow = Flow::new((16, 16, 8), 1., Vector2::zeros());
+        let mut flow: Flow = Flow::new((16, 16, 8), 1., Vector2::zeros());
         let c = 8.;
         for n in 0..flow.u.data.len() {
             let p = flow.u.position(n);
@@ -683,7 +683,7 @@ mod tests {
     fn test_projection_around_a_solid_sphere_in_a_walled_box() {
         let wall = [Boundary::Wall, Boundary::Wall];
         let size = (32, 24, 16);
-        let mut flow = Flow::with_sides(size, 0.5, Vector2::zeros(), [wall, wall, wall]);
+        let mut flow: Flow = Flow::with_sides(size, 0.5, Vector2::zeros(), [wall, wall, wall]);
         let centre = Vector3::new(8., 6., 4.);
         let solid: Vec<bool> = (0..flow.cells()).map(|n| (flow.centred_field().position(n) - centre).norm() < 3.).collect();
         flow.set_solid(solid.clone());
@@ -714,7 +714,7 @@ mod tests {
         // open, the projection draws air in from the sides and lets it out at the top; in a
         // closed box, it can only turn round.
         let through = |sides: Sides| {
-            let mut flow = Flow::with_sides((16, 16, 16), 1., Vector2::zeros(), sides);
+            let mut flow: Flow = Flow::with_sides((16, 16, 16), 1., Vector2::zeros(), sides);
             flow.tolerance = 1e-8;
             for j in 1..16 {
                 for (i, k) in [(7, 7), (7, 8), (8, 7), (8, 8)] {
@@ -742,7 +742,7 @@ mod tests {
     fn test_multigrid_iterations_hardly_grow_with_the_grid() {
         let wall = [Boundary::Wall, Boundary::Wall];
         let iterations = |n: usize| {
-            let mut flow = Flow::with_sides((n, n, n), 1., Vector2::zeros(), [wall, [Boundary::Wall, Boundary::Open], wall]);
+            let mut flow: Flow = Flow::with_sides((n, n, n), 1., Vector2::zeros(), [wall, [Boundary::Wall, Boundary::Open], wall]);
             stir(&mut flow);
             flow.project();
             assert!(worst_divergence(&flow) < 1e-4);
@@ -758,7 +758,7 @@ mod tests {
     #[ignore]
     fn measure_projection() {
         for n in [32, 64, 128] {
-            let mut flow = Flow::with_sides((n, n, n), 1., Vector2::zeros(), OPEN_AIR);
+            let mut flow: Flow = Flow::with_sides((n, n, n), 1., Vector2::zeros(), OPEN_AIR);
             let centre = Vector3::new(0.5, 0.3, 0.5) * n as f64;
             let field = flow.centred_field();
             flow.set_solid((0..flow.cells()).map(|m| (field.position(m) - centre).norm() < 0.15 * n as f64).collect());

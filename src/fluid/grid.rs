@@ -3,12 +3,43 @@
 use crate::na::Vector3;
 use rayon::prelude::*;
 
+/// What a field stores: f64, or f32 to halve what each step reads. Read as f64 by `get`, and
+/// written from f64 by `put` (both the identity for f64).
+pub trait Value: Copy + Default + PartialOrd + Send + Sync + std::fmt::Debug + 'static {
+    fn get(self) -> f64;
+    fn put(x: f64) -> Self;
+}
+
+impl Value for f64 {
+    #[inline(always)]
+    fn get(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn put(x: f64) -> f64 {
+        x
+    }
+}
+
+impl Value for f32 {
+    #[inline(always)]
+    fn get(self) -> f64 {
+        self as f64
+    }
+    #[inline(always)]
+    fn put(x: f64) -> f32 {
+        x as f32
+    }
+}
+
 /// Values on a grid of `sx` x `sy` x `sz` points, `h` apart, the first at `offset` cells from
 /// the origin; wrapping along the axes that are `periodic` (by default x and z), clamped along
-/// the others. Stored in horizontal slabs (x fastest), so each level is contiguous.
+/// the others. Stored in horizontal slabs (x fastest), so each level is contiguous, as `V`
+/// (`Value`): f64 by default, or f32, as the smoke's are, since a step's work is mostly reading
+/// fields. Arithmetic is in f64 whichever is stored (`at` and `sample` give f64).
 #[derive(Clone)]
-pub struct Field {
-    pub data: Vec<f64>,
+pub struct Field<V: Value = f64> {
+    pub data: Vec<V>,
     pub sx: usize,
     pub sy: usize,
     pub sz: usize,
@@ -18,19 +49,19 @@ pub struct Field {
     pub periodic: [bool; 3],
 }
 
-impl Field {
-    pub fn new(sx: usize, sy: usize, sz: usize, h: f64, offset: Vector3<f64>) -> Field {
-        Field { data: vec![0.; sx * sy * sz], sx, sy, sz, h, offset, periodic: [true, false, true] }
+impl<V: Value> Field<V> {
+    pub fn new(sx: usize, sy: usize, sz: usize, h: f64, offset: Vector3<f64>) -> Field<V> {
+        Field { data: vec![V::default(); sx * sy * sz], sx, sy, sz, h, offset, periodic: [true, false, true] }
     }
 
     /// The same, wrapping along the axes that are `periodic`.
-    pub fn with_periodic(mut self, periodic: [bool; 3]) -> Field {
+    pub fn with_periodic(mut self, periodic: [bool; 3]) -> Field<V> {
         self.periodic = periodic;
         self
     }
 
     /// At the cells' centres of an `nx` x `ny` x `nz` grid of cells `h` across.
-    pub fn centred(nx: usize, ny: usize, nz: usize, h: f64) -> Field {
+    pub fn centred(nx: usize, ny: usize, nz: usize, h: f64) -> Field<V> {
         Field::new(nx, ny, nz, h, Vector3::new(0.5, 0.5, 0.5))
     }
 
@@ -46,7 +77,7 @@ impl Field {
 
     #[inline]
     pub fn at(&self, i: usize, j: usize, k: usize) -> f64 {
-        self.data[self.idx(i, j, k)]
+        self.data[self.idx(i, j, k)].get()
     }
 
     /// With wrapping in x and z, where they are periodic (otherwise `i` and `k` must be in
@@ -87,7 +118,7 @@ impl Field {
             let (sx, slab) = (self.sx, self.sx * self.sz);
             let b = self.idx(x0 as usize, y0, z0 as usize);
             let d = &self.data;
-            [d[b], d[b + 1], d[b + slab], d[b + slab + 1], d[b + sx], d[b + sx + 1], d[b + slab + sx], d[b + slab + sx + 1]]
+            [d[b], d[b + 1], d[b + slab], d[b + slab + 1], d[b + sx], d[b + sx + 1], d[b + slab + sx], d[b + slab + sx + 1]].map(Value::get)
         } else {
             let c = |dx: i64, dy: usize, dz: i64| self.wrapped(x0 + dx, y0 + dy, z0 + dz);
             [c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1)]
@@ -110,6 +141,6 @@ impl Field {
     /// Each level's mean.
     pub fn level_means(&self) -> Vec<f64> {
         let slab = self.sx * self.sz;
-        self.data.par_chunks(slab).map(|c| c.iter().sum::<f64>() / slab as f64).collect()
+        self.data.par_chunks(slab).map(|c| c.iter().map(|x| x.get()).sum::<f64>() / slab as f64).collect()
     }
 }

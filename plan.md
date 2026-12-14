@@ -4088,8 +4088,10 @@ renderer as media or surfaces.
    projected 3.7 times faster); the paths traced through the flow shared by the fields stored
    at the same points, and by each point's two traces (the cumulus unchanged bit for bit); the
    smoke's steps two cells long (`courant`). A 20 s chimney on 64 x 80 x 32 cells: 77 s to
-   21 s. Still to do: f32 fields, the first stage of each trace from the grid's own values
-   rather than interpolated, and the GPU.
+   21 s. Fields can be stored as f32 (`grid::Value`; the smoke's are, the cumulus keeps f64,
+   whose θ of 300 K moves by 1e-5 K a step): half the memory and cache, but no faster on the
+   CPU, whose arithmetic is f64 and isn't held up by memory at these sizes. Still to do: the
+   first stage of each trace from the grid's own values rather than interpolated, and the GPU.
 
 ### Next
 
@@ -4097,7 +4099,7 @@ renderer as media or surfaces.
    heavier than the air above, flowing downhill and pooling, its saturation and droplets as
    `boundary_layer`'s; the `valley_fog` object's pools then found by simulation rather than
    filled to a level.
-5. **Speed**, the rest: f32 fields, and then the solver as kernels on the GPU (the
+5. **Speed**, the rest: the solver as kernels on the GPU (the
    projection's sweeps, advection and forces are all stencils). The bar: a 128³ step in well
    under a second.
 6. **Water**: a free surface, a level set or FLIP particles (Zhu and Bridson 2005) with the

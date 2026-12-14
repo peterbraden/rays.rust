@@ -1313,8 +1313,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         let Some(carve) = l.rivers.as_ref().and_then(|r| r.carve.get()) else { continue };
         let keep = |q: crate::terrain::channel::Point, half: f64| {
             let d = patch_dir(&l.domain, q);
-            // Where this layer's rivers are the ones drawn (`scenery::counting_most`).
-            let finest = crate::terrain::scenery::counting_most(&relief.layers, &d).is_some_and(|m| std::ptr::eq(m, l));
+            let finest = relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l));
             let (x, z) = frame.tangent(&d);
             finest && clipmap.local(x, z).is_some_and(|s| s < half)
         };
@@ -1322,7 +1321,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         // Lakes: flat water at their levels over their cells of the drawn ground's basins
         // (`terrain::basins`), where this layer is drawn.
         if let Some(basins) = l.rivers.as_ref().and_then(|r| r.basins.get()) {
-            let finest = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); crate::terrain::scenery::counting_most(&relief.layers, &d).is_some_and(|m| std::ptr::eq(m, l)) };
+            let finest = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) };
             for (lo, hi, level) in basins.water(finest) {
                 let k = vertices.len();
                 for (x, z) in [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])] { vertices.push(([x, z], level)); }

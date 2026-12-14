@@ -558,32 +558,6 @@ pub(crate) struct Exposure {
     pub uphill: Vector3<f64>,
 }
 
-/// The layers that count at `d`, finest first, each with its share of the surface there: as
-/// the heights are blended (`Relief::splined`), each its weight times what the finer ones left.
-/// The shares add up to one where the globe is among the layers.
-pub(crate) fn shares<'a>(layers: &'a [Layer], d: &Vector3<f64>) -> Vec<(f64, &'a Layer)> {
-    let mut rest = 1.;
-    let mut out = vec![];
-    for l in layers {
-        let w = l.weight(d) * rest;
-        if w > 0. {
-            out.push((w, l));
-            rest -= w;
-        }
-        if rest <= 1e-12 { break; }
-    }
-    out
-}
-
-/// The layer whose share of the surface at `d` is the largest (`shares`): what can't be blended
-/// between them (whether a point is a river's water, which river is nearest) is that one's, so
-/// the drawing hands over from one patch's rivers to the next's half way through the band
-/// where their surfaces blend, not at the patch's edge, where the finer one counts for nothing.
-pub(crate) fn counting_most<'a>(layers: &'a [Layer], d: &Vector3<f64>) -> Option<&'a Layer> {
-    shares(layers, d).into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, l)| l)
-        .or_else(|| layers.iter().find(|l| l.contains(d)))
-}
-
 /// Where rock is bare, from the mountain's own forms at the scale of the finest simulation at
 /// `d` (on a planet of `radius`), not from each crag's facets (which scattered rock and grass
 /// over every slope at the scale of tens of metres):
@@ -830,15 +804,11 @@ impl Relief {
     /// next, coarser layers with the planet's own relief finer than their cells put back.
     pub fn base(&self, d: &Vector3<f64>) -> f64 {
         let h = self.splined(d);
-        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`):
-        // each layer's by its share of the surface, so a patch's rivers' floors fade out
-        // towards its edge as its surface does, rather than ending in a wall there.
-        let mut pull = 0.;
-        for (w, l) in shares(&self.layers, d) {
-            let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) else { continue };
-            pull += w * (1. - smoothstep(n.half, n.half + l.spacing, n.centre)) * (n.bed - h);
-        }
-        h + pull
+        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`).
+        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return h };
+        let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) else { return h };
+        let w = l.weight(d) * (1. - smoothstep(n.half, n.half + l.spacing, n.centre));
+        h + w * (n.bed - h)
     }
 
     /// The large-scale height from the layers' splines and the planet's relief.
@@ -901,10 +871,9 @@ impl Relief {
     /// noise to break them up.
     pub fn detail(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
         let p = d * self.radius;
-        // Rivers clear their floodplains of relief at every scale (`terrain::rivers`): each
-        // layer's by its share of the surface.
-        let rivers: Vec<(f64, crate::terrain::rivers::Nearest)> = shares(&self.layers, d).into_iter()
-            .filter_map(|(w, l)| Some((w, l.rivers.as_ref()?.skeleton.nearest(l.carve_point(d)?)?))).collect();
+        // Rivers clear their floodplains of relief at every scale (`terrain::rivers`).
+        let river = self.layers.iter().find(|l| l.contains(d))
+            .and_then(|l| l.rivers.as_ref()?.skeleton.nearest(l.carve_point(d)?));
         let mut sum = 0.;
         // How much of it is bare, steep rock (`rocky`): there the gullies are cut deeper into
         // couloirs between sharp ribs, and the faces between are broken into crags.
@@ -922,7 +891,7 @@ impl Relief {
             // cells its slopes are smoothed by its own diffusion.
             let resolved = smoothstep(4. * self.finest, 8. * self.finest, wavelength);
             let carried = 1. - smoothstep(wavelength / 4., wavelength / 2., local);
-            let cleared = 1. - rivers.iter().map(|(w, n)| w * (1. - smoothstep(0., (wavelength / 2.).min(crate::terrain::rivers::cleared(n.half)), n.edge))).sum::<f64>();
+            let cleared = river.map_or(1., |n| smoothstep(0., (wavelength / 2.).min(crate::terrain::rivers::cleared(n.half)), n.edge));
             let w = (1. - resolved) * carried * cleared;
             if w > 0. {
                 let amplitude = w * self.roughness * wavelength;
@@ -1132,17 +1101,17 @@ impl Relief {
     pub fn height(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
         let g = self.uncarved(d, slope, local);
         let g = shoreface(g, slope.steepness);
-        // Each layer's channels by its share of the surface, as their floors (`base`).
-        let cut: f64 = shares(&self.layers, d).into_iter()
-            .filter_map(|(w, l)| l.carve(d).map(|(q, carve)| w * (g - carve.carved(q, g, local)))).sum();
-        let g = g - cut;
+        let g = match self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) {
+            Some((q, carve)) => carve.carved(q, g, local),
+            None => g,
+        };
         self.pits.iter().fold(g, |g, pit| pit.cut(self.radius * (d - pit.centre).norm(), g))
     }
 
     /// The river at direction `d`, if `d` is on a river's surface: the flow there, and its
     /// direction (a unit vector in the planet's frame).
     pub fn river_at(&self, d: &Vector3<f64>) -> Option<(crate::terrain::rivers::Node, Vector3<f64>, [f64; 2])> {
-        let l = counting_most(&self.layers, d)?;
+        let l = self.layers.iter().find(|l| l.contains(d))?;
         let (q, carve) = l.carve(d)?;
         let (node, along, station) = carve.water_at(q)?;
         match &l.domain.layout {
@@ -1990,7 +1959,7 @@ impl Ground {
             let (x, z) = self.frame.tangent(&d);
             c.local(x, z).is_some_and(|s| s < half)
         });
-        counting_most(&self.layers, &d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced))
+        self.layer_at(&d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced))
     }
 
     /// The shore at `p` (`h` metres above sea level), where the sea's waves wash it, up to the
@@ -2652,7 +2621,7 @@ impl crate::graph::Fields for Ground {
                 // From the rivers as drawn, near them (the skeleton's straight segments cut
                 // across their bends by metres); from the skeleton farther out.
                 let far = crate::terrain::rivers::CLEAR;
-                return Some(counting_most(&self.layers, &d)
+                return Some(self.layer_at(&d)
                     .and_then(|l| {
                         let q = l.carve_point(&d)?;
                         let rivers = l.rivers.as_ref()?;
@@ -2663,7 +2632,7 @@ impl crate::graph::Fields for Ground {
             Field::Channel => {
                 // Beyond the channel's rim near a river drawn at full scale; else from its water.
                 let far = crate::terrain::rivers::CLEAR;
-                return Some(counting_most(&self.layers, &d)
+                return Some(self.layer_at(&d)
                     .and_then(|l| {
                         let q = l.carve_point(&d)?;
                         let rivers = l.rivers.as_ref()?;
@@ -2678,7 +2647,7 @@ impl crate::graph::Fields for Ground {
             },
             Field::Grain => {
                 // Near a river drawn at full scale, its bed's; else the simulation's.
-                if let Some(g) = counting_most(&self.layers, &d).and_then(|l| l.rivers.as_ref()?.carve.get()?.nearest_bed(l.carve_point(&d)?)) {
+                if let Some(g) = self.layer_at(&d).and_then(|l| l.rivers.as_ref()?.carve.get()?.nearest_bed(l.carve_point(&d)?)) {
                     return Some(g.1);
                 }
             },
@@ -3212,12 +3181,10 @@ impl Relief {
                 if at(&din) != Some(k) || at(&dout) != Some(k + 1) { return None; }
                 let h = |d: &Vector3<f64>| self.height(d, &self.slope(d), local);
                 let qout = to_coarse(pout)?;
-                // As far as a river's valley floor reaches (`Relief::base`: a cell of its layer).
-                let near = |r: &crate::terrain::rivers::Rivers, q, spacing: f64| r.skeleton.nearest(q)
-                    .is_some_and(|n| n.edge < crate::terrain::rivers::cleared(n.half).max(spacing));
+                let near = |r: &crate::terrain::rivers::Rivers, q| r.skeleton.nearest(q).is_some_and(|n| n.edge < crate::terrain::rivers::cleared(n.half));
                 let wet = |l: &Layer, q| l.rivers.as_ref().and_then(|r| r.carve.get()?.level(q, min_width)).is_some();
                 let sea = |l: &Layer, d: &Vector3<f64>| l.sea[l.domain.cell_at(d)];
-                Some((h(&din), h(&dout), near(fr, pin, fine.spacing) || near(cr, qout, coarse.spacing), wet(fine, pin) != wet(coarse, qout), sea(fine, &din), sea(coarse, &dout)))
+                Some((h(&din), h(&dout), near(fr, pin) || near(cr, qout), wet(fine, pin) != wet(coarse, qout), sea(fine, &din), sea(coarse, &dout)))
             }).collect();
             let jumps = sampled.iter().flatten().map(|s| (s.0 - s.1, s.2, s.3)).collect();
             let mut worst: Vec<([f64; 2], f64, f64, bool, bool)> = points.iter().zip(&sampled)

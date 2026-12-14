@@ -663,9 +663,10 @@ const HANGING: f64 = 100.;
 /// With how far it is along its course, metres, and how many pool-riffle sequences
 /// (`river_water::RIFFLE_SPACING` widths each) down it; the level just below it (`level` but at
 /// a fall's lip, where it is the fall's foot: the step in the course's long profile); and how
-/// much of a gorge its valley is, 0 to 1 (`Carve::new`).
+/// much of a gorge its valley is, 0 to 1 (`Carve::new`); and how far its banks' wander has
+/// run (`Segment::at`), in its stretches (`BANK_LENGTH` widths) down the course.
 #[derive(Clone, Copy, Debug)]
-struct Vertex { node: Node, level: f64, below: f64, cut: f64, kind: Kind, along: f64, riffles: f64, gorge: f64 }
+struct Vertex { node: Node, level: f64, below: f64, cut: f64, kind: Kind, along: f64, riffles: f64, gorge: f64, wander: f64 }
 
 /// What a stretch of a course is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,11 +777,14 @@ impl Segment {
     fn at(&self, t: f64) -> (f64, f64, f64) {
         let l = |x: f64, y: f64| x + (y - x) * t;
         let mut half = l(self.a.node.half, self.b.node.half);
-        // Its banks wandering about the hydraulics' width (`BANK_WANDER`).
+        // Its banks wandering about the hydraulics' width (`BANK_WANDER`), over stretches
+        // counted width by width down the course (`Vertex::wander`). (Read at metres along
+        // over the width here, and the course's offset over it too, the noise swept through
+        // whole stretches as the width changed by centimetres, far down a course: the banks
+        // jumped by metres between points half a metre apart, a comb of fins along them.)
         if self.banks > 0. {
-            let along = l(self.a.along, self.b.along);
             let most = 0.5 * self.banks;
-            half *= 1. + (self.banks * face_noise([along, 7919. * self.course as f64], BANK_LENGTH * 2. * half)).clamp(-most, most);
+            half *= 1. + (self.banks * face_noise([l(self.a.wander, self.b.wander), 7.919 * self.course as f64], 1.)).clamp(-most, most);
         }
         (self.in_pool(t, half), l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
     }
@@ -859,7 +863,7 @@ impl Carve {
     pub fn new(courses: &[Course], levels: &[Vec<f64>], ground: &[Vec<f64>], kind: &[Vec<Kind>], falls: Vec<Fall>) -> Carve {
         let mut courses: Vec<Vec<Vertex>> = courses.iter().zip(levels).zip(ground).zip(kind)
             .map(|(((c, l), g), k)| {
-                let (mut along, mut riffles) = (0., 0.);
+                let (mut along, mut riffles, mut wander) = (0., 0., 0.);
                 c.nodes.iter().enumerate().zip(l).zip(g).zip(k).map(|((((j, &node), &level), &g), &kind)| {
                     if j > 0 {
                         let (step, last) = (dist(c.nodes[j - 1].p, node.p), &c.nodes[j - 1]);
@@ -868,9 +872,11 @@ impl Carve {
                         // river widens (metres along over the width here would jump by
                         // sequences between neighbouring points far down a course).
                         riffles += step / crate::terrain::river_water::riffle_spacing(last.half + node.half);
+                        // Likewise the banks' wander, so its stretches stay a few widths long.
+                        wander += step / (BANK_LENGTH * (last.half + node.half)).max(1e-6);
                     }
                     let cut = if kind == Kind::River { (g - level).max(0.) } else { 0. };
-                    Vertex { node, level, below: level, cut, kind, along, riffles, gorge: 0. }
+                    Vertex { node, level, below: level, cut, kind, along, riffles, gorge: 0., wander }
                 }).collect()
             }).collect();
         for f in &falls { courses[f.course][f.lip].below = f.foot; }
@@ -1193,6 +1199,15 @@ impl Carve {
             best = Some((r, node, [ux, uz], station));
         }
         best.map(|(_, n, d, s)| (n, d, s))
+    }
+
+    /// The level of the water `ribbon` draws at `q` (the river `water_at` finds there), metres.
+    pub fn drawn_level(&self, q: Point) -> Option<f64> {
+        self.near(q).filter_map(|s| {
+            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+            let (half, level, _) = s.at(t);
+            (r <= half * (1. + TUCK.0) + TUCK.1 + 0.5).then_some((r, level))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, level)| level)
     }
 
     /// The fall above `q` on the river `q` is on, nearest upstream, and how far down its course
@@ -1965,6 +1980,22 @@ mod tests {
         // Without seams: the bank turns no more than some 20° from a metre to the next.
         let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
         assert!(jump < 0.35, "{}", jump);
+    }
+
+    #[test]
+    fn test_a_rivers_banks_wander_smoothly_far_down_a_course_whose_width_changes() {
+        // 60 km of river whose width changes by centimetres from node to node, as the
+        // hydraulics' does: the banks still wander over stretches a few widths long, not
+        // jumping from one point to the next (read at metres along over the width, the noise
+        // swept through whole stretches as the width changed, far down the course: fins).
+        let pts: Vec<(f64, f64)> = (0..=6000).map(|k| (10. * k as f64, 0.)).collect();
+        let mut c = course(1, 2, 1., &pts);
+        for (k, n) in c.nodes.iter_mut().enumerate() { n.half = 10. + 0.5 * (0.37 * k as f64).sin(); }
+        let n = c.nodes.len();
+        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]);
+        let halves: Vec<f64> = (0..800).map(|k| carve.surface([50000. + 0.25 * k as f64, 0.]).unwrap().1).collect();
+        let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
+        assert!(jump < 0.06, "the bank moves {jump} m in a quarter metre");
     }
 
     #[test]

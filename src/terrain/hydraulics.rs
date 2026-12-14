@@ -583,10 +583,14 @@ impl Hydraulics {
             let local = climate.map_or(fixed, |c| c.local(&d.dirs[i], t.bed[i]));
             runoff(&local, t.latitude[i], p.budyko_w)
         }).collect();
-        // With the water coming in at a patch's inlets (`Terrain::inflow`), from a catchment
-        // outside it: as though it ran off as the inlet's own ground does.
-        let area: Vec<f64> = (0..n).map(|i| d.area[i] + t.inflow[i]).collect();
-        let q = discharge(&area, &runoff, &t.receiver, &t.drainage);
+        // With the water coming in at a patch's inlets, as the simulation around found it
+        // (`Terrain::inflow_discharge`).
+        let mut q = discharge(&d.area, &runoff, &t.receiver, &t.drainage);
+        if t.inflow_discharge.iter().any(|&q| q > 0.) {
+            let inflow: Vec<f64> = t.inflow_discharge.iter().map(|q| q * SECONDS_PER_YEAR * 1e3).collect();
+            let more = discharge(&vec![1.; n], &inflow, &t.receiver, &t.drainage);
+            for (a, b) in q.iter_mut().zip(more) { *a += b; }
+        }
         let reaches = (0..n).map(|i| {
             let r = t.receiver[i];
             let slope = if r == i { MIN_SLOPE } else {

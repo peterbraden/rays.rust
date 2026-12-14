@@ -1820,6 +1820,26 @@ mod tests {
         let frame = world.frame.clone();
         let World { planet, climate, globe, patches, close: close_level, .. } = world;
         let finest = finest_spacing(&o, &patches);
+        // Each patch's inlets (`Terrain::inflow`): what came in, and where it went.
+        for t in &patches {
+            let h = crate::terrain::hydraulics::Hydraulics::of(t, &p.hydraulics);
+            for i in (0..t.domain.len()).filter(|&i| t.inflow[i] > 0.) {
+                let r = t.receiver[i];
+                let q = crate::terrain::channel::cell_point(&t.domain, i);
+                println!("  inlet of the {:.0} m patch at [{:.0}, {:.0}]: {:.3e} m² in, own drainage {:.3e}, drains to {}{} ({:.3e} m², {:.2} m³/s), bed {:.0} m, its receiver's {:.0} m",
+                    t.domain.area[i].sqrt(), q[0], q[1], t.inflow[i], t.drainage[i], r, if t.domain.boundary[r] { " (edge)" } else { "" },
+                    t.drainage[r], h.mean[r], t.bed[i], t.bed[r]);
+                // Its path into the patch.
+                let mut at = r;
+                let mut path = String::new();
+                for _ in 0..12 {
+                    path += &format!(" {:.0}{}", t.bed[at], if t.domain.boundary[at] { "e" } else { "" });
+                    if t.receiver[at] == at { path += " (out)"; break; }
+                    at = t.receiver[at];
+                }
+                println!("    beds downstream:{}", path);
+            }
+        }
         let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
         let (relief, _) = drawn_relief(&o, &params, &p, layers, &planet, climate, &frame, finest);
         println!("{}, detail to {} m:", path, local);

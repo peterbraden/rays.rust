@@ -3019,7 +3019,7 @@ pub struct Seam {
     /// finer patch's (`fine`), if one is within `REACH` coarse cells: its index there and the
     /// distance between them.
     pub coarse: Vec<(Crossing, Option<(usize, f64)>)>,
-    /// The finer patch's rivers that end (or start) within 1.5 of its cells of its edge.
+    /// The finer patch's rivers that end (or start) within 2 of its cells of its edge.
     pub fine: Vec<Crossing>,
     /// Along the edge, every `step` metres: the surface's jump across it (just inside less just
     /// outside, metres), whether a river is within its cleared floor on either side, and whether
@@ -3142,7 +3142,7 @@ impl Relief {
                 }
             }
             // The fine patch's rivers that reach its edge: their ends within 1.5 cells of it.
-            let near_edge = |p: [f64; 2]| half - p[0].abs().max(p[1].abs()) < 1.5 * fine.spacing;
+            let near_edge = |p: [f64; 2]| half - p[0].abs().max(p[1].abs()) < 2. * fine.spacing;
             let end = |c: &Course, j: usize, inward: bool| {
                 let n = &c.nodes[j];
                 near_edge(n.p).then(|| Crossing { p: n.p, inward, half: n.half, discharge: n.discharge, level: level(fine, n.p) })

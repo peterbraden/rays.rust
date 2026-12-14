@@ -290,6 +290,16 @@ pub struct Terrain {
     /// to it. An inlet is held like the rest of the edge, but isn't an outlet: its water and
     /// what comes in runs into the patch (`route`).
     pub inflow: Vec<f64>,
+    /// The same water as a mean discharge, m³/s, as the simulation around found it where the
+    /// river crosses the edge: for the hydraulics (`Hydraulics::new`), whose own runoff from
+    /// the inlet would leave out how wet the catchment upstream is.
+    pub inflow_discharge: Vec<f64>,
+    /// For each inlet, the cells its river runs through into the patch, from the inlet: the
+    /// coarser river's course traced onto the patch's cells through the band where the two
+    /// are blended (`world::inflow`). Each drains to the next (`route`): left to itself the
+    /// water drained back to the edge beside the inlet, which the river outside had cut lower
+    /// than the patch within, so it never ran in far enough to cut a valley of its own.
+    pub inlet_paths: Vec<Vec<usize>>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -359,7 +369,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![0.; n], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![0.; n], inflow_discharge: vec![0.; n], inlet_paths: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -533,7 +543,7 @@ impl Terrain {
         let mut flow = route(&self.domain, &self.surface(), &self.drains(), &rain);
         let persisted = self.persist(&mut flow);
         let mut changed = self.one_exit(&mut flow) || persisted;
-        if self.into_the_patch(&mut flow) {
+        if self.guide_inlets(&mut flow) {
             crate::terrain::flow::restack(&mut flow);
             changed = true;
         }
@@ -571,32 +581,62 @@ impl Terrain {
         flow
     }
 
-    /// Send each inlet's water into the patch: an inlet draining to another edge cell (the
-    /// edge beside it lower than the patch within) drains instead to its lowest neighbour
-    /// within whose water doesn't come back to it, uphill if need be, until the river cuts its
-    /// way in. Returns whether any receiver changed (the stack is then out of order).
-    fn into_the_patch(&self, flow: &mut Flow) -> bool {
+    /// Run each inlet's water into the patch along its path (`inlet_paths`), each cell to the
+    /// next, uphill if need be, until the river cuts its way in. Where the water from the end
+    /// of a path would come back into it (the ground falling towards the edge), the end drains
+    /// instead to its lowest neighbour within whose water goes elsewhere; failing that, the
+    /// path is cut short where the water came back, so no water goes round in a loop. Returns whether any receiver changed (the stack is then out of order).
+    fn guide_inlets(&self, flow: &mut Flow) -> bool {
         let mut changed = false;
-        for i in 0..self.domain.len() {
-            if self.inflow[i] <= 0. || !self.domain.boundary[flow.receiver[i]] && flow.receiver[i] != i { continue; }
-            // Whether `c`'s water reaches the inlet.
-            let returns = |c: usize| {
-                let mut at = c;
+        let free = (flow.receiver.clone(), flow.receiver_dist.clone());
+        for path in &self.inlet_paths {
+            let mut end = path.len();
+            loop {
+                // Force the path up to its `end`th cell, which drains where it would.
+                for (k, &c) in path.iter().enumerate() {
+                    if k + 1 < end && let Some(l) = self.domain.links(c).iter().find(|l| l.to == path[k + 1]) {
+                        flow.receiver[c] = l.to;
+                        flow.receiver_dist[c] = l.dist;
+                    } else {
+                        flow.receiver[c] = free.0[c];
+                        flow.receiver_dist[c] = free.1[c];
+                    }
+                }
+                if end <= 1 { break; }
+                // Where the water from the last forced cell's receiver goes.
+                let mut at = path[end - 1];
+                let mut back = None;
                 for _ in 0..self.domain.len() {
-                    if at == i { return true; }
                     let r = flow.receiver[at];
-                    if r == at { return false; }
+                    if r == at { break; }
+                    if let Some(m) = path[..end].iter().position(|&c| c == r) { back = Some(m); break; }
                     at = r;
                 }
-                true
-            };
-            let within = self.domain.links(i).iter().filter(|l| !self.domain.boundary[l.to] && !returns(l.to))
-                .min_by(|a, b| flow.filled[a.to].total_cmp(&flow.filled[b.to]).then(a.to.cmp(&b.to)));
-            if let Some(l) = within {
-                flow.receiver[i] = l.to;
-                flow.receiver_dist[i] = l.dist;
-                changed = true;
+                let Some(m) = back else { break };
+                // It comes back: the ground falls towards the edge there. On to the lowest
+                // neighbour within whose water goes elsewhere, if there is one; else the path
+                // is cut short where the water came back.
+                let last = path[end - 1];
+                let returns = |c: usize| {
+                    let mut at = c;
+                    for _ in 0..self.domain.len() {
+                        if path[..end].contains(&at) { return true; }
+                        let r = flow.receiver[at];
+                        if r == at { return false; }
+                        at = r;
+                    }
+                    true
+                };
+                let onward = self.domain.links(last).iter().filter(|l| !self.domain.boundary[l.to] && !returns(l.to))
+                    .min_by(|a, b| flow.filled[a.to].total_cmp(&flow.filled[b.to]).then(a.to.cmp(&b.to)));
+                if let Some(l) = onward {
+                    flow.receiver[last] = l.to;
+                    flow.receiver_dist[last] = l.dist;
+                    break;
+                }
+                end = m.max(1).min(end - 1);
             }
+            changed |= end > 1;
         }
         changed
     }
@@ -1305,7 +1345,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.inlet_paths).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()
@@ -1352,30 +1392,42 @@ mod tests {
         let n = 24;
         let out = |f: &Flow| (0..t.domain.len()).filter(|&i| f.receiver[i] == i).map(|i| f.area[i]).sum::<f64>();
         let before = out(&t.route());
-        // Inlets on each side, part way along: a river's worth of water at each.
-        let inlets = [n / 3, n * (n - 1) + 2 * n / 3, (n / 2) * n, (n / 2) * n + n - 1];
+        // Inlets on each side, part way along, each with a course straight in four cells: a
+        // river's worth of water at each.
+        let (a, b) = (n / 3, 2 * n / 3);
+        let paths: Vec<Vec<usize>> = vec![
+            (0..5).map(|k| k * n + a).collect(),
+            (0..5).map(|k| (n - 1 - k) * n + b).collect(),
+            (0..5).map(|k| (n / 2) * n + k).collect(),
+            (0..5).map(|k| (n / 2 + 1) * n + n - 1 - k).collect(),
+        ];
         let q = 1e9;
-        for &i in &inlets {
-            assert!(t.domain.boundary[i]);
-            t.inflow[i] = q;
+        for p in &paths {
+            assert!(t.domain.boundary[p[0]]);
+            t.inflow[p[0]] = q;
+            t.inflow_discharge[p[0]] = 10.;
         }
+        t.inlet_paths = paths.clone();
         let flow = t.route();
-        for &i in &inlets {
-            // Not an outlet, and draining into the patch, not along its edge.
-            let r = flow.receiver[i];
-            assert!(r != i && !t.domain.boundary[r], "inlet {} drains to {}", i, r);
-            // Its water goes on downstream.
-            assert!(flow.area[r] > q, "{} at {}", flow.area[r], r);
+        for p in &paths {
+            // Not an outlet: its water runs in along the course, and on downstream with all of it.
+            for w in p.windows(2) {
+                assert_eq!(flow.receiver[w[0]], w[1], "{:?}", p);
+                assert!(flow.area[w[1]] > q);
+            }
+            // Nor back to the edge from its end.
+            let end = flow.receiver[p[4]];
+            assert!(!t.domain.boundary[end] && !p.contains(&end) && flow.area[end] > q, "{:?} then {}", p, end);
         }
         // And all of it leaves by the outlets, with the rest.
         let after = out(&flow);
         assert!((after - (before + 4. * q)).abs() < 1e-6 * after, "{} vs {} + {}", after, before, 4. * q);
-        // The hydraulics carry it too: more water at each inlet's receiver than its own ground gives.
+        // The hydraulics carry it too.
         t.drainage = flow.area.clone();
         t.receiver = flow.receiver.clone();
         let h = crate::terrain::hydraulics::Hydraulics::of(&t, &crate::terrain::hydraulics::HydraulicParams::default());
-        for &i in &inlets {
-            assert!(h.mean[flow.receiver[i]] > 0.9 * h.runoff[i] * 1e-3 / (365.25 * 86400.) * q);
+        for p in &paths {
+            assert!(h.mean[p[4]] > 10., "{}", h.mean[p[4]]);
         }
     }
 

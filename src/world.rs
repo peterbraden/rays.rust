@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 19;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -609,7 +609,7 @@ impl Builder<'_> {
             // As far in as the band over which the patch is blended into what is around it
             // (`scenery::Layer::within`), and two cells more.
             let reach = (0.05 * l.cells as f64 * l.spacing).max(3. * l.spacing) + 2. * l.spacing;
-            (t.inflow, t.inflow_discharge, t.inlet_paths) = inflow(&t, around, reach);
+            (t.inflow, t.inflow_discharge, t.inflow_sediment, t.inlet_paths) = inflow(&t, around, reach);
         }
         if let (Some(around), Some((_, before)), true) = (built.last(), &*outer, time > 0.) {
             // The edge follows the change the simulation around it went through there.
@@ -876,26 +876,33 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
 }
 
 /// The water the rivers of `around`, the simulation a patch `t` is nested in, bring into the
-/// patch across its edge (`Terrain::inflow`, `inflow_discharge` and `inlet_paths`): for each
-/// of its river cells outside the patch draining to one inside, its drainage area and mean
-/// discharge at the edge cell where it crosses, and the river's course on from there traced
+/// patch across its edge (`Terrain::inflow`, `inflow_discharge`, `inflow_sediment` and
+/// `inlet_paths`): for each of its river cells outside the patch draining to one inside, its
+/// drainage area, mean discharge and the sediment it carries at the edge cell where it crosses, and the river's course on from there traced
 /// onto the patch's cells as far as `reach` metres in from its edge. Only rivers: what runs off
 /// the hillslopes about the patch, in small amounts all along its edge, is left out, as its
 /// edge cells would all become inlets; and not where the patch's edge is the sea, which a
 /// river reaching takes no course in from.
-fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec<Vec<usize>>) {
+fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<Vec<usize>>) {
     use crate::terrain::rivers::patch_point;
     let mut inflow = vec![0.; t.domain.len()];
     let mut discharge = vec![0.; t.domain.len()];
+    let mut sediment = vec![0.; t.domain.len()];
     let mut paths: Vec<Vec<usize>> = vec![];
-    let crate::terrain::domain::Layout::Patch { n, spacing, .. } = t.domain.layout else { return (inflow, discharge, paths) };
+    let crate::terrain::domain::Layout::Patch { n, spacing, .. } = t.domain.layout else { return (inflow, discharge, sediment, paths) };
     let half = n as f64 * spacing / 2.;
     let inside = |p: [f64; 2]| p[0].abs().max(p[1].abs()) < half;
     let at = |c: usize| patch_point(&t.domain, &around.domain.dirs[c]);
     let mut q = None;
-    for c in 0..around.domain.len() {
+    // Upstream first: a river that runs along the edge, in and out across it, comes in once,
+    // at its first crossing, whose course goes on along the edge (below) and takes in the
+    // cells of the later ones (`claimed`), which would otherwise bring its water in again.
+    let mut order: Vec<usize> = (0..around.domain.len()).collect();
+    order.sort_by(|&a, &b| around.drainage[a].total_cmp(&around.drainage[b]).then(a.cmp(&b)));
+    let mut claimed = std::collections::HashSet::new();
+    for c in order {
         let r = around.receiver[c];
-        if r == c || !crate::terrain::map::is_river(around, c) { continue; }
+        if r == c || claimed.contains(&c) || !crate::terrain::map::is_river(around, c) { continue; }
         let (Some(a), Some(b)) = (at(c), at(r)) else { continue };
         if inside(a) || !inside(b) { continue; }
         // Where the line from one to the other crosses the edge.
@@ -915,19 +922,25 @@ fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec
         let mean = q.get_or_insert_with(|| crate::terrain::hydraulics::Hydraulics::of(around, &Default::default()).mean);
         inflow[cell] += around.drainage[c];
         discharge[cell] += mean[c] + (mean[r] - mean[c]) * hi;
+        sediment[cell] += around.sediment_flux.get(c).copied().unwrap_or(0.);
         // On in along the river's course, from cell centre to cell centre of the simulation
-        // around, in steps of half the patch's cells, until `reach` in.
+        // around, in steps of half the patch's cells, until `reach` in; and along the edge
+        // where the river runs out across it by less than a cell of the simulation around.
         let mut course = vec![e];
         let mut next = r;
         for _ in 0..around.domain.len() {
             let Some(b) = at(next) else { break };
-            if !inside(b) { break; }
+            if b[0].abs().max(b[1].abs()) - half > around.domain.area[next].sqrt() { break; }
+            claimed.insert(next);
             course.push(b);
             if half - b[0].abs().max(b[1].abs()) > reach { break; }
             let r = around.receiver[next];
             if r == next { break; }
             next = r;
         }
+        // A cell in from the edge, whose cells all drain out: a river along the edge runs
+        // just inside it.
+        let within = half - 1.5 * spacing;
         let mut path = vec![cell];
         'trace: for w in course.windows(2) {
             let steps = (crate::terrain::rivers::dist(w[0], w[1]) / (0.5 * spacing)).ceil().max(1.) as usize;
@@ -935,14 +948,14 @@ fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec
                 let u = k as f64 / steps as f64;
                 let x = [w[0][0] + (w[1][0] - w[0][0]) * u, w[0][1] + (w[1][1] - w[0][1]) * u];
                 if half - x[0].abs().max(x[1].abs()) > reach { break 'trace; }
-                let c = crate::terrain::channel::point_cell(&t.domain, [x[0].clamp(-lim, lim), x[1].clamp(-lim, lim)]);
+                let c = crate::terrain::channel::point_cell(&t.domain, [x[0].clamp(-within, within), x[1].clamp(-within, within)]);
                 if t.sea[c] { break 'trace; }
                 if path.last() != Some(&c) && !path.contains(&c) { path.push(c); }
             }
         }
         paths.push(path);
     }
-    (inflow, discharge, paths)
+    (inflow, discharge, sediment, paths)
 }
 
 /// A patch's centre, `c` metres along a tangent axis, snapped to an eighth of its `width`, so

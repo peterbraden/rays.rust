@@ -1827,9 +1827,9 @@ mod tests {
             for i in (0..t.domain.len()).filter(|&i| t.inflow[i] > 0.) {
                 let r = t.receiver[i];
                 let q = crate::terrain::channel::cell_point(&t.domain, i);
-                println!("  inlet of the {:.0} m patch at [{:.0}, {:.0}]: {:.3e} m² in, own drainage {:.3e}, drains to {}{} ({:.3e} m², {:.2} m³/s), bed {:.0} m, its receiver's {:.0} m",
+                println!("  inlet of the {:.0} m patch at [{:.0}, {:.0}]: {:.3e} m² in, own drainage {:.3e}, drains to {}{} ({:.3e} m², {:.2} m³/s), bed {:.0} m, its receiver's {:.0} m; sediment in {:.3e} m³/yr, its receiver's {:.3e}",
                     t.domain.area[i].sqrt(), q[0], q[1], t.inflow[i], t.drainage[i], r, if t.domain.boundary[r] { " (edge)" } else { "" },
-                    t.drainage[r], h.mean[r], t.bed[i], t.bed[r]);
+                    t.drainage[r], h.mean[r], t.bed[i], t.bed[r], t.inflow_sediment[i], t.sediment_flux[r]);
                 // Its path into the patch.
                 let mut at = r;
                 let mut path = String::new();

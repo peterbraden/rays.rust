@@ -294,6 +294,11 @@ pub struct Terrain {
     /// river crosses the edge: for the hydraulics (`Hydraulics::new`), whose own runoff from
     /// the inlet would leave out how wet the catchment upstream is.
     pub inflow_discharge: Vec<f64>,
+    /// The sediment the river brings in at each inlet, m³/yr: what the simulation around
+    /// carried across the edge (its `sediment_flux`), added to the inlet's rivers
+    /// (`erode_and_deposit`'s source), so the river comes in loaded rather than clear and
+    /// hungry, cutting into its bed just inside the patch.
+    pub inflow_sediment: Vec<f64>,
     /// For each inlet, the cells its river runs through into the patch, from the inlet: the
     /// coarser river's course traced onto the patch's cells through the band where the two
     /// are blended (`world::inflow`). Each drains to the next (`route`): left to itself the
@@ -369,7 +374,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![0.; n], inflow_discharge: vec![0.; n], inlet_paths: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![0.; n], inflow_discharge: vec![0.; n], inflow_sediment: vec![0.; n], inlet_paths: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -907,7 +912,7 @@ impl Terrain {
         let before = self.bed.clone();
         let lateral = lateral_erosion(&self.domain, &flow, &mut self.bed, &fixed, &erodibility, &lake, &self.params.fluvial, dt);
         self.record(&before);
-        let source: Vec<f64> = (0..self.domain.len()).map(|i| glacial[i] + lateral[i] + self.banks[i]).collect();
+        let source: Vec<f64> = (0..self.domain.len()).map(|i| glacial[i] + lateral[i] + self.banks[i] + self.inflow_sediment[i]).collect();
         self.banks.iter_mut().for_each(|b| *b = 0.);
         let before = self.bed.clone();
         self.sediment_flux = erode_and_deposit(&self.domain, &flow, &mut self.bed, &fixed, &erodibility, &lake, &source, &self.params.fluvial, dt);
@@ -1345,7 +1350,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.inlet_paths).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.inflow_sediment, self.inlet_paths).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()

@@ -1090,7 +1090,15 @@ impl Carve {
             // three tenths of the mean.
             let base = |k: f64| k + 0.6 * (crate::noise::worley_hash(k as i64 as u32, 11, 5, 0xbed5) - 0.5);
             let (top, foot) = (base(k), base(k + 1.));
-            let beds = bed * (top + (foot - top) * smoothstep(at - 0.1, at + 0.1, phase - k) - wander);
+            // Only as sharp as the mesh drawing it can show (`widen`, its spacing: `carved`):
+            // each riser at least a spacing wide, and the beds fading to the ramp they make
+            // where a bed's riser and ledge are under four spacings across. (Sharp risers a
+            // metre apart, met by vertices half a metre to a metre apart, were drawn as rows of
+            // spikes: fins all over a fall's walls.)
+            let riser = (0.1f64).max(0.5 * FACE * widen / bed);
+            let shown = 1. - smoothstep(0.25, 0.5, widen * FACE / bed);
+            let stepped = top + (foot - top) * smoothstep(at - riser, at + riser, phase - k);
+            let beds = bed * (phase + (stepped - phase) * shown - wander);
             // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
             // there stood out in front of the curtain and hid it); beds where it is dry.
             let sheer = 7.5 * FACE * across;
@@ -1859,6 +1867,44 @@ mod tests {
         // A gentle river has none.
         let mut gentle: Vec<f64> = (0..=1000).map(|x| 100. - 0.1 * x as f64).collect();
         assert!(knickpoints(0, &c, &mut gentle, &kind).is_empty());
+    }
+
+    #[test]
+    fn test_a_falls_beds_are_no_sharper_than_the_mesh_drawing_them() {
+        // The fall of `test_bedrock_steps_fall`, carved: its walls stand in beds, risers and
+        // ledges a metre or two apart. Drawn by a mesh of spacing `local`, the surface between
+        // two vertices is their line: so the carving, sampled halfway between, should be near
+        // that line, or the mesh draws it as spikes (fins along the walls). Finely drawn, the
+        // beds show.
+        let pts: Vec<(f64, f64)> = (0..=1000).map(|x| (x as f64, 0.)).collect();
+        let c = course(1, 2, 1., &pts);
+        let mut levels: Vec<f64> = (0..=1000).map(|x| {
+            let x = x as f64;
+            if x < 500. { 200. - 0.01 * x } else if x < 600. { 195. - 0.6 * (x - 500.) } else { 135. - 0.01 * (x - 600.) }
+        }).collect();
+        let kind = vec![Kind::River; 1001];
+        let f = knickpoints(0, &c, &mut levels, &kind);
+        let ground = vec![210.; 1001];
+        let carve = Carve::new(std::slice::from_ref(&c), &[levels], &[ground], &[kind], f);
+        let stray = |local: f64| {
+            let (mut sum, mut n) = (0., 0.);
+            for i in 0..400 {
+                for j in 0..160 {
+                    let (x, y) = (440. + 0.5 * i as f64, -40. + 0.5 * j as f64);
+                    for (dx, dy) in [(local, 0.), (0., local)] {
+                        let g = |x: f64, y: f64| carve.carved([x, y], 210., local);
+                        let mid = g(x + dx / 2., y + dy / 2.);
+                        sum += (mid - 0.5 * (g(x, y) + g(x + dx, y + dy))).abs();
+                        n += 1.;
+                    }
+                }
+            }
+            sum / n
+        };
+        // (Its risers sharp at any spacing, 0.17 m on average; its cliffs' edges, which any
+        // mesh cuts, are most of what is left.)
+        let coarse = stray(1.);
+        assert!(coarse < 0.14, "drawn at 1 m, the carving strays {coarse} m from the mesh's lines on average");
     }
 
     #[test]

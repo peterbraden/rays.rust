@@ -1474,6 +1474,32 @@ pub mod tests {
         }
     }
 
+    /// A glowing medium's light is found among the emitters (`FlatScene::volume_light`) after
+    /// the primitives have been given up for the kernels' packed copy (`share_prims`, as the
+    /// command line does), counting them as before.
+    #[test]
+    fn test_a_volume_light_is_found_with_the_primitives_shared() {
+        let s = SceneFile::from_string(r#"{
+            "width": 8, "height": 8, "background": [0, 0, 0],
+            "camera": { "location": [0, 1.4, -2.5], "lookat": [0, 0.3, 0], "up": [0, 1, 0], "angle": 0.9 },
+            "materials": { "F": { "type": "lambertian", "albedo": [0.6, 0.6, 0.6] } },
+            "objects": [
+                { "type": "plane", "y": 0, "material": "F" },
+                { "type": "box", "min": [0.5, 0, 0.5], "max": [0.9, 0.4, 0.9], "material": "F" },
+                { "type": "volume", "min": [-0.3, 0.4, -0.3], "max": [0.3, 1.0, 0.3], "density": 2, "albedo": [0.3, 0.3, 0.3],
+                  "emission": { "color": [1, 0.6, 0.3], "scale": 3 } }
+            ]
+        }"#.to_string());
+        let id = s.area_lights.iter().find_map(|l| l.geometry.volume_light()).expect("the medium is a light").id;
+        let mut flat = FlatScene::build(&s).unwrap();
+        let before = flat.volume_light(id);
+        assert!(before.is_some());
+        let buffers = Buffers::build(&s, &flat).unwrap();
+        flat.share_prims(buffers.prims.clone(), buffers.origin);
+        assert!(flat.prims.is_empty());
+        assert_eq!(flat.volume_light(id), before);
+    }
+
     /// A textured light (a checkerboard quad), which the host shades: the stages sample it by
     /// area as any light, asking the host for its light where they sample
     /// (`HostShapes::emitted`), and a path that hits it counts it against that

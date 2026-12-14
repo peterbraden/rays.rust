@@ -1492,7 +1492,7 @@ impl FlatScene {
     /// The primitive the kernels sample as the light of the emitting medium `id`
     /// (`volume::light`), if they sample one: among the lights the host samples, after the rest.
     pub fn volume_light(&self, id: usize) -> Option<u32> {
-        let listed = self.prims.len() + self.planes.len();
+        let listed = self.prim_count() + self.planes.len();
         self.emitters.iter().rev().take_while(|&&e| e as usize >= listed)
             .find(|&&e| self.shapes[e as usize - listed].0.geometry.volume_light().map(|l| l.id) == Some(id)).copied()
     }

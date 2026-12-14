@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 15;
+pub const FORMAT: u32 = 16;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -605,6 +605,9 @@ impl Builder<'_> {
         let (key, reads) = self.chain(&["patch", &own], &around);
         let mut t = Terrain::new(Domain::patch(lat, lon, l.cells, l.spacing, radius), lp);
         let initial = scenery::corner_heights(&t);
+        if let Some(around) = built.last() {
+            t.inflow = inflow(&t, around);
+        }
         if let (Some(around), Some((_, before)), true) = (built.last(), &*outer, time > 0.) {
             // The edge follows the change the simulation around it went through there.
             let after = scenery::corner_heights(around);
@@ -867,6 +870,40 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
     patches.reverse();
     let manifest_path = b.manifest_file.as_deref().and_then(|f| b.store.path(f));
     Ok(World { site, frame, planet, climate, globe, patches, close, manifest: b.manifest, manifest_path })
+}
+
+/// The water the rivers of `around`, the simulation a patch `t` is nested in, bring into the
+/// patch across its edge (`Terrain::inflow`): for each of its river cells outside the patch
+/// draining to one inside, its drainage area, at the edge cell where it crosses. Only rivers:
+/// what runs off the hillslopes about the patch, in small amounts all along its edge, is left
+/// out, as its edge cells would all become inlets.
+fn inflow(t: &Terrain, around: &Terrain) -> Vec<f64> {
+    use crate::terrain::rivers::patch_point;
+    let mut inflow = vec![0.; t.domain.len()];
+    let crate::terrain::domain::Layout::Patch { n, spacing, .. } = t.domain.layout else { return inflow };
+    let half = n as f64 * spacing / 2.;
+    let inside = |p: [f64; 2]| p[0].abs().max(p[1].abs()) < half;
+    for c in 0..around.domain.len() {
+        let r = around.receiver[c];
+        if r == c || !crate::terrain::map::is_river(around, c) { continue; }
+        let (Some(a), Some(b)) = (patch_point(&t.domain, &around.domain.dirs[c]), patch_point(&t.domain, &around.domain.dirs[r])) else { continue };
+        if inside(a) || !inside(b) { continue; }
+        // Where the line from one to the other crosses the edge.
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..40 {
+            let m = 0.5 * (lo + hi);
+            if inside([a[0] + (b[0] - a[0]) * m, a[1] + (b[1] - a[1]) * m]) { hi = m } else { lo = m }
+        }
+        let p = [a[0] + (b[0] - a[0]) * hi, a[1] + (b[1] - a[1]) * hi];
+        // The edge cell there: half a cell in from the edge, across it.
+        let lim = half - 0.5 * spacing;
+        let mut q = [p[0].clamp(-lim, lim), p[1].clamp(-lim, lim)];
+        if p[0].abs() >= p[1].abs() { q[0] = lim.copysign(p[0]); } else { q[1] = lim.copysign(p[1]); }
+        let cell = crate::terrain::channel::point_cell(&t.domain, q);
+        debug_assert!(t.domain.boundary[cell]);
+        inflow[cell] += around.drainage[c];
+    }
+    inflow
 }
 
 /// A patch's centre, `c` metres along a tangent axis, snapped to an eighth of its `width`, so

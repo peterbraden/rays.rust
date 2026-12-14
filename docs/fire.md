@@ -227,6 +227,31 @@ campfire, whose flames are short, keeps its height and rise (3.7 m/s at 0.5 m, a
 and burns the same 51 kW, with about a third less soot glowing. `CombustionParams::
 variable_density` switches it.
 
+The flames were still half as tall as they should be: on the 2 cm grid all of the campfire's
+heat was released within 0.3 m of the ground (90% below 0.21 m) and 90% of its glow lay below
+0.27 m, where Heskestad's mean flame height for its 51 kW over a 0.5 m bed is 0.6 m.
+Carrying a cached state on with one setting changed showed it wasn't the resolved mixing
+(without vorticity confinement or the sub-grid mixing the heat was released as low) but the
+reaction: fuel and air sharing a cell burned at 60 per second, as if mixed through it, where
+in a real flame a 2 cm cell's fuel and air are pockets that burn only as eddies stir them
+together. So the reaction is now limited by that mixing, as FDS's eddy dissipation concept
+has it (`Combustion::mixing_rates`, `CombustionParams::mixing_limited`; McGrattan et al.,
+the FDS Technical Reference Guide, ch. 5): a cell reacts 1/τ_mix of its limiting reactant a
+second, τ_mix the shorter of the sub-grid eddies' turnover, 0.4 Δ²/ν_t from the Smagorinsky
+viscosity, and buoyancy's stirring of a cell, √(2Δ/g), 0.064 s at 2 cm; at most the
+chemistry's `burn_rate`. Finer cells react faster, as less of the mixing is left below them.
+The campfire, averaged over 0.3 s (`profile_of_a_scene`):
+
+| | burning where fuel meets air | limited by mixing |
+|---|---|---|
+| heat released | 51.7 kW | 51.7 kW |
+| 90% of it released below | 0.21 m | 0.43 m |
+| 90% of the glow below | 0.27 m | 0.43 m |
+| hottest gas in the flames | about 1,880 K | 1,450 to 1,650 K |
+
+Its flames now reach about half a metre, nearer Heskestad's, and are cooler, nearer the
+1,200 to 1,400 K a fire's flames average.
+
 The soot the simulation forms burns out at the flames' tips, as most of a flame's does, but a
 wood fire lets about 1.5% of the fuel it burns escape as smoke (red oak's soot yield, Tewarson in
 the SFPE Handbook). So the simulation carries the smoke as a field of its own (`Combustion::smoke`,

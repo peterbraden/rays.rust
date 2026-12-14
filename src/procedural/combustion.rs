@@ -2002,7 +2002,9 @@ mod tests {
 
     #[test]
     fn test_projection_gives_the_divergence_asked() {
-        let mut sim = Combustion::new(small());
+        // Uniform density without a solid: the exact solve (the conjugate gradients, with the
+        // density varying or a solid, stop at `WALL_TOLERANCE`).
+        let mut sim = Combustion::new(CombustionParams { variable_density: false, ..small() });
         let noise = PerlinNoise::with_seed(3);
         for (n, v) in sim.v.data.iter_mut().enumerate() {
             *v = noise.noise(n as f64 * 0.37, 0.1, 0.2);

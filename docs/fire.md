@@ -203,9 +203,14 @@ pressure that draws air in towards a fire's base pushed the heavy cold air no ha
 flames' own gas, four to six times lighter. The low-Mach equations a fire obeys are Du/Dt =
 -∇p/ρ + g (ρ_a - ρ)/ρ, whose buoyancy the simulation already had; their projection is ∇·(∇φ/ρ) =
 ∇·u - S, then u -= ∇φ/ρ, each face's 1/ρ from the mean density either side
-(`Combustion::face_weights`). It is solved by conjugate gradients preconditioned by the uniform
-open domain's exact solve (Fourier modes and columns, `poisson`), about a dozen iterations to a
-thousandth of the residual, the solid fuel's faces closed in the same operator. On the paraffin
+(`Combustion::face_weights`). It is solved by conjugate gradients, the solid fuel's faces closed
+in the same operator, preconditioned by a multigrid V-cycle for the uniform box with the solid in
+it (`fluid::pressure::Poisson`, after McAdams, Sifakis and Teran 2010; `CombustionParams::
+multigrid`), or by the uniform open box's exact solve without the solid (Fourier modes and
+columns, `poisson`); either takes about a dozen iterations to a thousandth of the residual on the
+campfire, whose logs aren't solid to the gas, where the multigrid's projection is a fifth quicker.
+But the projection is only a fifth of a step: 0.3 s of the campfire on its 2 cm grid took 184 s,
+100 of them carrying the velocities and the species (`measure_projection`). On the paraffin
 ball at 2.5 cm, half a second of each:
 
 | | uniform density | density varying |

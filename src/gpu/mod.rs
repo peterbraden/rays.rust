@@ -1146,6 +1146,34 @@ impl GpuRenderer {
         pollster::block_on(self.read_back()).expect("GPU readback").0
     }
 
+    /// A preview frame (`rays raycast`'s default): `samples` samples of every pixel, from the
+    /// scene's camera as it is now (moving it needs nothing of the scene made again, as the
+    /// browser's `set_camera` finds), each pixel's mean as RGB, top row first, as the
+    /// raycaster's frames are (`raycaster::render_frame`). Sample k of a pixel is the k-th of
+    /// its stream, as in a render: its own place in the pixel and its own choices, so a few
+    /// samples are anti-aliased and their speckle averaged.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn frame(&mut self, s: &Scene, flat: &FlatScene, samples: usize) -> Result<Vec<f32>, String> {
+        let (w, h) = (s.image.width, s.image.height);
+        let samples = samples.max(1);
+        self.clear();
+        let mut done = 0;
+        while done < samples {
+            let n = (samples - done).min(crate::scheduler::lanes(self.lanes));
+            let (first, count) = (vec![done; w * h], vec![n; w * h]);
+            if self.host_kernels.is_some() {
+                pollster::block_on(self.block_with_host(s, flat, &first, &count))?;
+            } else {
+                self.dispatch_block(s, &first, &count);
+            }
+            done += n;
+        }
+        let (sums, _) = pollster::block_on(self.read_back())?;
+        let scale = 1. / samples as f32;
+        // (The image on the GPU is bottom row first, as `RenderContext`'s.)
+        Ok((0..h).rev().flat_map(|y| sums[y * w..(y + 1) * w].iter().flat_map(|v| [v[0] * scale, v[1] * scale, v[2] * scale]).collect::<Vec<_>>()).collect())
+    }
+
     /// Render up to the scene's samples per pixel from where `rc` has got to, a pass of up to
     /// `lanes` samples a pixel at a time, the image read back after each; `after` sees the
     /// context each time.

@@ -101,8 +101,8 @@ const STRIDE = workerCount + MAX_SERVERS;
 const CLIENT = Math.random().toString(36).slice(2);   // tells this page's requests from another's
 let servers = [];               // { url, threads, slot, sceneJson, sceneId, abort }
 
-// While the camera is being moved, the realtime raycaster's frames stand in for the
-// path-traced image (raycaster.js). `?shading=` chooses how they are shaded.
+// While the camera is being moved, the GPU's own frames (moveCamera) or else the realtime raycaster's stand in for the
+// path-traced image (raycaster.js; `?shading=` chooses how the raycaster shades).
 const raycaster = new Raycaster({ scale: 0.5, shading: new URLSearchParams(location.search).get('shading') ?? '' });
 let interacting = false;        // the camera is being moved
 let idleTimer = 0;
@@ -390,7 +390,7 @@ function onGpuMessage({ data: m }) {
         gpu.passes = m.passes;
         rowSamples.fill(m.passes);
         stats.rendering = true;
-        $('status').textContent = `${pw}×${ph} · ${m.passes} samples/pixel · GPU: ${gpu.adapter}`;
+        $('status').textContent = `${pw}×${ph} · ${interacting ? 'moving · ' : ''}${m.passes} samples/pixel · GPU: ${gpu.adapter}`;
     } else if (m.type === 'refused') {
         // The CPU carries on with it.
         gpuWhyNot = m.message.startsWith('no GPU adapter') ? 'the browser offered no GPU adapter' : m.message;
@@ -406,15 +406,26 @@ function onGpuMessage({ data: m }) {
 
 const cameraIsPlain = () => doc.camera && typeof doc.camera === 'object' && !JSON.stringify(doc.camera).includes('"$');
 
-// The camera is being moved by hand: follow it with the raycaster until the move ends.
+// The camera is being moved by hand: follow it until the move ends. With the scene on the
+// GPU, by the GPU's own frames: its first picture from a camera is a sample a pixel, path
+// traced, as quick as the raycaster's and the picture itself (gpu-worker.js keeps to the
+// newest camera, so it follows as fast as it can read pictures back). Otherwise with the
+// raycaster.
 function moveCamera() {
     if (!cameraIsPlain() || stats.built < workers.length) { restartCamera(); return; }
     interacting = true;
     dirty = false;
-    requestRaycast();
+    if (gpu && gpuWorker) { followOnGpu(); } else { requestRaycast(); }
     // A drag ends when the pointer is released; the wheel and the keys, when they go quiet.
     clearTimeout(idleTimer);
     if (!drag) { idleTimer = setTimeout(endInteraction, 300); }
+}
+
+// The GPU's picture from the current camera. `gpu` stays set: the GPU is still what shows the
+// picture, and its frames from earlier cameras are passed over by their generation.
+function followOnGpu() {
+    const mine = ++gen;
+    gpuWorker.postMessage({ type: 'camera', gen: mine, camera: JSON.stringify(doc.camera), scene: JSON.stringify(previewDoc()) });
 }
 
 // A raycast frame from the current camera. While one is being made, this only asks for

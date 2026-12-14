@@ -362,11 +362,21 @@ struct RaycastArgs {
     #[arg(long)]
     height: Option<usize>,
 
-    ///How hits are shaded: headlight; lit (towards the path tracer's picture: direct light, the light arriving at the
-    ///eye as ambient, mirrors and glass followed, aerial perspective); or lod (levels of detail by colour: red full
-    ///detail, then orange, yellow, green, cyan, blue, violet, magenta)
-    #[arg(long, default_value = "headlight")]
+    ///How frames are made: auto (path traced on the GPU at --samples a pixel where there is a GPU and the scene
+    ///flattens for it, else lit on the CPU); path (the GPU's, or lit where it can't); or raycast on the CPU, one
+    ///unbounced ray a pixel: headlight; lit (towards the path tracer's picture: direct light, the light arriving at
+    ///the eye as ambient, mirrors and glass followed, aerial perspective); or lod (levels of detail by colour: red
+    ///full detail, then orange, yellow, green, cyan, blue, violet, magenta)
+    #[arg(long, default_value = "auto")]
     shading: String,
+
+    ///Path-traced frames: samples a pixel, each at its own place in the pixel (anti-aliased) with its own choices
+    #[arg(long, default_value_t = 1)]
+    samples: usize,
+
+    ///Path trace on a software GPU too (lavapipe), which auto passes over for the CPU's raycaster
+    #[arg(long)]
+    gpu: bool,
 
     ///Frames along the camera path
     #[arg(long, default_value_t = 1)]
@@ -402,8 +412,10 @@ struct RaycastArgs {
 fn raycast(a: RaycastArgs) {
     use rays::raycaster::{self, Raycaster, Shading};
     let fail = |e: String| -> ! { eprintln!("{}", e); std::process::exit(1) };
-    let shading = Shading::parse(&a.shading)
-        .unwrap_or_else(|| fail(format!("No shading {:?}: one of {:?}", a.shading, Shading::NAMES)));
+    let path_traced = matches!(a.shading.as_str(), "auto" | "path");
+    let shading = if path_traced { Shading::Lit } else {
+        Shading::parse(&a.shading).unwrap_or_else(|| fail(format!("No shading {:?}: one of auto, path or {:?}", a.shading, Shading::NAMES)))
+    };
     let mut doc = scenefile::SceneFile::read_document(&a.scene).unwrap_or_else(|e| fail(e.to_string()));
     weather::scene::choose_seeds(&mut doc);
     let camera = scenefile::SceneFile::substitute_variables(doc.clone()).map(|d| d["camera"].clone())
@@ -429,6 +441,14 @@ fn raycast(a: RaycastArgs) {
     } else if joined {
         fail(format!("{}: a single frame is written as a .png", output));
     }
+    // The fastest picture is the GPU's: a path traced sample or few a pixel, the scene
+    // flattened and uploaded once and seen from each camera of the path.
+    #[cfg(feature = "gpu")]
+    let mut gpu = if path_traced { preview_gpu(&scene, a.gpu) } else { None };
+    #[cfg(not(feature = "gpu"))]
+    if path_traced {
+        println!("- This build has no GPU support (build with --features gpu): raycasting, lit, on the CPU");
+    }
     let rc = Raycaster { diced: a.diced, occlusion: a.occlusion, ..Raycaster::new(shading) };
     let mut total = 0.;
     let mut last = None;
@@ -436,6 +456,12 @@ fn raycast(a: RaycastArgs) {
         scene.camera = scenefile::SceneFile::parse_camera(cam.clone(), cols as u32, rows as u32);
         rays::shapes::lod::show_view(k);
         let t = Instant::now();
+        #[cfg(feature = "gpu")]
+        let frame = match &mut gpu {
+            Some((flat, g)) => g.frame(&scene, flat, a.samples).unwrap_or_else(|e| fail(format!("The GPU failed: {}", e))),
+            None => raycaster::render_frame(&rc, &scene, cols, rows),
+        };
+        #[cfg(not(feature = "gpu"))]
         let frame = raycaster::render_frame(&rc, &scene, cols, rows);
         let secs = t.elapsed().as_secs_f64();
         total += secs;
@@ -447,7 +473,7 @@ fn raycast(a: RaycastArgs) {
         println!("- Frame {}/{}: {}x{} in {:.0} ms, {}", k + 1, path.len(), cols, rows, secs * 1e3, name);
         last = Some(frame);
     }
-    println!("- Raycast {} frames in {:.1} s ({:.0} ms each)", path.len(), total, total * 1e3 / path.len() as f64);
+    println!("- Made {} frames in {:.1} s ({:.0} ms each)", path.len(), total, total * 1e3 / path.len() as f64);
     if let (Some(reference), Some(frame)) = (&a.compare, &last) {
         let img = output::LinearImage { width: cols, height: rows, pixels: frame.chunks(3)
             .map(|c| rays::color::Color::new(c[0] as f64, c[1] as f64, c[2] as f64)).collect() };
@@ -469,6 +495,27 @@ fn raycast(a: RaycastArgs) {
             Ok(_) => fail(format!("ffmpeg couldn't write {}; the frames are in {}", output, dir)),
             Err(e) => fail(format!("Can't run ffmpeg ({}); the frames are in {}", e, dir)),
         }
+    }
+}
+
+/// The GPU for `rays raycast`'s path-traced frames, with the scene flattened for it; or none,
+/// saying why, and the frames are raycast, lit, on the CPU. `software` takes a software GPU
+/// (lavapipe) too, which unasked the CPU's raycaster outruns.
+#[cfg(feature = "gpu")]
+fn preview_gpu(s: &scene::Scene, software: bool) -> Option<(wavefront::flat::FlatScene, gpu::GpuRenderer)> {
+    let t = Instant::now();
+    let made = (if software { Ok(()) } else { gpu::GpuRenderer::hardware() })
+        .and_then(|()| wavefront::flat::FlatScene::build(s).map_err(|e| format!("the kernels can't shade it: {}", e)))
+        .and_then(|flat| gpu::GpuRenderer::new(s, &flat).map(|g| (flat, g)));
+    match made {
+        Ok((flat, g)) => {
+            println!("- Path tracing on {} ({} lanes), set up in {:.0} ms", g.adapter_name, g.lanes, t.elapsed().as_secs_f64() * 1e3);
+            Some((flat, g))
+        },
+        Err(e) => {
+            println!("- Not on the GPU ({}): raycasting, lit, on the CPU", e);
+            None
+        },
     }
 }
 

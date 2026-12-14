@@ -1201,13 +1201,14 @@ impl Carve {
         best.map(|(_, n, d, s)| (n, d, s))
     }
 
-    /// The level of the water `ribbon` draws at `q` (the river `water_at` finds there), metres.
-    pub fn drawn_level(&self, q: Point) -> Option<f64> {
-        self.near(q).filter_map(|s| {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
-            let (half, level, _) = s.at(t);
-            (r <= half * (1. + TUCK.0) + TUCK.1 + 0.5).then_some((r, level))
-        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, level)| level)
+    /// How much deeper than the river's own channel the plunge pool of the fall above `q` is
+    /// scoured at `q`, metres, as `fall_step` carves it: deepest under the jet, shoaling to
+    /// nothing at the pool's end; none above the lip or away from a fall.
+    pub fn scoured(&self, q: Point) -> f64 {
+        self.below_fall(q).map_or(0., |(f, _)| {
+            let ahead = (q[0] - f.node.p[0]) * f.along[0] + (q[1] - f.node.p[1]) * f.along[1];
+            if ahead < 0. { 0. } else { f.scour() * (1. - smoothstep(0.6 * f.pool, f.pool.max(1e-6), ahead)) }
+        })
     }
 
     /// The fall above `q` on the river `q` is on, nearest upstream, and how far down its course

@@ -827,10 +827,10 @@ impl Relief {
 
     /// Whether a river or lake holds water `h` metres up at `d`, where the finest layer draws
     /// them: over a lake's cells, or within a river's banks with the ground under it no
-    /// deeper than the river's channel (`Carve::water_at`; in a plunge pool below a fall, as
-    /// deep as the jet scours it, `Fall::scour_depth`). Anywhere without rivers. (The river's
-    /// strip is drawn wider than the river so its edges tuck under the banks, and where the
-    /// ground beside it drops away, as about a fall, that margin hung in the air:
+    /// deeper than the river's channel (`Carve::water_at`), or in a plunge pool below a fall
+    /// than the jet scours it (`Carve::scoured`). Anywhere without rivers. (The river's strip
+    /// is drawn wider than the river so its edges tuck under the banks, and where the ground
+    /// beside it drops away, as about a fall, that margin hung in the air:
     /// `WaterSurface::holds`.)
     pub fn holds_water(&self, d: &Vector3<f64>, h: f64) -> bool {
         let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return true };
@@ -839,8 +839,11 @@ impl Relief {
         if rivers.basins.get().is_some_and(|b| b.water_level(q).is_some()) { return true; }
         let Some(carve) = rivers.carve.get() else { return true };
         let Some((node, _, _)) = carve.water_at(q) else { return false };
-        let pool = carve.below_fall(q).filter(|&(f, below)| below < 2. * f.bowl()).map_or(0., |(f, _)| f.scour_depth());
-        h - self.height(d, &self.slope(d), 1.) <= (2. * node.depth).max(pool) + 1.
+        // As deep as the channel (one and a half times the water's mean depth at its deepest)
+        // and its plunge pool as `Carve::fall_step` scours it, all down the pool, and a metre for
+        // the ground's detail. (Allowing a pool's depth only near the fall, the rest of a pool
+        // scoured a hundred metres down an inlet stood dry, a trench down the middle of it.)
+        h - self.height(d, &self.slope(d), 1.) <= 2. * node.depth + carve.scoured(q) + 1.
     }
 
     /// What a fall plunging into the water at `d` makes of it (`Plunge`), from each fall's jet

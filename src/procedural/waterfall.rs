@@ -70,6 +70,9 @@ const BILLOW_CONTRAST: f64 = 0.6;
 const HEADS: f64 = 1.5;
 /// The most water a cloud of drops holds, as a volume fraction.
 const MOST_WATER: f64 = 0.6;
+/// The most a lobe's water leaves the lip at, as a share of the jet's mean speed (`throw`):
+/// three or four times the mean water, which the deepest notches of an uneven crest take.
+pub const THROW_MOST: f64 = 1.6;
 
 /// A waterfall in the scene: its lip's middle and frame, its height and its jet.
 #[derive(Clone)]
@@ -110,6 +113,26 @@ impl Waterfall {
         self.lip + self.along * x - self.up * z
     }
 
+    /// How fast the water `y` across, `z` below the lip, left it, as a share of the jet's mean
+    /// speed there: each part of an uneven lip (`Crest`) passes its own share of the water,
+    /// flowing critically over the brink, so its brink depth goes as its discharge per unit
+    /// width to the 2/3 and its speed, q / h, as q to the 1/3. The lobes are thrown further
+    /// out than the thin water beside them, which barely leaves the rock, so a fall seen from
+    /// the side is the fan of its lobes' paths, metres deep at its foot, not one sheet.
+    pub fn throw(&self, y: f64, z: f64) -> f64 { self.optics.lip(y, z).max(0.).cbrt().min(THROW_MOST) }
+
+    /// Where the water `y` across the fall is `z` below the lip: on its own path (`throw`).
+    pub fn path(&self, y: f64, z: f64) -> Vector3<f64> {
+        let x = self.jet.speed * self.throw(y, z) * self.jet.time_to(z);
+        self.lip + self.along * x - self.up * z + self.across * y
+    }
+
+    /// The way out of the jet's path `y` across, `z` below the lip: across its direction of fall.
+    fn out_of(&self, y: f64, z: f64) -> Vector3<f64> {
+        let speed = (self.jet.speed * self.throw(y, z)).max(1e-3);
+        (self.along * G * self.jet.time_to(z) + self.up * speed).normalize()
+    }
+
     /// The jet's half width `z` below the lip.
     fn half(&self, z: f64) -> f64 { self.jet.width / 2. + crate::terrain::rivers::SPREAD * z }
 
@@ -123,9 +146,6 @@ impl Waterfall {
         let mut positions = vec![];
         for r in 0..=rows {
             let z = end * (r as f64 / rows as f64).powf(1.5);
-            let t = self.jet.time_to(z);
-            // Facing out of the jet, across its path.
-            let normal = (self.along * G * t + self.up * self.jet.speed).normalize();
             let half = self.half(z);
             let heave = self.heave(z);
             for c in 0..=columns {
@@ -135,10 +155,11 @@ impl Waterfall {
                 // place across the lip, and how far down its path it is at the lip's speed, so
                 // the jet's acceleration draws it out downwards (`heave`).
                 let size = self.eddy();
-                let shape = relief.at(u * self.jet.width / 2. / size, self.jet.speed * t / size);
+                let shape = relief.at(u * self.jet.width / 2. / size, self.jet.speed * self.jet.time_to(z) / size);
                 // The edges, where the sheet ends, held to its plane.
                 let edge = smoothstep(1., 0.9, u.abs());
-                positions.push(self.centre(z) + self.across * y + normal * (heave * shape * edge));
+                // Each part on its own path (`throw`), facing out of it.
+                positions.push(self.path(y, z) + self.out_of(y, z) * (heave * shape * edge));
             }
         }
         let w = columns + 1;
@@ -440,10 +461,15 @@ impl Drops {
         let f = &self.fall;
         let reach = self.mist_width(f.height) * 4. + (LUMPS + HEADS) * self.width(f.height) + self.billows(f.height) + 0.5;
         let half = f.half(f.height) + reach;
-        let (a, b) = (f.centre(0.6 * f.jet.breakup), f.centre(f.height + 0.5));
-        let mut min = a.inf(&b);
-        let mut max = a.sup(&b);
-        for c in [a, b] {
+        // From water that barely leaves the lip to the lobes thrown furthest (`throw`).
+        let reach = reach + 0.5;
+        let ends = [0.6 * f.jet.breakup, f.height + 0.5].map(|z| {
+            let x = f.jet.speed * f.jet.time_to(z);
+            [f.lip - f.up * z, f.lip + f.along * (THROW_MOST * x) - f.up * z]
+        });
+        let mut min = ends[0][0];
+        let mut max = ends[0][0];
+        for c in ends.into_iter().flatten() {
             for s in [-1., 1.] {
                 for o in [-1., 1.] {
                     let q = c + f.across * s * half + f.along * o * reach;
@@ -474,10 +500,12 @@ impl Drops {
         let f = &self.fall;
         let z = f.optics.fallen(p);
         let rel = p - f.lip;
-        let (x, _, _, speed) = f.jet.at(f.jet.time_to(z.max(0.)));
+        let y = rel.dot(&f.across);
+        // Its own path (`Waterfall::throw`).
+        let (t, v) = (f.jet.time_to(z.max(0.)), f.jet.speed * f.throw(y, z.max(0.)));
         // Out from the path: the horizontal offset, as much as the path is steep.
-        let steep = G * f.jet.time_to(z.max(0.)) / speed.max(1e-6);
-        (z, rel.dot(&f.across), (rel.dot(&f.along) - x) * steep)
+        let steep = G * t / v.hypot(G * t).max(1e-6);
+        (z, y, (rel.dot(&f.along) - v * t) * steep)
     }
 
     /// The most the drops and the mist scatter about `z` below the lip, per metre, on the jet's
@@ -576,7 +604,7 @@ impl crate::volume::DensityField for Drops {
         let f = &self.fall;
         let z = f.optics.fallen(p).clamp(0., f.height);
         let t = f.jet.time_to(z);
-        let normal = (f.along * G * t + f.up * f.jet.speed).normalize();
+        let normal = (f.along * G * t + f.up * f.jet.speed * f.throw(f.optics.sideways(p), z)).normalize();
         let reach = 4. * self.mist_width(z) + (LUMPS + HEADS) * self.width(z) + self.billows(z);
         Some((normal, reach, BILLOW))
     }
@@ -602,7 +630,9 @@ impl crate::volume::DensityField for Drops {
         // The middle where the ropes, packets and billows about the step put it (`Centres`).
         let (lo, hi, most) = self.shifts_near(y, z, step);
         let off = if out < lo * w { lo * w - out } else if out > hi * w { out - hi * w } else { 0. };
-        let nearest = (off - 1.5 * step).max(0.);
+        // (`out` moves with `y` too, as each part's path is its own, `Waterfall::throw`: by
+        // about a step again.)
+        let nearest = (off - 2.5 * step).max(0.);
         let (water, mist) = self.peaks(z);
         // The water no more than the cells about the step hold at their most.
         let (_, _, thickness, _) = f.jet.at(f.jet.time_to(z.max(0.)));
@@ -642,6 +672,29 @@ mod tests {
         let (low, reach, _) = drops.slab(&fall.centre(15.)).unwrap();
         assert!(high.z > 0. && low.z > high.z && low.z > 0.9, "{} {}", high, low);
         assert!(reach > drops.mist_width(15.), "{}", reach);
+    }
+
+    #[test]
+    fn test_a_falls_lobes_are_thrown_out_by_their_water() {
+        // Over an uneven lip, each part of the water leaves at its own speed, as its share of
+        // the water to the third: the lobes are thrown further out than the thin water beside
+        // them, so the fall's foot is a fan metres deep, not one sheet.
+        let jet = crate::terrain::hydraulics::Jet::new(7., 19., 11.).with_turbulence(0.03, 0.);
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let water = crate::terrain::river_water::FallOptics::of_water(10., 0.5);
+        let fall = super::Waterfall::new(crate::na::Vector3::new(0., 11., 0.), crate::na::Vector3::z(), crate::na::Vector3::y(), 11., jet, &frame, water, 0);
+        let outs: Vec<f64> = (0..200).map(|i| fall.path(9. * (2. * (i as f64 + 0.5) / 200. - 1.), 10.).z).collect();
+        let (near, far) = outs.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        let mean = fall.centre(10.).z;
+        assert!(far - near > 1.5 && near < 0.8 * mean && far > 1.2 * mean, "{} {} {}", near, far, mean);
+        // Each part's speed is its own share's cube root, at most `THROW_MOST`.
+        for y in [-5., 0., 3.] {
+            let share = fall.optics.lip(y, 0.);
+            assert!((fall.throw(y, 0.) - share.cbrt().min(super::THROW_MOST)).abs() < 1e-12);
+        }
+        // A level lip throws it all as one.
+        let level = super::Waterfall { optics: crate::terrain::river_water::FallOptics { crest: crate::terrain::river_water::Crest::flat(), ..fall.optics.clone() }, ..fall.clone() };
+        assert!((level.path(4., 10.) - (level.centre(10.) + level.across * 4.)).norm() < 1e-9);
     }
 
     #[test]

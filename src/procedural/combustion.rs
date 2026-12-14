@@ -375,6 +375,10 @@ pub struct CombustionParams {
     /// Whether the projection takes the gas's density as it is, light where hot
     /// (`Combustion::project_walled`), or as uniform.
     pub variable_density: bool,
+    /// Whether the projection's conjugate gradients are preconditioned by a multigrid V-cycle
+    /// (`fluid::pressure::Poisson`, which knows the solid fuel), rather than by the exact solve
+    /// for the box without it (an FFT across, tridiagonal up each column).
+    pub multigrid: bool,
     /// Soot formed per second in hot fuel, and burned per second in hot oxygen.
     pub soot_formation: f64,
     pub soot_oxidation: f64,
@@ -415,6 +419,7 @@ impl CombustionParams {
             entrainment: 0.,
             subgrid: 1.,
             variable_density: true,
+            multigrid: true,
             soot_formation: 2660.,
             soot_oxidation: 30.,
             wind: Vector3::zeros(),
@@ -523,6 +528,8 @@ pub struct Combustion {
     /// Seconds spent so far in each part of a step: advecting the velocity, the species, the
     /// texture coordinates; injecting and reacting; forces; projecting.
     pub timing: [f64; 6],
+    /// Projections solved by conjugate gradients, and their iterations in all.
+    pub iterations: (usize, usize),
     /// Where the heat and fuel have gone since it was made or loaded (`Budget`).
     pub budget: Budget,
     /// The heat released (W) and the soot's thermal emission at a volume fraction of 1 for its
@@ -539,6 +546,8 @@ pub struct Combustion {
     /// The cells within two of the solid, where the velocities are carried plainly (`advect`;
     /// empty if none).
     near_wall: Vec<bool>,
+    /// The multigrid for the projection's preconditioner (`multigrid`), made at its first use.
+    multigrid: std::sync::OnceLock<crate::fluid::pressure::Poisson>,
     noise: PerlinNoise,
 }
 
@@ -560,6 +569,7 @@ impl Combustion {
             heat: centre.clone(),
             texture: (0..6).map(|_| centre.clone()).collect(),
             timing: [0.; 6],
+            iterations: (0, 0),
             budget: Budget::default(),
             radiant: [0.; 2],
             smoke: centre.clone(),
@@ -568,6 +578,7 @@ impl Combustion {
             solid: vec![],
             lit: vec![],
             near_wall: vec![],
+            multigrid: std::sync::OnceLock::new(),
             noise: PerlinNoise::with_seed(params.seed),
             time: 0.,
             params,
@@ -1494,16 +1505,24 @@ impl Combustion {
         let scale = dot(&r, &r).sqrt();
         let mut phi = vec![0.; r.len()];
         if scale > 0. {
+            // Either approximates A⁻¹ up to a constant factor, which conjugate gradients ignore.
             let precondition = |sim: &Combustion, r: &[f64]| {
-                let mut z: Vec<f64> = sim.poisson(r);
-                z.iter_mut().for_each(|x| *x = -*x);
+                let mut z: Vec<f64> = if sim.params.multigrid {
+                    let mut z = vec![0.; r.len()];
+                    sim.multigrid().approximate(r, &mut z);
+                    z
+                } else {
+                    sim.poisson(r).into_iter().map(|x| -x).collect()
+                };
                 fluid(&mut z, &sim.solid);
                 z
             };
             let mut z = precondition(self, &r);
             let mut p = z.clone();
             let mut rz = dot(&r, &z);
+            self.iterations.0 += 1;
             for _ in 0..WALL_ITERATIONS {
+                self.iterations.1 += 1;
                 let ap: Vec<f64> = self.walled_laplacian(&p, &weights).into_iter().map(|x| -x).collect();
                 let alpha = rz / dot(&p, &ap);
                 phi.par_iter_mut().zip(&p).for_each(|(f, p)| *f += alpha * p);
@@ -1521,6 +1540,15 @@ impl Combustion {
         // -A φ = target - ∇·Mu: A φ = ∇·Mu - target, as `project`'s.
         self.subtract_gradient(&phi, Some(&weights));
         self.walls();
+    }
+
+    /// The multigrid for the box (periodic across, the ground closed, the top open) and its
+    /// solid fuel.
+    fn multigrid(&self) -> &crate::fluid::pressure::Poisson {
+        self.multigrid.get_or_init(|| {
+            let solid = (!self.solid.is_empty()).then_some(self.solid.as_slice());
+            crate::fluid::pressure::Poisson::new(self.params.size, [true, false, true], [[false; 2], [false, true], [false; 2]], solid)
+        })
     }
 
     /// The divergence at each cell's centre (for tests).
@@ -2122,6 +2150,11 @@ mod tests {
                 Some(dir) => sim = Combustion::cached(p.clone(), 2. + 0.1 * k as f64, Some(dir)),
                 None => sim.advance_to(2. + 0.1 * k as f64),
             }
+            if k == 0 && cache.is_none() {
+                let (solves, iterations) = sim.iterations;
+                println!("to 2 s: {:.1} s in all, {:.1} s projecting, {:.1} iterations a projection (multigrid {})",
+                    sim.timing.iter().sum::<f64>(), sim.timing[5], iterations as f64 / solves.max(1) as f64, sim.params.multigrid);
+            }
             let level: Vec<f64> = (0..ny).map(|j| (0..nx * nz).map(|m| {
                 let n = j * nx * nz + m;
                 sim.soot.data[n].max(0.) * crate::terrain::eruption::luminance(AMBIENT + sim.heat.data[n].max(0.))
@@ -2343,6 +2376,7 @@ mod tests {
             p.entrainment = num("entrainment", p.entrainment);
             p.subgrid = num("subgrid", p.subgrid);
             p.variable_density = o["variable_density"].as_bool().unwrap_or(p.variable_density);
+            p.multigrid = o["multigrid"].as_bool().unwrap_or(p.multigrid);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

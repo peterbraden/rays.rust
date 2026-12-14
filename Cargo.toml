@@ -32,7 +32,7 @@ rustfft = "6.4"
 termcolor="1.0.5"
 indicatif = { version = "0.18.6", optional = true }
 console = { version = "0.16.6", optional = true }
-approx = "0.5.1"
+approx = "0.7.0"
 # C++, so not in the browser's build: `--compare` (src/compare.rs) is the command line's.
 nv-flip = { version = "0.1.2", optional = true }
 ttf-parser = "0.25"

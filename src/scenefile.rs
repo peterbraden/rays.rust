@@ -2699,7 +2699,8 @@ impl SceneFile {
     /// eddy diffusivity of heat and soot over the eddy viscosity, 1.4), `dissipation` and
     /// `cooling` (1/s), `soot_weight`, `max_step` (s), `courant` (cells the fastest air crosses
     /// in a step) and `seed` set the simulation, run for
-    /// `time` seconds and kept in `cache` as the cumulus's are.
+    /// `time` seconds and kept in `cache` as the cumulus's are; on the GPU (`fluid::gpu`) where
+    /// there is a hardware one (`"device": "auto"`), or `"gpu"` (a software one too) or `"cpu"`.
     ///
     /// For rendering, a voxel-grid medium of the soot: `density` (extinction per metre where the
     /// soot is the source's, default 6), `albedo` (default 0.6: wood smoke), the phase (`g`),
@@ -2724,6 +2725,11 @@ impl SceneFile {
         p.max_step = num("max_step", p.max_step).max(1e-4);
         p.courant = num("courant", p.courant).max(0.1);
         p.seed = SceneFile::parse_seed(o).unwrap_or(0);
+        p.gpu = match o["device"].as_str().unwrap_or("auto") {
+            "cpu" => false,
+            "gpu" => SmokeSimulation::gpu_available(true),
+            _ => SmokeSimulation::gpu_available(false),
+        };
         let s = &o["source"];
         let d = p.source;
         let position = SceneFile::parse_vec3_def(s, "position", Vector3::zeros());

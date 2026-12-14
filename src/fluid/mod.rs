@@ -42,13 +42,16 @@
 //! Smoke and fog need simulations of their own over this (a source of heat and soot; cold air
 //! over the scene's ground), handing their density to the renderer as a voxel grid
 //! (`volume::grid`); smoke has one (`procedural::smoke`). Water needs a free surface (a level
-//! set, or FLIP particles, with the surface's cells open). For more speed: the GPU's kernels.
+//! set, or FLIP particles, with the surface's cells open). The smoke's step also runs on the GPU
+//! (`gpu`, with `--features gpu`: the same step as compute kernels, `shaders/fluid`).
 //!
 //! Fields store f64 or f32 (`grid::Value`, f64 by default); arithmetic is f64 either way. The
 //! smoke's are f32, half the memory; the cumulus's f64, as its θ of 300 K changes by 1e-5 K a
 //! step.
 
 pub mod flow;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub mod gpu;
 pub mod grid;
 pub mod pressure;
 

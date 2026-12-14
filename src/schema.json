@@ -6109,6 +6109,13 @@
           "doc": "Seed for the source's flicker."
         },
         {
+          "name": "device",
+          "kind": "enum",
+          "default": "auto",
+          "doc": "Where to simulate: auto (a hardware GPU if there is one, else the CPU), gpu (a software GPU too) or cpu. The GPU's steps are in f32, so its smoke parts from the CPU's in detail.",
+          "options": ["auto", "gpu", "cpu"]
+        },
+        {
           "name": "density",
           "kind": "number",
           "default": 6,

@@ -307,6 +307,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluid"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "shared",
+ "spirv-std",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

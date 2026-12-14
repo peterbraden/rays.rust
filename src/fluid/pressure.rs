@@ -414,6 +414,13 @@ impl Poisson {
         self.levels.len()
     }
 
+    /// Each grid's cells along x, y and z, diagonal and links (which neighbours are fluid, a bit
+    /// each: x-, x+, y-, y+, z-, z+) and which cells are fluid, finest first: for the GPU's
+    /// multigrid (`fluid::gpu`).
+    pub fn grids(&self) -> impl Iterator<Item = ([usize; 3], &[f64], &[u8], &[bool])> {
+        self.levels.iter().map(|l| (l.n, l.diag.as_slice(), l.links.as_slice(), l.fluid.as_slice()))
+    }
+
     /// Makes `x` sum to zero over the fine grid's fluid cells, where φ is only defined up to a
     /// constant.
     fn centre(&self, x: &mut [f64]) {

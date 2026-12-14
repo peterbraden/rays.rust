@@ -80,6 +80,9 @@ pub struct SmokeParams {
     /// How many cells the fastest air may cross in a step (`Flow::stable_step`).
     pub courant: f64,
     pub seed: u64,
+    /// Whether to simulate on the GPU (`fluid::gpu`; the CPU where there is none). Its steps
+    /// are in f32, so it parts from the CPU's as chaotic flows do: part of the cache's key.
+    pub gpu: bool,
 }
 
 impl Default for SmokeParams {
@@ -102,6 +105,7 @@ impl Default for SmokeParams {
             max_step: 0.1,
             courant: 2.,
             seed: 0,
+            gpu: false,
         }
     }
 }
@@ -138,6 +142,11 @@ impl SmokeSimulation {
         sim.flow.w.data.iter_mut().for_each(|w| *w = wind.y as f32);
         sim.flow.project();
         sim
+    }
+
+    /// The source's cells (indices of a centred field).
+    pub fn source_cells(&self) -> &[usize] {
+        &self.source
     }
 
     /// The smoke's centre of mass, m from the box's corner (for tests).
@@ -259,6 +268,36 @@ impl SmokeSimulation {
         }
     }
 
+    /// Runs to `time` (s) on the GPU if the parameters ask for it and it can, otherwise as
+    /// `advance_to` does.
+    pub fn run_to(&mut self, time: f64, progress: impl FnMut(&SmokeSimulation)) {
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if self.params.gpu && self.time < time - 1e-9 {
+            match crate::fluid::gpu::GpuSmoke::new(self, true) {
+                Ok(mut gpu) => {
+                    eprintln!("  smoke: simulating on {}", gpu.adapter);
+                    if let Err(e) = gpu.advance_to(self, time, progress) {
+                        panic!("smoke: the GPU failed during the simulation ({})", e);
+                    }
+                    return;
+                },
+                Err(e) => eprintln!("  smoke: simulating on the CPU, as the GPU can't ({})", e),
+            }
+        }
+        self.advance_to(time, progress);
+    }
+
+    /// Whether there is a GPU to simulate on: a hardware one, or any if `software`.
+    pub fn gpu_available(software: bool) -> bool {
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        return software || crate::gpu::GpuRenderer::hardware().is_ok();
+        #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+        {
+            let _ = software;
+            false
+        }
+    }
+
     /// A field as a voxel grid for the renderer (`Grid`'s order: x fastest, then y, then z).
     fn grid_of(&self, f: &Field<f32>) -> Grid {
         let (nx, ny, nz) = self.params.size;
@@ -340,7 +379,7 @@ impl SmokeSimulation {
             s.time, time, s.steps, s.flow.iterations);
         let Some(dir) = cache else {
             let mut sim = SmokeSimulation::new(params);
-            sim.advance_to(time, report);
+            sim.run_to(time, report);
             return sim;
         };
         use std::hash::{Hash, Hasher};
@@ -360,7 +399,7 @@ impl SmokeSimulation {
             .find_map(|(_, path)| SmokeSimulation::load(params.clone(), path).ok())
             .unwrap_or_else(|| SmokeSimulation::new(params.clone()));
         if sim.time < time - 1e-9 {
-            sim.advance_to(time, report);
+            sim.run_to(time, report);
             let path = dir.join(format!("{}{:012}.state", prefix, wanted));
             if let Err(e) = sim.save(&path) {
                 eprintln!("  smoke: couldn't cache the simulation in {}: {}", path.display(), e);

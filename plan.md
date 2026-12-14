@@ -4091,7 +4091,18 @@ renderer as media or surfaces.
    21 s. Fields can be stored as f32 (`grid::Value`; the smoke's are, the cumulus keeps f64,
    whose θ of 300 K moves by 1e-5 K a step): half the memory and cache, but no faster on the
    CPU, whose arithmetic is f64 and isn't held up by memory at these sizes. Still to do: the
-   first stage of each trace from the grid's own values rather than interpolated, and the GPU.
+   first stage of each trace from the grid's own values rather than interpolated.
+6. **The smoke on the GPU** (`fluid::gpu`, kernels in `shaders/fluid`): the whole step as
+   compute kernels in f32 over buffers that stay on the device, the projection the CPU's
+   multigrid-preconditioned conjugate gradients for a fixed six iterations, their dot products
+   summed on the device in a fixed order, so only the fastest speed is read back each step.
+   One step agrees with the CPU's to 2e-5 of the velocities, and the plumes stay together for
+   seconds (`test_the_gpus_smoke_is_the_cpus`, `measure_gpu_against_cpu`); plain V-cycles as
+   the solver, tried first, left the potential 1% off, which drained the wind out of the box.
+   `"device"` chooses (`auto`: a hardware GPU if there is one). Measured so far only on
+   lavapipe, a software Vulkan on four cores: 200 ms a step on 64 x 80 x 32 cells against the
+   CPU's 99 ms; a real GPU still to be measured (550 kernels a step, most of them the
+   V-cycles' sweeps of small grids, so launches may cost more there than the arithmetic). The cumulus (periodic across, f64) stays on the CPU.
 
 ### Next
 
@@ -4099,9 +4110,9 @@ renderer as media or surfaces.
    heavier than the air above, flowing downhill and pooling, its saturation and droplets as
    `boundary_layer`'s; the `valley_fog` object's pools then found by simulation rather than
    filled to a level.
-5. **Speed**, the rest: the solver as kernels on the GPU (the
-   projection's sweeps, advection and forces are all stencils). The bar: a 128³ step in well
-   under a second.
+5. **Speed**, the rest: the GPU's step measured on real GPUs, and the bar, a 128³ step in
+   well under a second, checked there; the cumulus's periodic box on the GPU (an FFT, or the
+   same conjugate gradients with wrapped links).
 6. **Water**: a free surface, a level set or FLIP particles (Zhu and Bridson 2005) with the
    cells above the surface open, for water in channels, over weirs and down falls where the
    heightfields of section 24 can't go. A narrow band of FLIP about the surface keeps it
@@ -4109,7 +4120,6 @@ renderer as media or surfaces.
 
 ### Open questions
 
-- Whether smoke and fog simulate on the CPU at scene load (as the cumulus does, cached), or on
-  the GPU when there is one.
+- Smoke simulates on the GPU when there is one, at scene load, cached; fog likely the same.
 - Saved simulations resume identically only if they keep the projection's potential
   (`Flow::potential`), which iterative solves start from.

@@ -460,7 +460,7 @@ impl Layer {
     }
 
     /// The carving of its rivers at direction `d`, if levelled: patch point and carve.
-    fn carve(&self, d: &Vector3<f64>) -> Option<(crate::terrain::channel::Point, &crate::terrain::rivers::Carve)> {
+    pub(crate) fn carve(&self, d: &Vector3<f64>) -> Option<(crate::terrain::channel::Point, &crate::terrain::rivers::Carve)> {
         let carve = self.rivers.as_ref()?.carve.get()?;
         let (x, z) = self.tangent(d)?;
         Some(([x, z], carve))

@@ -1847,14 +1847,23 @@ mod tests {
         // A profile along a line of the scene (`RAYS_PROFILE`: x0,z0,x1,z1): the large-scale
         // surface, the ground before and after rivers' channels are carved, and which patch counts most.
         if let Some(v) = std::env::var("RAYS_PROFILE").ok().map(|s| s.split(',').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<f64>>()) {
-            for k in 0..=60 {
-                let u = k as f64 / 60.;
+            let steps = std::env::var("RAYS_PROFILE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+            for k in 0..=steps {
+                let u = k as f64 / steps as f64;
                 let (x, z) = (v[0] + (v[2] - v[0]) * u, v[1] + (v[3] - v[1]) * u);
                 let (d, _) = frame.on_planet(&Vector3::new(x, 0., z));
                 let slope = relief.slope(&d);
                 println!("  profile [{:.0}, {:.0}]: base {:.1}, uncarved {:.1}, carved {:.1}, river {:?}",
                     x, z, relief.base(&d), relief.uncarved(&d, &slope, local), relief.height(&d, &slope, local),
                     relief.river_at(&d).map(|r| (r.0.half.round(), r.0.discharge.round())));
+                let g = relief.uncarved(&d, &slope, local);
+                for (w, l) in scenery::shares(&relief.layers, &d) {
+                    let Some((q, carve)) = l.carve(&d) else { continue };
+                    println!("      {:.0} m layer: share {:.2}, cut {:.1}, water {:?}, level {:?}, channel {:?}", l.spacing, w, g - carve.carved(q, g, local),
+                        carve.water_at(q).map(|r| (r.0.half.round(), r.0.discharge.round())),
+                        carve.level(q, p.min_river_width).map(|v| (v.0 * 10.).round() / 10.),
+                        carve.channel(q).map(|c| ((c.0 * 10.).round() / 10., c.1.round(), c.3.round())));
+                }
             }
         }
         for seam in relief.river_seams(local, p.min_river_width) {

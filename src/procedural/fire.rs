@@ -777,6 +777,80 @@ pub(crate) mod look {
     /// height, its width, centreline excess and rise against Heskestad's plume, and how much a
     /// probe on its axis wanders, for whether it puffs. `RAYS_FIRE_SUBGRID` sets the share of
     /// the mixing below the grid (`CombustionParams::subgrid`).
+    /// The simulated fire of `RAYS_FIRE_SCENE` at its `time` (cached as the fire's is), level by
+    /// level: the heat released, the soot's glow (relative), the hottest gas, the fastest rise and
+    /// the fuel, for where the flames are and how they rise.
+    #[test]
+    #[ignore]
+    fn profile_of_a_scene() {
+        use crate::procedural::combustion::{soot_emission, Combustion, AMBIENT};
+        let path = std::env::var("RAYS_FIRE_SCENE").unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let geometries = crate::scenefile::GeometryLibrary::new(doc["geometries"].as_object().cloned().unwrap_or_default());
+        let o = doc["objects"].as_array().unwrap().iter().find(|o| o["type"] == "fire").unwrap();
+        let fire = fire_in(o, &geometries);
+        let p = fire.combustion();
+        let mut sim = Combustion::cached(p.clone(), SETTLE + fire.time.max(0.), fire.cache.as_deref());
+        let (nx, ny, nz) = p.size;
+        let h = p.cell;
+        // With `RAYS_FIRE_CONTINUE` (s), the state is carried on that long with the settings in
+        // `RAYS_FIRE_PARAMS` changed, and the heights below which half and nine tenths of the
+        // heat is released and of the soot's glow lies, averaged over the last half, printed.
+        if let Ok(more) = std::env::var("RAYS_FIRE_CONTINUE") {
+            let more: f64 = more.parse().unwrap();
+            if let Ok(j) = std::env::var("RAYS_FIRE_PARAMS") {
+                let o: serde_json::Value = serde_json::from_str(&j).unwrap();
+                let q = &mut sim.params;
+                let num = |k: &str, d: f64| o[k].as_f64().unwrap_or(d);
+                (q.burn_rate, q.vorticity, q.subgrid, q.ignition) = (num("burn_rate", q.burn_rate), num("vorticity", q.vorticity), num("subgrid", q.subgrid), num("ignition", q.ignition));
+                (q.stoichiometry, q.heat, q.buoyancy) = (num("stoichiometry", q.stoichiometry), num("heat", q.heat), num("buoyancy", q.buoyancy));
+                (q.soot_formation, q.soot_oxidation) = (num("soot_formation", q.soot_formation), num("soot_oxidation", q.soot_oxidation));
+                println!("changed: {}", j);
+            }
+            let start = sim.time;
+            let (mut heat, mut glow) = (vec![0.; ny], vec![0.; ny]);
+            let mut power = 0.;
+            while sim.time < start + more - 1e-9 {
+                sim.advance_to(sim.time + 0.05);
+                if sim.time < start + 0.5 * more {
+                    continue;
+                }
+                let q = sim.heat_release();
+                for j in 0..ny {
+                    heat[j] += (0..nx * nz).map(|m| q[m % nx + nx * (j + ny * (m / nx))] as f64).sum::<f64>();
+                    glow[j] += (j * nx * nz..(j + 1) * nx * nz).map(|n| sim.soot.data[n].max(0.) * soot_emission(AMBIENT + sim.heat.data[n].max(0.))).sum::<f64>();
+                }
+                power += 1.;
+            }
+            let below = |v: &[f64], share: f64| {
+                let total: f64 = v.iter().sum();
+                let mut sum = 0.;
+                (v.iter().position(|x| { sum += x; sum >= share * total }).unwrap_or(ny) as f64 + 0.5) * h
+            };
+            println!("heat {:.1} kW: half below {:.3} m, 0.9 below {:.3} m; glow half below {:.3} m, 0.9 below {:.3} m",
+                heat.iter().sum::<f64>() * h * h * h / 1e3 / power, below(&heat, 0.5), below(&heat, 0.9), below(&glow, 0.5), below(&glow, 0.9));
+            return;
+        }
+        let q = sim.heat_release();
+        println!("{} x {} x {} cells of {:.2} cm, {:.1} kW", nx, ny, nz, 100. * h, q.iter().map(|q| *q as f64).sum::<f64>() * h * h * h / 1e3);
+        println!("height m   heat kW   glow   hottest K   rise m/s   fuel");
+        let slab = nx * nz;
+        let glow_total: f64 = (0..nx * ny * nz).map(|n| sim.soot.data[n].max(0.) * soot_emission(AMBIENT + sim.heat.data[n].max(0.))).sum();
+        for j in (0..ny).step_by(2) {
+            let cells = j * slab..(j + 1) * slab;
+            // The heat release is laid out as the render's grids are: x, then y, then z.
+            let heat: f64 = (0..nx * nz).map(|m| q[m % nx + nx * (j + ny * (m / nx))] as f64).sum::<f64>() * h * h * h / 1e3;
+            let glow: f64 = cells.clone().map(|n| sim.soot.data[n].max(0.) * soot_emission(AMBIENT + sim.heat.data[n].max(0.))).sum::<f64>() / glow_total;
+            let hottest = cells.clone().map(|n| AMBIENT + sim.heat.data[n]).fold(0., f64::max);
+            let rise = cells.clone().map(|n| sim.v.data[n]).fold(f64::MIN, f64::max);
+            let fuel: f64 = cells.map(|n| sim.fuel.data[n].max(0.)).sum::<f64>() / slab as f64;
+            println!("{:8.3} {:9.2} {:6.3} {:11.0} {:10.2} {:8.4}", (j as f64 + 0.5) * h, heat, glow, hottest, rise, fuel);
+            if (j as f64) * h > 1.5 {
+                break;
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn plume_of_a_scene() {

@@ -415,13 +415,7 @@ pub fn flame_bands(lambda: f64) -> f64 {
 /// smoke on the simulation's own grid, g/m³ (`Fire::simulate`).
 pub type Simulated = (BBox, [usize; 3], Vec<f32>, Vec<f32>, ([usize; 3], Vec<f32>), f64, Vec<f32>);
 
-/// Smoke's extinction per gram in a cubic metre, m²/g, and its single-scattering albedo, for
-/// the smoke of flaming fires (G. W. Mulholland and C. Croarkin, "Specific extinction
-/// coefficient of flame generated smoke", Fire and Materials 24, 2000: 8.7 m²/g at 633 nm;
-/// albedos of 0.2 to 0.4, wood's smoke browner than plastics'), its forward scattering that of
-/// soot's aggregates.
-const SMOKE_EXTINCTION: f64 = 8.7;
-const SMOKE_ALBEDO: [f64; 3] = [0.32, 0.28, 0.24];
+/// Smoke's forward scattering (its extinction and albedo are its fuel's, `Burns`).
 const SMOKE_G: f64 = 0.6;
 
 /// How far the synthesised sub-grid eddies displace the flames, in units of their size
@@ -488,7 +482,7 @@ fn fire_in(o: &serde_json::Value, geometries: &crate::scenefile::GeometryLibrary
 /// What a fuel shape `span` m across is, from the scene file: `"wood"` (the default),
 /// `"paraffin"` (soaked in it, burning as a pool its size does), or `{"burning_rate" (kg/(m² s)),
 /// "heat_of_gasification" (J/kg), "heat_of_combustion" (J/kg), "surface_temperature" (K),
-/// "smoke_yield"}`, wood's where not given.
+/// "smoke_yield", "smoke_extinction" (m²/g), "smoke_albedo" (a colour)}`, wood's where not given.
 fn burns_of(o: &serde_json::Value, span: f64) -> crate::procedural::combustion::Burns {
     use crate::procedural::combustion::Burns;
     use crate::scenefile::SceneFile;
@@ -505,6 +499,14 @@ fn burns_of(o: &serde_json::Value, span: f64) -> crate::procedural::combustion::
                 heat_of_combustion: num("heat_of_combustion", w.heat_of_combustion).max(1e5),
                 surface_temperature: num("surface_temperature", w.surface_temperature).max(300.),
                 smoke_yield: num("smoke_yield", w.smoke_yield).clamp(0., 1.),
+                smoke_extinction: num("smoke_extinction", w.smoke_extinction).max(0.),
+                smoke_albedo: match o["smoke_albedo"].as_array() {
+                    Some(a) if a.len() == 3 => [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(w.smoke_albedo[i]).clamp(0., 1.)),
+                    _ => match o["smoke_albedo"].as_f64() {
+                        Some(x) => [x.clamp(0., 1.); 3],
+                        None => w.smoke_albedo,
+                    },
+                },
             }
         },
         _ => panic!("A fire's \"fuel_type\" is \"wood\", \"paraffin\" or an object of its numbers, not {}", o),
@@ -630,8 +632,9 @@ impl Fire {
         let mut objects = vec![crate::volume::create_medium(volume, scattering)];
         if let (Some(smoke), Some((m, _))) = (smoke, glow_size) {
             if smoke.iter().any(|x| *x > 0.) {
-                let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, grid(m, smoke), SMOKE_EXTINCTION));
-                let [r, g, b] = SMOKE_ALBEDO;
+                let burns = self.combustion().burns;
+                let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, grid(m, smoke), burns.smoke_extinction));
+                let [r, g, b] = burns.smoke_albedo;
                 let scattering = crate::scenefile::SceneFile::parse_scattering(&serde_json::json!({"albedo": [r, g, b]}), SMOKE_G);
                 objects.push(crate::volume::create_medium(crate::volume::Volume::new(bounds, density), scattering));
             }
@@ -670,6 +673,8 @@ mod tests {
         assert!(p.full_flux() < 1.1 * Burns::wood().full_flux());
         let c = burns_of(&serde_json::json!({"smoke_yield": 0.1}), 0.4);
         assert_eq!(Burns { smoke_yield: 0.1, ..Burns::wood() }, c);
+        let c = burns_of(&serde_json::json!({"smoke_albedo": 0.5, "smoke_extinction": 3}), 0.4);
+        assert_eq!(Burns { smoke_albedo: [0.5; 3], smoke_extinction: 3., ..Burns::wood() }, c);
     }
 
     #[test]

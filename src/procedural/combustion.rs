@@ -110,7 +110,9 @@ const STEFAN_BOLTZMANN: f64 = 5.670e-8;
 /// What a solid fuel's surface is, as it burns: how fast it gives off fuel flaming in full,
 /// kg/(m² s); the heat that gasifies it, J/kg, so that it gasifies as fast as the heat reaching
 /// it allows (Drysdale ch. 5), up to that rate; the heat its fuel releases burning, J/kg; its
-/// temperature as it burns, K; and the share of its mass burned that leaves the flames as smoke.
+/// temperature as it burns, K; the share of its mass burned that leaves the flames as smoke;
+/// and that smoke's extinction per gram in a cubic metre, m²/g, and single-scattering albedo,
+/// which only the render reads (`Fire::objects`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Burns {
     pub burning_rate: f64,
@@ -118,6 +120,8 @@ pub struct Burns {
     pub heat_of_combustion: f64,
     pub surface_temperature: f64,
     pub smoke_yield: f64,
+    pub smoke_extinction: f64,
+    pub smoke_albedo: [f64; 3],
 }
 
 impl Burns {
@@ -130,19 +134,35 @@ impl Burns {
     /// char: a surface as hot as that took almost all of a thin flame's heat back, and lit only
     /// a ball's top. Its own flames don't keep a lone piece burning on its sides (Drysdale: a
     /// single slab of wood goes out without heat from outside it), so a ball burns on top.
+    ///
+    /// Its smoke is a wood fire's, not a lab flame's soot: most of it organic aerosol from the
+    /// wood's pyrolysis, which scatters far more than it absorbs, with the soot in it greying
+    /// it. Smoke from fires of biomass, measured fresh, extinguishes about 4 to 5 m²/g in the
+    /// visible and has a single-scattering albedo of 0.7 to 0.9, lowest where flaming dominates
+    /// and falling towards the blue (brown carbon) (J. S. Reid, R. Koppmann, T. F. Eck and
+    /// D. P. Eleuterio, "A review of biomass burning emissions part II: intensive physical
+    /// properties of biomass burning particles", Atmospheric Chemistry and Physics 5, 2005):
+    /// 4.5 m²/g and 0.78, 0.74, 0.68.
     pub fn wood() -> Burns {
-        Burns { burning_rate: 0.010, heat_of_gasification: 1.8e6, heat_of_combustion: 12.4e6, surface_temperature: 620., smoke_yield: 0.015 }
+        Burns {
+            burning_rate: 0.010, heat_of_gasification: 1.8e6, heat_of_combustion: 12.4e6, surface_temperature: 620.,
+            smoke_yield: 0.015, smoke_extinction: 4.5, smoke_albedo: [0.78, 0.74, 0.68],
+        }
     }
 
     /// A surface soaked in paraffin (kerosene), as a pool of it `diameter` m across burns:
     /// Babrauskas's m∞ (1 - e^(-kβ D)), 0.039 kg/(m² s) and 3.5 /m, gasified by 0.67 MJ/kg and
     /// releasing 43.2 MJ/kg (V. Babrauskas, "Estimating large pool fire burning rates", Fire
     /// Technology 19, 1983); its surface at about its boiling point, 450 K; and sooty, 0.042 of
-    /// it smoke (Tewarson). Its flames give back enough heat to keep it burning all over.
+    /// it smoke (Tewarson), soot black as a lab flame's: 8.7 m²/g at 633 nm (G. W. Mulholland
+    /// and C. Croarkin, "Specific extinction coefficient of flame generated smoke", Fire and
+    /// Materials 24, 2000) and an albedo of 0.2 to 0.4. Its flames give back enough heat to keep
+    /// it burning all over.
     pub fn paraffin(diameter: f64) -> Burns {
         Burns {
             burning_rate: 0.039 * (1. - (-3.5 * diameter.max(0.)).exp()),
             heat_of_gasification: 0.67e6, heat_of_combustion: 43.2e6, surface_temperature: 450., smoke_yield: 0.042,
+            smoke_extinction: 8.7, smoke_albedo: [0.3, 0.27, 0.24],
         }
     }
 
@@ -2164,7 +2184,7 @@ mod tests {
         // ratio, not either alone, is how dark the smoke over the flames is.
         let mut dark = 0.;
         // The soot's glow-weighted temperature, and the smoke's thickest optical depth across
-        // the plume at 0.5 m (along x, at 8.7 m²/g).
+        // the plume at 0.5 m (along x, at the fuel's extinction per gram).
         let (mut glowing, mut thickest) = (0., 0.);
         for k in 0..=10 {
             match &cache {
@@ -2207,7 +2227,7 @@ mod tests {
             }).sum();
             glowing += weighted / glow.max(1e-30) / 11.;
             let j = (0.5 / h) as usize;
-            thickest += (0..nz).map(|kk| (0..nx).map(|i| sim.smoke.data[i + nx * (kk + nz * j)].max(0.)).sum::<f64>() * h * 8.7)
+            thickest += (0..nz).map(|kk| (0..nx).map(|i| sim.smoke.data[i + nx * (kk + nz * j)].max(0.)).sum::<f64>() * h * sim.params.burns.smoke_extinction)
                 .fold(0., f64::max) / 11.;
             println!("t {:.2}: 90% of the light below {:.3} m, light {:.3e}", sim.time, (j as f64 + 0.5) * h, total * h * h * h);
         }

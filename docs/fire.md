@@ -233,12 +233,17 @@ the SFPE Handbook). So the simulation carries the smoke as a field of its own (`
 g per m³ of gas at ambient temperature, carried by mass as the gases are), made as the fuel
 burns, by the heat released over wood's effective heat of combustion, 12.4 MJ/kg, times the
 yield (`Burns::smoke_yield`), and never burned: it rises with the plume and thins as air mixes in. It is
-drawn as a medium of its own that scatters, 8.7 m² of extinction per gram (Mulholland and
-Croarkin's for flaming fires' smoke) with an albedo of 0.3, brownish, and Henyey-Greenstein's g
-of 0.6, only where the gas has cooled below 900 K (faded out from 600 K): within the flames the
+drawn as a medium of its own that scatters, by its fuel's optics (`Burns::smoke_extinction`,
+`smoke_albedo`): a wood fire's 4.5 m² of extinction per gram with an albedo of about 0.75,
+falling towards the blue (fresh biomass smoke as Reid et al. reviewed it, 2005: mostly organic
+aerosol from the wood's pyrolysis, greyed by its soot), paraffin's 8.7 m²/g and 0.3 (Mulholland
+and Croarkin's for flaming fires' soot), and Henyey-Greenstein's g of 0.6, only where the gas has cooled below 900 K (faded out from 600 K): within the flames the
 soot it will leave as is already drawn by the soot's glowing field, and drawn there too it
-scattered the flames' light in speckles. Against a pale background the campfire's plume is a
-light grey haze, as a well burning wood fire's is.
+scattered the flames' light in speckles. Lab flames' soot (8.7 m²/g and 0.3, which the
+campfire's smoke first took) drew it as dark smoke once the transport stopped losing it: 2.1
+optical depths across the plume at 0.5 m on the 2 cm grid, about twice what Heskestad's
+entrainment gives a 50 kW fire there, since the plume still mixes in too little air at that
+grid, and black. With wood's own it is 1.1 across, pale grey.
 
 ### Procedural
 

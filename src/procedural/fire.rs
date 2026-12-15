@@ -831,6 +831,27 @@ pub(crate) mod look {
             };
             println!("heat {:.1} kW: half below {:.3} m, 0.9 below {:.3} m; glow half below {:.3} m, 0.9 below {:.3} m",
                 heat.iter().sum::<f64>() * h * h * h / 1e3 / power, below(&heat, 0.5), below(&heat, 0.9), below(&glow, 0.5), below(&glow, 0.9));
+        }
+        // What the render's soot is: the volume fraction its scaling (`soot_fraction`, so it
+        // radiates the fire's `radiant_fraction` of the heat) makes of the simulation's soot.
+        let scale = sim.soot_fraction(fire.radiant_fraction);
+        let cells = nx * ny * nz;
+        let (mut weight, mut weighted_t, mut weighted_fv) = (0., 0., 0.);
+        let mut peak: f64 = 0.;
+        for n in 0..cells {
+            let t = AMBIENT + sim.heat.data[n].max(0.);
+            let fv = sim.soot.data[n].max(0.) * scale;
+            let w = fv * soot_emission(t);
+            weight += w;
+            weighted_t += w * t;
+            weighted_fv += w * fv;
+            peak = peak.max(fv);
+        }
+        // The soot's optical depth across the flames at their brightest level.
+        let thickest = (0..ny).map(|j| (0..nz).map(|k| (0..nx).map(|i| sim.soot.data[i + nx * (k + nz * j)].max(0.) * scale).sum::<f64>() * h * soot_absorption(1.)).fold(0., f64::max)).fold(0., f64::max);
+        println!("soot: {:.3e} of volume per unit; peak {:.2} ppm, glow-weighted {:.2} ppm at {:.0} K (glow-weighted); thickest across {:.2}",
+            scale, peak * 1e6, weighted_fv / weight.max(1e-300) * 1e6, weighted_t / weight.max(1e-300), thickest);
+        if std::env::var("RAYS_FIRE_CONTINUE").is_ok() {
             return;
         }
         let q = sim.heat_release();

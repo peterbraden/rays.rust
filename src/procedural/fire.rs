@@ -848,6 +848,26 @@ pub(crate) mod look {
         println!("soot: {:.3e} of volume per unit; peak {:.2} ppm, glow-weighted {:.2} ppm at {:.0} K (glow-weighted); thickest across {:.2}",
             scale, peak * 1e6, weighted_fv / weight.max(1e-300) * 1e6, weighted_t / weight.max(1e-300), thickest);
         println!("the glowing soot's cells average {:.0} K (glow-weighted)", mean_t / held.max(1e-300));
+        // How sharp the flames' edges are: the soot's glow along x through its brightest cell,
+        // and how many cells it takes to fall from 90% to 10% of its peak on either side.
+        let glow_at = |n: usize| sim.soot.data[n].max(0.) * soot_emission(hot[n]);
+        let brightest = (0..cells).max_by(|a, b| glow_at(*a).total_cmp(&glow_at(*b))).unwrap();
+        let (j, k) = (brightest / (nx * nz), (brightest % (nx * nz)) / nx);
+        let line: Vec<f64> = (0..nx).map(|i| glow_at(i + nx * (k + nz * j))).collect();
+        let peak_i = brightest % nx;
+        let top = line[peak_i];
+        let fall = |step: i64| {
+            let (mut i, mut at90, mut at10) = (peak_i as i64, None, None);
+            while i >= 0 && (i as usize) < nx {
+                let v = line[i as usize] / top;
+                if at90.is_none() && v < 0.9 { at90 = Some(i); }
+                if v < 0.1 { at10 = Some(i); break; }
+                i += step;
+            }
+            match (at90, at10) { (Some(a), Some(b)) => (b - a).abs() as f64, _ => f64::NAN }
+        };
+        println!("glow across at {:.2} m: falls 90% to 10% over {} and {} cells; {}", (j as f64 + 0.5) * h, fall(-1), fall(1),
+            line.iter().map(|v| format!("{:.2}", v / top)).collect::<Vec<_>>().join(" "));
         if std::env::var("RAYS_FIRE_CONTINUE").is_ok() {
             return;
         }

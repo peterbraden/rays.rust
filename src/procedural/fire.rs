@@ -839,9 +839,15 @@ pub(crate) mod look {
         let cells = nx * ny * nz;
         let (mut weight, mut weighted_t, mut weighted_fv) = (0., 0., 0.);
         let mut peak: f64 = 0.;
+        // At the soot's own temperature, its pockets' (`Combustion::soot_temperatures`), and
+        // the cells' mean below.
+        let hot = sim.soot_temperatures();
+        let (mut held, mut mean_t) = (0., 0.);
         for n in 0..cells {
-            let t = AMBIENT + sim.heat.data[n].max(0.);
+            let t = hot[n];
             let fv = sim.soot.data[n].max(0.) * scale;
+            held += fv * soot_emission(t);
+            mean_t += fv * soot_emission(t) * (AMBIENT + sim.heat.data[n].max(0.));
             let w = fv * soot_emission(t);
             weight += w;
             weighted_t += w * t;
@@ -852,6 +858,7 @@ pub(crate) mod look {
         let thickest = (0..ny).map(|j| (0..nz).map(|k| (0..nx).map(|i| sim.soot.data[i + nx * (k + nz * j)].max(0.) * scale).sum::<f64>() * h * soot_absorption(1.)).fold(0., f64::max)).fold(0., f64::max);
         println!("soot: {:.3e} of volume per unit; peak {:.2} ppm, glow-weighted {:.2} ppm at {:.0} K (glow-weighted); thickest across {:.2}",
             scale, peak * 1e6, weighted_fv / weight.max(1e-300) * 1e6, weighted_t / weight.max(1e-300), thickest);
+        println!("the glowing soot's cells average {:.0} K (glow-weighted)", mean_t / held.max(1e-300));
         if std::env::var("RAYS_FIRE_CONTINUE").is_ok() {
             return;
         }

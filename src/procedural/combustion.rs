@@ -1708,15 +1708,15 @@ impl Combustion {
         // The fields are stored level by level (x, then z); the grids are x, then y, then z.
         let mut soot = vec![0f32; nx * ny * nz];
         let mut kelvin = vec![0f32; nx * ny * nz];
-        // The soot glows at its pockets' temperature; drawn fading by the cell's.
+        // The soot glows, and fades where it has cooled, at its pockets' temperature: a cell at
+        // the flame's edge is on average cooler than its soot.
         let hot = self.soot_temperatures();
         for j in 0..ny {
             for k in 0..nz {
                 for i in 0..nx {
                     let n = i + nx * k + slab * j;
                     let g = i + nx * (j + ny * k);
-                    let t = AMBIENT + self.heat.data[n].max(0.);
-                    soot[g] = drawn_soot(self.soot.data[n], t) as f32;
+                    soot[g] = drawn_soot(self.soot.data[n], hot[n]) as f32;
                     kelvin[g] = hot[n] as f32;
                 }
             }
@@ -1884,7 +1884,8 @@ impl Combustion {
             };
             // By B-spline: trilinear reads would crease the fine grid along every cell's faces.
             let t = AMBIENT + self.heat.sample_smooth(&q).max(0.);
-            (drawn_soot(self.soot.sample_smooth(&q), t) as f32, (t + hotter.sample_smooth(&q)).max(AMBIENT) as f32)
+            let hot = (t + hotter.sample_smooth(&q)).max(AMBIENT);
+            (drawn_soot(self.soot.sample_smooth(&q), hot) as f32, hot as f32)
         }).collect();
         let (soot, kelvin) = cells.into_iter().unzip();
         let lo = self.corner();

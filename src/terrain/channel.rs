@@ -196,6 +196,20 @@ pub fn point_cell(domain: &Domain, p: Point) -> usize {
     }
 }
 
+/// A path of cell centres with its staircases taken out: each point but the ends a quarter of
+/// each neighbour and half itself. Routed over four neighbours, a reach running diagonally to
+/// the grid is a staircase of single cells, and a channel begun on it kept its right angles
+/// until its bends grew (a channel begun late in the run, or on a reach found again, never
+/// lost them).
+fn straighten(points: &[Point]) -> Vec<Point> {
+    let mut out = points.to_vec();
+    for k in 1..points.len().saturating_sub(1) {
+        let (a, b, c) = (points[k - 1], points[k], points[k + 1]);
+        out[k] = [(a[0] + 2. * b[0] + c[0]) / 4., (a[1] + 2. * b[1] + c[1]) / 4.];
+    }
+    out
+}
+
 /// Resample a polyline at `spacing`, keeping its ends.
 fn resample(points: &[Point], spacing: f64) -> Vec<Point> {
     let length: f64 = points.windows(2).map(|w| dist(w[0], w[1])).sum();
@@ -356,7 +370,7 @@ impl Rivers {
                     None => {
                         let mut rng = Pcg32::new(seed ^ 0x6d65_616e, (end as u64) << 20 ^ time.to_bits());
                         let line: Vec<Point> = path.iter().map(|&i| cell_point(domain, i)).collect();
-                        let mut points = resample(&line, width);
+                        let mut points = resample(&straighten(&line), width);
                         let last = points.len() - 1;
                         for (k, q) in points.iter_mut().enumerate() {
                             if k == 0 || k == last { continue; }
@@ -569,5 +583,15 @@ mod tests {
         assert_eq!(*r.last().unwrap(), [1000., 1000.]);
         assert_eq!(r.len(), 21);
         for w in r.windows(2) { assert!((dist(w[0], w[1]) - 100.).abs() < 1e-6 || dist(w[0], w[1]) < 100.); }
+    }
+
+    #[test]
+    fn test_a_staircase_is_straightened() {
+        // A cell east, a cell north, in turn: straightened, a line 45° to the grid, a quarter
+        // cell off the diagonal through its corners (its centre line), its ends kept.
+        let line: Vec<Point> = (0..20).map(|k| [((k + 1) / 2) as f64 * 500., (k / 2) as f64 * 500.]).collect();
+        let s = straighten(&line);
+        assert_eq!((s[0], s[19]), (line[0], line[19]));
+        for q in &s[1..19] { assert!((q[0] - q[1] - 250.).abs() < 1e-9, "{:?}", q); }
     }
 }

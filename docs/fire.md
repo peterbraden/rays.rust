@@ -82,20 +82,30 @@ ignored test, measures the height below which 90% of the light lies, averaged ov
 0.23 m at 1 cm and 0.25 m at 2 cm), but it draws them as a smooth wall of flame, without 1 cm's
 separate tongues and dark gaps between them.
 
-How much soot there is is set by the heat it radiates, not by its rate of formation: a grid
-resolves the thin fuel-rich layers where soot forms only so far, and the soot it makes grows
-steeply finer (on cells twice as coarse it took 9.2 times the formation for the same light, and
-a fire on 4 cm cells 84 times). So the simulation keeps, averaged over the last second, the
-heat released and what its soot would radiate at a volume fraction of 1 for its relative 1
+The soot glows, forms and burns at the temperature of the pockets of gas it is in, not its cell's
+mean (`Combustion::soot_temperatures`, `CombustionParams::subgrid_temperature`): a cell at the
+flame's edge holds hot burning pockets beside cool air. Each cell's mixture fraction Z, the share of
+its gas that came from the fuel, (s f - o + 1) / (s + 1), has a presumed β distribution whose
+variance is the larger of the resolved gradient's across the cell, Δ²|∇Z|²/12, and what unburned
+fuel and oxygen side by side say of the mixing; each pocket is at its Burke-Schumann temperature,
+scaled so their mean is the cell's, and the soot lies in the rich pockets hot enough to form it
+(Peters, "Turbulent Combustion", ch. 3). On the campfire's 2 cm cells the glowing soot is at about
+1,850 K in cells averaging about 860 K; at the cells' mean it glowed at about 1,400 K, dim and red,
+under a dark haze. The drawn soot fades out below 700 to 1,000 K by the same temperature.
+
+The soot radiates its heat: each fuel's soot has a volume fraction for the simulation's relative 1
+(`Burns::soot_volume`, `"soot_volume"` in a `"fuel_type"`), and at it the soot's thermal emission
 (4 κ_P σ T⁴, the Planck mean of soot's c f_v / λ being 3.83 c f_v T / C₂, Modest ch. 11;
-`soot_emission`), and the soot is drawn at the volume fraction that radiates `"radiant_fraction"`
-of the heat, 0.25 by default (measured radiant fractions of sooty fires this size are 0.2 to
-0.4, Tewarson in the SFPE Handbook; `Combustion::soot_fraction`). Calibrated by formation, the
-campfire's soot radiated 1.7 times its heat on 1 cm cells and 10 to 19 times on 2 cm, a ball's
-200 to 1200 times: peaks of 10⁻⁵ to 10⁻³ by volume, opaque, where a wood fire's are below 10⁻⁶.
-Now its peaks are about 10⁻⁶ on 1 and 2 cm cells: the flames are about as bright as they were (an
-opaque flame shows only its surface) and translucent, without the old sparkle of a few dense
-hot cells. Counted as if thin, it is a little more than what escapes a thick flame.
+`soot_emission`) is taken from its cell's heat each step, so the share of the heat radiated is the
+simulation's own (`Combustion::radiated_share`, printed by `profile_of_a_scene`), as are the
+flames' temperatures. Wood's 5 × 10⁻⁸ makes the campfire radiate 0.33 of its heat on 2 cm cells and
+0.27 on 4 cm (measured fires this size give off 0.2 to 0.4, Tewarson in the SFPE Handbook): about
+the same on either grid, as the radiation cools the pockets that form soot. Before the soot drew its
+heat from the gas, its formation alone set its light, which changed ninefold for cells twice as
+coarse, so the renderer scaled it to radiate a set share. Its peaks are about 0.1 ppm, below the
+1 ppm measured in wood's flames: at that the grid's soot, smeared over cells far larger than the
+sheets it forms in, radiated the gas down to 1,000 K in a twentieth of a second and put the fire
+out. Counted as if thin; the campfire's flames are, an optical depth of about 0.3 across.
 
 `"detail"` draws the flames that many times finer than the simulation's cells, synthesising the
 turbulence between (`Combustion::detailed_grids`, after Kim, Thürey, James and Gross's wavelet

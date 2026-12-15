@@ -308,7 +308,7 @@ impl Layer {
         let sea = sea(&t, around.map(|l| (&l.domain, &l.sea[..])));
         let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics);
         let fields = crate::terrain::fields::SimFields::with_hydraulics(&t, &water);
-        let rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water, &sea));
+        let mut rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water, &sea));
         let water = map::water_lines(&t, min_river_width);
         let class = (0..t.domain.len()).map(|i| {
             if t.ice[i] >= ICE_FREE { ICE }
@@ -327,6 +327,17 @@ impl Layer {
             Layout::Patch { n, spacing, .. } => (spacing, (0.05 * n as f64 * spacing).max(3. * spacing)),
             Layout::Sphere { n } => (std::f64::consts::FRAC_PI_2 * t.domain.radius / n as f64, 0.),
         };
+        // Its rivers onto the coarser patch's, towards its edge (`Rivers::follow`).
+        if let (Some(r), Some(a), Layout::Patch { n, .. }) = (rivers.as_mut(), around, &t.domain.layout)
+            && let Some(ar) = a.rivers.as_ref() {
+            use crate::terrain::rivers::{patch_dir, patch_point};
+            let half = *n as f64 * spacing / 2.;
+            r.follow(ar,
+                |p| patch_point(&a.domain, &patch_dir(&t.domain, p)),
+                |p| patch_point(&t.domain, &patch_dir(&a.domain, p)),
+                |p| 1. - smoothstep(half - blend, half, p[0].abs().max(p[1].abs())),
+                1.5 * a.spacing);
+        }
         let norm = t.wind.0.hypot(t.wind.1);
         let wind = match &t.domain.layout {
             Layout::Patch { up, east, north, .. } if norm > 0. => {

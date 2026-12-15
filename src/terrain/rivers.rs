@@ -204,7 +204,21 @@ fn sinuosity(s: f64) -> f64 {
 /// 1 + (πa/λ)², for small a), its phase wandering so the bends aren't regular, and the offset
 /// tapering to nothing over a wavelength at each end so courses still meet at their junctions.
 /// (Langbein and Leopold 1966's sine-generated curve is the better shape for large bends.)
-fn bend(nodes: &[Node], seed: u64) -> Vec<Node> {
+fn bend(nodes: &[Node], seed: u64) -> Vec<Node> { bend_wandering(nodes, seed, 0.) }
+
+/// How far a course wanders either way at each wavelength, as a share of it: about 2.5% more
+/// length an octave (by 1 + (πa/λ)²), some 10% over the octaves from a cell to its meanders.
+/// A model choice: enough that a course doesn't run straight from cell to cell.
+const WANDER: f64 = 0.05;
+
+/// As `bend`, and wandering at wavelengths from `longest` (the simulation's cell spacing;
+/// none if 0) halving down to twice its meanders', `WANDER` of each either way, each tapering
+/// to nothing over its wavelength at the course's ends. A course is the simulation's line
+/// from cell centre to cell centre, cut at its corners; a stream too small to meander ran as
+/// straight as a ruler between its cells, along the grid's rows and columns and diagonals,
+/// and showed as grooves cut straight down to its river, hundreds of metres long. (Its valley
+/// isn't straight either: the drawn ground's detail is finer than the cells.)
+fn bend_wandering(nodes: &[Node], seed: u64, longest: f64) -> Vec<Node> {
     if nodes.len() < 3 { return nodes.to_vec(); }
     let mut along = vec![0.];
     for w in nodes.windows(2) { along.push(along.last().unwrap() + dist(w[0].p, w[1].p)); }
@@ -224,7 +238,17 @@ fn bend(nodes: &[Node], seed: u64) -> Vec<Node> {
         let a = lambda / PI * (sinuosity(n.slope) - 1.).sqrt();
         let taper = smoothstep(0., lambda, along[j]) * smoothstep(0., lambda, total - along[j]);
         let wander = 0.8 * (phase / 3.1 + p2).sin() + 0.5 * (phase / 7.3 + p3).sin();
-        let y = a * taper * (phase + p1 + wander).sin() * (1. + 0.3 * (phase / 4.7 + p3).sin());
+        let mut y = a * taper * (phase + p1 + wander).sin() * (1. + 0.3 * (phase / 4.7 + p3).sin());
+        let mut wavelength = longest;
+        let mut octave = 0;
+        while wavelength >= 2. * lambda {
+            let (q1, q2) = (TAU * hash(10 + 2 * octave), TAU * hash(11 + 2 * octave));
+            let x = TAU * along[j] / wavelength;
+            let taper = smoothstep(0., wavelength, along[j]) * smoothstep(0., wavelength, total - along[j]);
+            y += WANDER * wavelength * taper * (x + q1 + 0.7 * (x / 1.7 + q2).sin()).sin();
+            wavelength /= 2.;
+            octave += 1;
+        }
         let (pa, pb) = (nodes[j.saturating_sub(1)].p, nodes[(j + 1).min(nodes.len() - 1)].p);
         let (dx, dz) = (pb[0] - pa[0], pb[1] - pa[1]);
         let len = dx.hypot(dz).max(1e-9);
@@ -247,6 +271,7 @@ fn nearest_on(a: Point, b: Point, q: Point) -> (f64, f64) {
 pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
     if !matches!(t.domain.layout, Layout::Patch { .. }) { return vec![]; }
     let d = &t.domain;
+    let Layout::Patch { spacing, .. } = d.layout else { return vec![] };
     let outlets = t.outlets();
     let node_at = |i: usize, p: Point, meanders: bool| {
         let r = &h.reaches[i];
@@ -257,11 +282,23 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
     let channels = &t.rivers.channels;
     let covered: BTreeMap<usize, usize> = channels.iter().enumerate().flat_map(|(k, c)| c.path.iter().map(move |&i| (i, k))).collect();
     let mut edges: BTreeMap<usize, (usize, Vec<Node>)> = BTreeMap::new();
+    let Layout::Patch { n, .. } = d.layout else { return vec![] };
+    let half = n as f64 * spacing / 2.;
     for (i, &outlet) in outlets.iter().enumerate() {
         let r = t.receiver[i];
-        if !is_river(t, i) || outlet || t.ice[i] >= ICE_FREE || r == i { continue; }
+        // (An inlet, where a river comes in across the patch's edge, `Terrain::inflow`, is an
+        // edge cell but no outlet: its river starts there, at the edge itself, where only the
+        // patch around is drawn and the two rivers meet, `Rivers::follow`. Left out, a
+        // patch's river began a cell or more in, short of meeting its own beyond the edge.)
+        let inlet = outlet && t.inflow.get(i).is_some_and(|&q| q > 0.);
+        if !is_river(t, i) || (outlet && !inlet) || t.ice[i] >= ICE_FREE || r == i { continue; }
         if covered.contains_key(&i) && covered.contains_key(&r) { continue; }
-        edges.insert(i, (r, vec![node_at(i, cell_point(d, i), false), node_at(r, cell_point(d, r), false)]));
+        let mut p = cell_point(d, i);
+        if inlet {
+            let k = if p[0].abs() >= p[1].abs() { 0 } else { 1 };
+            p[k] = half.copysign(p[k]);
+        }
+        edges.insert(i, (r, vec![node_at(i, p, false), node_at(r, cell_point(d, r), false)]));
     }
     for c in channels {
         let nodes = c.points.iter().map(|&p| node_at(point_cell(d, p), p, true)).collect();
@@ -291,7 +328,7 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
     for c in &mut courses {
         let mut n = c.nodes.clone();
         for _ in 0..3 { n = chaikin(&n); }
-        c.nodes = bend(&densify(&n), c.start as u64);
+        c.nodes = bend_wandering(&densify(&n), c.start as u64, spacing);
     }
     // Tributaries that end part way along a meandering channel: end on its line, and join it
     // there.
@@ -984,6 +1021,55 @@ impl Rivers {
         Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, sea, spacing }
     }
 
+    /// Pull the courses onto those of `around`, the rivers of the coarser patch this one is
+    /// blended into, as this patch's share of the surface (`share`, at a patch point) falls
+    /// towards its edge: by one less the share, so where only the coarser patch is drawn its
+    /// river and this one's run together. Each patch's channels are carved by its share
+    /// (`scenery::Relief::height`), but its water is drawn only where it counts most; where
+    /// the two patches' simulations had the same river in different places (their cells five
+    /// times apart, and each course smoothed and meandering of its own), the band showed both
+    /// channels, one dry, and a river meandering in a straight trough beside its own.
+    ///
+    /// A node is pulled onto the nearest point within `reach` metres of a course of
+    /// `around` carrying much the same water (0.4 to 2.5 times its discharge); `to_around` and
+    /// `from_around` take patch points between the two patches. A node with no such partner
+    /// (a tributary joining a river that moves) moves with the nearest that has one, less
+    /// with distance, to nothing `reach` away, so junctions stay joined.
+    pub fn follow(&mut self, around: &Rivers, to_around: impl Fn(Point) -> Option<Point> + Sync,
+        from_around: impl Fn(Point) -> Option<Point> + Sync, share: impl Fn(Point) -> f64 + Sync, reach: f64) {
+        use rayon::prelude::*;
+        let partner = |n: &Node| -> Option<[f64; 2]> {
+            let w = share(n.p);
+            if w >= 1. { return None; }
+            let q = to_around(n.p)?;
+            let mut best: Option<(f64, Point)> = None;
+            for c in &around.courses {
+                for s in c.nodes.windows(2) {
+                    let carried = 0.5 * (s[0].discharge + s[1].discharge);
+                    if !(0.4 * carried..=2.5 * carried).contains(&n.discharge) { continue; }
+                    let (t, r) = nearest_on(s[0].p, s[1].p, q);
+                    if r < reach && best.is_none_or(|b| r < b.0) {
+                        best = Some((r, [s[0].p[0] + (s[1].p[0] - s[0].p[0]) * t, s[0].p[1] + (s[1].p[1] - s[0].p[1]) * t]));
+                    }
+                }
+            }
+            let there = from_around(best?.1)?;
+            Some([(there[0] - n.p[0]) * (1. - w), (there[1] - n.p[1]) * (1. - w)])
+        };
+        let matched: Vec<(Point, [f64; 2])> = self.courses.par_iter()
+            .flat_map_iter(|c| c.nodes.iter().filter_map(|n| partner(n).map(|m| (n.p, m))).collect::<Vec<_>>())
+            .collect();
+        if matched.is_empty() { return; }
+        for c in &mut self.courses {
+            c.nodes.par_iter_mut().for_each(|n| {
+                let Some((r, m)) = matched.iter().map(|(p, m)| (dist(*p, n.p), m)).min_by(|a, b| a.0.total_cmp(&b.0)) else { return };
+                let k = 1. - smoothstep(0., reach, r);
+                n.p = [n.p[0] + k * m[0], n.p[1] + k * m[1]];
+            });
+        }
+        self.skeleton = Skeleton::new(&self.courses);
+    }
+
     /// Level the courses over `ground` (patch point, spacing → height, metres, as drawn),
     /// unless done: each river's level from the ground at its centre and banks, less its
     /// freeboard, never rising downstream (its channel cut through the ground's bumps), but
@@ -1148,6 +1234,23 @@ mod tests {
         assert!(l / 2000. < 1.08, "{}", l / 2000.);
         let channel: Vec<Node> = n.iter().map(|v| Node { meanders: true, ..*v }).collect();
         assert!(bend(&channel, 7).iter().zip(&n).all(|(a, b)| a.p == b.p));
+    }
+
+    #[test]
+    fn test_a_small_stream_wanders_off_the_grid() {
+        // A stream 2 m wide straight from one 750 m cell to the next, sampled every 2 m:
+        // wandering, it leaves the line by tens of metres, keeps its ends, and is no more than
+        // about a tenth longer.
+        let n: Vec<Node> = (0..=375).map(|x| Node { half: 1., slope: 0.05, ..node(x as f64 * 2., 0.) }).collect();
+        let b = bend_wandering(&n, 7, 750.);
+        assert_eq!(b[0].p, [0., 0.]);
+        assert!(dist(b[375].p, [750., 0.]) < 1e-6);
+        let most = b.iter().map(|v| v.p[1].abs()).fold(0., f64::max);
+        assert!(most > 10. && most < 60., "{}", most);
+        let length: f64 = b.windows(2).map(|w| dist(w[0].p, w[1].p)).sum();
+        assert!(length / 750. < 1.15, "{}", length / 750.);
+        // Without a cell spacing, only its own bends.
+        assert!(bend_wandering(&n, 7, 0.).iter().zip(bend(&n, 7)).all(|(a, b)| a.p == b.p));
     }
 
     fn course(start: usize, end: usize, area: f64, points: &[(f64, f64)]) -> Course {

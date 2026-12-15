@@ -1912,6 +1912,25 @@ mod tests {
                 println!("  {:.0} m at scene [{:.0}, {:.0}]: lake level {:?}, ground {:.1} m", length, x.x, x.z, lake.map(|v| (v * 10.).round() / 10.), h);
             }
         }
+        // Each patch's lakes, by size and depth.
+        for l in relief.layers.iter() {
+            let Some(r) = l.rivers.as_ref() else { continue };
+            let Some(b) = r.basins.get() else { continue };
+            // Each lake's size, with the simulation's own lake levels under it (highest, lowest).
+            let mut sizes: Vec<_> = b.sizes().into_iter().enumerate().map(|(i, s)| {
+                let levels: Vec<f64> = b.points(i).iter().filter_map(|&q| r.simulated_lake(q)).collect();
+                (s.0, s.1, s.2, s.3, levels.iter().copied().fold(f64::MIN, f64::max), levels.iter().copied().fold(f64::MAX, f64::min))
+            }).collect();
+            if sizes.is_empty() { continue; }
+            sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let shallow = |d: f64| sizes.iter().filter(|s| s.1 < d).count();
+            println!("The {:.0} m patch's lakes: {} ({} below sea level); area median {:.0} m², largest {:.0} m²; deepest under 2 m: {}, under 5 m: {}",
+                l.spacing, sizes.len(), sizes.iter().filter(|s| s.3 < 0.).count(), sizes[sizes.len() / 2].0, sizes[sizes.len() - 1].0, shallow(2.), shallow(5.));
+            for s in sizes.iter().rev().take(4) {
+                let x = frame.to_scene(&crate::terrain::rivers::patch_dir(&l.domain, s.2), 0.);
+                println!("  {:.0} m², {:.1} m deep, level {:.1} m (the simulation's {:.1} to {:.1} m), at scene [{:.0}, {:.0}]", s.0, s.1, s.3, s.5, s.4, x.x, x.z);
+            }
+        }
         for seam in relief.river_seams(local, p.min_river_width) {
             println!("{}", seam);
             // Where the largest jumps are in the scene, to look at them.

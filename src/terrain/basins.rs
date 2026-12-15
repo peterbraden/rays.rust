@@ -164,9 +164,20 @@ impl Basins {
     /// Drop the lakes any of whose samples `dry` says can hold no lake (a closed basin's,
     /// whose water evaporates: `rivers::Rivers::terminal`), leaving their ground dry.
     pub fn drop_lakes(&mut self, dry: impl Fn(Point) -> bool) {
+        self.retain_lakes(|l, point| !l.iter().any(|&k| dry(point(k))));
+    }
+
+    /// Keep only the lakes some of whose samples `wet` says hold water (`rivers::Rivers::wet`:
+    /// where the simulation itself has a lake), leaving the others' ground dry.
+    pub fn keep_lakes(&mut self, wet: impl Fn(Point) -> bool) {
+        self.retain_lakes(|l, point| l.iter().any(|&k| wet(point(k))));
+    }
+
+    fn retain_lakes(&mut self, keep: impl Fn(&[u32], &dyn Fn(u32) -> Point) -> bool) {
         let n = self.n;
-        let point = |k: u32| [self.origin[0] + (k as usize % n) as f64 * self.step, self.origin[1] + (k as usize / n) as f64 * self.step];
-        let kept: Vec<Vec<u32>> = std::mem::take(&mut self.lakes).into_iter().filter(|l| !l.iter().any(|&k| dry(point(k)))).collect();
+        let (origin, step) = (self.origin, self.step);
+        let point = move |k: u32| [origin[0] + (k as usize % n) as f64 * step, origin[1] + (k as usize / n) as f64 * step];
+        let kept: Vec<Vec<u32>> = std::mem::take(&mut self.lakes).into_iter().filter(|l| keep(l, &point)).collect();
         self.lake = vec![NONE; n * n];
         for (i, l) in kept.iter().enumerate() {
             for &k in l { self.lake[k as usize] = i as u32; }
@@ -202,6 +213,23 @@ impl Basins {
         let (i, j) = (u.round() as i64, v.round() as i64);
         let k = |a: i64, b: i64| (a >= 0 && b >= 0 && a < self.n as i64 && b < self.n as i64).then(|| self.lake[b as usize * self.n + a as usize]).filter(|&l| l != NONE);
         k(i, j).or_else(|| [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)].iter().find_map(|(a, b)| k(i + a, j + b)))
+    }
+
+    /// Each lake's area (m²), greatest depth (m), centre and level (m); for measuring.
+    #[cfg(test)]
+    pub fn sizes(&self) -> Vec<(f64, f64, Point, f64)> {
+        self.lakes.iter().map(|l| {
+            let deepest = l.iter().map(|&k| (self.filled[k as usize] - self.ground[k as usize]) as f64).fold(0., f64::max);
+            let (sx, sz) = l.iter().fold((0., 0.), |(x, z), &k| (x + (k as usize % self.n) as f64, z + (k as usize / self.n) as f64));
+            let c = [self.origin[0] + sx / l.len() as f64 * self.step, self.origin[1] + sz / l.len() as f64 * self.step];
+            (l.len() as f64 * self.step * self.step, deepest, c, self.filled[l[0] as usize] as f64)
+        }).collect()
+    }
+
+    /// The points of a lake's samples, patch coordinates.
+    #[cfg(test)]
+    pub fn points(&self, lake: usize) -> Vec<Point> {
+        self.lakes[lake].iter().map(|&k| [self.origin[0] + (k as usize % self.n) as f64 * self.step, self.origin[1] + (k as usize / self.n) as f64 * self.step]).collect()
     }
 
     /// How many lakes there are (numbered from 0, as `lake_at` names them).
@@ -317,6 +345,16 @@ mod tests {
         assert!(b.lake([-400., 0.]).is_some() && b.lake([400., 0.]).is_some());
         b.drop_lakes(|q| q[0] > 200.);
         assert!(b.lake([-400., 0.]).is_some(), "the other lake stays");
+        assert!(b.lake([400., 0.]).is_none() && b.count() == 1);
+    }
+
+    #[test]
+    fn test_only_lakes_reaching_the_simulations_water_are_kept() {
+        // Two bowls; the simulation holds water only in a cell at the bottom of the left one.
+        let ground = |q: Point| 10. - 8. * (-((q[0] + 400.).powi(2) + q[1] * q[1]) / 40000.).exp() - 8. * (-((q[0] - 400.).powi(2) + q[1] * q[1]) / 40000.).exp();
+        let mut b = Basins::build(1000., 20., 0., ground, |_| true, &[]);
+        b.keep_lakes(|q| (q[0] + 400.).abs() < 50. && q[1].abs() < 50.);
+        assert!(b.lake([-400., 0.]).is_some(), "the simulation's lake stays");
         assert!(b.lake([400., 0.]).is_none() && b.count() == 1);
     }
 

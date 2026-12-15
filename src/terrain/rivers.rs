@@ -1089,6 +1089,15 @@ pub struct Rivers {
     /// to their rims, so lakes there are dropped (`level`). With them the cells lava flowed
     /// over in the run, which drain.
     terminal: std::collections::HashSet<(i64, i64)>,
+    /// The cells where the simulation's own water stands (its routing's filled surface over
+    /// its ground, a lake's), keyed as `terminal`: the drawn ground's basins are lakes only
+    /// where they reach one. The drawn ground has relief no simulation drained (a coarse
+    /// patch's put back from the planet's initial topography, `scenery::Relief::base`, folds
+    /// with valleys a kilometre deep; the synthetic detail below the finest cells), and filled,
+    /// its hollows were lakes: every valley of a fold belt a lake 1000 m deep, a plain strewn
+    /// with ponds.
+    /// The simulation's lake level in each, metres.
+    wet: std::collections::HashMap<(i64, i64), f64>,
     /// The cells that are the sea (`scenery::sea`), keyed as `terminal`: the drawn ground below
     /// sea level drains into them, and fills as lakes elsewhere.
     sea: std::collections::HashSet<(i64, i64)>,
@@ -1139,7 +1148,12 @@ impl Rivers {
         } else { Default::default() };
         let key = |i: usize| { let q = cell_point(&t.domain, i); ((q[0] / spacing).round() as i64, (q[1] / spacing).round() as i64) };
         let sea = if extent > 0. { (0..t.domain.len()).filter(|&i| sea[i]).map(key).collect() } else { Default::default() };
-        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, sea, spacing }
+        let wet = if extent > 0. {
+            let f = crate::terrain::flow::route(&t.domain, &t.surface(), &t.outlets(), &vec![1.; t.domain.len()]);
+            let surface = t.surface();
+            (0..t.domain.len()).filter(|&i| f.filled[i] - surface[i] > LAKE_DEPTH).map(|i| (key(i), f.filled[i])).collect()
+        } else { Default::default() };
+        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(), extent, step, paths, terminal, wet, sea, spacing }
     }
 
     /// Pull the courses onto those of `around`, the rivers of the coarser patch this one is
@@ -1196,6 +1210,13 @@ impl Rivers {
         self.skeleton = Skeleton::new(&self.courses);
     }
 
+    /// The simulation's own lake level in the cell about `q` (patch coordinates), if it has one.
+    #[cfg(test)]
+    pub fn simulated_lake(&self, q: Point) -> Option<f64> {
+        let s = self.spacing;
+        self.wet.get(&((q[0] / s).round() as i64, (q[1] / s).round() as i64)).copied()
+    }
+
     /// Level the courses over `ground` (patch point, spacing → height, metres, as drawn),
     /// unless done: each river's level from the ground at its centre and banks, less its
     /// freeboard, never rising downstream (its channel cut through the ground's bumps), but
@@ -1242,7 +1263,9 @@ impl Rivers {
                 (-1..=1).any(|a| (-1..=1).any(|b| self.sea.contains(&(i + a, j + b))))
             };
             let mut b = crate::terrain::basins::Basins::build(self.extent, self.step, 8. * self.step, |q| ground(q, self.step), sea, &channels);
-            b.drop_lakes(|q| self.terminal.contains(&((q[0] / s).round() as i64, (q[1] / s).round() as i64)));
+            let key = |q: Point| ((q[0] / s).round() as i64, (q[1] / s).round() as i64);
+            b.drop_lakes(|q| self.terminal.contains(&key(q)));
+            b.keep_lakes(|q| self.wet.contains_key(&key(q)));
             b
         });
         // The rivers' levels again, through the lakes the basins hold at the lakes' levels.
@@ -1435,7 +1458,7 @@ mod tests {
 
     fn of_courses(courses: Vec<Course>) -> Rivers {
         Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(),
-            extent: 1000., step: 10., paths: vec![], terminal: Default::default(), sea: Default::default(), spacing: 100. }
+            extent: 1000., step: 10., paths: vec![], terminal: Default::default(), wet: Default::default(), sea: Default::default(), spacing: 100. }
     }
 
     #[test]

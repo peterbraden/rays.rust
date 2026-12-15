@@ -1851,7 +1851,9 @@ pub mod tests {
     }
 
     /// A forest in autumn (`test_an_autumn_forest_agrees_with_the_path_tracer`), seen at
-    /// levels of detail `lod` (a forest's `"lod"`).
+    /// levels of detail `lod` (a forest's `"lod"`). (Its hazels' leaves are the flat ovals its
+    /// tests were measured with; with their own, round and curled, the two integrators agree
+    /// as closely over eight renders, `measure_autumn_cards_against_the_path_tracer`.)
     pub fn autumn_scene(lod: &str) -> Scene {
         SceneFile::from_string(format!(r#"{{
                 "width": 24, "height": 16, "max_depth": 6, "background": [0.4, 0.5, 0.7],
@@ -1866,7 +1868,8 @@ pub mod tests {
                 "objects": [ {{ "type": "plane", "y": 0, "material": "F" }},
                     {{ "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": {lod}, "autumn": 0.6,
                     "area": {{ "min": [-8, -4], "max": [8, 8] }},
-                    "species": [ {{ "species": "hazel", "bark": "B", "leaves": "L", "params": {{ "leaf_fall": 0 }} }} ] }} ]
+                    "species": [ {{ "species": "hazel", "bark": "B", "leaves": "L",
+                        "params": {{ "leaf_fall": 0, "leaf_shape": "oval", "leaf_scale_x": 0.9, "leaf_fold": 0, "leaf_curl": 0 }} }} ] }} ]
             }}"#, lod = lod))
     }
 
@@ -1957,7 +1960,8 @@ pub mod tests {
             "objects": [ { "type": "plane", "y": 0, "material": "F" },
                 { "type": "forest", "seed": 1, "surface": "ground", "spacing": 3, "variants": 2, "lod": { "pixels": 16 },
                 "area": { "min": [-8, -4], "max": [8, 8] },
-                "species": [ { "species": "hazel", "bark": "B", "leaves": "L" } ] } ]
+                "species": [ { "species": "hazel", "bark": "B", "leaves": "L",
+                    "params": { "leaf_shape": "oval", "leaf_scale_x": 0.9, "leaf_fold": 0, "leaf_curl": 0 } } ] } ]
         }"#.to_string())
     }
 
@@ -1970,7 +1974,9 @@ pub mod tests {
     /// without the leaves' stop of the next ray 5% bright, of the shadow rays 11%; with the card's
     /// own normal for its leaves' 2% out. The picture is the path tracer's, tile by tile, to 1.5%: a
     /// render's tiles vary by 0.2-0.6% with its random numbers, and the two differ by at most
-    /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`).
+    /// 0.3% over eight renders of each (`measure_cards_against_the_path_tracer`). (Measured with
+    /// the flat oval leaves `cards_scene` keeps; with the hazel's own, round and curled
+    /// (`catalogue::outlined`), the two differ by at most 0.5% over eight renders.)
     #[test]
     fn test_a_forest_of_cards_agrees_with_the_path_tracer() {
         let s = cards_scene();

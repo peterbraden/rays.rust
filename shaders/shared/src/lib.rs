@@ -31,6 +31,7 @@ pub mod altocumulus;
 pub mod cirrus;
 pub mod clouds;
 pub mod cumulonimbus;
+pub mod leaf;
 pub mod mammatus;
 pub mod media;
 pub mod noise;

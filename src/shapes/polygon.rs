@@ -261,7 +261,7 @@ impl Geometry for Prism {
             if normal.dot(&out_dir) < 0. {
                 v.swap(1, 2);
             }
-            out.push(Prim::Triangle { v, n: None });
+            out.push(Prim::Triangle { v, n: crate::wavefront::flat::TriangleCorners::Flat });
         };
         let mid = (self.low + self.high) / 2.;
         for (a, b) in &self.outline.edges {

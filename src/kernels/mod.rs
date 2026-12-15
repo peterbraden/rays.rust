@@ -32,6 +32,13 @@ const VISIBILITY_SCALE: usize = 8;
 const SAMPLING_WIDTH: usize = 128;
 const SAMPLING_HEIGHT: usize = 64;
 
+/// A flat triangle's own texture coordinates (`Prim::Triangle`'s `uv`) in its shading
+/// record's normals' place: each corner's in its normal's x and y, and n2.w 1 to say they are
+/// there (`pathtrace::leaf_uv`). (n1.w is its face's.)
+fn leaf_uv_slots(uv: &[[f32; 2]; 3]) -> (Vec4, Vec4, Vec4) {
+    (Vec4::new(uv[0][0], uv[0][1], 0., 0.), Vec4::new(uv[1][0], uv[1][1], 0., 0.), Vec4::new(uv[2][0], uv[2][1], 0., 1.))
+}
+
 pub(crate) fn v4(v: &Vector3<f64>, w: f32) -> Vec4 {
     Vec4::new(v.x as f32, v.y as f32, v.z as f32, w)
 }
@@ -664,9 +671,11 @@ impl Buffers {
             match p {
                 Prim::Triangle { v, n } => {
                     g.v0 = v4(&(v[0] - origin), 0.); g.v1 = v4(&(v[1] - origin), 0.); g.v2 = v4(&(v[2] - origin), 0.);
-                    if let Some(n) = n {
+                    if let Some(n) = n.normals() {
                         g.n0 = v4(&n[0], 0.); g.n1 = v4(&n[1], 0.); g.n2 = v4(&n[2], 0.);
                         g.info.w = 1;
+                    } else if let Some(uv) = n.uv() {
+                        (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv);
                     }
                     if let Some((_, c)) = ground {
                         (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
@@ -765,9 +774,11 @@ impl Buffers {
                 if cluster != crate::wavefront::flat::NOT_CARD {
                     g.v0.w = (cluster + 1) as f32;
                 }
-                if let Some(n) = n {
+                if let Some(n) = n.normals() {
                     (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
                     g.info.w = 1;
+                } else if let Some(uv) = n.uv() {
+                    (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv);
                 }
                 // Its face, for a leaf's state (`pathtrace::leaf_face`).
                 g.n1.w = f32::from_bits(p.faces[local]);
@@ -867,6 +878,15 @@ impl Buffers {
                 let g = &mut materials[material_index[m] as usize];
                 g.a = block;
                 g.b = seasons.states.len() as u32;
+            }
+        }
+        // Leaves' textures (`pathtrace::leaf_textured`, `shared::leaf::LeafPattern::load`):
+        // the record's place, plus one, in the material's `pad`.
+        for (m, material) in flat.materials.iter().enumerate() {
+            if let FlatMaterial::Leaf { texture: Some(texture), .. } = material {
+                let block = tables.len() as u32;
+                tables.extend(texture.record());
+                materials[material_index[m] as usize].pad = block + 1;
             }
         }
         // The instances (`pathtrace::instance_record`): each one's map from the kernels' frame
@@ -1843,12 +1863,12 @@ mod analytic_tests {
         let (mut triangles, mut smooth) = (0, 0);
         for (i, p) in own.iter().enumerate() {
             match (p, flat.prim(i as u32)) {
-                (Prim::Triangle { v, n }, Prim::Triangle { v: w, n: m }) => {
+                (Prim::Triangle { v, n, .. }, Prim::Triangle { v: w, n: m, .. }) => {
                     for k in 0..3 {
                         assert!(near(&v[k], &w[k], (v[k] - b.origin).norm()), "{} {:?} {:?}", i, v, w);
                     }
-                    assert_eq!(n.is_some(), m.is_some());
-                    if let (Some(n), Some(m)) = (n, m) {
+                    assert_eq!(n.normals().is_some(), m.normals().is_some());
+                    if let (Some(n), Some(m)) = (n.normals(), m.normals()) {
                         (0..3).for_each(|k| assert!(near(&n[k], &m[k], 0.)));
                         smooth += 1;
                     }
@@ -2039,6 +2059,60 @@ mod analytic_tests {
         eprintln!("{} hits, {} bent by their maps, the kernels' normals at most {:e} rad from the host's", hits, bent, worst);
         assert!(hits > 3000 && bent as f64 > 0.9 * hits as f64, "{} of {} hits bent", bent, hits);
         assert!(worst < 2e-3, "the kernels' normal {} rad from the host's", worst);
+    }
+}
+
+
+/// A textured leaf's place on its leaf, as the kernels find it (`pathtrace::leaf_uv`, from the
+/// coordinates its triangle carries in its normals' place, `leaf_uv_slots`) is the host's
+/// (`Geometry::uv`, through the tree's set to the leaf), for every hit on a tree of compound
+/// leaves.
+#[cfg(test)]
+mod leaf_tests {
+    use super::*;
+    use crate::ray::Ray;
+    use pathtrace::glam::Vec3;
+    use crate::wavefront::flat::{FlatMaterial, FlatScene};
+
+    #[test]
+    fn test_the_kernels_leaf_coordinates_are_the_hosts() {
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 32, "height": 32, "background": [0, 0, 0],
+            "camera": { "location": [0, 0.4, -1], "lookat": [0, 0.4, 0], "up": [0, 1, 0], "angle": 40 },
+            "materials": { "B": { "type": "lambertian", "albedo": [0.3, 0.2, 0.1] },
+                           "L": { "type": "leaf", "species": "kapok" } },
+            "objects": [{ "type": "tree", "species": "kapok", "seed": 3, "bark": "B", "leaves": "L",
+                          "params": { "scale": 0.7, "scale_v": 0, "levels": 1, "leaf_scale": 0.3, "leaves": 5,
+                                      "leaf_shape": "digitate", "leaf_lobes": 7, "leaf_scale_x": 0.3 } }]
+        }"#.to_string());
+        let flat = FlatScene::build(&s).unwrap();
+        assert!(flat.materials.iter().any(|m| matches!(m, FlatMaterial::Leaf { texture: Some(_), .. })));
+        let b = crate::kernels::Buffers::build_at(&s, &flat, &Vector3::zeros()).unwrap();
+        let shader = b.scene(None);
+        let v = |v: Vector3<f64>| Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        let mut rng = crate::geometry::Pcg32::new(5, 1);
+        let (mut hits, mut worst) = (0, 0f64);
+        for _ in 0 .. 4000 {
+            let ro = Vector3::new(0., 0.4, -1.);
+            let target = Vector3::new(rng.next_f64() * 0.8 - 0.4, rng.next_f64() * 0.8, 0.);
+            let r = Ray { ro, rd: (target - ro).normalize() };
+            let (t, prim) = pathtrace::nearest(&shader, v(r.ro), v(r.rd), 0., f32::MAX, false);
+            if prim == u32::MAX { continue }
+            let h = pathtrace::intersect_prim(&shader, prim, v(r.ro), v(r.rd), 0., f32::MAX);
+            let Some(kernels) = pathtrace::leaf_uv(&shader, prim, h) else { continue };
+            let hit = flat.refine(prim, &r, t as f64).unwrap();
+            // (A tree is its bark's object and its leaves'; the face is the host's own hit's, as
+            // the path tracer finds it, since a scene without host materials keeps none.)
+            let host = s.objects.items.iter().find_map(|o| {
+                let own = o.geometry.intersects(&r).filter(|x| (x.dist - hit.dist).abs() < 1e-6)?;
+                o.geometry.uv(&own.point, own.face)
+            }).expect("the host finds the leaf");
+            worst = worst.max((host.x - kernels.x as f64).abs().max((host.y - kernels.y as f64).abs()));
+            hits += 1;
+        }
+        eprintln!("{} leaf hits, the kernels' coordinates at most {:e} from the host's", hits, worst);
+        assert!(hits > 300, "{} leaf hits", hits);
+        assert!(worst < 1e-3, "the kernels' leaf coordinates {} from the host's", worst);
     }
 }
 

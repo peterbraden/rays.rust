@@ -160,6 +160,14 @@ pub struct TreeParams {
     /// 0 to 1: how far leaves turn to face the sky.
     pub leaf_bend: f64,
     pub leaf_shape: LeafShape,
+    /// Lobes of a `Palmate` or a side of a `Lobed` leaf, or leaflets a side of a `Pinnate`
+    /// one; 0 for the shape's own number.
+    pub leaf_lobes: u32,
+    /// How far a leaf folds up along its midrib (as its sides rise per unit across) and curls
+    /// along its length (its tip's rise over its length; negative, it droops): leaves are
+    /// rarely flat. 0 for flat.
+    pub leaf_fold: f64,
+    pub leaf_curl: f64,
     /// Tendency of stems of level 2 and above to turn upwards (or, negative, to droop).
     pub attraction_up: f64,
     /// How far stems meander from their segments, as a fraction of their length.
@@ -212,15 +220,48 @@ pub enum PlantForm {
     Mound,
 }
 
-/// The shape of a leaf.
+/// The shape of a leaf: its outline, `leaf_scale` long and `leaf_scale_x` of that wide (see
+/// `leaf_template`, which draws them). Botanists' terms for leaf outlines, as in Michael G.
+/// Simpson, "Plant Systematics", 3rd ed., Academic Press, 2019, ch. 9 (the Leaf Architecture
+/// Working Group's "Manual of Leaf Architecture", 1999, has the same with drawings).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum LeafShape {
-    /// A flat, pointed oval, `leaf_scale` long and `leaf_scale_x` of that wide.
+    /// A flat, pointed oval in four triangles: cheap, for leaves seen from afar.
     Oval,
     /// A tuft of five needles fanned about the leaf's direction, each `leaf_scale` long and
     /// `leaf_scale_x` of that wide at its base.
     Needles,
+    /// Widest below the middle, tapering to a long point: willow, olive, oleander, bamboo.
+    Lanceolate,
+    /// Egg-shaped, widest below the middle, the tip drawn out (acuminate): beech, hornbeam,
+    /// cherry, magnolia.
+    Ovate,
+    /// Widest at the middle, both ends alike: elliptic, as rhododendron, coffee, laurel.
+    Elliptic,
+    /// Widest beyond the middle, narrowing to the stalk: obovate, as hazel's and alder's.
+    Obovate,
+    /// Round: aspen, redbud, eucalyptus's young leaves.
+    Orbicular,
+    /// Heart-shaped, with rounded lobes either side of the stalk: lime, catalpa, redbud.
+    Cordate,
+    /// Triangular, its base straight across: poplars, birch.
+    Deltoid,
+    /// Palmately lobed, its lobes (`leaf_lobes`, 3 to 7, default 5) radiating from the stalk:
+    /// maples, plane, sweetgum, fig.
+    Palmate,
+    /// Pinnately lobed, rounded lobes (`leaf_lobes` a side, default 5) along the midrib:
+    /// oaks.
+    Lobed,
+    /// A fan, notched at its middle: ginkgo.
+    Fan,
+    /// Compound: leaflets (`leaf_lobes` pairs, default 4, and one at the tip) along a
+    /// stalk, each `leaf_scale_x` as wide as it is long: ash, walnut, rowan, elder, sumac.
+    Pinnate,
+    /// Compound: leaflets (`leaf_lobes`, default 5) radiating from the stalk's end like a
+    /// hand's fingers, the middle ones longest, each `leaf_scale_x` as wide as it is long:
+    /// horse chestnut, kapok, baobab, schefflera.
+    Digitate,
 }
 
 impl Default for TreeParams {
@@ -230,7 +271,7 @@ impl Default for TreeParams {
             ratio: 0.015, ratio_power: 1.2, lobes: 0, lobe_depth: 0., flare: 0.5,
             trunk_scale: 1., trunk_scale_v: 0., base_splits: 0,
             leaves: 25., leaf_scale: 0.15, leaf_scale_x: 0.6, leaf_quality: 1., leaf_scale_v: 0.2,
-            leaf_bend: 0.3, leaf_shape: LeafShape::Oval, attraction_up: 0.5,
+            leaf_bend: 0.3, leaf_shape: LeafShape::Oval, leaf_lobes: 0, leaf_fold: 0., leaf_curl: 0., attraction_up: 0.5,
             wander: 0.035, roughness: 0.15, lean: 0., lean_v: 4., branch_loss: 0.08,
             autumn: 0., autumn_v: 0.5, leaf_fall: 1., dead_branches: 0., dead_leaves: 0.1,
             stems: vec![StemLevel::default(); 4], form: PlantForm::Branching,
@@ -375,6 +416,8 @@ struct Generator<'a> {
     dead_bark: Vec<Arc<SmoothTriangle>>,
     leaves: Vec<Triangle>,
     leaf_info: Vec<LeafInfo>,
+    /// Every leaf's triangles, in its own frame (`leaf_template`).
+    template: Vec<LeafTriangle>,
     /// Phase of the trunk's lobes.
     lobe_phase: f64,
 }
@@ -615,14 +658,16 @@ impl Generator<'_> {
             self.leaf_info.push(LeafInfo { centre: at + frame * Vector3::y() * (0.5 * length), shoot: s.shoot, dead: s.dead });
             return;
         }
-        // A pointed oval: stalk, two pairs of edge points, and tip.
-        let pt = |x: f64, y: f64| at + frame * Vector3::new(x * half_width, y * length, 0.);
-        let base = pt(0., 0.);
-        let (l1, r1) = (pt(-0.9, 0.3), pt(0.9, 0.3));
-        let (l2, r2) = (pt(-0.75, 0.65), pt(0.75, 0.65));
-        let tip = pt(0., 1.);
-        for [a, b, c] in [[base, r1, l1], [l1, r1, r2], [l1, r2, l2], [l2, r2, tip]] {
-            self.leaves.push(Triangle::new(a, b, c));
+        // Its outline (`leaf_template`), folded and curled; each corner's place on the leaf
+        // (or leaflet) its texture coordinates.
+        let (fold, curl) = (p.leaf_fold, p.leaf_curl);
+        let pt = |q: [f64; 2], uv: [f32; 2]| {
+            let rise = fold * (uv[0] as f64).abs() + curl * q[1] * q[1];
+            at + frame * (Vector3::new(q[0], q[1], rise) * length)
+        };
+        for t in &self.template {
+            let [a, b, c] = [0, 1, 2].map(|k| pt(t.p[k], t.uv[k]));
+            self.leaves.push(Triangle::new(a, b, c).with_uv(t.uv));
         }
         self.leaf_info.push(LeafInfo { centre: at + frame * Vector3::y() * (0.5 * length), shoot: s.shoot, dead: s.dead });
     }
@@ -701,6 +746,196 @@ impl Generator<'_> {
     }
 }
 
+/// A triangle of a leaf's outline, in the leaf's own frame in units of its length (its stalk
+/// at the origin, its midrib up y to its tip at y = 1, facing +z), and where each corner is on
+/// its leaf or leaflet: across its midrib (in units of its length, signed, + to the right) and
+/// along it (0 at its stalk, 1 at its tip). These are the leaf texture's coordinates
+/// (`crate::material::leaf::LeafTexture`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeafTriangle {
+    pub p: [[f64; 2]; 3],
+    pub uv: [[f32; 2]; 3],
+}
+
+/// The triangles of a leaf of `shape`, `width` as wide as it is long (a leaflet's, for a
+/// compound leaf), with `lobes` lobes (or leaflet pairs; 0 for the shape's own number).
+///
+/// Each outline is its right half, points from the stalk to the tip, each joined to a point
+/// on the midrib (its anchor): a strip of triangles between the midrib and the edge, which
+/// is a fan where the anchors are one point. The left half mirrors it.
+pub fn leaf_template(shape: LeafShape, width: f64, lobes: u32) -> Vec<LeafTriangle> {
+    use LeafShape::*;
+    // A profile: half-widths (as fractions of the widest) at points along the midrib, the
+    // ones between the stalk and the tip fanned from a point on the midrib `mid` of the way up
+    // (four triangles a side: the leaf's outline in a few, as most leaves are seen).
+    let profile = |f: &dyn Fn(f64) -> f64, ys: &[f64], mid: f64| -> Vec<[f64; 3]> {
+        let last = ys.len() - 1;
+        ys.iter().enumerate().map(|(i, &y)| [0.5 * f(y).max(0.), y, if i == 0 || i == last { y } else { mid }]).collect()
+    };
+    const ALONG: [f64; 5] = [0., 0.2, 0.5, 0.78, 1.];
+    let outline: Vec<[f64; 3]> = match shape {
+        Oval | Needles => {
+            // The four triangles of the original oval: stalk, two pairs of edge points and tip.
+            let w = 0.5 * width;
+            let at = |x: f64, y: f64| [x * w, y];
+            let f = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| LeafTriangle { p: [a, b, c], uv: [a, b, c].map(|q| [q[0] as f32, q[1] as f32]) };
+            let (base, tip) = (at(0., 0.), at(0., 1.));
+            let (l1, r1, l2, r2) = (at(-0.9, 0.3), at(0.9, 0.3), at(-0.75, 0.65), at(0.75, 0.65));
+            return vec![f(base, r1, l1), f(l1, r1, r2), f(l1, r2, l2), f(l2, r2, tip)];
+        },
+        Lanceolate => profile(&|y| (PI * y.powf(0.75)).sin().powf(0.9), &[0., 0.15, 0.4, 0.7, 1.], 0.4),
+        Ovate => profile(&|y| (PI * y.powf(0.62)).sin().powf(0.75), &[0., 0.15, 0.4, 0.72, 1.], 0.45),
+        Elliptic => profile(&|y| (PI * y).sin().powf(0.7), &ALONG, 0.5),
+        Obovate => profile(&|y| (PI * y.powf(1.5)).sin().powf(0.75), &[0., 0.3, 0.6, 0.85, 1.], 0.55),
+        Orbicular => profile(&|y| (1. - (2. * y - 1.).powi(2)).max(0.).powf(0.45), &[0., 0.12, 0.45, 0.82, 1.], 0.5),
+        Deltoid => profile(&|y| if y < 0.2 { (y / 0.2).powf(0.4) } else { (1. - (y - 0.2) / 0.8).powf(0.9) }, &[0., 0.06, 0.2, 0.55, 1.], 0.35),
+        Cordate => {
+            // Rounded lobes either side of the stalk's notch and the blade to the tip, fanned
+            // from a point above the notch.
+            let fan = 0.35;
+            vec![[0., 0., 0.], [0.22, -0.06, fan], [0.47, 0.14, fan], [0.45, 0.48, fan],
+                 [0.22, 0.8, fan], [0., 1., 1.]]
+        },
+        Palmate => {
+            // Lobes radiating from a point just above the stalk, the middle one longest: each a
+            // broad wedge, its sides parallel a little way then closing to a point, between
+            // rounded sinuses reaching less than halfway in (Acer's). Points by angle from the
+            // midrib, from the stalk round to the tip, fanned from that point.
+            let n = if lobes == 0 { 5 } else { lobes.clamp(3, 9) } as usize;
+            let spread = (40. + 16. * n as f64).min(150.).to_radians();
+            let centre = 0.15;
+            let half = (n as f64 - 1.) / 2.;
+            let step = spread / half;
+            let lobe = |k: usize| { let a = (k as f64 - half) / half; (a * spread, 1. - 0.45 * a * a) };
+            let sinus = 0.42;
+            let (outer, outer_r) = lobe(n - 1);
+            let mut polar = vec![(PI, centre), ((outer + 0.75 * step).min(PI - 0.1), 0.3 * outer_r)];
+            for k in (n / 2 .. n).rev() {
+                let (a, r) = lobe(k);
+                // Its outer shoulder, its tip, and (but for the middle lobe, which ends at its
+                // tip) its inner shoulder and the sinus beyond.
+                polar.push((a + 0.28 * step, 0.72 * r));
+                polar.push((a, r));
+                if (k as f64) > half {
+                    polar.push((a - 0.28 * step, 0.72 * r));
+                    polar.push((a - 0.5 * step, sinus * r.min(lobe(k - 1).1)));
+                }
+            }
+            let mut pts: Vec<[f64; 2]> = polar.iter().map(|&(a, r)| [r * a.sin(), centre + r * a.cos()]).collect();
+            // A leaf of an even number of lobes ends at the sinus between the middle two.
+            if let Some(last) = pts.last_mut() { last[0] = 0.; }
+            normalised(&pts, centre)
+        },
+        Lobed => {
+            // Rounded lobes along the midrib, widest beyond its middle (Quercus robur's), each
+            // a bulge of two points between sinuses reaching halfway in; fanned from three
+            // points on the midrib, so the lobes take few triangles.
+            let n = if lobes == 0 { 4 } else { lobes.clamp(2, 9) } as usize;
+            let anchor = |y: f64| [0.25, 0.5, 0.75][((y * 3.) as usize).min(2)];
+            let mut pts = vec![[0., 0., 0.], [0.1, 0.03, 0.25]];
+            let (start, end) = (0.06, 0.9);
+            let d = (end - start) / n as f64;
+            for k in 0 .. n {
+                let y0 = start + d * k as f64;
+                let env = (PI * (0.08 + 0.84 * (y0 + 0.5 * d).powf(1.25))).sin().max(0.3);
+                pts.push([0.46 * env, y0 + 0.3 * d, anchor(y0 + 0.5 * d)]);
+                pts.push([0.48 * env, y0 + 0.75 * d, anchor(y0 + 0.5 * d)]);
+                if k + 1 < n {
+                    pts.push([0.22 * env, y0 + d, anchor(y0 + d)]);
+                }
+            }
+            pts.push([0., 1., 1.]);
+            pts
+        },
+        Fan => {
+            // A narrow wedge from the stalk, spreading to a wavy outer edge notched at the
+            // middle, fanned from a point a third of the way up.
+            let pts = [[0., 0.], [0.05, 0.12], [0.2, 0.32], [0.42, 0.56], [0.5, 0.71], [0.45, 0.86],
+                       [0.3, 0.96], [0.13, 1.], [0.04, 0.96], [0., 0.84]];
+            normalised(&pts, 0.32)
+        },
+        Pinnate => {
+            // Leaflets in opposite pairs along the stalk (its first fifth bare) and one at the
+            // tip, each an oval leaflet of four triangles with its own place on it.
+            let pairs = if lobes == 0 { 4 } else { lobes.clamp(1, 12) } as usize;
+            let len = 1.6 / (pairs as f64 + 2.).sqrt() * 0.75;
+            let leaflet = leaf_template(Oval, width, 0);
+            let mut out = vec![];
+            let mut place = |at: [f64; 2], angle: f64, size: f64| {
+                let (c, s_) = (angle.cos(), angle.sin());
+                for t in &leaflet {
+                    let p = t.p.map(|q| [at[0] + size * (c * q[0] + s_ * q[1]), at[1] + size * (-s_ * q[0] + c * q[1])]);
+                    out.push(LeafTriangle { p, uv: t.uv });
+                }
+            };
+            for k in 0 .. pairs {
+                let y = 0.2 + (1. - len - 0.2) * k as f64 / pairs.max(1) as f64;
+                let size = len * (0.85 + 0.15 * k as f64 / pairs as f64);
+                place([0., y], 1.1, size);
+                place([0., y], -1.1, size);
+            }
+            place([0., 1. - len], 0., len);
+            return out;
+        },
+        Digitate => {
+            // Oval leaflets of four triangles fanned from the end of a stalk a fifth of the
+            // leaf long.
+            let n = if lobes == 0 { 5 } else { lobes.clamp(3, 9) } as usize;
+            let spread = (20. + 14. * n as f64).min(130.).to_radians();
+            let leaflet = leaf_template(Oval, width, 0);
+            let half = (n as f64 - 1.) / 2.;
+            let mut out = vec![];
+            for k in 0 .. n {
+                let a = (k as f64 - half) / half;
+                let (angle, size) = (a * spread, 0.8 * (1. - 0.4 * a * a));
+                let (c, s_) = (angle.cos(), angle.sin());
+                for t in &leaflet {
+                    let p = t.p.map(|q| [size * (c * q[0] + s_ * q[1]), 0.2 + size * (-s_ * q[0] + c * q[1])]);
+                    out.push(LeafTriangle { p, uv: t.uv });
+                }
+            }
+            return out;
+        },
+    };
+    strip(&outline, width)
+}
+
+/// An outline's right half fanned from the point `centre` up its midrib, scaled to a leaf 1
+/// long whose widest is 1 (half-widths 0.5).
+fn normalised(pts: &[[f64; 2]], centre: f64) -> Vec<[f64; 3]> {
+    let (low, high) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), q| (l.min(q[1]), h.max(q[1])));
+    let long = high - low.min(0.);
+    let wide = 2. * pts.iter().map(|q| q[0].abs()).fold(0., f64::max);
+    pts.iter().map(|q| [q[0] / wide, q[1] / long, centre / long]).collect()
+}
+
+/// The triangles between a leaf's right half `outline` (points from stalk to tip, each with
+/// its anchor's height on the midrib, as fractions of the widest) and its midrib, and their
+/// mirror images, `width` as wide as long.
+fn strip(outline: &[[f64; 3]], width: f64) -> Vec<LeafTriangle> {
+    let point = |q: [f64; 2]| LeafTriangle { p: [q; 3], uv: [[q[0] as f32, q[1] as f32]; 3] };
+    let tri = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> Option<LeafTriangle> {
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        (area.abs() > 1e-9).then(|| LeafTriangle {
+            p: [a, b, c],
+            uv: [point(a).uv[0], point(b).uv[0], point(c).uv[0]],
+        })
+    };
+    let mut right = vec![];
+    for w in outline.windows(2) {
+        let (p, q) = ([w[0][0] * width, w[0][1]], [w[1][0] * width, w[1][1]]);
+        let (a, b) = ([0., w[0][2]], [0., w[1][2]]);
+        right.extend(tri(a, p, q));
+        right.extend(tri(a, q, b));
+    }
+    let mirror = |t: &LeafTriangle| LeafTriangle {
+        p: [t.p[0], t.p[2], t.p[1]].map(|q| [-q[0], q[1]]),
+        uv: [t.uv[0], t.uv[2], t.uv[1]].map(|q| [-q[0], q[1]]),
+    };
+    let left: Vec<LeafTriangle> = right.iter().map(mirror).collect();
+    right.into_iter().chain(left).collect()
+}
+
 /// Generate the tree `p` describes, chosen by `seed`, with its base at `origin`.
 pub fn generate(p: &TreeParams, seed: u64, origin: Vector3<f64>) -> TreeMesh {
     if p.form != PlantForm::Branching {
@@ -709,7 +944,7 @@ pub fn generate(p: &TreeParams, seed: u64, origin: Vector3<f64>) -> TreeMesh {
     let mut g = Generator {
         p, rng: Pcg32::new(seed, 0x7ee), season_rng: Pcg32::new(seed, 0x5ea5), noise: PerlinNoise::new(),
         bark: vec![], dead_bark: vec![], leaves: vec![], leaf_info: vec![],
-        lobe_phase: 0.,
+        template: leaf_template(p.leaf_shape, p.leaf_scale_x, p.leaf_lobes), lobe_phase: 0.,
     };
     g.lobe_phase = g.uniform() * 2. * PI;
     let scale = g.vary(p.scale, p.scale_v).max(0.);
@@ -729,7 +964,7 @@ impl Generator<'_> {
     /// fallen.
     fn finish(mut self, origin: Vector3<f64>) -> TreeMesh {
         let p = self.p;
-        let per_leaf = if p.leaf_shape == LeafShape::Needles { 5 } else { 4 };
+        let per_leaf = if p.leaf_shape == LeafShape::Needles { 5 } else { self.template.len() };
         // The crown's extent, for each leaf's exposure.
         let (mut low, mut high, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0f64);
         for l in &self.leaf_info {
@@ -812,15 +1047,27 @@ pub fn params(species_name: &str, overrides: &Value) -> TreeParams {
     p
 }
 
-pub const SPECIES: [&str; 46] = [
-    "quaking-aspen", "black-tupelo", "california-black-oak", "weeping-willow",
-    "lombardy-poplar", "balsam-fir", "palm", "shrub", "hazel", "hawthorn", "juniper",
-    "scots-pine", "stone-pine", "norway-spruce", "italian-cypress", "cedar-of-lebanon",
-    "creosote-bush", "sagebrush", "joshua-tree", "utah-juniper", "rabbitbrush",
-    "saguaro", "barrel-cactus", "prickly-pear", "agave", "ocotillo",
-    "silver-birch", "european-beech", "english-oak", "sugar-maple", "european-larch", "grey-alder",
-    "mountain-pine", "dwarf-birch", "pinyon-pine", "ponderosa-pine", "olive", "mesquite",
-    "acacia", "baobab", "eucalyptus", "kapok", "tree-fern", "thornbush", "dipterocarp", "rain-tree",
+pub const SPECIES: &[&str] = &[
+    "quaking-aspen", "black-tupelo", "california-black-oak", "weeping-willow", "lombardy-poplar",
+    "balsam-fir", "palm", "shrub", "hazel", "hawthorn", "juniper", "scots-pine", "stone-pine",
+    "norway-spruce", "italian-cypress", "cedar-of-lebanon", "creosote-bush", "sagebrush",
+    "joshua-tree", "utah-juniper", "rabbitbrush", "saguaro", "barrel-cactus", "prickly-pear",
+    "agave", "ocotillo", "silver-birch", "european-beech", "english-oak", "sugar-maple",
+    "european-larch", "grey-alder", "mountain-pine", "dwarf-birch", "pinyon-pine", "ponderosa-pine",
+    "olive", "mesquite", "acacia", "baobab", "eucalyptus", "kapok", "tree-fern", "thornbush",
+    "dipterocarp", "rain-tree", "red-maple", "norway-maple", "sycamore-maple", "japanese-maple",
+    "oriental-plane", "small-leaved-lime", "white-oak", "northern-red-oak", "cork-oak", "holm-oak",
+    "sweet-chestnut", "common-ash", "rowan", "black-walnut", "american-elm", "hornbeam",
+    "wild-cherry", "tulip-tree", "sweetgum", "ginkgo", "paper-birch", "white-willow",
+    "eastern-cottonwood", "southern-magnolia", "northern-catalpa", "flowering-dogwood",
+    "eastern-redbud", "douglas-fir", "giant-sequoia", "coast-redwood", "western-red-cedar",
+    "eastern-white-pine", "european-yew", "monkey-puzzle", "deodar", "japanese-black-pine",
+    "bald-cypress", "sitka-spruce", "coconut-palm", "date-palm", "banana", "moso-bamboo",
+    "dragon-blood-tree", "grass-tree", "quiver-tree", "banyan", "mango", "jacaranda", "flame-tree",
+    "teak", "pohutukawa", "kauri", "river-red-gum",
+    "breadfruit", "pandanus", "ohia-lehua", "koa", "sea-hibiscus", "rhododendron", "holly", "box", "common-lilac",
+    "elder", "gorse", "oleander", "bay-laurel", "manzanita", "smooth-sumac", "coffee",
+    "king-protea",
 ];
 
 /// A succulent's parameters (see `crate::procedural::succulent` for what each field means to
@@ -838,7 +1085,7 @@ fn succulent(form: PlantForm, scale: f64, scale_v: f64, ratio: f64, arms: f64, l
 
 /// A `StemLevel` without splits, its arguments in the order of the paper's Table 1.
 #[allow(clippy::too_many_arguments)]
-fn level(down_angle: f64, down_angle_v: f64, rotate: f64, rotate_v: f64, branches: f64,
+pub(crate) fn level(down_angle: f64, down_angle_v: f64, rotate: f64, rotate_v: f64, branches: f64,
          length: f64, length_v: f64, taper: f64, curve_res: usize, curve: f64, curve_back: f64,
          curve_v: f64) -> StemLevel {
     StemLevel {
@@ -847,7 +1094,7 @@ fn level(down_angle: f64, down_angle_v: f64, rotate: f64, rotate_v: f64, branche
     }
 }
 
-fn split(l: StemLevel, seg_splits: f64, split_angle: f64, split_angle_v: f64) -> StemLevel {
+pub(crate) fn split(l: StemLevel, seg_splits: f64, split_angle: f64, split_angle_v: f64) -> StemLevel {
     StemLevel { seg_splits, split_angle, split_angle_v, ..l }
 }
 
@@ -1451,14 +1698,26 @@ pub fn species(name: &str) -> Option<TreeParams> {
             ],
             ..d
         },
-        _ => return None,
+        _ => return crate::procedural::catalogue::grown(name),
     };
-    Some(p)
+    Some(crate::procedural::catalogue::outlined(name, p))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How many triangles each outline takes (`cargo test --release measure_leaf_templates --
+    /// --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn measure_leaf_templates() {
+        use LeafShape::*;
+        for (shape, lobes) in [(Oval, 0), (Lanceolate, 0), (Ovate, 0), (Elliptic, 0), (Obovate, 0), (Orbicular, 0), (Cordate, 0), (Deltoid, 0),
+                               (Palmate, 3), (Palmate, 5), (Palmate, 7), (Lobed, 3), (Lobed, 5), (Fan, 0), (Pinnate, 4), (Pinnate, 8), (Digitate, 5), (Digitate, 7)] {
+            println!("{:?} {}: {}", shape, lobes, leaf_template(shape, 0.6, lobes).len());
+        }
+    }
 
     #[test]
     fn test_every_species_grows() {

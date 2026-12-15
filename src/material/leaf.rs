@@ -67,6 +67,88 @@ pub struct Leaf {
     pub dead: LeafColor,
     /// Each leaf's state, indexed by face; without it, every leaf is healthy.
     pub states: Option<Arc<Vec<LeafState>>>,
+    /// Its veins and mottling, read where on its leaf a hit is (`Geometry::uv`, which a
+    /// tree's leaves give: `procedural::tree::LeafTriangle`); none for a plain leaf.
+    pub texture: Option<LeafTexture>,
+}
+
+/// A leaf's texture: its veins, its blade's mottling, its paler underside, and autumn starting
+/// between the veins (`shared::leaf`, written once for the renderer and the kernels, which has
+/// how each is drawn).
+///
+/// What it draws is a leaf's venation as botanists class it (pinnate, palmate, parallel) and
+/// the look of the parts, from what is measured of them:
+/// - Veins hold less chlorophyll than the blade between them (the mesophyll), so they reflect
+///   and transmit more, yellower: they show pale on a leaf and glow when it is lit from
+///   behind. The midrib is widest, tapering towards the tip; the secondaries thinner, fading
+///   before the margin; between them, the net of the smallest veins round areoles (see
+///   Anita Roth-Nebelsick et al., "Evolution and Function of Leaf Venation Architecture: A
+///   Review", Annals of Botany 87(5), 553-566, 2001).
+/// - The underside reflects more and more evenly in every colour, its hairs, wax and the
+///   spongy mesophyll scattering light before it reaches the chlorophyll of the palisade
+///   cells above: in PROSPECT's measurements the abaxial side is the paler, by a quarter or so
+///   in the visible, and its veins stand out in relief (Jacquemoud and Ustin, "Leaf Optical
+///   Properties", Cambridge University Press, 2019, ch. 7).
+/// - Chlorophyll is unevenly spread over a blade, in patches: the mottling, a few per cent.
+/// - In autumn, chlorophyll is broken down first in the blade between the veins, and last along
+///   them (Keskitalo et al., "A Cellular Timetable of Autumn Senescence", Plant Physiology
+///   139(4), 1635-1648, 2005): a turning leaf is yellow with green veins, in blotches.
+///
+/// Its mean brightness over a leaf is the plain leaf's (`LeafPattern::gain`), so cards that
+/// stand for many leaves at a distance (`shapes::lod`), which have no texture, keep their
+/// brightness.
+#[derive(Clone, Copy)]
+pub struct LeafTexture {
+    pub pattern: shared::leaf::LeafPattern<f64>,
+}
+
+impl LeafTexture {
+    /// A texture of `veins` (`shared::leaf::VEINS_*`), with `gain` set so its mean over a
+    /// leaf is 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(veins: u32, count: f64, angle_degrees: f64, width: f64, contrast: f64, mottle: f64, net: f64) -> LeafTexture {
+        let mut pattern = shared::leaf::LeafPattern { veins, count, angle: angle_degrees.to_radians(), width, contrast, mottle, net, gain: 1. };
+        pattern.gain = 1. / LeafTexture { pattern }.mean();
+        LeafTexture { pattern }
+    }
+
+    /// The mean of the texture's brightness (in green, where leaves reflect most) over a
+    /// typical leaf, an ellipse a third as wide as long, across many leaves.
+    fn mean(&self) -> f64 {
+        let (mut total, mut n) = (0., 0);
+        for seed in 0 .. 8u32 {
+            for i in 0 .. 48 {
+                for j in 0 .. 48 {
+                    let v = (j as f64 + 0.5) / 48.;
+                    let half = 0.17 * (std::f64::consts::PI * v).sin();
+                    let u = ((i as f64 + 0.5) / 48. * 2. - 1.) * half;
+                    let texel = self.pattern.at(u, v, seed);
+                    let (r, _) = self.pattern.colours([0.1; 3], [0.1; 3], &texel, false);
+                    total += r[1] / 0.1;
+                    n += 1;
+                }
+            }
+        }
+        total / n as f64
+    }
+
+    /// The numbers of its record, in the kernels' order (`shared::leaf::LeafPattern::load`).
+    pub fn record(&self) -> [f32; shared::leaf::LEAF_PATTERN_SIZE as usize] {
+        let p = &self.pattern;
+        [p.veins as f32, p.count as f32, p.angle as f32, p.width as f32, p.contrast as f32, p.mottle as f32, p.net as f32, p.gain as f32]
+    }
+}
+
+impl std::fmt::Debug for LeafTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeafTexture({:?})", self.record())
+    }
+}
+
+impl PartialEq for LeafTexture {
+    fn eq(&self, other: &LeafTexture) -> bool {
+        self.record() == other.record()
+    }
 }
 
 /// A colour for a leaf: how much light of each colour it reflects and transmits.
@@ -100,12 +182,19 @@ impl Leaf {
     pub fn new(reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64) -> Leaf {
         Leaf {
             reflectance, transmittance, refractive_index, roughness,
-            autumn: DEFAULT_AUTUMN, autumn_sun: DEFAULT_AUTUMN, dead: DEFAULT_DEAD, states: None,
+            autumn: DEFAULT_AUTUMN, autumn_sun: DEFAULT_AUTUMN, dead: DEFAULT_DEAD, states: None, texture: None,
         }
     }
 
     /// The colour of the leaf numbered `face`.
     pub fn color(&self, face: u32) -> LeafColor {
+        self.color_aged(face, 0.)
+    }
+
+    /// The colour of the leaf numbered `face`, at a point `offset` further into its age
+    /// (autumn reaching it sooner or later than its leaf as a whole); offsets don't bring a
+    /// healthy or a dead leaf's colour on or back.
+    fn color_aged(&self, face: u32, offset: f64) -> LeafColor {
         let green = LeafColor { reflectance: self.reflectance, transmittance: self.transmittance };
         let state = match &self.states {
             Some(states) => states.get(face as usize).copied().unwrap_or_default(),
@@ -113,7 +202,20 @@ impl Leaf {
         };
         let autumn = self.autumn.mix(&self.autumn_sun, state.exposure as f64);
         let age = state.age as f64;
+        let age = if age > 0. && age < 2. { (age + offset).clamp(0., 2.) } else { age };
         if age <= 1. { green.mix(&autumn, age) } else { autumn.mix(&self.dead, age - 1.) }
+    }
+
+    /// The colour at a hit on leaf `face`, `uv` where on its leaf it is (or None, for no
+    /// texture there), seen from its `under` side.
+    pub fn color_at(&self, face: u32, uv: Option<crate::na::Vector2<f64>>, under: bool) -> LeafColor {
+        let (Some(texture), Some(uv)) = (&self.texture, uv) else { return self.color(face) };
+        let p = &texture.pattern;
+        let texel = p.at(uv.x, uv.y, face);
+        let c = self.color_aged(face, p.age_offset(&texel));
+        let rgb = |c: &Color| [c.rgb.x, c.rgb.y, c.rgb.z];
+        let (r, t) = p.colours(rgb(&c.reflectance), rgb(&c.transmittance), &texel, under);
+        LeafColor { reflectance: Color::new(r[0], r[1], r[2]), transmittance: Color::new(t[0], t[1], t[2]) }
     }
 }
 
@@ -142,6 +244,7 @@ impl MaterialModel for Leaf {
         });
         Some(crate::wavefront::flat::FlatMaterial::Leaf {
             reflectance: self.reflectance, transmittance: self.transmittance, refractive_index: self.refractive_index, roughness: self.roughness, seasons,
+            texture: self.texture,
         })
     }
 
@@ -158,7 +261,11 @@ impl MaterialModel for Leaf {
             return ScatteredRay { light_sampling: LightSampling::None, emit: Color::black(), attenuate: Color::white(), ray: Some(Ray { ro: near.point, rd }) };
         }
 
-        let LeafColor { reflectance, transmittance } = self.color(intersection.face);
+        // Its texture where it was hit, seen from above (the side its normal is on) or below.
+        let LeafColor { reflectance, transmittance } = match self.texture {
+            Some(_) => self.color_at(intersection.face, intersection.uv(), r.rd.dot(&intersection.normal) > 0.),
+            None => self.color(intersection.face),
+        };
 
         // The far side, for light transmitted through the leaf.
         let far = Intersection { point: near.point - near.normal * THROUGH.max(crate::material::functions::surface_offset(&near, s)), normal: -near.normal, ..near };

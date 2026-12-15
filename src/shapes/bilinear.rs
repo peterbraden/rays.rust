@@ -146,8 +146,8 @@ impl Geometry for BilinearPatch {
         if (self.p11 - self.p00).dot(&n.normalize()).abs() > 1e-9 * size {
             return None;
         }
-        Some(vec![crate::wavefront::flat::Prim::Triangle { v: [self.p00, self.p10, self.p11], n: None },
-                  crate::wavefront::flat::Prim::Triangle { v: [self.p00, self.p11, self.p01], n: None }])
+        Some(vec![crate::wavefront::flat::Prim::Triangle { v: [self.p00, self.p10, self.p11], n: crate::wavefront::flat::TriangleCorners::Flat },
+                  crate::wavefront::flat::Prim::Triangle { v: [self.p00, self.p11, self.p01], n: crate::wavefront::flat::TriangleCorners::Flat }])
     }
 
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {

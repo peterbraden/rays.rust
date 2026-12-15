@@ -70,6 +70,10 @@ impl<T: Geometry> Geometry for PartOf<T> {
         self.item.occludes(r, min, max)
     }
 
+    fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<crate::na::Vector2<f64>> {
+        self.item.uv(p, face & ((1 << PART_SHIFT) - 1))
+    }
+
     // Its item's primitives, their faces this part's as its hits' are (`own`).
     fn flatten_faces(&self) -> Option<Vec<(crate::wavefront::flat::Prim, u32)>> {
         Some(self.item.flatten_faces()?.into_iter().map(|(p, face)| (p, (self.part << PART_SHIFT) | (face & ((1 << PART_SHIFT) - 1)))).collect())
@@ -304,6 +308,19 @@ impl Geometry for Stand {
 
     fn primitives(&self) -> u64 {
         self.primitives
+    }
+
+    // The tree's at `p`, from its model, where that point is in it.
+    fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<crate::na::Vector2<f64>> {
+        if self.trees.is_empty() {
+            return None;
+        }
+        let i = crate::shapes::geometry_set::item_at(p, face, |r, max| self.bvh.nearest(r, 0., max, |i, best| {
+            let t = &self.trees[i];
+            t.hit_range(&self.models[t.model()], r, 0., best)
+        }))?;
+        let t = &self.trees[i];
+        self.models[t.model()].uv(&t.local_vector(&(p - t.at())), face)
     }
 
     // Each tree, a copy of its model (`Placed::transform`): instances for the wavefront's

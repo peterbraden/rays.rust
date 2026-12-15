@@ -65,7 +65,37 @@ impl SharedPrims {
         let v = [at(t[0]) + self.origin, at(sh[0]) + self.origin, at(sh[1]) + self.origin];
         let n = [at(sh[2]), at(sh[3]), at(sh[4])];
         let smooth = sh[2].w == 1. || (sh[2].w == 2. && n[0] != Vector3::zeros());
-        Prim::Triangle { v, n: smooth.then_some(n) }
+        Prim::Triangle { v, n: if smooth { TriangleCorners::Smooth(n) } else { TriangleCorners::Flat } }
+    }
+}
+
+/// What a triangle has at its corners besides its vertices: nothing (flat), normals to
+/// interpolate (smooth), or a leaf's texture coordinates (flat, a leaf's place on its leaf for
+/// its texture, `pathtrace::leaf_uv`, which the kernels keep in its normals' place). One or
+/// the other, so a triangle is no larger for either.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TriangleCorners {
+    Flat,
+    Smooth([Vector3<f64>; 3]),
+    Leaf([[f32; 2]; 3]),
+}
+
+impl TriangleCorners {
+    pub fn normals(&self) -> Option<[Vector3<f64>; 3]> {
+        if let TriangleCorners::Smooth(n) = self { Some(*n) } else { None }
+    }
+
+    pub fn uv(&self) -> Option<[[f32; 2]; 3]> {
+        if let TriangleCorners::Leaf(t) = self { Some(*t) } else { None }
+    }
+
+    /// The same, its second and third corners swapped (as a triangle's are when it's mirrored).
+    pub fn swapped(&self) -> TriangleCorners {
+        match self {
+            TriangleCorners::Flat => TriangleCorners::Flat,
+            TriangleCorners::Smooth(n) => TriangleCorners::Smooth([n[0], n[2], n[1]]),
+            TriangleCorners::Leaf(t) => TriangleCorners::Leaf([t[0], t[2], t[1]]),
+        }
     }
 }
 
@@ -73,8 +103,10 @@ impl SharedPrims {
 #[derive(Clone, Copy, Debug)]
 pub enum Prim {
     /// A triangle, with a normal per vertex for smooth shading if it has them. Its geometric
-    /// normal follows the winding, (v1 - v0) × (v2 - v0).
-    Triangle { v: [Vector3<f64>; 3], n: Option<[Vector3<f64>; 3]> },
+    /// normal follows the winding, (v1 - v0) × (v2 - v0). A flat one may have texture
+    /// coordinates of its own at its corners (a leaf's place on its leaf, for its texture,
+    /// `pathtrace::leaf_uv`), which the kernels keep in its normals' place.
+    Triangle { v: [Vector3<f64>; 3], n: TriangleCorners },
     /// A triangle shaded by a bump map (a displaced terrain's cell diced coarser than its
     /// pixels): its vertices, their normals (in single precision, to keep `Prim` no larger:
     /// for baking at vertices, and for a plain triangle if the shape has no map after all),
@@ -223,7 +255,7 @@ pub fn sphere_triangles(center: &Vector3<f64>, radius: f64) -> Vec<(Prim, u32)> 
         if (v[1] - v[0]).cross(&(v[2] - v[0])).dot(&(v[0] - center)) < 0. {
             v.swap(1, 2);
         }
-        (Prim::Triangle { v, n: None }, 0)
+        (Prim::Triangle { v, n: TriangleCorners::Flat }, 0)
     }).collect()
 }
 
@@ -372,8 +404,8 @@ impl Prim {
     pub fn intersect(&self, r: &Ray, min: f64, max: f64) -> Option<(f64, Vector3<f64>, Vector3<f64>)> {
         match self {
             // (Its map's normal is the flattening's to give: `FlatScene::refine`.)
-            Prim::Bumped { v, .. } => Prim::Triangle { v: *v, n: None }.intersect(r, min, max),
-            Prim::Triangle { v, n } => {
+            Prim::Bumped { v, .. } => Prim::Triangle { v: *v, n: TriangleCorners::Flat }.intersect(r, min, max),
+            Prim::Triangle { v, n, .. } => {
                 // Möller and Trumbore.
                 let (e1, e2) = (v[1] - v[0], v[2] - v[0]);
                 let p = r.rd.cross(&e2);
@@ -397,7 +429,7 @@ impl Prim {
                     return None;
                 }
                 let g = e1.cross(&e2).normalize();
-                let shading = match n {
+                let shading = match n.normals() {
                     Some(n) => (n[0] * (1. - b1 - b2) + n[1] * b1 + n[2] * b2).try_normalize(1e-12).unwrap_or(g),
                     None => g,
                 };
@@ -490,12 +522,15 @@ impl Prim {
         match self {
             Prim::Triangle { v, n } => {
                 let v = [point(&v[0]), point(&v[1]), point(&v[2])];
-                let n = n.map(|n| [(normal_matrix * n[0]).normalize(), (normal_matrix * n[1]).normalize(), (normal_matrix * n[2]).normalize()]);
+                let n = match n {
+                    TriangleCorners::Smooth(n) => TriangleCorners::Smooth(n.map(|n| (normal_matrix * n).normalize())),
+                    other => *other,
+                };
                 // A mirroring transformation reverses the winding, and with it the geometric
                 // normal, which must still point the way the transformed normal does (as
                 // `Transform`'s normal matrix keeps it): swap two corners.
                 Some(if linear.determinant() < 0. {
-                    Prim::Triangle { v: [v[0], v[2], v[1]], n: n.map(|n| [n[0], n[2], n[1]]) }
+                    Prim::Triangle { v: [v[0], v[2], v[1]], n: n.swapped() }
                 } else {
                     Prim::Triangle { v, n }
                 })
@@ -557,7 +592,7 @@ pub enum FlatMaterial {
     Rock { record: Vec<f32> },
     /// A leaf (`material::leaf::Leaf`; `pathtrace::MAT_LEAF`): diffuse both ways under a glossy
     /// coat; healthy, or each leaf (by its face) as far into autumn or dead as its state says.
-    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64, seasons: Option<LeafSeasons> },
+    Leaf { reflectance: Color, transmittance: Color, refractive_index: f64, roughness: f64, seasons: Option<LeafSeasons>, texture: Option<crate::material::leaf::LeafTexture> },
 }
 
 impl FlatMaterial {
@@ -682,7 +717,7 @@ type Corners = ([Vector3<f64>; 3], [Vector3<f64>; 3]);
 /// A triangle's corners and their normals, for baking.
 fn corners(p: &Prim) -> Option<Corners> {
     match p {
-        Prim::Triangle { v, n } => Some((*v, n.unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
+        Prim::Triangle { v, n, .. } => Some((*v, n.normals().unwrap_or_else(|| { let g = (v[1] - v[0]).cross(&(v[2] - v[0])).normalize(); [g, g, g] }))),
         Prim::Bumped { v, n, .. } => Some((*v, n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)))),
         _ => None,
     }
@@ -895,7 +930,7 @@ fn resolve_bumps<'a>(g: &(dyn crate::shapes::geometry::Geometry + Sync + Send), 
                 let key = (std::sync::Arc::as_ptr(&b.texels) as usize, std::array::from_fn(|k| b.to_world[k].to_bits()));
                 *map = *kept.entry(key).or_insert_with(|| { maps.push(b); maps.len() as u32 - 1 });
             },
-            None => *p = Prim::Triangle { v: *v, n: Some(n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64))) },
+            None => *p = Prim::Triangle { v: *v, n: TriangleCorners::Smooth(n.map(|n| Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64))) },
         }
     }
 }

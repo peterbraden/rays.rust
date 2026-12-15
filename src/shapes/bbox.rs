@@ -355,7 +355,7 @@ impl Geometry for BBox {
                 let outward = (t[1] - t[0]).cross(&(t[2] - t[0])).dot(&(t[0] - centre)) >= 0.;
                 let v = if outward { t } else { [t[0], t[2], t[1]] };
                 if (v[1] - v[0]).cross(&(v[2] - v[0])).norm_squared() > 0. {
-                    out.push(crate::wavefront::flat::Prim::Triangle { v, n: None });
+                    out.push(crate::wavefront::flat::Prim::Triangle { v, n: crate::wavefront::flat::TriangleCorners::Flat });
                 }
             }
         }

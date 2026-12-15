@@ -46,6 +46,28 @@ impl<T: Geometry + Send> GeometrySet<T> {
     }
 }
 
+/// Which of a set's items is at `p`, a point on its surface hit as `face`: the one met
+/// there by short rays through it along the axes, `nearest` searching the set for a ray's
+/// nearest hit within a distance (the item's index and the hit). For what a hit doesn't carry
+/// (`Geometry::uv`), asked of a set by only the point and the face. Faces are compared below
+/// `forest::PART_SHIFT`: a forest's material asks with the part taken off.
+const PART_MASK: u32 = (1 << crate::procedural::forest::PART_SHIFT) - 1;
+
+pub fn item_at(p: &Vector3<f64>, face: u32, mut nearest: impl FnMut(&Ray, f64) -> Option<(usize, RawIntersection)>) -> Option<usize> {
+    let reach = 1e-7 * (1. + p.amax());
+    let mut best: Option<(usize, f64)> = None;
+    for axis in [Vector3::x(), Vector3::y(), Vector3::z()] {
+        let r = Ray { ro: p - axis * reach, rd: axis };
+        if let Some((i, h)) = nearest(&r, 2. * reach).filter(|(_, h)| (h.face ^ face) & PART_MASK == 0) {
+            let off = (h.point - p).norm();
+            if best.is_none_or(|(_, b)| off < b) {
+                best = Some((i, off));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 impl<T: Geometry + Sync + Send> Geometry for GeometrySet<T> {
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
         self.intersects_range(r, 0., f64::INFINITY)
@@ -64,6 +86,15 @@ impl<T: Geometry + Sync + Send> Geometry for GeometrySet<T> {
 
     fn occludes(&self, r: &Ray, min: f64, max: f64) -> bool {
         !self.items.is_empty() && self.bvh.any_hit(r, min, max, |i| self.items[i].occludes(r, min, max))
+    }
+
+    // Its item's at `p` (`item_at`): a leaf's place on its leaf, among a tree's leaves.
+    fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<crate::na::Vector2<f64>> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let i = item_at(p, face, |r, max| self.bvh.nearest(r, 0., max, |i, best| self.items[i].intersects_range(r, 0., best)))?;
+        self.items[i].uv(p, face)
     }
 
     fn bounds(&self) -> BBox {

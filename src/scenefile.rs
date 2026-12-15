@@ -3859,9 +3859,20 @@ impl SceneFile {
 
     /// `{"type": "leaf", "reflectance": colour, "transmittance": colour, "refractive_index": 1.5,
     /// "roughness": 0.3, "autumn": {"reflectance", "transmittance"}, "autumn_sun": {...},
-    /// "dead": {...}}`; see `Leaf`. Every colour's reflectance and transmittance must sum to at
-    /// most 1.
+    /// "dead": {...}, "texture": ...}`; see `Leaf`, and `parse_leaf_texture`. Every colour's
+    /// reflectance and transmittance must sum to at most 1. With `"species"`, the catalogue's
+    /// leaves of that species (`catalogue::leaf_material`), the other fields given replacing
+    /// its.
     pub fn parse_leaf(o: &Value) -> Leaf {
+        // A species of the catalogue's leaves, with whatever else is given in place of its own.
+        if let Some(species) = o["species"].as_str() {
+            let mut base = crate::procedural::catalogue::leaf_material(species)
+                .unwrap_or_else(|| panic!("No leaves of a species {:?} in the catalogue", species));
+            let mut own = o.clone();
+            own.as_object_mut().unwrap().remove("species");
+            crate::procedural::tree::merge(&mut base, &own);
+            return SceneFile::parse_leaf(&base);
+        }
         let color = |v: &Value, default: LeafColor, name: &str| -> LeafColor {
             let c = LeafColor {
                 reflectance: SceneFile::parse_color_def(v, "reflectance", default.reflectance),
@@ -3880,7 +3891,36 @@ impl SceneFile {
         leaf.autumn = color(&o["autumn"], DEFAULT_AUTUMN, "autumn");
         leaf.autumn_sun = if o["autumn_sun"].is_null() { leaf.autumn } else { color(&o["autumn_sun"], leaf.autumn, "autumn_sun") };
         leaf.dead = color(&o["dead"], DEFAULT_DEAD, "dead");
+        leaf.texture = SceneFile::parse_leaf_texture(&o["texture"]);
         leaf
+    }
+
+    /// A leaf's texture (`LeafTexture`): `true` for the defaults, or `{"veins": "pinnate" |
+    /// "palmate" | "parallel" | "none", "count", "angle" (degrees), "width", "contrast",
+    /// "mottle", "net"}`; nothing, or `false`, for none.
+    pub fn parse_leaf_texture(o: &Value) -> Option<crate::material::leaf::LeafTexture> {
+        use shared::leaf::{VEINS_NONE, VEINS_PALMATE, VEINS_PARALLEL, VEINS_PINNATE};
+        let o = match o {
+            Value::Null | Value::Bool(false) => return None,
+            Value::Bool(true) => &serde_json::json!({}),
+            o => o,
+        };
+        let veins = match o["veins"].as_str().unwrap_or("pinnate") {
+            "pinnate" => VEINS_PINNATE,
+            "palmate" => VEINS_PALMATE,
+            "parallel" => VEINS_PARALLEL,
+            "none" => VEINS_NONE,
+            other => panic!("A leaf's veins are pinnate, palmate, parallel or none, not {:?}", other),
+        };
+        let default_count = match veins { VEINS_PALMATE => 5., VEINS_PARALLEL => 9., _ => 7. };
+        let default_angle = if veins == VEINS_PALMATE { 60. } else { 45. };
+        Some(crate::material::leaf::LeafTexture::new(veins,
+            SceneFile::parse_number(&o["count"], default_count),
+            SceneFile::parse_number(&o["angle"], default_angle),
+            SceneFile::parse_number(&o["width"], 0.016),
+            SceneFile::parse_number(&o["contrast"], 0.5),
+            SceneFile::parse_number(&o["mottle"], 0.6),
+            SceneFile::parse_number(&o["net"], 0.04)))
     }
 
     pub fn parse_checkeredplane(o: &Value, m: Box<dyn Medium + Sync + Send>) -> SceneObject {

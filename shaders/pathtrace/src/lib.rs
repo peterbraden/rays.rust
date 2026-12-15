@@ -485,12 +485,14 @@ fn table_vec3(s: &Scene, i: u32) -> Vec3 {
 /// or, through the seasons (its block `a` in `tables`, `b` leaves), its leaf's as far into
 /// autumn (its colour between a shaded and a sunlit leaf's by its exposure) or death as its
 /// age says.
-fn leaf_colours(s: &Scene, mat: &Material, face: u32) -> (Vec3, Vec3) {
+fn leaf_colours(s: &Scene, mat: &Material, face: u32, offset: f32) -> (Vec3, Vec3) {
     let (green_r, green_t) = (mat.c0.xyz(), mat.c1.xyz());
     if face >= mat.b {
         return (green_r, green_t);
     }
+    // (A point of a textured leaf turns sooner or later than its leaf, `Leaf::color_aged`.)
     let age = at(s.tables, mat.a + 18 + 2 * face);
+    let age = if age > 0.0 && age < 2.0 { (age + offset).clamp(0.0, 2.0) } else { age };
     let exposure = at(s.tables, mat.a + 18 + 2 * face + 1).clamp(0.0, 1.0);
     let autumn_r = table_vec3(s, mat.a) + (table_vec3(s, mat.a + 6) - table_vec3(s, mat.a)) * exposure;
     let autumn_t = table_vec3(s, mat.a + 3) + (table_vec3(s, mat.a + 9) - table_vec3(s, mat.a + 3)) * exposure;
@@ -501,6 +503,32 @@ fn leaf_colours(s: &Scene, mat: &Material, face: u32) -> (Vec3, Vec3) {
         let t = (age - 1.0).clamp(0.0, 1.0);
         (autumn_r + (table_vec3(s, mat.a + 12) - autumn_r) * t, autumn_t + (table_vec3(s, mat.a + 15) - autumn_t) * t)
     }
+}
+
+/// Where on its leaf a hit `h` on triangle `prim` is (`Prim::Triangle`'s own texture
+/// coordinates, kept in its normals' place, n2.w 1 to say so: `kernels::leaf_uv_slots`), or
+/// None for a triangle without them, or a card.
+pub fn leaf_uv(s: &Scene, prim: u32, h: Vec4) -> Option<Vec2> {
+    let p = whole_prim(s, prim);
+    if p.info.x != PRIM_TRIANGLE || p.info.w != 0 || p.n2.w != 1.0 || p.v0.w != 0.0 {
+        return None;
+    }
+    Some(p.n0.xy() * (1.0 - h.y - h.z) + p.n1.xy() * h.y + p.n2.xy() * h.z)
+}
+
+/// A leaf's colours where it was hit, as the renderer's `Leaf::color_at`: through the seasons
+/// (`leaf_colours`), and, with a texture (its record's place plus one in the material's `pad`,
+/// `shared::leaf`), at the hit's place on its leaf, seen from above or `under` it.
+fn leaf_textured(s: &Scene, mat: &Material, prim: u32, h: Vec4, face: u32, under: bool) -> (Vec3, Vec3) {
+    let uv = if mat.pad > 0 { leaf_uv(s, prim, h) } else { None };
+    let Some(uv) = uv else { return leaf_colours(s, mat, face, 0.0) };
+    let i = mat.pad - 1;
+    let pattern = shared::leaf::LeafPattern::load([at(s.tables, i), at(s.tables, i + 1), at(s.tables, i + 2), at(s.tables, i + 3),
+        at(s.tables, i + 4), at(s.tables, i + 5), at(s.tables, i + 6), at(s.tables, i + 7)]);
+    let texel = pattern.at(uv.x, uv.y, face);
+    let (r, t) = leaf_colours(s, mat, face, pattern.age_offset(&texel));
+    let (r, t) = pattern.colours([r.x, r.y, r.z], [t.x, t.y, t.z], &texel, under);
+    (Vec3::new(r[0], r[1], r[2]), Vec3::new(t[0], t[1], t[2]))
 }
 
 /// A number uniform in [0, 1) from the bits of a ray and where it hit (as the renderer's
@@ -4877,9 +4905,10 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         // As `Leaf::scatter`: its waxy coat reflects with Fresnel's chance, fuzzed (a
         // reflection fuzzed into the leaf is lost); the rest is diffuse, both ways.
         leaf = true;
-        // Its colours at this leaf, through the seasons (`b` leaves with states).
-        if mat.b > 0 {
-            let (r, t) = leaf_colours(s, &mat, leaf_face(s, hit.prim, ro, rd, p.hit));
+        // Its colours at this leaf, through the seasons (`b` leaves with states), and at this
+        // place on it, with a texture (`pad`).
+        if mat.b > 0 || mat.pad > 0 {
+            let (r, t) = leaf_textured(s, &mat, hit.prim, p.hit, leaf_face(s, hit.prim, ro, rd, p.hit), rd.dot(hit_ng) > 0.0);
             mat.c0 = r.extend(0.0);
             mat.c1 = t.extend(0.0);
         }

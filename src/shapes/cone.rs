@@ -64,7 +64,7 @@ impl Cone {
             if normal.dot(&out_dir) < 0. {
                 t.swap(1, 2);
             }
-            out.push((Prim::Triangle { v: t, n: None }, 0));
+            out.push((Prim::Triangle { v: t, n: crate::wavefront::flat::TriangleCorners::Flat }, 0));
         };
         for i in 0..n {
             let (a, b) = (ring(self.base, self.base_radius, i), ring(self.base, self.base_radius, i + 1));

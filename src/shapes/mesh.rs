@@ -243,7 +243,7 @@ impl Geometry for Mesh {
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
         let p = &self.triangles.positions;
         Some(self.triangles.triangles.iter().map(|t| crate::wavefront::flat::Prim::Triangle {
-            v: [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], n: None,
+            v: [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], n: crate::wavefront::flat::TriangleCorners::Flat,
         }).collect())
     }
 
@@ -395,7 +395,7 @@ impl Geometry for SmoothMesh {
             // A vertex without a normal: the face's stands in, as in `normal_at`.
             let face = self.triangles.face_normal(i);
             let n = t.map(|v| { let n = self.normals[v as usize]; if n == Vector3::zeros() { face } else { n } });
-            crate::wavefront::flat::Prim::Triangle { v: [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], n: Some(n) }
+            crate::wavefront::flat::Prim::Triangle { v: [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]], n: crate::wavefront::flat::TriangleCorners::Smooth(n) }
         }).collect())
     }
 

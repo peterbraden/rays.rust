@@ -1734,7 +1734,7 @@ impl DisplacedTerrain {
                         out.push((if tile.map_n > 0 {
                             crate::wavefront::flat::Prim::Bumped { v, n: nrm.map(|n| [n.x as f32, n.y as f32, n.z as f32]), uv: [uv(p), uv(q), uv(s)], map: crate::wavefront::flat::NO_BUMP_MAP }
                         } else {
-                            crate::wavefront::flat::Prim::Triangle { v, n: Some(nrm) }
+                            crate::wavefront::flat::Prim::Triangle { v, n: crate::wavefront::flat::TriangleCorners::Smooth(nrm) }
                         }, k as u32));
                     }
                 }

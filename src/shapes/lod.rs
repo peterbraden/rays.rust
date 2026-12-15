@@ -498,11 +498,11 @@ impl Geometry for CardSet {
         for card in &self.cards {
             let (o, u, v) = (card.corner(), card.u(), card.v());
             if card.is_triangle() {
-                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: None }, card.data & !TRIANGLE));
+                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: crate::wavefront::flat::TriangleCorners::Flat }, card.data & !TRIANGLE));
                 out.cluster.push(NOT_CARD);
             } else {
-                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: None }, 0));
-                out.prims.push((Prim::Triangle { v: [o + u + v, o + v, o + u], n: None }, 0));
+                out.prims.push((Prim::Triangle { v: [o, o + u, o + v], n: crate::wavefront::flat::TriangleCorners::Flat }, 0));
+                out.prims.push((Prim::Triangle { v: [o + u + v, o + v, o + u], n: crate::wavefront::flat::TriangleCorners::Flat }, 0));
                 out.cluster.extend([card.data, card.data]);
             }
         }
@@ -558,6 +558,9 @@ impl Detail {
                     for v in [t.item.v0, t.item.v1, t.item.v2, t.item.normal] {
                         w.vector(&v);
                     }
+                    for x in t.item.uv.as_flattened() {
+                        w.f32(*x);
+                    }
                     w.u32(t.face);
                 }
             },
@@ -591,7 +594,7 @@ impl Detail {
 
 /// Marks a part encoded by `Detail::encode`, and its format: change the number when the
 /// format, or what makes a level (cards, their shadowing), changes.
-const MAGIC: &[u8; 8] = b"RAYSLOD2";
+const MAGIC: &[u8; 8] = b"RAYSLOD3";
 
 /// A part of a model encoded by `Detail::encode`, made again; `None` if `bytes` aren't one.
 pub fn decode(bytes: &[u8]) -> Option<Arc<dyn Geometry + Sync + Send>> {
@@ -614,7 +617,9 @@ pub fn decode(bytes: &[u8]) -> Option<Arc<dyn Geometry + Sync + Send>> {
             let mut t = Vec::with_capacity(n);
             for _ in 0 .. n {
                 let v: Vec<Vector3<f64>> = (0 .. 4).map(|_| r.vector()).collect::<Option<_>>()?;
-                t.push(Arc::new(Tagged { item: Triangle::new_with_normal(v[0], v[1], v[2], v[3]), face: r.u32()? }));
+                let uv: Vec<f32> = (0 .. 6).map(|_| r.f32()).collect::<Option<_>>()?;
+                let item = Triangle::new_with_normal(v[0], v[1], v[2], v[3]).with_uv([[uv[0], uv[1]], [uv[2], uv[3]], [uv[4], uv[5]]]);
+                t.push(Arc::new(Tagged { item, face: r.u32()? }));
             }
             Arc::new(GeometrySet::new(&t))
         },

@@ -1263,8 +1263,8 @@ impl Geometry for Terrain {
                 let [a, b, c, d] = g.cell_corners(ix, iz);
                 let [na, nb, nc, nd] = [g.vertex_normal(ix, iz), g.vertex_normal(ix + 1, iz), g.vertex_normal(ix, iz + 1), g.vertex_normal(ix + 1, iz + 1)];
                 // ((b - a) × (c - a) faces down: a, c, b faces up.)
-                out.push(Prim::Triangle { v: [a, c, b], n: Some([na, nc, nb]) });
-                out.push(Prim::Triangle { v: [d, b, c], n: Some([nd, nb, nc]) });
+                out.push(Prim::Triangle { v: [a, c, b], n: crate::wavefront::flat::TriangleCorners::Smooth([na, nc, nb]) });
+                out.push(Prim::Triangle { v: [d, b, c], n: crate::wavefront::flat::TriangleCorners::Smooth([nd, nb, nc]) });
             }
         }
         Some(out)

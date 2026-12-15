@@ -14,7 +14,15 @@ pub struct Triangle {
     pub v1: Vector3<f64>,
     pub v2: Vector3<f64>,
     pub normal: Vector3<f64>,
+    /// Texture coordinates at each vertex. By default (`BARYCENTRIC_UV`) the triangle's own
+    /// barycentric coordinates, as `triangle_uv` gives them without texture coordinates; a
+    /// leaf's give where on the leaf each vertex is (`procedural::tree`), for its texture.
+    pub uv: [[f32; 2]; 3],
 }
+
+/// A triangle's texture coordinates when it has none of its own: (b1 + b2, b2), from its
+/// barycentric coordinates.
+pub const BARYCENTRIC_UV: [[f32; 2]; 3] = [[0., 0.], [1., 0.], [1., 1.]];
 
 fn panic_if_nan(v: Vector3<f64>) {
     if v.y.is_nan() {
@@ -36,6 +44,7 @@ impl Triangle {
             v1,
             v2,
             normal,
+            uv: BARYCENTRIC_UV,
         }
     }
     pub fn new_with_normal(v0: Vector3<f64>, v1: Vector3<f64>, v2: Vector3<f64>, normal: Vector3<f64>) -> Triangle{
@@ -44,7 +53,18 @@ impl Triangle {
             v1,
             v2,
             normal,
+            uv: BARYCENTRIC_UV,
         }
+    }
+
+    /// This triangle with texture coordinates `uv` at its vertices.
+    pub fn with_uv(self, uv: [[f32; 2]; 3]) -> Triangle {
+        Triangle { uv, ..self }
+    }
+
+    /// Whether it has texture coordinates of its own.
+    pub fn has_uv(&self) -> bool {
+        self.uv != BARYCENTRIC_UV
     }
 
     pub fn translate_vec3(&self, v: Vector3<f64>) -> Triangle {
@@ -53,6 +73,7 @@ impl Triangle {
             v1: self.v1 - v,
             v2: self.v2 - v,
             normal: self.normal,
+            uv: self.uv,
         }
     }
 }
@@ -205,12 +226,18 @@ pub fn sample_triangle(a: Vector3<f64>, b: Vector3<f64>, c: Vector3<f64>, r1: f6
 impl Geometry for Triangle {
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
         // Wound so that the winding's normal is the triangle's.
-        let v = if (self.v1 - self.v0).cross(&(self.v2 - self.v0)).dot(&self.normal) >= 0. { [self.v0, self.v1, self.v2] } else { [self.v0, self.v2, self.v1] };
-        Some(vec![crate::wavefront::flat::Prim::Triangle { v, n: None }])
+        // (Its texture coordinates, if it has its own, with their corners.)
+        let (v, uv) = if (self.v1 - self.v0).cross(&(self.v2 - self.v0)).dot(&self.normal) >= 0. {
+            ([self.v0, self.v1, self.v2], self.uv)
+        } else {
+            ([self.v0, self.v2, self.v1], [self.uv[0], self.uv[2], self.uv[1]])
+        };
+        Some(vec![crate::wavefront::flat::Prim::Triangle { v, n: if self.has_uv() { crate::wavefront::flat::TriangleCorners::Leaf(uv) } else { crate::wavefront::flat::TriangleCorners::Flat } }])
     }
 
     fn uv(&self, p: &Vector3<f64>, _face: u32) -> Option<crate::na::Vector2<f64>> {
-        Some(triangle_uv([self.v0, self.v1, self.v2], None, p))
+        let t = self.uv.map(|[u, v]| crate::na::Vector2::new(u as f64, v as f64));
+        Some(triangle_uv([self.v0, self.v1, self.v2], self.has_uv().then_some(t), p))
     }
 
     fn surface_area(&self) -> f64 {
@@ -342,7 +369,7 @@ pub(crate) fn triangle_bounds(v0: Vector3<f64>, v1: Vector3<f64>, v2: Vector3<f6
 
 impl Geometry for SmoothTriangle {
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
-        Some(vec![crate::wavefront::flat::Prim::Triangle { v: [self.v0, self.v1, self.v2], n: Some([self.normalv0, self.normalv1, self.normalv2]) }])
+        Some(vec![crate::wavefront::flat::Prim::Triangle { v: [self.v0, self.v1, self.v2], n: crate::wavefront::flat::TriangleCorners::Smooth([self.normalv0, self.normalv1, self.normalv2]) }])
     }
 
     fn uv(&self, p: &Vector3<f64>, _face: u32) -> Option<crate::na::Vector2<f64>> {

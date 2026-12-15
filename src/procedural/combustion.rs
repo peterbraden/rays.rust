@@ -379,6 +379,10 @@ pub struct CombustionParams {
     /// (`Combustion::mixing_rates`): the flame there stands millimetres off the wood, where the
     /// vapour meets air by molecular diffusion, not eddies.
     pub attached: bool,
+    /// Whether the soot glows, forms and burns at the temperature of the pockets of gas it is
+    /// in rather than at its cell's mean (`Combustion::soot_temperatures`): a cell of the flame's
+    /// edge holds hot burning pockets beside cool air, and its mean is neither.
+    pub subgrid_temperature: bool,
     /// Oxygen per unit of fuel.
     pub stoichiometry: f64,
     /// The temperature rise per unit of fuel burned, K: 9,500 makes a stoichiometric mixture
@@ -445,6 +449,7 @@ impl CombustionParams {
             burn_rate: 60.,
             mixing_limited: true,
             attached: true,
+            subgrid_temperature: true,
             stoichiometry: 4.,
             heat: 9500.,
             cooling: 2.5,
@@ -1198,9 +1203,62 @@ impl Combustion {
         rates
     }
 
+    /// Each cell's soot temperature, K, in the simulation's order: the temperature its soot's
+    /// thermal emission (`soot_emission`, as T⁵) would have at one temperature, over the pockets
+    /// of gas finer than the cell, as flamelet models of non-premixed flames find it (Peters,
+    /// "Turbulent Combustion", ch. 3). Each cell's mixture fraction Z, its share of gas that
+    /// came from the fuel, is conserved by burning: (s f - o + 1) / (s + 1), from 0 in air to 1
+    /// in fuel vapour, stoichiometric at Z_st = 1 / (s + 1). Its spread within the cell is a
+    /// presumed β distribution (`subgrid_soot_temperature`) whose variance is the larger of the
+    /// resolved gradient's across the cell, Δ² |∇Z|² / 12, and what fuel and oxygen still
+    /// standing side by side say of it: unburned, they were never mixed, a share r =
+    /// min(f, o / s) / min(Z, (1 - Z) / s) of the most Z(1 - Z), 0 where mixing has let one
+    /// burn the other out. Each pocket is at the Burke-Schumann temperature of its Z, peaking
+    /// at the heat of burning a stoichiometric mixture, scaled down so the pockets' mean is the
+    /// cell's (what it has lost by radiating and mixing with air shared by all), and the soot
+    /// lies where unburned fuel stays hot (Z above Z_st, as `react` forms it). Where no pocket
+    /// holds soot by this, the cell's mean.
+    pub fn soot_temperatures(&self) -> Vec<f64> {
+        let p = &self.params;
+        let cells = self.fuel.data.len();
+        let mean = |n: usize| AMBIENT + self.heat.data[n].max(0.);
+        if !p.subgrid_temperature {
+            return (0..cells).into_par_iter().map(mean).collect();
+        }
+        let (nx, ny, nz) = p.size;
+        let s = p.stoichiometry;
+        let z: Vec<f64> = self.fuel.data.par_iter().zip(&self.oxygen.data)
+            .map(|(f, o)| ((s * f.max(0.) - o.clamp(0., 1.) + 1.) / (s + 1.)).clamp(0., 1.)).collect();
+        let solid = |n: usize| self.solid.get(n) == Some(&true);
+        let slab = nx * nz;
+        (0..cells).into_par_iter().map(|n| {
+            let t = mean(n);
+            if solid(n) || (t < 900. && self.soot.data[n] <= 0.) {
+                return t;
+            }
+            let (i, j, k) = ((n % slab) % nx, n / slab, (n % slab) / nx);
+            // A neighbour's Z, or the cell's own where the neighbour is wood.
+            let at = |m: usize| if solid(m) { z[n] } else { z[m] };
+            let (l, r) = ((i + nx - 1) % nx + nx * k + slab * j, (i + 1) % nx + nx * k + slab * j);
+            let (b, f) = (i + nx * ((k + nz - 1) % nz) + slab * j, i + nx * ((k + 1) % nz) + slab * j);
+            let (d, u) = (i + nx * k + slab * j.saturating_sub(1), i + nx * k + slab * (j + 1).min(ny - 1));
+            let dx = (at(r) - at(l)) * 0.5;
+            let dz = (at(f) - at(b)) * 0.5;
+            let dy = if d == u { 0. } else { (at(u) - at(d)) / ((u - d) / slab) as f64 };
+            let resolved = (dx * dx + dy * dy + dz * dz) / 12.;
+            let zn = z[n];
+            let (fuel, oxygen) = (self.fuel.data[n].max(0.), self.oxygen.data[n].clamp(0., 1.));
+            let most = zn.min((1. - zn) / s);
+            let unmixed = if most > 1e-6 { (fuel.min(oxygen / s) / most).min(1.) } else { 0. };
+            let variance = resolved.max(unmixed * zn * (1. - zn));
+            subgrid_soot_temperature(zn, variance, t - AMBIENT, p.heat / (s + 1.), s).unwrap_or(t)
+        }).collect()
+    }
+
     fn react(&mut self, dt: f64) -> Vec<f64> {
         let p = self.params.clone();
         let rates = self.mixing_rates();
+        let soot_kelvin = self.soot_temperatures();
         let (fuel, oxygen, heat, soot, smoke) = (&mut self.fuel.data, &mut self.oxygen.data, &mut self.heat.data, &mut self.soot.data, &mut self.smoke.data);
         // The smoke made per unit of fuel's share burned, g/m³ at ambient: the heat it releases
         // per m³ (ρ_a c_p times its rise) over the heat of combustion, times the yield.
@@ -1208,11 +1266,13 @@ impl Combustion {
         let chunk = self.params.size.0 * self.params.size.2;
         // Each slab's divergence, and its part of the budget: heat released, radiated and
         // entrained, fuel burned and entrained.
-        let slabs: Vec<(Vec<f64>, [f64; 6])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk)).zip(smoke.par_chunks_mut(chunk)).zip(rates.par_chunks(chunk))
-            .map(|(((((fs, os), es), ss), ks), rs)| {
+        let slabs: Vec<(Vec<f64>, [f64; 6])> = fuel.par_chunks_mut(chunk).zip(oxygen.par_chunks_mut(chunk)).zip(heat.par_chunks_mut(chunk)).zip(soot.par_chunks_mut(chunk)).zip(smoke.par_chunks_mut(chunk)).zip(rates.par_chunks(chunk)).zip(soot_kelvin.par_chunks(chunk))
+            .map(|((((((fs, os), es), ss), ks), rs), sts)| {
             let mut sums = [0.; 6];
-            let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).zip(ks.iter_mut()).zip(rs).map(|(((((f, o), e), s), k), rate)| {
+            let out = fs.iter_mut().zip(os.iter_mut()).zip(es.iter_mut()).zip(ss.iter_mut()).zip(ks.iter_mut()).zip(rs).zip(sts).map(|((((((f, o), e), s), k), rate), st)| {
                 let t = AMBIENT + *e;
+                // The soot's pockets' temperature (`soot_temperatures`), raised as the cell is.
+                let before = t;
                 let mut raised = 0.;
                 if t > p.ignition && *f > 0. && *o > 0. {
                     let r = (1. - (-rate * dt).exp()) * f.min(*o / p.stoichiometry);
@@ -1229,10 +1289,12 @@ impl Combustion {
                     sums[0] += heat_capacity(t) * raised;
                 }
                 let t = AMBIENT + *e;
-                // Soot forms in hot fuel and burns in hot oxygen.
-                *s += p.soot_formation * *f * smoothstep(1100., 1600., t) * dt;
-                *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., t) * dt).exp();
-                sums[5] += s.max(0.) * soot_emission(t);
+                let hot = st + (t - before);
+                // Soot forms in hot fuel and burns in hot oxygen: at the temperature of the
+                // pockets it is in, where they are hotter than the cell, as at the flame's edge.
+                *s += p.soot_formation * *f * smoothstep(1100., 1600., hot) * dt;
+                *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., hot) * dt).exp();
+                sums[5] += s.max(0.) * soot_emission(hot);
                 // Air finer than the grid mixes in.
                 // A share of ambient air: fuel and soot diluted, oxygen restored.
                 let mixed = 1. - (-p.entrainment * dt).exp();
@@ -1646,6 +1708,8 @@ impl Combustion {
         // The fields are stored level by level (x, then z); the grids are x, then y, then z.
         let mut soot = vec![0f32; nx * ny * nz];
         let mut kelvin = vec![0f32; nx * ny * nz];
+        // The soot glows at its pockets' temperature; drawn fading by the cell's.
+        let hot = self.soot_temperatures();
         for j in 0..ny {
             for k in 0..nz {
                 for i in 0..nx {
@@ -1653,7 +1717,7 @@ impl Combustion {
                     let g = i + nx * (j + ny * k);
                     let t = AMBIENT + self.heat.data[n].max(0.);
                     soot[g] = drawn_soot(self.soot.data[n], t) as f32;
-                    kelvin[g] = t as f32;
+                    kelvin[g] = hot[n] as f32;
                 }
             }
         }
@@ -1784,6 +1848,10 @@ impl Combustion {
                 }
             }
         }
+        // How much hotter the soot's pockets are than the cell (`soot_temperatures`).
+        let mut hotter = self.heat.clone();
+        let hot = self.soot_temperatures();
+        hotter.data.par_iter_mut().zip(&self.heat.data).zip(&hot).for_each(|((d, e), h)| *d = h - (AMBIENT + e.max(0.)));
         let (wa, wb) = self.texture_weights();
         let norm = 1. / (wa * wa + wb * wb).sqrt().max(1e-6);
         let [fx, fy, fz] = [nx * factor, ny * factor, nz * factor];
@@ -1816,7 +1884,7 @@ impl Combustion {
             };
             // By B-spline: trilinear reads would crease the fine grid along every cell's faces.
             let t = AMBIENT + self.heat.sample_smooth(&q).max(0.);
-            (drawn_soot(self.soot.sample_smooth(&q), t) as f32, t as f32)
+            (drawn_soot(self.soot.sample_smooth(&q), t) as f32, (t + hotter.sample_smooth(&q)).max(AMBIENT) as f32)
         }).collect();
         let (soot, kelvin) = cells.into_iter().unzip();
         let lo = self.corner();
@@ -1906,6 +1974,55 @@ impl Combustion {
     }
 }
 
+/// The soot temperature, K, of a cell whose mixture fraction has `mean` and `variance`
+/// (`Combustion::soot_temperatures`) and whose gas is `excess` K above ambient on average,
+/// where burning a stoichiometric mixture (`stoichiometry` oxygen per fuel) raises it by
+/// `adiabatic` K; `None` where none of its pockets hold soot. The β distribution is integrated
+/// over bins, each bin's mass by its power of x or 1 - x exactly and the other factor at its
+/// middle, so the peaks at 0 and 1 of a nearly unmixed cell are weighed right.
+fn subgrid_soot_temperature(mean: f64, variance: f64, excess: f64, adiabatic: f64, stoichiometry: f64) -> Option<f64> {
+    const BINS: usize = 48;
+    let z_st = 1. / (stoichiometry + 1.);
+    let rise = |z: f64| adiabatic * if z < z_st { z / z_st } else { (1. - z) / (1. - z_st) };
+    // A pocket's soot, per unit of its rise's scale, at its temperature: fuel left unburned
+    // where it is hot enough to form soot.
+    let soot = |z: f64, t: f64| (z - z_st).max(0.) / (1. - z_st) * smoothstep(1100., 1600., t);
+    let m = mean.clamp(1e-4, 1. - 1e-4);
+    let most = m * (1. - m);
+    let v = variance.clamp(0., 0.95 * most);
+    let pockets: Vec<(f64, f64)> = if v.sqrt() < 0.5 / BINS as f64 {
+        vec![(m, 1.)]
+    } else {
+        let k = most / v - 1.;
+        let (a, b) = (m * k, (1. - m) * k);
+        (0..BINS).map(|i| {
+            let (x0, x1) = (i as f64 / BINS as f64, (i + 1) as f64 / BINS as f64);
+            let x = 0.5 * (x0 + x1);
+            let w = if x < 0.5 {
+                (x1.powf(a) - x0.powf(a)) / a * (1. - x).powf(b - 1.)
+            } else {
+                ((1. - x0).powf(b) - (1. - x1).powf(b)) / b * x.powf(a - 1.)
+            };
+            (x, w)
+        }).collect()
+    };
+    let total: f64 = pockets.iter().map(|(_, w)| w).sum();
+    let mean_rise: f64 = pockets.iter().map(|(z, w)| w * rise(*z)).sum::<f64>() / total;
+    if !(total > 0.) || !(mean_rise > 0.) {
+        return None;
+    }
+    // At most as hot as burning without loss.
+    let scale = (excess / mean_rise).min(1.);
+    let (mut held, mut glow) = (0., 0.);
+    for (z, w) in pockets {
+        let t = AMBIENT + scale * rise(z);
+        let s = w * soot(z, t);
+        held += s;
+        glow += s * t.powi(5);
+    }
+    (held > 1e-12 * total).then(|| (glow / held).powf(0.2))
+}
+
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -1940,6 +2057,23 @@ fn solve_open_column(d: &[Complex<f64>], lambda: f64, h: f64) -> Vec<Complex<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_soot_glows_at_its_pockets_temperature() {
+        // Mixed at a rich Z, every pocket is at the mean.
+        let t = subgrid_soot_temperature(0.3, 0., 1200., 1900., 4.).unwrap();
+        assert!((t - (AMBIENT + 1200.)).abs() < 1e-6, "{}", t);
+        // Lean and mixed: no soot.
+        assert!(subgrid_soot_temperature(0.1, 0., 900., 1900., 4.).is_none());
+        // Half unmixed at the same mean: the soot's pockets are hotter than the cell, and no
+        // hotter than burning without loss.
+        let mean = 0.25;
+        let spread = subgrid_soot_temperature(mean, 0.5 * mean * (1. - mean), 500., 1900., 4.).unwrap();
+        assert!(spread > AMBIENT + 500. && spread < AMBIENT + 1900., "{}", spread);
+        // More spread, the cell's heat in fewer, hotter pockets.
+        let more = subgrid_soot_temperature(mean, 0.8 * mean * (1. - mean), 500., 1900., 4.).unwrap();
+        assert!(more > spread, "{} {}", more, spread);
+    }
 
     fn small() -> CombustionParams {
         CombustionParams { size: (32, 40, 32), cell: 0.04, ..CombustionParams::campfire() }
@@ -2162,8 +2296,10 @@ mod tests {
         let (_, _, m, fine, hot) = sim.detailed_grids(2, 1., 2);
         assert_eq!(m, [2 * n[0], 2 * n[1], 2 * n[2]]);
         let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
-        assert!((mean(&fine) / mean(&soot) - 1.).abs() < 0.1, "{} {}", mean(&fine), mean(&soot));
-        assert!((mean(&hot) / mean(&kelvin) - 1.).abs() < 0.02);
+        // Within 15%: the soot lies in thin sheets at the flames' hot edges (where its pockets
+        // are hottest, `soot_temperatures`), which moving by a cell shifts the most.
+        assert!((mean(&fine) / mean(&soot) - 1.).abs() < 0.15, "{} {}", mean(&fine), mean(&soot));
+        assert!((mean(&hot) / mean(&kelvin) - 1.).abs() < 0.02, "{} {}", mean(&hot), mean(&kelvin));
         let (_, _, _, plain, _) = sim.detailed_grids(2, 1e-9, 2);
         let moved = fine.iter().zip(&plain).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / plain.iter().map(|x| *x as f64).sum::<f64>();
         assert!(moved > 0.05, "{}", moved);
@@ -2469,6 +2605,7 @@ mod tests {
             p.multigrid = o["multigrid"].as_bool().unwrap_or(p.multigrid);
             p.mixing_limited = o["mixing_limited"].as_bool().unwrap_or(p.mixing_limited);
             p.attached = o["attached"].as_bool().unwrap_or(p.attached);
+            p.subgrid_temperature = o["subgrid_temperature"].as_bool().unwrap_or(p.subgrid_temperature);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

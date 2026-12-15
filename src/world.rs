@@ -114,7 +114,7 @@ use web_time::Instant;
 
 /// In every key: raise it when a stage's computation changes, so that what was built before
 /// isn't taken for what would be built now.
-pub const FORMAT: u32 = 20;
+pub const FORMAT: u32 = 21;
 /// A running stage saves where it has got to this often, seconds.
 pub const CHECKPOINT: f64 = 30.;
 /// `print` says how far a stage has got when nothing has been printed for this long, seconds.
@@ -885,8 +885,11 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
 /// drainage area, mean discharge and the sediment it carries at the edge cell where it crosses, and the river's course on from there traced
 /// onto the patch's cells as far as `reach` metres in from its edge. Only rivers: what runs off
 /// the hillslopes about the patch, in small amounts all along its edge, is left out, as its
-/// edge cells would all become inlets; and not where the patch's edge is the sea, which a
-/// river reaching takes no course in from.
+/// edge cells would all become inlets; and not where the river runs into the sea around
+/// (the simulation around's at the end of its run, `Terrain::outlets`), taking no course in.
+/// (Not the patch's own sea: that is its sea at time zero, the planet's relief, which the
+/// river around may have filled since, its delta reaching out over what was sea. Left out
+/// there, a river of 130 m³/s never entered, and its mouth stayed a sea 70 m deep.)
 fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<Vec<usize>>) {
     use crate::terrain::rivers::patch_point;
     let mut inflow = vec![0.; t.domain.len()];
@@ -898,6 +901,7 @@ fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec
     let inside = |p: [f64; 2]| p[0].abs().max(p[1].abs()) < half;
     let at = |c: usize| patch_point(&t.domain, &around.domain.dirs[c]);
     let mut q = None;
+    let sea_around = around.outlets();
     // Upstream first: a river that runs along the edge, in and out across it, comes in once,
     // at its first crossing, whose course goes on along the edge (below) and takes in the
     // cells of the later ones (`claimed`), which would otherwise bring its water in again.
@@ -922,20 +926,23 @@ fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec
         if p[0].abs() >= p[1].abs() { e[0] = lim.copysign(p[0]); } else { e[1] = lim.copysign(p[1]); }
         let cell = crate::terrain::channel::point_cell(&t.domain, e);
         debug_assert!(t.domain.boundary[cell]);
-        if t.sea[cell] { continue; }
+        if sea_around[r] && !around.domain.boundary[r] { continue; }
         let mean = q.get_or_insert_with(|| crate::terrain::hydraulics::Hydraulics::of(around, &Default::default()).mean);
         inflow[cell] += around.drainage[c];
         discharge[cell] += mean[c] + (mean[r] - mean[c]) * hi;
         sediment[cell] += around.sediment_flux.get(c).copied().unwrap_or(0.);
         // On in along the river's course, from cell centre to cell centre of the simulation
-        // around, in steps of half the patch's cells, until `reach` in; and along the edge
-        // where the river runs out across it by less than a cell of the simulation around.
+        // around (over what was the patch's sea at time zero too, as above), in steps of half
+        // the patch's cells, until `reach` in or the sea around; and along the edge where the
+        // river runs out across it by less than a cell of the simulation around.
         let mut course = vec![e];
         let mut next = r;
         for _ in 0..around.domain.len() {
             let Some(b) = at(next) else { break };
             if b[0].abs().max(b[1].abs()) - half > around.domain.area[next].sqrt() { break; }
             claimed.insert(next);
+            // As far as the sea around (whose water the river has reached).
+            if sea_around[next] && !around.domain.boundary[next] { break; }
             course.push(b);
             if half - b[0].abs().max(b[1].abs()) > reach { break; }
             let r = around.receiver[next];
@@ -953,7 +960,6 @@ fn inflow(t: &Terrain, around: &Terrain, reach: f64) -> (Vec<f64>, Vec<f64>, Vec
                 let x = [w[0][0] + (w[1][0] - w[0][0]) * u, w[0][1] + (w[1][1] - w[0][1]) * u];
                 if half - x[0].abs().max(x[1].abs()) > reach { break 'trace; }
                 let c = crate::terrain::channel::point_cell(&t.domain, [x[0].clamp(-within, within), x[1].clamp(-within, within)]);
-                if t.sea[c] { break 'trace; }
                 if path.last() != Some(&c) && !path.contains(&c) { path.push(c); }
             }
         }
@@ -1162,6 +1168,31 @@ mod tests {
         assert_eq!(snap(-3600. + 1e-9, 19200.), snap(-3600., 19200.));
         assert_eq!(snap(1000., 19200.), 0.);
         assert_eq!(snap(1300., 19200.), 2400.);
+    }
+
+    /// A river around a patch comes in across its edge where the patch's own sea of time zero
+    /// lay (the river around having filled it), but not where it runs into the sea around.
+    #[test]
+    fn test_a_river_comes_in_over_the_patchs_old_sea_but_not_into_the_sea_around() {
+        use crate::terrain::rivers::patch_point;
+        let radius = 6.371e6;
+        // A valley 64 km across falling east, its river along z = 0, about a patch 8 km across.
+        let valley = |sea: bool| {
+            let mut around = Terrain::new(Domain::patch(0., 0., 16, 4000., radius), TerrainParams::default());
+            around.bed = (0..around.domain.len()).map(|i| {
+                let q = patch_point(&around.domain, &around.domain.dirs[i]).unwrap();
+                if sea && q[0] > -5000. { -50. } else { 100. - q[0] / 1000. + q[1].abs() / 500. }
+            }).collect();
+            around.reroute();
+            around
+        };
+        let mut t = Terrain::new(Domain::patch(0., 0., 16, 500., radius), TerrainParams::default());
+        t.sea = vec![true; t.domain.len()];
+        let (into, discharge, ..) = inflow(&t, &valley(false), 3000.);
+        let total: f64 = into.iter().sum();
+        assert!(total > 1e8 && discharge.iter().sum::<f64>() > 0., "{}", total);
+        let (into, ..) = inflow(&t, &valley(true), 3000.);
+        assert_eq!(into.iter().sum::<f64>(), 0.);
     }
 
     #[test]

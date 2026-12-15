@@ -162,11 +162,38 @@ pub struct GpuRenderer {
     /// The buffers it made, by name, and their sizes in bytes (not the acceleration structures,
     /// whose sizes wgpu doesn't give).
     pub buffers: Vec<(&'static str, u64)>,
+    /// A preview's denoiser (`new_preview`), if it has one.
+    denoiser: Option<Denoiser>,
     /// The render's origin, which the scene's buffers are laid out about (`kernels::origin`):
     /// the camera's, when the scene was uploaded. Rays from a camera since moved are still
     /// given in this frame.
     pub origin: Vector3<f64>,
 }
+
+/// A preview's denoiser (`pathtrace::Denoise`): the kernels that write each pixel's guides at
+/// its first hit (`write_guides`, after a fresh pass's first intersection, `encode_rounds`) and
+/// that filter the image (`denoise_start`, then `DENOISE_PASSES` of `denoise_step`), their
+/// bind groups (the guides' a half), and the buffer the result is in and read back through.
+struct Denoiser {
+    guides_pipeline: wgpu::ComputePipeline,
+    start_pipeline: wgpu::ComputePipeline,
+    step_pipeline: wgpu::ComputePipeline,
+    guide_groups: Vec<wgpu::BindGroup>,
+    start_group: wgpu::BindGroup,
+    step_groups: Vec<wgpu::BindGroup>,
+    result: wgpu::Buffer,
+    _keep: (wgpu::Buffer, [wgpu::Buffer; 2]),
+    readback: wgpu::Buffer,
+}
+
+/// The denoiser's à-trous passes (steps 1, 2, 4, 8, 16 pixels: a reach of 62), and how alike
+/// pixels must be: the power of their normals' cosine, their depths' difference as a share of
+/// the depth a pixel apart, and their light's difference in standard deviations of its noise
+/// (after SVGF's).
+const DENOISE_PASSES: u32 = 5;
+const DENOISE_NORMALS: f32 = 128.;
+const DENOISE_DEPTH: f32 = 0.03;
+const DENOISE_LIGHT: f32 = 4.;
 
 /// A block's half (plan.md section 22): its rows (`pathtrace::FLAG_ROWS_EVEN`, `FLAG_ROWS_ODD`,
 /// or 0 for every row), and what of the wavefront is its own: its parameters, its queues and
@@ -280,6 +307,18 @@ impl GpuRenderer {
     /// `create`, with a block in `halves` (1 or 2) where the scene has materials the host
     /// shades (`Half`); otherwise it is whole.
     pub async fn create_with(s: &Scene, flat: &FlatScene, halves: usize) -> Result<GpuRenderer, String> {
+        Self::create_full(s, flat, halves, false).await
+    }
+
+    /// For previews (`frame`): `create`, with the denoiser's kernels and buffers too
+    /// (`Denoiser`), which a render doesn't compile.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_preview(s: &Scene, flat: &FlatScene) -> Result<GpuRenderer, String> {
+        let halves = if std::env::var("RAYS_GPU_HALVES").is_ok_and(|v| v == "1") { 1 } else { 2 };
+        pollster::block_on(Self::create_full(s, flat, halves, true))
+    }
+
+    async fn create_full(s: &Scene, flat: &FlatScene, halves: usize, denoise: bool) -> Result<GpuRenderer, String> {
         let mut setup = Vec::new();
         let mut clock = web_time::Instant::now();
         let mut lap = |setup: &mut Vec<(&'static str, f64)>, what: &'static str| {
@@ -478,7 +517,7 @@ impl GpuRenderer {
                 // (Only the kernels that make a `Scene` declare it: wgpu refuses a constant
                 // a kernel doesn't.)
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: if ["start_paths", "add_paths"].contains(&entry_point) { &[] } else { &constants },
+                    constants: if ["start_paths", "add_paths", "denoise_start", "denoise_step"].contains(&entry_point) { &[] } else { &constants },
                     ..Default::default()
                 },
                 cache: None,
@@ -511,8 +550,17 @@ impl GpuRenderer {
             (true, true) => "intersect_paths_media_crepuscular",
         };
         let trace = if media { "trace_shadow_rays_media" } else { "trace_shadow_rays" };
+        // The denoiser's: the guides (with the scene's layout, the guides in the sky queries'
+        // place), and its passes, each from one buffer to another with the guides.
+        let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("denoise"),
+            entries: &[binding(0, wgpu::BufferBindingType::Uniform), binding(1, read), binding(2, read), binding(3, write)],
+        });
         let mut wanted = vec![(intersect, &layout), ("answer_sky", &layout), ("add_paths", &add_layout), ("start_paths", &start_layout), (trace, &layout)];
         wanted.extend(classes.iter().map(|&(_, name)| (name, &layout)));
+        if denoise {
+            wanted.extend([("write_guides", &layout), ("denoise_start", &denoise_layout), ("denoise_step", &denoise_layout)]);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let made: Vec<wgpu::ComputePipeline> = std::thread::scope(|scope| {
             let threads: Vec<_> = wanted.iter().map(|&(name, layout)| { let kernel = &kernel; scope.spawn(move || kernel(name, layout)) }).collect();
@@ -524,6 +572,7 @@ impl GpuRenderer {
         let mut next = || made.next().expect("a pipeline for each kernel asked for");
         let (intersect_pipeline, sky_pipeline, add_pipeline, start_pipeline, trace_pipeline) = (next(), next(), next(), next(), next());
         let shade_pipelines: Vec<(u32, wgpu::ComputePipeline)> = classes.iter().map(|&(class, _)| (class, next())).collect();
+        let denoise_pipelines = denoise.then(|| (next(), next(), next()));
         lap(&mut setup, "the kernels");
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE,
@@ -647,6 +696,44 @@ impl GpuRenderer {
             });
             Half { rows, params_buffers, queue_buffer, dispatch_buffer, round_groups, start_group, host }
         }).collect();
+        let denoiser = denoise_pipelines.map(|(guides_pipeline, start_pipeline, step_pipeline)| {
+            let (w, h) = (s.image.width as u32, s.image.height as u32);
+            let guides = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("guides"), size: pixels * 32, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            });
+            let ping = [0, 1].map(|_| device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("denoised"), size: pixels * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+            }));
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("denoised read"), size: pixels * 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            let guide_groups = halves.iter().map(|half| {
+                #[allow(unused_mut)]
+                let mut entries = vec![entry(0, &half.params_buffers[0]), entry(1, &prims_buffer), entry(2, &nodes_buffer), entry(3, &materials_buffer),
+                                       entry(4, &lights_buffer), entry(5, &tables_buffer), entry(6, &paths_buffer), entry(7, &half.queue_buffer),
+                                       entry(8, &guides)];
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(a) = &acceleration {
+                    entries.push(wgpu::BindGroupEntry { binding: pathtrace::ray_query::BINDING, resource: wgpu::BindingResource::AccelerationStructure(&a.tlas) });
+                }
+                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("guides"), layout: &layout, entries: &entries })
+            }).collect();
+            // The first pass from the image to `ping[0]`, then pass k from `ping[k % 2]` to the
+            // other, `DENOISE_PASSES` of them, steps doubling.
+            let pass = |step: u32, last: bool, from: &wgpu::Buffer, to: &wgpu::Buffer| {
+                let d = pathtrace::Denoise { dims: pathtrace::glam::UVec4::new(w, h, step, last as u32), sigma: pathtrace::glam::Vec4::new(DENOISE_NORMALS, DENOISE_DEPTH, DENOISE_LIGHT, 0.) };
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("denoise"), contents: bytemuck::bytes_of(&d), usage: wgpu::BufferUsages::UNIFORM,
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("denoise"), layout: &denoise_layout,
+                    entries: &[entry(0, &uniform), entry(1, &guides), entry(2, from), entry(3, to)],
+                })
+            };
+            let start_group = pass(1, false, &accum_buffer, &ping[0]);
+            let step_groups = (0..DENOISE_PASSES).map(|k| pass(1 << k, k + 1 == DENOISE_PASSES, &ping[k as usize % 2], &ping[(k as usize + 1) % 2])).collect();
+            Denoiser { guides_pipeline, start_pipeline, step_pipeline, guide_groups, start_group, step_groups, result: ping[DENOISE_PASSES as usize % 2].clone(), _keep: (guides, ping), readback }
+        });
         let add_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
             layout: &add_layout,
@@ -663,7 +750,7 @@ impl GpuRenderer {
         }
         Ok(GpuRenderer { device, queue, buffers, intersect_pipeline, shade_pipelines, trace_pipeline, sky_pipeline, add_pipeline, start_pipeline, rays_buffer,
             add_group, params, halves, host_kernels,
-            empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name,
+            empty_header, paths_buffer, accum_buffer, rounds_buffer, readback, lanes: lanes as usize, block: Default::default(), adapter_name, denoiser,
             #[cfg(not(target_arch = "wasm32"))]
             acceleration,
             timers, setup, origin })
@@ -956,11 +1043,17 @@ impl GpuRenderer {
     /// last left alive, starting from side 0 of the queue. With a `slot`, each round's count
     /// is kept for the scheduler's measurements.
     fn encode_rounds(&self, encoder: &mut wgpu::CommandEncoder, h: usize, slot: Option<usize>) {
-        self.encode_rounds_up_to(encoder, h, slot, self.params.dims.w + 1);
+        self.encode_rounds_from(encoder, h, slot, self.params.dims.w + 1, true);
     }
 
-    /// `encode_rounds`, `rounds` of them (at most a pass's).
+    /// `encode_rounds`, `rounds` of them (at most a pass's), carrying on paths the host shaded.
     fn encode_rounds_up_to(&self, encoder: &mut wgpu::CommandEncoder, h: usize, slot: Option<usize>, rounds: u32) {
+        self.encode_rounds_from(encoder, h, slot, rounds, false);
+    }
+
+    /// `encode_rounds_up_to`, the first round's hits the pass's first (`fresh`): where the
+    /// denoiser's guides are written.
+    fn encode_rounds_from(&self, encoder: &mut wgpu::CommandEncoder, h: usize, slot: Option<usize>, rounds: u32, fresh: bool) {
         let half = &self.halves[h];
         for round in 0..rounds.min(self.params.dims.w + 1) {
             let side = (round % 2) as usize;
@@ -973,6 +1066,12 @@ impl GpuRenderer {
                 pass.dispatch_workgroups_indirect(&half.dispatch_buffer, arguments);
             };
             kernel(encoder, Stage::Intersect, &self.intersect_pipeline, 0);
+            if let Some(d) = self.denoiser.as_ref().filter(|_| fresh && round == 0) {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &d.guide_groups[h], &[]);
+                pass.set_pipeline(&d.guides_pipeline);
+                pass.dispatch_workgroups_indirect(&half.dispatch_buffer, 0);
+            }
             // Each class's kernel over its queue, which the intersection filled: its header
             // copied to the dispatch's arguments, then emptied for the next round.
             for (class, pipeline) in &self.shade_pipelines {
@@ -1146,6 +1245,13 @@ impl GpuRenderer {
         pollster::block_on(self.read_back()).expect("GPU readback").0
     }
 
+    /// Limit the light any one sample adds to the image to `most` in each channel, from the
+    /// next pass on (`pathtrace::clamp_sample`; 0 for no limit): for previews, whose few
+    /// samples a rare bright path would otherwise speckle.
+    pub fn set_clamp(&mut self, most: f32) {
+        self.params.cards.w = most.max(0.).to_bits();
+    }
+
     /// A preview frame (`rays raycast`'s default): `samples` samples of every pixel, from the
     /// scene's camera as it is now (moving it needs nothing of the scene made again, as the
     /// browser's `set_camera` finds), each pixel's mean as RGB, top row first, as the
@@ -1169,9 +1275,37 @@ impl GpuRenderer {
             done += n;
         }
         let (sums, _) = pollster::block_on(self.read_back())?;
-        let scale = 1. / samples as f32;
+        let means: Vec<[f32; 3]> = match &self.denoiser {
+            Some(d) => pollster::block_on(self.denoise(d))?,
+            None => sums.iter().map(|v| [v[0], v[1], v[2]].map(|c| c / samples as f32)).collect(),
+        };
         // (The image on the GPU is bottom row first, as `RenderContext`'s.)
-        Ok((0..h).rev().flat_map(|y| sums[y * w..(y + 1) * w].iter().flat_map(|v| [v[0] * scale, v[1] * scale, v[2] * scale]).collect::<Vec<_>>()).collect())
+        Ok((0..h).rev().flat_map(|y| means[y * w..(y + 1) * w].iter().flatten().copied().collect::<Vec<_>>()).collect())
+    }
+
+    /// The image filtered by the denoiser: each pixel's mean, denoised, bottom row first.
+    async fn denoise(&self, d: &Denoiser) -> Result<Vec<[f32; 3]>, String> {
+        let pixels = self.params.dims.x * self.params.dims.y;
+        let groups = pixels.div_ceil(pathtrace::WORKGROUP);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup| {
+                pass.set_bind_group(0, group, &[]);
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(groups.min(pathtrace::MAX_GROUPS), groups.div_ceil(pathtrace::MAX_GROUPS), 1);
+            };
+            run(&d.start_pipeline, &d.start_group);
+            for g in &d.step_groups {
+                run(&d.step_pipeline, g);
+            }
+        }
+        encoder.copy_buffer_to_buffer(&d.result, 0, &d.readback, 0, None);
+        self.queue.submit(Some(encoder.finish()));
+        self.map(&d.readback, 0..d.readback.size()).await?;
+        let out = bytemuck::cast_slice::<u8, [f32; 4]>(&d.readback.get_mapped_range(..).unwrap()).iter().map(|v| [v[0], v[1], v[2]]).collect();
+        d.readback.unmap();
+        Ok(out)
     }
 
     /// Render up to the scene's samples per pixel from where `rc` has got to, a pass of up to

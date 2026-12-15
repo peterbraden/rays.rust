@@ -374,6 +374,30 @@ struct RaycastArgs {
     #[arg(long, default_value_t = 1)]
     samples: usize,
 
+    ///Path-traced frames: the most bounces a path takes (fewer than the scene's make a preview quicker and its noise
+    ///less, darkening only light that bounces more)
+    #[arg(long, default_value_t = 3)]
+    max_depth: usize,
+
+    ///Path-traced frames: the brightest a sample may be, as a multiple of the display's white (0, the default, for no
+    ///limit); it takes out the speckles rare bright paths make in a noisy frame (the denoiser's weighing of light by
+    ///its noise already keeps them from spreading, so it made denoised frames no closer to a render, only darker)
+    #[arg(long, default_value_t = 0.)]
+    clamp: f64,
+
+    ///Path-traced frames: displaced terrain diced to quads this many pixels across, at most --dice-level levels (each
+    ///cell 4^level quads), the finer relief shaded as bumps, so that a close terrain's triangles fit the GPU
+    #[arg(long, default_value_t = 8.)]
+    dicing: f64,
+
+    ///Path-traced frames: the finest level displaced terrain is diced to (see --dicing)
+    #[arg(long, default_value_t = 4)]
+    dice_level: u32,
+
+    ///Path-traced frames: leave them noisy, rather than denoised (by the first hits' normals, depths and albedos)
+    #[arg(long)]
+    no_denoise: bool,
+
     ///Path trace on a software GPU too (lavapipe), which auto passes over for the CPU's raycaster
     #[arg(long)]
     gpu: bool,
@@ -427,6 +451,9 @@ fn raycast(a: RaycastArgs) {
         doc["camera"]["views"] = path.iter().map(|c| c["location"].clone()).collect();
     }
     forest_cache(&mut doc, &a.scene);
+    if path_traced {
+        coarser_displacement(&mut doc, a.dicing, a.dice_level);
+    }
     let build = Instant::now();
     let mut scene = scenefile::SceneFile::from_value_overridden(doc, &scenefile::Overrides { width: a.width, height: a.height, seed: None });
     println!("- Built in {:.1} s", build.elapsed().as_secs_f64());
@@ -444,7 +471,20 @@ fn raycast(a: RaycastArgs) {
     // The fastest picture is the GPU's: a path traced sample or few a pixel, the scene
     // flattened and uploaded once and seen from each camera of the path.
     #[cfg(feature = "gpu")]
-    let mut gpu = if path_traced { preview_gpu(&scene, a.gpu) } else { None };
+    let mut gpu = if path_traced {
+        let depth = scene.render.max_depth;
+        scene.render.max_depth = depth.min(a.max_depth.max(1));
+        let made = preview_gpu(&scene, a.gpu, !a.no_denoise);
+        if made.is_none() {
+            scene.render.max_depth = depth;
+        }
+        made
+    } else { None };
+    if let Some((_, g)) = &mut gpu {
+        // In the image's own light: the display's white is 1 after the exposure and the film.
+        let white = scene.output.exposure * scene.output.film.scale;
+        g.set_clamp(if a.clamp > 0. && white > 0. { (a.clamp / white) as f32 } else { 0. });
+    }
     #[cfg(not(feature = "gpu"))]
     if path_traced {
         println!("- This build has no GPU support (build with --features gpu): raycasting, lit, on the CPU");
@@ -498,18 +538,45 @@ fn raycast(a: RaycastArgs) {
     }
 }
 
+/// A preview's displaced terrains diced coarser (`displaced::Detail`): quads at least `pixels`
+/// across, and no finer than `level` (the cells about the eye dice to `max_level` however
+/// coarse the pixels), the relief that leaves out shaded as bumps (`bump`), so that they
+/// flatten for the GPU (`DisplacedTerrain::flatten_faces`, within `FLATTEN_TRIANGLES`), where
+/// diced to every pixel a close terrain comes to hundreds of millions of triangles.
+/// (`displaced-terrain.json` at 480 x 270: 80 million triangles to every pixel, 7.4 million
+/// at 4 pixels, 1 million at 8 pixels and level 4, which a 128 MB buffer holds.)
+fn coarser_displacement(v: &mut serde_json::Value, pixels: f64, level: u32) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.contains_key("displacement") && o.get("type").and_then(|t| t.as_str()) == Some("terrain") {
+                let detail = o.entry("displacement_detail").or_insert_with(|| serde_json::json!({}));
+                if detail.is_object() {
+                    let now = detail["pixels"].as_f64().unwrap_or(1.);
+                    detail["pixels"] = now.max(pixels).into();
+                    let finest = detail["max_level"].as_u64().unwrap_or(8) as u32;
+                    detail["max_level"] = finest.min(level).into();
+                    detail["bump"] = true.into();
+                }
+            }
+            o.values_mut().for_each(|c| coarser_displacement(c, pixels, level));
+        },
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|c| coarser_displacement(c, pixels, level)),
+        _ => {},
+    }
+}
+
 /// The GPU for `rays raycast`'s path-traced frames, with the scene flattened for it; or none,
 /// saying why, and the frames are raycast, lit, on the CPU. `software` takes a software GPU
 /// (lavapipe) too, which unasked the CPU's raycaster outruns.
 #[cfg(feature = "gpu")]
-fn preview_gpu(s: &scene::Scene, software: bool) -> Option<(wavefront::flat::FlatScene, gpu::GpuRenderer)> {
+fn preview_gpu(s: &scene::Scene, software: bool, denoise: bool) -> Option<(wavefront::flat::FlatScene, gpu::GpuRenderer)> {
     let t = Instant::now();
     let made = (if software { Ok(()) } else { gpu::GpuRenderer::hardware() })
         .and_then(|()| wavefront::flat::FlatScene::build(s).map_err(|e| format!("the kernels can't shade it: {}", e)))
-        .and_then(|flat| gpu::GpuRenderer::new(s, &flat).map(|g| (flat, g)));
+        .and_then(|flat| if denoise { gpu::GpuRenderer::new_preview(s, &flat) } else { gpu::GpuRenderer::new(s, &flat) }.map(|g| (flat, g)));
     match made {
         Ok((flat, g)) => {
-            println!("- Path tracing on {} ({} lanes), set up in {:.0} ms", g.adapter_name, g.lanes, t.elapsed().as_secs_f64() * 1e3);
+            println!("- Path tracing on {} ({} lanes{}), set up in {:.0} ms", g.adapter_name, g.lanes, if denoise { ", denoised" } else { "" }, t.elapsed().as_secs_f64() * 1e3);
             Some((flat, g))
         },
         Err(e) => {

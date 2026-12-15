@@ -2013,3 +2013,62 @@ mod sobol_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod denoise_tests {
+    use pathtrace::glam::{UVec4, Vec3, Vec4};
+    use pathtrace::{denoise_first, denoise_pass, Denoise};
+
+    /// A 32 x 16 image of one sample a pixel: two flat faces meeting at x = 16 (normals apart),
+    /// the left lit 0.2 and the right 0.8, each sample's light jittered ±50% by a hash.
+    fn image() -> (Vec<Vec4>, Vec<Vec4>, Denoise) {
+        let (w, h) = (32u32, 16u32);
+        let mut guides = Vec::new();
+        let mut accum = Vec::new();
+        for i in 0..w * h {
+            let left = i % w < 16;
+            let n = if left { Vec3::Y } else { Vec3::X };
+            guides.push(n.extend(10.0));
+            guides.push(Vec3::ONE.extend(1.0));
+            let jitter = ((i.wrapping_mul(2654435761) >> 16) & 0xff) as f32 / 255.0 - 0.5;
+            let l = if left { 0.2 } else { 0.8 } * (1.0 + jitter);
+            accum.push(Vec3::splat(l).extend(1.0));
+            accum.push(Vec3::splat(l * l).extend(1.0));
+        }
+        (guides, accum, Denoise { dims: UVec4::new(w, h, 1, 0), sigma: Vec4::new(128.0, 0.03, 4.0, 0.0) })
+    }
+
+    fn denoised() -> Vec<Vec4> {
+        let (guides, accum, d) = image();
+        let n = (d.dims.x * d.dims.y) as usize;
+        let mut from: Vec<Vec4> = (0..n).map(|i| denoise_first(&d, &guides, &accum, i)).collect();
+        for k in 0..5 {
+            let d = Denoise { dims: UVec4::new(d.dims.x, d.dims.y, 1 << k, (k == 4) as u32), ..d };
+            from = (0..n).map(|i| denoise_pass(&d, &guides, &from, i)).collect();
+        }
+        from
+    }
+
+    /// The noise is taken out of each face, and the faces' light isn't blurred across their edge.
+    #[test]
+    fn test_the_denoiser_smooths_within_faces_not_across_them() {
+        let out = denoised();
+        let (_, accum, d) = image();
+        let w = d.dims.x as usize;
+        let spread = |v: &dyn Fn(usize) -> f32, left: bool| {
+            let xs: Vec<f32> = (0..out.len()).filter(|i| (i % w < 16) == left).map(v).collect();
+            let mean = xs.iter().sum::<f32>() / xs.len() as f32;
+            (mean, (xs.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / xs.len() as f32).sqrt())
+        };
+        for (left, light) in [(true, 0.2), (false, 0.8)] {
+            let (mean, after) = spread(&|i| out[i].x, left);
+            let (_, before) = spread(&|i| accum[2 * i].x, left);
+            assert!((mean - light).abs() < 0.02 * light + 0.005, "a face's light {} became {}", light, mean);
+            assert!(after < before / 4.0, "the noise {} only fell to {}", before, after);
+        }
+        // Beside the edge, each side keeps its own light.
+        for y in 0..d.dims.y as usize {
+            assert!(out[y * w + 15].x < 0.3 && out[y * w + 16].x > 0.6, "blurred across the edge: {} | {}", out[y * w + 15].x, out[y * w + 16].x);
+        }
+    }
+}

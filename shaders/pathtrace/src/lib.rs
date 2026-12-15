@@ -65,7 +65,9 @@ pub struct Params {
     /// instances' records begin and the tori's and cones' (`SHAPE_SIZE`).
     pub shadows: UVec4,
     /// Where in `tables` the clusters of leaves cards stand for begin (`CLUSTER_SIZE` each, then
-    /// their constituents, `CONSTITUENT_SIZE` each: `card_leaf`), and how many there are.
+    /// their constituents, `CONSTITUENT_SIZE` each: `card_leaf`), and how many there are; where
+    /// the curves' records begin; and the bits of the brightest a sample may add to the image,
+    /// 0 for no limit (a preview's, `clamp_sample`).
     pub cards: UVec4,
 }
 
@@ -6386,6 +6388,204 @@ pub fn path_sum(p: &PathState) -> Vec4 {
     if not_nan { c } else { Vec3::ZERO }.extend(p.l.w)
 }
 
+// ---- A preview's denoiser: SVGF's spatial filter (Schied et al. 2017, without its
+// temporal part), an à-trous wavelet transform (Dammertz et al. 2010) whose taps are weighed
+// by how alike the pixels' first hits are (normal, depth) and their light, by its noise. The
+// guides are written at each pixel's first hit (`write_guides`), the filter runs on the image
+// after a frame's passes (`denoise_start`, `denoise_step`): the renderer's `GpuRenderer::frame`.
+// Biased, so for previews only. ----
+
+/// A denoising pass's parameters: the image's width and height, the step between taps in
+/// pixels, and whether this is the last pass (which puts the albedo back); the normals'
+/// exponent, the depth's tolerance (a share of the depth a pixel apart), and the light's (in
+/// standard deviations of its noise).
+#[derive(Copy, Clone)]
+#[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable, Debug))]
+#[repr(C)]
+pub struct Denoise {
+    pub dims: UVec4,
+    pub sigma: Vec4,
+}
+
+/// A pixel's guides for the denoiser: the shading normal facing the eye and the distance of
+/// its path's first hit (0 for none: the sky, or a collision in a medium), and the albedo its
+/// light is divided by while it is filtered (so texture stays sharp; 1 where the material
+/// isn't diffuse or plastic).
+pub fn guide_of(s: &Scene, p: &PathState) -> (Vec4, Vec4) {
+    let prim = p.state.z;
+    if prim == NONE || prim >= MEDIUM_HIT {
+        return (Vec4::ZERO, Vec4::ONE);
+    }
+    let (ro, rd) = (p.o.xyz(), p.d.xyz());
+    let (_, n) = normals(s, prim, ro, rd, p.hit);
+    let n = if n.dot(rd) > 0.0 { -n } else { n };
+    let mat = at(s.materials, resolve_material(s, whole_prim(s, prim).info.y, ro + rd * p.hit.x));
+    let albedo = if mat.kind == MAT_DIFFUSE || mat.kind == MAT_PLASTIC { mat.c0.xyz().max(Vec3::splat(0.02)) } else { Vec3::ONE };
+    (n.extend(p.hit.x), albedo.extend(1.0))
+}
+
+/// Pixel `j`'s albedo in the guides: 1 where none was written (a camera ray the lens stopped).
+fn guide_albedo(guides: &[Vec4], j: usize) -> Vec3 {
+    let a = at(guides, (2 * j + 1) as u32);
+    if a.w > 0.0 { a.xyz() } else { Vec3::ONE }
+}
+
+/// The B3 spline's weights, the à-trous filter's taps: 3/8 at the centre, 1/4 beside it,
+/// 1/16 at the ends.
+fn b3(k: i32) -> f32 {
+    let k = k.abs();
+    if k == 0 { 0.375 } else if k == 1 { 0.25 } else { 0.0625 }
+}
+
+/// The light to filter at pixel `i` (its mean, divided by its albedo), and in w its noise's
+/// variance, from the luminance of its neighbours' in a 3 x 3 block: a frame of few samples
+/// has too few of a pixel's own to tell.
+pub fn denoise_first(d: &Denoise, guides: &[Vec4], accum: &[Vec4], i: usize) -> Vec4 {
+    let (w, h) = (d.dims.x as i32, d.dims.y as i32);
+    let (x, y) = ((i as i32) % w, (i as i32) / w);
+    let light = |j: usize| -> Vec3 {
+        let n = at(accum, (2 * j + 1) as u32).w.max(1.0);
+        at(accum, (2 * j) as u32).xyz() / n / guide_albedo(guides, j)
+    };
+    let (mut sum, mut squares, mut count) = (0.0, 0.0, 0.0);
+    let mut dy = -1;
+    while dy <= 1 {
+        let mut dx = -1;
+        while dx <= 1 {
+            let (qx, qy) = (x + dx, y + dy);
+            if qx >= 0 && qx < w && qy >= 0 && qy < h {
+                let l = luminance(light((qy * w + qx) as usize));
+                sum += l;
+                squares += l * l;
+                count += 1.0;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let mean = sum / count;
+    light(i).extend((squares / count - mean * mean).max(0.0))
+}
+
+/// One à-trous pass at pixel `i`: its neighbours `d.dims.z` apart in a 5 x 5 pattern, each
+/// weighed by the spline and by how alike it is: normals by a power of their cosine, depths
+/// relative to the distance apart, light by its noise. The variance filtered with the squares
+/// of the weights; on the last pass the albedo put back.
+pub fn denoise_pass(d: &Denoise, guides: &[Vec4], from: &[Vec4], i: usize) -> Vec4 {
+    let (w, h, step) = (d.dims.x as i32, d.dims.y as i32, d.dims.z as i32);
+    let (x, y) = ((i as i32) % w, (i as i32) / w);
+    let c = at(from, i as u32);
+    let gp = at(guides, (2 * i) as u32);
+    let lp = luminance(c.xyz());
+    let spread = d.sigma.z * c.w.max(0.0).sqrt() + 1e-6;
+    let (mut sum, mut weights, mut variance) = (Vec3::ZERO, 0.0, 0.0);
+    let mut dy = -2;
+    while dy <= 2 {
+        let mut dx = -2;
+        while dx <= 2 {
+            let (qx, qy) = (x + dx * step, y + dy * step);
+            if qx >= 0 && qx < w && qy >= 0 && qy < h {
+                let q = (qy * w + qx) as usize;
+                let cq = at(from, q as u32);
+                let gq = at(guides, (2 * q) as u32);
+                let geometry = if gp.w <= 0.0 || gq.w <= 0.0 {
+                    if gp.w <= 0.0 && gq.w <= 0.0 { 1.0 } else { 0.0 }
+                } else {
+                    let apart = (((dx * dx + dy * dy) as f32).sqrt() * step as f32).max(1.0);
+                    let wn = gp.xyz().dot(gq.xyz()).max(0.0).powf(d.sigma.x);
+                    let wz = (-(gp.w - gq.w).abs() / (d.sigma.y * gp.w * apart)).exp();
+                    wn * wz
+                };
+                let wl = (-(lp - luminance(cq.xyz())).abs() / spread).exp();
+                let k = b3(dx) * b3(dy) * geometry * wl;
+                sum += cq.xyz() * k;
+                weights += k;
+                variance += k * k * cq.w;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let mut light = sum / weights;
+    if d.dims.w != 0 {
+        light *= guide_albedo(guides, i);
+    }
+    light.extend(variance / (weights * weights))
+}
+
+/// A pixel of the denoiser's image, from the invocation (as `pixel`, by the denoiser's size).
+#[cfg_attr(not(target_arch = "spirv"), allow(dead_code))]
+fn denoise_pixel(gid: UVec3, d: &Denoise) -> Option<usize> {
+    let index = gid.x + gid.y * (65535 * 64);
+    if index >= d.dims.x * d.dims.y { None } else { Some(index as usize) }
+}
+
+/// The guides at each pixel's first hit (`guide_of`), from round 0's queue just after
+/// `intersect_paths` found what its paths hit; the first lane's (a pixel's first sample) only.
+/// The scene's bindings, the guides in the sky queries' place.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn write_guides(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(spec_constant(id = 0, default = 1))] analytic: u32,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] params: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prims: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] nodes: &[Node],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] materials: &[Material],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] lights: &[Light],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] tables: &[f32],
+    #[cfg(feature = "ray_query")]
+    #[spirv(descriptor_set = 0, binding = 9)] acs: &spirv_std::ray_tracing::AccelerationStructure,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] paths: &mut [PathState],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] queue: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] guides: &mut [Vec4],
+) {
+    let Some(slot) = queue::take(queue, gid, params) else { return };
+    if slot >= params.dims.x * params.dims.y {
+        return;
+    }
+    let s = Scene { params, prims, nodes, materials, lights, tables, analytic: analytic != 0, #[cfg(feature = "ray_query")] acs };
+    let (a, b) = guide_of(&s, &paths[slot as usize]);
+    guides[2 * slot as usize] = a;
+    guides[2 * slot as usize + 1] = b;
+}
+
+/// The denoiser's first pass (`denoise_first`): the image's sums to the light to filter.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn denoise_start(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] d: &Denoise,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] guides: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] from: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] to: &mut [Vec4],
+) {
+    let Some(i) = denoise_pixel(gid, d) else { return };
+    to[i] = denoise_first(d, guides, from, i);
+}
+
+/// One of the denoiser's à-trous passes (`denoise_pass`).
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn denoise_step(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] d: &Denoise,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] guides: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] from: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] to: &mut [Vec4],
+) {
+    let Some(i) = denoise_pixel(gid, d) else { return };
+    to[i] = denoise_pass(d, guides, from, i);
+}
+
+/// A sample's light no brighter in any channel than `most`, its colour kept (`most` 0: as it
+/// is). Biased, so for previews only: it takes out the fireflies that rare paths to bright
+/// lights make in a picture of few samples (`Params::cards`).
+pub fn clamp_sample(add: Vec4, most: f32) -> Vec4 {
+    let m = add.x.max(add.y).max(add.z);
+    if most > 0.0 && m > most { (add.xyz() * (most / m)).extend(add.w) } else { add }
+}
+
 /// Every pixel's paths, finished, added to the image: once a pass, after its last round. The
 /// image holds two vectors a pixel: the sum of its samples (and in w the rays they cast), and
 /// the sum of their squares, channel by channel (and in w how many were added), from which
@@ -6404,7 +6604,7 @@ pub fn add_paths(
     let pixels = (params.dims.x * params.dims.y) as usize;
     let mut lane = 0;
     while lane < params.seed.w as usize {
-        let add = path_sum(&paths[lane * pixels + index]);
+        let add = clamp_sample(path_sum(&paths[lane * pixels + index]), f32::from_bits(params.cards.w));
         if add.w > 0.0 {
             let c = add.xyz();
             accum[2 * index] += add;

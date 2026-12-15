@@ -211,6 +211,10 @@ fn bend(nodes: &[Node], seed: u64) -> Vec<Node> { bend_wandering(nodes, seed, 0.
 /// A model choice: enough that a course doesn't run straight from cell to cell.
 const WANDER: f64 = 0.05;
 
+/// The coarser patch's share of the surface from which a finer patch's rivers lie wholly on
+/// its courses (`Rivers::follow`).
+const FOLLOWED: f64 = 0.4;
+
 /// As `bend`, and wandering at wavelengths from `longest` (the simulation's cell spacing;
 /// none if 0) halving down to twice its meanders', `WANDER` of each either way, each tapering
 /// to nothing over its wavelength at the course's ends. A course is the simulation's line
@@ -258,6 +262,39 @@ fn bend_wandering(nodes: &[Node], seed: u64, longest: f64) -> Vec<Node> {
 }
 
 pub fn dist(a: Point, b: Point) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+/// The simulation's beds along a course, averaged over `window` metres of it (a cell, cut
+/// short at the ends), and brought back to the beds at its ends over half the window, so the
+/// ends keep their cells' beds, which the courses meeting there share. A meandering
+/// channel's points each took the bed of the cell they are in, a staircase down the river a
+/// step a cell (24 m on terrain-coast's 750 m cells); the valley floor drawn at the bed of the
+/// river nearest (`Relief::base`) stepped with it, in lines square to the river as far as
+/// the floor reaches, hundreds of metres.
+fn smooth_beds(nodes: &[Node], window: f64) -> Vec<Node> {
+    let n = nodes.len();
+    if n < 2 { return nodes.to_vec(); }
+    let mut along = vec![0.];
+    for w in nodes.windows(2) { along.push(along.last().unwrap() + dist(w[0].p, w[1].p)); }
+    let total = *along.last().unwrap();
+    // Each node standing for half the course to either neighbour.
+    let share = |k: usize| 0.5 * (along[(k + 1).min(n - 1)] - along[k.saturating_sub(1)]);
+    let mut mean = vec![0.; n];
+    let (mut lo, mut hi) = (0, 0);
+    for j in 0..n {
+        while along[lo] < along[j] - 0.5 * window { lo += 1; }
+        while hi + 1 < n && along[hi + 1] <= along[j] + 0.5 * window { hi += 1; }
+        let (mut sum, mut weight) = (0., 0.);
+        for (k, node) in nodes.iter().enumerate().take(hi + 1).skip(lo) { sum += share(k) * node.bed; weight += share(k); }
+        mean[j] = if weight > 0. { sum / weight } else { nodes[j].bed };
+    }
+    let (first, last) = (nodes[0].bed - mean[0], nodes[n - 1].bed - mean[n - 1]);
+    let mut out = nodes.to_vec();
+    for j in 0..n {
+        let fade = |x: f64| 1. - smoothstep(0., 0.5 * window, x);
+        out[j].bed = mean[j] + first * fade(along[j]) + last * fade(total - along[j]);
+    }
+    out
+}
 
 /// The point of segment `a`-`b` nearest `q`, as the fraction along it, and the distance.
 fn nearest_on(a: Point, b: Point, q: Point) -> (f64, f64) {
@@ -326,7 +363,7 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
     }
     // Smooth, then fine enough to follow the ground, then bent.
     for c in &mut courses {
-        let mut n = c.nodes.clone();
+        let mut n = smooth_beds(&c.nodes, spacing);
         for _ in 0..3 { n = chaikin(&n); }
         c.nodes = bend_wandering(&densify(&n), c.start as u64, spacing);
     }
@@ -920,19 +957,37 @@ impl Skeleton {
     }
 
     /// The river nearest `q` (within `CLEAR`): how far `q` is from its centreline and from its
-    /// water's edge (0 in the water), metres, its half width, and the simulation's bed there.
+    /// water's edge (0 in the water), metres, its half width; and the simulation's bed there,
+    /// as the beds of the rivers about `q` weighed by the inverse fourth power of how far it is
+    /// from their water (`bed_weight`), so in and by a river its own. (The nearest river's bed
+    /// alone jumped where the nearest changed from one to another, or from one arm of a
+    /// meander to the next downstream, though the distance to it didn't: the valley floor
+    /// drawn at it, `Relief::base`, stepped by metres along lines running out from the river,
+    /// hundreds of metres long.)
     pub fn nearest(&self, q: Point) -> Option<Nearest> {
         let key = ((q[0] / SKELETON_GRID).floor() as i64, (q[1] / SKELETON_GRID).floor() as i64);
         let mut best: Option<Nearest> = None;
+        let (mut bed, mut weight) = (0., 0.);
         for &k in self.grid.get(&key).into_iter().flatten() {
             let (a, b, ha, hb, ba, bb) = self.segments[k as usize];
             let (t, r) = nearest_on(a, b, q);
-            if r > CLEAR || best.is_some_and(|x| x.centre <= r) { continue; }
+            if r > CLEAR { continue; }
             let half = ha + (hb - ha) * t;
+            let w = bed_weight(r, half);
+            bed += w * (ba + (bb - ba) * t);
+            weight += w;
+            if best.is_some_and(|x| x.centre <= r) { continue; }
             best = Some(Nearest { centre: r, edge: (r - half).max(0.), half, bed: ba + (bb - ba) * t });
         }
-        best
+        best.map(|n| Nearest { bed: if weight > 0. { bed / weight } else { n.bed }, ..n })
     }
+}
+
+/// How much a river's bed counts at `r` metres from its centreline, its water `half` wide
+/// either side, in the bed `Skeleton::nearest` gives: the inverse fourth power of the
+/// distance from its water (but a metre), to nothing by `CLEAR`.
+fn bed_weight(r: f64, half: f64) -> f64 {
+    (1. - smoothstep(0.5 * CLEAR, CLEAR, r)) / ((r - half).max(0.) + 1.).powi(4)
 }
 
 /// The nearest river to a point (`Skeleton::nearest`).
@@ -1023,8 +1078,12 @@ impl Rivers {
 
     /// Pull the courses onto those of `around`, the rivers of the coarser patch this one is
     /// blended into, as this patch's share of the surface (`share`, at a patch point) falls
-    /// towards its edge: by one less the share, so where only the coarser patch is drawn its
-    /// river and this one's run together. Each patch's channels are carved by its share
+    /// towards its edge: wholly where the coarser patch has `FOLLOWED` of the surface or more,
+    /// so the two rivers run together where the drawing hands over from one patch's water to
+    /// the other's (half way through the band, `scenery::counting_most`), and less towards
+    /// where this patch alone is drawn. (Pulled by one less the share, they were still apart
+    /// by half their distance at the handover: the water drawn jumped across the valley
+    /// there, from one course to the other, leaving a gap.) Each patch's channels are carved by its share
     /// (`scenery::Relief::height`), but its water is drawn only where it counts most; where
     /// the two patches' simulations had the same river in different places (their cells five
     /// times apart, and each course smoothed and meandering of its own), the band showed both
@@ -1054,7 +1113,8 @@ impl Rivers {
                 }
             }
             let there = from_around(best?.1)?;
-            Some([(there[0] - n.p[0]) * (1. - w), (there[1] - n.p[1]) * (1. - w)])
+            let k = 1. - smoothstep(1. - FOLLOWED, 1., w);
+            Some([(there[0] - n.p[0]) * k, (there[1] - n.p[1]) * k])
         };
         let matched: Vec<(Point, [f64; 2])> = self.courses.par_iter()
             .flat_map_iter(|c| c.nodes.iter().filter_map(|n| partner(n).map(|m| (n.p, m))).collect::<Vec<_>>())
@@ -1237,6 +1297,34 @@ mod tests {
     }
 
     #[test]
+    fn test_the_bed_by_rivers_is_continuous_between_them() {
+        // Two rivers 600 m apart, their beds 20 m different: across the line midway between
+        // them, where the nearest changes, the bed doesn't jump; by each, it is its own.
+        let a = course(0, 1, 1., &[(0., 0.), (2000., 0.)]);
+        let b = course(2, 3, 1., &[(0., 600.), (2000., 600.)]);
+        let mut b = b;
+        for n in &mut b.nodes { n.bed = 20.; }
+        let s = Skeleton::new(&[a, b]);
+        let bed = |z: f64| s.nearest([1000., z]).unwrap().bed;
+        let most = (0..600).map(|k| (bed(k as f64 + 1.) - bed(k as f64)).abs()).fold(0., f64::max);
+        assert!(most < 0.5, "{}", most);
+        assert!(bed(0.).abs() < 1e-3 && (bed(600.) - 20.).abs() < 1e-3, "{} {}", bed(0.), bed(600.));
+    }
+
+    #[test]
+    fn test_beds_along_a_course_are_smooth_and_keep_their_ends() {
+        // Beds in steps of 24 m a 750 m cell, a node every 50 m: smoothed, they fall about
+        // 1.6 m a node, and the ends keep theirs. (The last node is a step of its own, its
+        // 24 m spread over the last half cell: at most 1.5 x 24 m x 50 / 375 m a node.)
+        let n: Vec<Node> = (0..=60).map(|x| Node { bed: 200. - 24. * (x / 15) as f64, ..node(x as f64 * 50., 0.) }).collect();
+        let b = smooth_beds(&n, 750.);
+        assert_eq!((b[0].bed, b[60].bed), (n[0].bed, n[60].bed));
+        let steps: Vec<f64> = b.windows(2).map(|w| (w[1].bed - w[0].bed).abs()).collect();
+        assert!(steps[..50].iter().all(|&s| s < 2.5), "{:?}", steps);
+        assert!(steps.iter().all(|&s| s < 4.8), "{:?}", steps);
+    }
+
+    #[test]
     fn test_a_small_stream_wanders_off_the_grid() {
         // A stream 2 m wide straight from one 750 m cell to the next, sampled every 2 m:
         // wandering, it leaves the line by tens of metres, keeps its ends, and is no more than
@@ -1251,6 +1339,35 @@ mod tests {
         assert!(length / 750. < 1.15, "{}", length / 750.);
         // Without a cell spacing, only its own bends.
         assert!(bend_wandering(&n, 7, 0.).iter().zip(bend(&n, 7)).all(|(a, b)| a.p == b.p));
+    }
+
+    fn of_courses(courses: Vec<Course>) -> Rivers {
+        Rivers { skeleton: Skeleton::new(&courses), courses, carve: std::sync::OnceLock::new(), basins: std::sync::OnceLock::new(),
+            extent: 1000., step: 10., paths: vec![], terminal: Default::default(), sea: Default::default(), spacing: 100. }
+    }
+
+    #[test]
+    fn test_a_fine_river_follows_the_coarse_one_where_the_drawing_hands_over() {
+        // A fine patch's river along x = 0 and the coarser patch's along x = 60, the fine
+        // patch's share falling from 1 at z = 0 to 0 at z = 1000. Where the coarse patch has
+        // `FOLLOWED` of the surface or more the two run together; where only the fine one is
+        // drawn its river stays where it was.
+        let line = |x: f64| course(0, 1, 1., &(0..=100).map(|k| (x, k as f64 * 10.)).collect::<Vec<_>>());
+        let mut fine = of_courses(vec![line(0.)]);
+        let coarse = of_courses(vec![line(60.)]);
+        let share = |p: Point| 1. - (p[1] / 1000.).clamp(0., 1.);
+        fine.follow(&coarse, Some, Some, share, 150.);
+        for n in &fine.courses[0].nodes {
+            let w = share(n.p);
+            if w <= 1. - FOLLOWED { assert!((n.p[0] - 60.).abs() < 1e-9, "{:?}", n.p); }
+            assert!((0. ..=60.).contains(&n.p[0]));
+        }
+        let nodes = &fine.courses[0].nodes;
+        assert!(nodes[0].p[0] < 1., "{:?}", nodes[0].p);
+        assert!(nodes.windows(2).all(|w| w[1].p[0] >= w[0].p[0] - 1e-9));
+        // At the handover, half way, on the coarse course.
+        let half = fine.courses[0].nodes.iter().find(|n| n.p[1] == 500.).unwrap();
+        assert!((half.p[0] - 60.).abs() < 1e-9);
     }
 
     fn course(start: usize, end: usize, area: f64, points: &[(f64, f64)]) -> Course {

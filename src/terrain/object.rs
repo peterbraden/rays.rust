@@ -1880,6 +1880,9 @@ mod tests {
                         carve.water_at(q).map(|r| (r.0.half.round(), r.0.discharge.round())),
                         carve.level(q, p.min_river_width).map(|v| (v.0 * 10.).round() / 10.),
                         carve.channel(q).map(|c| ((c.0 * 10.).round() / 10., c.1.round(), c.3.round())));
+                    if let Some(n) = l.rivers.as_ref().and_then(|r| r.skeleton.nearest(q)) {
+                        println!("        nearest river: {:.0} m from its centre, {:.0} m half wide, bed {:.1} m", n.centre, n.half, n.bed);
+                    }
                 }
             }
         }

@@ -1072,7 +1072,7 @@ impl Relief {
 
     /// How much of the ground at `d` is a closed basin's floor (`graph::Field::Playa`), 0 to 1,
     /// blended between the layers as their surfaces are.
-    fn playa(&self, d: &Vector3<f64>) -> f64 {
+    pub(crate) fn playa(&self, d: &Vector3<f64>) -> f64 {
         let (mut rest, mut playa) = (1., 0.);
         for l in self.layers.iter() {
             let w = l.weight(d) * rest;
@@ -3059,6 +3059,9 @@ pub struct Crossing {
     pub discharge: f64,
     /// The water's level, if levelled there.
     pub level: Option<f64>,
+    /// The simulation's bed there, metres: below the sea's level, a river running out to sea
+    /// past the edge, which a finer patch reaching the coast first needn't match.
+    pub bed: f64,
 }
 
 /// How the rivers of each patch meet those of the patch around it at its edge, where the
@@ -3106,16 +3109,17 @@ impl std::fmt::Display for Seam {
             matched.len(), Seam::REACH)?;
         writeln!(f, "  the fine patch's rivers reaching its edge: {} ({} starting there, {} ending there)",
             self.fine.len(), self.fine.iter().filter(|c| c.inward).count(), self.fine.iter().filter(|c| !c.inward).count())?;
-        writeln!(f, "  {:>3} {:>9} {:>9} {:>7} {:>10} {:>10} {:>7} {:>8}", "", "x", "z", "offset", "Q coarse", "Q fine", "w ratio", "dlevel")?;
+        writeln!(f, "  {:>3} {:>9} {:>9} {:>7} {:>10} {:>10} {:>7} {:>8} {:>7}", "", "x", "z", "offset", "Q coarse", "Q fine", "w ratio", "dlevel", "bed")?;
         for (c, m) in &self.coarse {
             let dir = if c.inward { "in" } else { "out" };
             match m {
                 Some((k, d)) => {
                     let n = &self.fine[*k];
                     let dl = c.level.zip(n.level).map_or("-".to_string(), |(a, b)| format!("{:.1}", b - a));
-                    writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7.0} {:>10.2} {:>10.2} {:>7.2} {:>8}", dir, c.p[0], c.p[1], d, c.discharge, n.discharge, n.half / c.half, dl)?;
+                    writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7.0} {:>10.2} {:>10.2} {:>7.2} {:>8} {:>7.0}", dir, c.p[0], c.p[1], d, c.discharge, n.discharge, n.half / c.half, dl, c.bed)?;
                 }
-                None => writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7} {:>10.2} {:>10} {:>7} {:>8}", dir, c.p[0], c.p[1], "none", c.discharge, "-", "-", "-")?,
+                None => writeln!(f, "  {:>3} {:>9.0} {:>9.0} {:>7} {:>10.2} {:>10} {:>7} {:>8} {:>7.0}{}", dir, c.p[0], c.p[1], "none", c.discharge, "-", "-", "-", c.bed,
+                    if c.bed < 0. { " at sea" } else { "" })?,
             }
         }
         let smallest = self.coarse.iter().map(|c| c.0.discharge).fold(f64::INFINITY, f64::min);
@@ -3189,7 +3193,7 @@ impl Relief {
                     let q = [lerp(w[0].p[0], w[1].p[0]), lerp(w[0].p[1], w[1].p[1])];
                     crossings.push(Crossing {
                         p: [lerp(a[0], b[0]), lerp(a[1], b[1])], inward: !inside(a),
-                        half: lerp(w[0].half, w[1].half), discharge: lerp(w[0].discharge, w[1].discharge), level: level(coarse, q),
+                        half: lerp(w[0].half, w[1].half), discharge: lerp(w[0].discharge, w[1].discharge), level: level(coarse, q), bed: lerp(w[0].bed, w[1].bed),
                     });
                 }
             }
@@ -3197,7 +3201,7 @@ impl Relief {
             let near_edge = |p: [f64; 2]| half - p[0].abs().max(p[1].abs()) < 2. * fine.spacing;
             let end = |c: &Course, j: usize, inward: bool| {
                 let n = &c.nodes[j];
-                near_edge(n.p).then(|| Crossing { p: n.p, inward, half: n.half, discharge: n.discharge, level: level(fine, n.p) })
+                near_edge(n.p).then(|| Crossing { p: n.p, inward, half: n.half, discharge: n.discharge, level: level(fine, n.p), bed: n.bed })
             };
             let ends: Vec<Crossing> = fr.courses.iter()
                 .flat_map(|c| [end(c, 0, true), end(c, c.nodes.len() - 1, false)]).flatten().collect();

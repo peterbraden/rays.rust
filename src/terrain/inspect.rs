@@ -4,7 +4,7 @@
 //! map's pixels) is sampled on a grid seen from straight above, north up, and drawn as:
 //!
 //! - `relief`: shaded relief (lit from the north-west, heights exaggerated `RELIEF` times)
-//!   tinted by height, the sea and the rivers' water, and the outline of each patch
+//!   tinted by height, the sea, the rivers' water and lakes (lighter), and the outline of each patch
 //!   (`scenery::Layer`) in its colour: where its share starts, so a coarser patch's outline
 //!   inside a finer one marks the inner edge of the band where the two are blended;
 //! - `steps`: where the surface breaks more sharply than the ground about it: its second
@@ -70,6 +70,8 @@ struct Sample {
     height: f64,
     /// On a river's water (as drawn: the patch counting most there).
     river: bool,
+    /// Under a lake (`terrain::basins`, the patch counting most there).
+    lake: bool,
     /// Each patch's share.
     shares: [f64; LAYERS],
     /// Which patches' own rivers have water here (a bit each).
@@ -103,6 +105,8 @@ impl Survey {
             let d = frame.dir(x, -z);
             let slope = relief.slope(&d);
             let mut s = Sample { height: relief.height(&d, &slope, local), river: relief.river_at(&d).is_some(), ..Default::default() };
+            s.lake = scenery::counting_most(layers, &d).and_then(|l| { let (q, _) = l.carve(&d)?; l.rivers.as_ref()?.basins.get()?.lake(q) })
+                .is_some_and(|level| s.height < level + 0.05);
             for (w, l) in scenery::shares(layers, &d) {
                 let i = index(l);
                 s.shares[i] += w;
@@ -193,6 +197,7 @@ impl Survey {
                 View::Relief => {
                     if let Some(k) = self.outline(i, j) { return COLOURS[k].map(|c| 0.5 * c); }
                     if s.river { return [0.12, 0.32, 0.85]; }
+                    if s.lake { return [0.3, 0.5, 0.9].map(|c| c * (0.8 + 0.2 * light)); }
                     if s.height < 0. {
                         let deep = (-s.height / 200.).clamp(0., 1.);
                         return mix([0.55, 0.72, 0.88], [0.12, 0.22, 0.48], deep).map(|c| c * (0.8 + 0.2 * light));
@@ -205,7 +210,7 @@ impl Survey {
                     let hot = mix([1., 0.9, 0.2], [0.85, 0.05, 0.05], a);
                     // (Flatter than the other maps' relief, whose texture competed with the lines.)
                     let soft = 0.5 + 0.12 * (self.shade(i, j, 1.) - 1.).clamp(-1., 1.);
-                    let base = if s.height < 0. && !s.river { [0.3, 0.38, 0.5].map(|c| c * soft) } else { [soft; 3] };
+                    let base = if (s.height < 0. && !s.river) || s.lake { [0.3, 0.38, 0.5].map(|c| c * soft) } else { [soft; 3] };
                     mix(base, hot, if step > STEP_RANGE.0 { 0.35 + 0.65 * a } else { 0. })
                 },
                 View::Layers => {

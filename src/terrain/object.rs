@@ -1882,8 +1882,8 @@ mod tests {
                 let (x, z) = (v[0] + (v[2] - v[0]) * u, v[1] + (v[3] - v[1]) * u);
                 let (d, _) = frame.on_planet(&Vector3::new(x, 0., z));
                 let slope = relief.slope(&d);
-                println!("  profile [{:.0}, {:.0}]: base {:.1}, uncarved {:.1}, carved {:.1}, river {:?}",
-                    x, z, relief.base(&d), relief.uncarved(&d, &slope, local), relief.height(&d, &slope, local),
+                println!("  profile [{:.0}, {:.0}]: playa {:.2}, base {:.1}, uncarved {:.1}, carved {:.1}, river {:?}",
+                    x, z, relief.playa(&d), relief.base(&d), relief.uncarved(&d, &slope, local), relief.height(&d, &slope, local),
                     relief.river_at(&d).map(|r| (r.0.half.round(), r.0.discharge.round())));
                 let g = relief.uncarved(&d, &slope, local);
                 for (w, l) in scenery::shares(&relief.layers, &d) {
@@ -1896,6 +1896,20 @@ mod tests {
                         println!("        nearest river: {:.0} m from its centre, {:.0} m half wide, bed {:.1} m", n.centre, n.half, n.bed);
                     }
                 }
+            }
+        }
+        // The finest layer's courses' stretches of lake, the longest, and whether a lake is drawn
+        // at their middle (the ground under the basins' level there).
+        if let Some(l) = relief.layers.first() && let Some(r) = &l.rivers && let Some(carve) = r.carve.get() {
+            let mut runs = carve.lake_stretches();
+            runs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("The {:.0} m patch's courses: {} stretches of lake, {:.0} m in all; the longest:", l.spacing, runs.len(), runs.iter().map(|r| r.1).sum::<f64>());
+            for (q, length) in runs.iter().take(8) {
+                let d = crate::terrain::rivers::patch_dir(&l.domain, *q);
+                let h = relief.height(&d, &relief.slope(&d), local);
+                let lake = r.basins.get().and_then(|b| b.lake(*q));
+                let x = frame.to_scene(&d, h);
+                println!("  {:.0} m at scene [{:.0}, {:.0}]: lake level {:?}, ground {:.1} m", length, x.x, x.z, lake.map(|v| (v * 10.).round() / 10.), h);
             }
         }
         for seam in relief.river_seams(local, p.min_river_width) {

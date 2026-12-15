@@ -296,6 +296,55 @@ fn smooth_beds(nodes: &[Node], window: f64) -> Vec<Node> {
     out
 }
 
+/// A course of cell centres straightened over `window` metres along it: each node moved
+/// towards the mean of the nodes within half the window either way, weighted by a tent (over
+/// four cells, 1 2 1 for a node and its neighbours, which takes out a staircase's alternation
+/// a cell either way entirely), less
+/// so towards its ends and its meandering stretches (`Node::meanders`, lines finer than the
+/// cells), which stay where they are. Routed from cell to cell over four neighbours, a river
+/// running diagonally to the grid is a staircase of single cells, which three rounds of
+/// Chaikin's corner cutting only round off: across a plain it was drawn zigzagging a cell
+/// either way, every cell.
+fn smooth_line(nodes: &[Node], window: f64) -> Vec<Node> {
+    let n = nodes.len();
+    if n < 3 { return nodes.to_vec(); }
+    let mut along = vec![0.];
+    for w in nodes.windows(2) { along.push(along.last().unwrap() + dist(w[0].p, w[1].p)); }
+    // How far each node is along the course from the nearest node that stays.
+    let fixed = |k: usize| k == 0 || k == n - 1 || nodes[k].meanders;
+    let mut free = vec![f64::INFINITY; n];
+    let mut last = None;
+    for j in 0..n {
+        if fixed(j) { last = Some(along[j]); }
+        if let Some(a) = last { free[j] = along[j] - a; }
+    }
+    last = None;
+    for j in (0..n).rev() {
+        if fixed(j) { last = Some(along[j]); }
+        if let Some(a) = last { free[j] = free[j].min(a - along[j]); }
+    }
+    let half = 0.5 * window;
+    let mut out = nodes.to_vec();
+    let (mut lo, mut hi) = (0, 0);
+    for j in 0..n {
+        while along[lo] < along[j] - half { lo += 1; }
+        while hi + 1 < n && along[hi + 1] <= along[j] + half { hi += 1; }
+        let k = smoothstep(0., half, free[j]);
+        if k <= 0. { continue; }
+        let (mut sum, mut weight) = ([0., 0.], 0.);
+        for (a, node) in along[lo..=hi].iter().zip(&nodes[lo..=hi]) {
+            let w = (1. - (a - along[j]).abs() / half).max(0.);
+            sum = [sum[0] + w * node.p[0], sum[1] + w * node.p[1]];
+            weight += w;
+        }
+        if weight > 0. {
+            let m = [sum[0] / weight, sum[1] / weight];
+            out[j].p = [nodes[j].p[0] + k * (m[0] - nodes[j].p[0]), nodes[j].p[1] + k * (m[1] - nodes[j].p[1])];
+        }
+    }
+    out
+}
+
 /// The point of segment `a`-`b` nearest `q`, as the fraction along it, and the distance.
 fn nearest_on(a: Point, b: Point, q: Point) -> (f64, f64) {
     let (ab, aq) = ([b[0] - a[0], b[1] - a[1]], [q[0] - a[0], q[1] - a[1]]);
@@ -363,7 +412,7 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
     }
     // Smooth, then fine enough to follow the ground, then bent.
     for c in &mut courses {
-        let mut n = smooth_beds(&c.nodes, spacing);
+        let mut n = smooth_beds(&smooth_line(&c.nodes, 4. * spacing), spacing);
         for _ in 0..3 { n = chaikin(&n); }
         c.nodes = bend_wandering(&densify(&n), c.start as u64, spacing);
     }
@@ -702,6 +751,23 @@ pub struct Carve {
 }
 
 impl Carve {
+    /// The stretches of its courses that are lake (`Kind::Lake`): their middle node's point,
+    /// and their length, metres; for measuring.
+    #[cfg(test)]
+    pub fn lake_stretches(&self) -> Vec<(Point, f64)> {
+        let mut out = vec![];
+        for c in &self.courses {
+            let mut k = 0;
+            while k < c.len() {
+                if c[k].kind != Kind::Lake { k += 1; continue; }
+                let start = k;
+                while k < c.len() && c[k].kind == Kind::Lake { k += 1; }
+                out.push((c[(start + k - 1) / 2].node.p, c[k - 1].along - c[start].along));
+            }
+        }
+        out
+    }
+
     /// `levels`, the drawn `ground` and what each stretch is (`kind`), at each course's nodes;
     /// and the course's `falls`.
     pub fn new(courses: &[Course], levels: &[Vec<f64>], ground: &[Vec<f64>], kind: &[Vec<Kind>], falls: Vec<Fall>) -> Carve {
@@ -1180,7 +1246,13 @@ impl Rivers {
             b
         });
         // The rivers' levels again, through the lakes the basins hold at the lakes' levels.
-        let lake_levels: Vec<Vec<Option<f64>>> = self.courses.iter().map(|c| c.nodes.iter().map(|n| basins.lake(n.p)).collect()).collect();
+        // (Where the lake stands over the river's own ground: the basins' grid finds water a
+        // metre deep along a river where the simulation's paths are cut into its ground, and
+        // across a plain the drawn ground between its samples stands above that sheet; taken
+        // for lake, the river was drawn as neither river nor lake for kilometres, only the
+        // sheet's puddles showing.)
+        let lake_levels: Vec<Vec<Option<f64>>> = self.courses.iter().zip(&drawn)
+            .map(|(c, g)| c.nodes.iter().zip(g).map(|(n, &g)| basins.lake(n.p).filter(|&l| l > g)).collect()).collect();
         let mut lv = levels(&self.courses, &raw, &lake_levels);
         let mut kind: Vec<Vec<Kind>> = lake_levels.iter().map(|l| l.iter().map(|k| if k.is_some() { Kind::Lake } else { Kind::River }).collect()).collect();
         let found = falls(&self.courses, &mut lv, &mut kind);
@@ -1339,6 +1411,26 @@ mod tests {
         assert!(length / 750. < 1.15, "{}", length / 750.);
         // Without a cell spacing, only its own bends.
         assert!(bend_wandering(&n, 7, 0.).iter().zip(bend(&n, 7)).all(|(a, b)| a.p == b.p));
+    }
+
+    #[test]
+    fn test_a_staircase_is_straightened_and_keeps_its_ends() {
+        // A river routed diagonally across 100 m cells, a cell east then a cell north: within,
+        // it runs near the diagonal; its ends and a meandering stretch stay put.
+        let mut n: Vec<Node> = (0..40).map(|k| node(((k + 1) / 2) as f64 * 100., (k / 2) as f64 * 100.)).collect();
+        for v in &mut n[30..34] { v.meanders = true; }
+        let s = smooth_line(&n, 400.);
+        assert_eq!(s[0].p, n[0].p);
+        assert_eq!(s[39].p, n[39].p);
+        assert!((30..34).all(|k| s[k].p == n[k].p));
+        // Its distance off the diagonal: 0 or 71 m a cell in turn for the staircase, the same
+        // all along a straight line (its centre line, 35 m off).
+        let spread = |v: &[Node]| {
+            let off: Vec<f64> = v.iter().map(|v| (v.p[0] - v.p[1]) / 2f64.sqrt()).collect();
+            off.iter().fold(f64::MIN, |a, &b| a.max(b)) - off.iter().fold(f64::MAX, |a, &b| a.min(b))
+        };
+        assert!(spread(&n[5..25]) > 70.);
+        assert!(spread(&s[5..25]) < 1., "{}", spread(&s[5..25]));
     }
 
     fn of_courses(courses: Vec<Course>) -> Rivers {

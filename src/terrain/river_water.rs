@@ -711,13 +711,18 @@ pub struct FallOptics {
 /// that point's height, and the flow there q ∝ (head)^1.5 (the broad-crested weir's law), so
 /// the low places take most of the water, in lobes, and the high ones little or none, dry
 /// rock between. Thin water breaks up sooner (Castillo's length is in proportion to the brink
-/// depth, q^(2/3)). The flow's mean over the crest (`mean`) keeps the discharge.
-#[derive(Clone, Copy, Debug)]
+/// depth, q^(2/3)). The flow's mean over the crest (`mean`) keeps the discharge. As the jet
+/// falls its turbulence spreads each lobe's water sideways (`FallOptics::lateral`), so the
+/// lobes widen and merge: the flow spread by a Gaussian of each width is tabulated
+/// (`Spread`).
+#[derive(Clone, Debug)]
 pub struct Crest {
     pub relief: f64,
     pub scale: f64,
     pub head: f64,
     pub mean: f64,
+    /// The flow spread across the lip by each of a range of widths (none on a level crest).
+    pub spread: Option<std::sync::Arc<Spread>>,
     /// 1, or -1 where the fall's frame measures across the lip the other way from its river's
     /// (`rivers::Fall::point`), so the water and the rock of the brink agree.
     pub flip: f64,
@@ -731,15 +736,25 @@ pub const LIP_SCALE: f64 = 2.5;
 
 impl Crest {
     /// A level crest, the water even across it.
-    pub fn flat() -> Crest { Crest { relief: 0., scale: 1., head: 1., mean: 1., flip: 1. } }
+    pub fn flat() -> Crest { Crest { relief: 0., scale: 1., head: 1., mean: 1., flip: 1., spread: None } }
 
     /// A crest `relief` uneven over `scale`, for a jet `half` wide at its lip whose mean
     /// critical depth is `critical`, by `noise`.
     pub fn new(relief: f64, scale: f64, noise: &crate::noise::PerlinNoise, half: f64, critical: f64) -> Crest {
-        let mut c = Crest { relief, scale, head: 1.5 * critical, mean: 1., flip: 1. };
+        let mut c = Crest { relief, scale, head: 1.5 * critical, mean: 1., flip: 1., spread: None };
         let n = 512;
         c.mean = ((0..n).map(|i| c.flow(noise, half * (2. * (i as f64 + 0.5) / n as f64 - 1.))).sum::<f64>() / n as f64).max(1e-9);
+        if relief > 0. { c.spread = Some(std::sync::Arc::new(Spread::new(&c, noise, half))); }
         c
+    }
+
+    /// The flow over the crest at `y`, unnormalised, spread across by a Gaussian of deviation
+    /// `sigma` metres (`Spread`; as `flow` where it is none).
+    pub fn spread_flow(&self, noise: &crate::noise::PerlinNoise, y: f64, sigma: f64) -> f64 {
+        match &self.spread {
+            Some(t) if sigma > 0. => t.at(self.flip * y, sigma, || self.flow(noise, y)),
+            _ => self.flow(noise, y),
+        }
     }
 
     /// The crest's height at `y` across the lip, metres about its mean.
@@ -752,6 +767,79 @@ impl Crest {
     /// The flow over the crest at `y`, unnormalised: its head there to the 1.5.
     fn flow(&self, noise: &crate::noise::PerlinNoise, y: f64) -> f64 {
         (self.head - self.height(noise, y)).max(0.).powf(1.5)
+    }
+}
+
+/// A crest's flow spread across the lip by Gaussians of a range of widths, each tabulated across
+/// the lip and as far beyond its ends as the widest spreads it, so the water a jet falls with
+/// is read at a lookup, not a sum: geometric in width from `SPREAD_LEAST`, each spaced a
+/// quarter of its width (and no finer than `SPREAD_STEP` twice), from the flow sampled every
+/// `SPREAD_STEP`, none past the lip's ends. Measured across as the crest is before it is
+/// flipped (`Crest::flip`).
+#[derive(Debug)]
+pub struct Spread {
+    y0: f64,
+    levels: Vec<(f64, f64, Vec<f64>)>,
+}
+
+/// The narrowest of `Spread`'s widths, metres, the ratio between them, the widest, and the
+/// spacing of the flow they spread.
+const SPREAD_LEAST: f64 = 0.03;
+const SPREAD_RATIO: f64 = 1.3;
+const SPREAD_MOST: f64 = 8.;
+const SPREAD_STEP: f64 = 0.025;
+
+impl Spread {
+    fn new(c: &Crest, noise: &crate::noise::PerlinNoise, half: f64) -> Spread {
+        let unflipped = Crest { flip: 1., spread: None, ..c.clone() };
+        let most = SPREAD_MOST.min(2. * half.max(0.5));
+        let y0 = -half - 3. * most;
+        let n = ((-2. * y0) / SPREAD_STEP).ceil() as usize + 1;
+        let base: Vec<f64> = (0..n).map(|i| {
+            let y = y0 + i as f64 * SPREAD_STEP;
+            if y.abs() <= half { unflipped.flow(noise, y) } else { 0. }
+        }).collect();
+        let mut levels = vec![];
+        let mut sigma = SPREAD_LEAST;
+        while sigma <= most * SPREAD_RATIO {
+            let dy = (sigma / 4.).max(2. * SPREAD_STEP);
+            let m = ((-2. * y0) / dy).ceil() as usize + 1;
+            let taps = (3. * sigma / SPREAD_STEP).ceil() as i64;
+            let values = (0..m).map(|j| {
+                let y = y0 + j as f64 * dy;
+                let c = ((y - y0) / SPREAD_STEP).round() as i64;
+                let (mut sum, mut weights) = (0., 0.);
+                for k in -taps..=taps {
+                    let i = c + k;
+                    let w = (-0.5 * ((y0 + i as f64 * SPREAD_STEP - y) / sigma).powi(2)).exp();
+                    weights += w;
+                    if i >= 0 && (i as usize) < n { sum += w * base[i as usize]; }
+                }
+                sum / weights
+            }).collect();
+            levels.push((sigma, dy, values));
+            sigma *= SPREAD_RATIO;
+        }
+        Spread { y0, levels }
+    }
+
+    /// The flow at `y` (unflipped) spread by `sigma`, `raw` the flow there unspread.
+    fn at(&self, y: f64, sigma: f64, raw: impl FnOnce() -> f64) -> f64 {
+        let read = |k: usize| {
+            let (_, dy, v) = &self.levels[k];
+            let x = (y - self.y0) / dy;
+            if x < 0. || x >= (v.len() - 1) as f64 { return 0.; }
+            let (i, t) = (x.floor() as usize, x.fract());
+            v[i] * (1. - t) + v[i + 1] * t
+        };
+        if sigma < SPREAD_LEAST {
+            let t = sigma / SPREAD_LEAST;
+            return raw() * (1. - t) + read(0) * t;
+        }
+        let k = ((sigma / SPREAD_LEAST).ln() / SPREAD_RATIO.ln()).min((self.levels.len() - 1) as f64);
+        let (i, t) = (k.floor() as usize, k.fract());
+        if i + 1 >= self.levels.len() { return read(i); }
+        read(i) * (1. - t) + read(i + 1) * t
     }
 }
 
@@ -902,7 +990,7 @@ impl FallOptics {
     /// `share`, given the rope at `p` when it is needed (`Drops` has it already).
     pub fn share_in(&self, p: &Vector3<f64>, z: f64, rope: impl FnOnce() -> f64) -> f64 {
         // (And as much water as the lip lets over there, `Crest`.)
-        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z) * self.lip(self.sideways(p), z);
+        let widening = self.half / (self.half + crate::terrain::rivers::SPREAD * z) * self.spread_lip(self.sideways(p), z);
         let want = self.want(p, z);
         if want >= 1. { return widening; }
         if want <= 0. { return 0.; }
@@ -925,6 +1013,28 @@ impl FallOptics {
         self.crest.flow(&self.noise, y * back) / self.crest.mean
     }
 
+    /// How far the jet's turbulence has spread its water sideways `z` below the lip, metres (a
+    /// deviation): Castillo's spread of a turbulent jet's edge, 1.14 Tu V₀² / g (√(2 g z / V₀²
+    /// + 1) - 1) (Castillo 1989; Ervine, Falvey and Withers 1997 measured the same growth).
+    pub fn lateral(&self, z: f64) -> f64 {
+        let v2 = (self.jet.speed * self.jet.speed).max(1e-6);
+        let g = crate::terrain::hydraulics::G;
+        1.14 * self.jet.turbulence * v2 / g * ((2. * g * z.max(0.) / v2 + 1.).sqrt() - 1.)
+    }
+
+    /// The water `y` across, `z` below the lip, as a share of the mean (`lip`), each lobe's
+    /// spread sideways by the jet's turbulence (`lateral`), so the lobes widen and merge as they
+    /// fall and the fall's own edges soften, the water kept; the line between wet and dry
+    /// wandering by about the spread, so it is ragged.
+    pub fn spread_lip(&self, y: f64, z: f64) -> f64 {
+        if self.crest.relief <= 0. { return 1.; }
+        let back = self.half / (self.half + crate::terrain::rivers::SPREAD * z.max(0.)).max(1e-6);
+        let sigma = self.lateral(z) * back;
+        let wander = (self.noise.fbm(y / 0.6 + 17.9, z / 2. + 3.1, 6.6, 3, 0.5, 2.) - 0.5) / 0.08;
+        let y = y * back + 0.5 * sigma * wander.clamp(-3., 3.);
+        self.crest.spread_flow(&self.noise, y, sigma) / self.crest.mean
+    }
+
     /// How far the jet `y` across falls before breaking up, `z` below the lip: the thinner its
     /// water there the sooner (as its brink depth, `Crest`), never past the mean's length (the
     /// sheet and the drops are drawn about that) nor before three quarters of it (where the
@@ -934,19 +1044,16 @@ impl FallOptics {
     }
 
     /// How much of the curtain at `p`, `z` below the lip, is water: as `curtain` makes it for
-    /// its break-up there, frayed at its edges (`edge`), and none where the lip is dry. Each
-    /// lobe's edges, where its water is thin, break up first, so as it falls it narrows to its
-    /// thicker middle, its edges wandering and fraying as the fall's own do (a model choice:
-    /// by its break-up length, water less than half the mean's is gone; cut where the lip is
-    /// dry and no further, the lobes were columns with straight sides).
+    /// its break-up there, and none where the lip's water, spread as it falls (`spread_lip`), is
+    /// thin: dry rock between the lobes at the lip, closing as they spread and merge. On a level
+    /// crest, frayed at its edges (`edge`). (Each lobe narrowing to its middle as its thin edges
+    /// broke up, and the fall's own edges fraying inwards, left over half the fall's width bare
+    /// a metre below its lip once its jet broke up there: strings, rock between. A broken jet's
+    /// drops fall on, spreading.)
     fn want(&self, p: &Vector3<f64>, z: f64) -> f64 {
         let y = self.sideways(p);
-        let lip = self.lip(y, z);
         if self.crest.relief <= 0. { return curtain(z, self.breakup_at(y, z)) * self.edge(p, z); }
-        let frayed = smoothstep(0., self.jet.breakup, z);
-        let wander = (self.noise.fbm(y / 0.6 + 17.9, z / 2. + 3.1, 6.6, 3, 0.5, 2.) - 0.5) / 0.08;
-        let thinned = lip - frayed * (0.5 + 0.15 * wander);
-        curtain(z, self.breakup_at(y, z)) * self.edge(p, z) * smoothstep(0., 0.15, thinned)
+        curtain(z, self.breakup_at(y, z)) * smoothstep(0., 0.15, self.spread_lip(y, z))
     }
 
     /// Whether there is any of the sheet's water at `p` (`cover`): none past where its rope
@@ -1222,6 +1329,32 @@ mod tests {
             (f64::max(lo, b), f64::min(hi, b))
         });
         assert!(low == jet.breakup && high < 0.8 * jet.breakup, "{} {}", low, high);
+    }
+
+    #[test]
+    fn test_a_falls_lobes_spread_and_merge_keeping_their_water() {
+        // Its jet's turbulence spreads each lobe sideways as it falls (Castillo: half a metre
+        // or so after ten metres at 20%), so the dry rock between them at the lip closes, and
+        // the water across the fall is the same at every height.
+        let frame = Frame::new(0., 0., 6.371e6, 1.);
+        let jet = crate::terrain::hydraulics::Jet::new(8.8, 16., 18.).with_turbulence(0.2, 0.);
+        let noise = crate::noise::PerlinNoise::shuffled(0xfa11);
+        let crest = Crest::new(LIP_RELIEF, LIP_SCALE, &noise, 8., jet.critical_depth);
+        let optics = FallOptics {
+            frame, top: 0., jet, noise,
+            lip: Vector3::zeros(), across: Vector3::new(1., 0., 0.), half: 8., absorption: WATER_ABSORPTION, scattering: 0., backscattering: 0., crest,
+        };
+        assert!(optics.lateral(10.) > 0.4 && optics.lateral(10.) < 1., "{}", optics.lateral(10.));
+        let n = 4000;
+        let across = |z: f64, f: &dyn Fn(f64) -> f64, reach: f64| (0..n).map(|i| f(reach * (2. * (i as f64 + 0.5) / n as f64 - 1.))).sum::<f64>() * 2. * reach / n as f64;
+        let water = |z: f64| {
+            let back = 8. / (8. + crate::terrain::rivers::SPREAD * z);
+            across(z, &|y| back * optics.spread_lip(y, z), 8. + crate::terrain::rivers::SPREAD * z + 4. * optics.lateral(z))
+        };
+        let (top, foot) = (water(0.), water(10.));
+        assert!((top - 16.).abs() < 0.3 && (foot - top).abs() < 0.03 * top, "{} {}", top, foot);
+        let dry = |z: f64| across(z, &|y| if optics.spread_lip(y, z) < 0.15 { 1. } else { 0. }, 6.) / 12.;
+        assert!(dry(0.) > 0.05 && dry(10.) < 0.5 * dry(0.), "{} {}", dry(0.), dry(10.));
     }
 
     #[test]

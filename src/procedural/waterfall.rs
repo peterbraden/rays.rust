@@ -136,6 +136,10 @@ impl Waterfall {
     /// The jet's half width `z` below the lip.
     fn half(&self, z: f64) -> f64 { self.jet.width / 2. + crate::terrain::rivers::SPREAD * z }
 
+    /// How far across the fall its water reaches `z` below the lip: its half width, and its
+    /// edges' water spread out beyond it (`FallOptics::lateral`, three deviations).
+    fn reach_across(&self, z: f64) -> f64 { self.half(z) + 3. * self.optics.lateral(z) }
+
     /// The sheet as a mesh, from the lip to below where its last rope breaks up: rows down its
     /// path, finer near the lip where it bends most, widening as it falls, its surface
     /// disturbed by the jet's turbulence (`heave`).
@@ -363,7 +367,7 @@ impl Drops {
         let z0 = 0.6 * fall.jet.breakup - 0.1;
         let (dz, dy) = (0.05, crate::terrain::river_water::STRAND_WIDTH / 4.);
         let nz = ((fall.height + 0.6 - z0) / dz).ceil().max(1.) as usize;
-        let y0 = -fall.half(fall.height + 0.6) - 0.1;
+        let y0 = -fall.reach_across(fall.height + 0.6) - 0.1;
         let ny = ((-2. * y0) / dy).ceil().max(1.) as usize;
         let bands = (0..nz.div_ceil(BAND)).map(|_| std::sync::OnceLock::new()).collect();
         Drops { fall, centres: Centres { y0, dy, ny, z0, dz, nz, bands } }
@@ -460,7 +464,7 @@ impl Drops {
     fn bounds(&self) -> crate::shapes::bbox::BBox {
         let f = &self.fall;
         let reach = self.mist_width(f.height) * 4. + (LUMPS + HEADS) * self.width(f.height) + self.billows(f.height) + 0.5;
-        let half = f.half(f.height) + reach;
+        let half = f.reach_across(f.height) + reach;
         // From water that barely leaves the lip to the lobes thrown furthest (`throw`).
         let reach = reach + 0.5;
         let ends = [0.6 * f.jet.breakup, f.height + 0.5].map(|z| {
@@ -554,7 +558,7 @@ impl crate::volume::DensityField for Drops {
         if z < 0.6 * f.jet.breakup || z > f.height + 0.5 { return 0.; }
         let half = f.half(z);
         let (w, mw) = (self.width(z), self.mist_width(z));
-        if out.abs() > 4. * mw + (LUMPS + HEADS) * w + self.billows(z) || y.abs() > half + 4. * mw { return 0. }
+        if out.abs() > 4. * mw + (LUMPS + HEADS) * w + self.billows(z) || y.abs() > f.reach_across(z) + 4. * mw { return 0. }
         // Drops only where the sheet has broken up, rope by rope.
         // (Every rope has broken by six fifths of the break-up length, `breaks_at`.)
         let broken = if z >= 1.2 * f.jet.breakup { 1. } else { smoothstep(-0.15 * f.jet.breakup, 0., z - f.optics.breaks_at(y)) };
@@ -568,7 +572,7 @@ impl crate::volume::DensityField for Drops {
         // The drops: the jet's water per unit width, gathered in its ropes (`FallOptics::share`,
         // which keeps the discharge), spread across its path.
         // (Nothing worth the noise past four deviations.)
-        let water = if y.abs() < half && out.abs() < (4. + HEADS) * w {
+        let water = if y.abs() < f.reach_across(z) && out.abs() < (4. + HEADS) * w {
             let share = f.optics.share_in(p, z, || rope);
             if share > 0. {
                 // The strands run through the cloud, in front and behind; the packets' heads,
@@ -619,7 +623,7 @@ impl crate::volume::DensityField for Drops {
         if z < from - 0.1 { return (0., 0.8 * (from - z)); }
         if z > to + 0.1 { return (0., 0.8 * (z - to)); }
         let mw = self.mist_width(z.max(0.));
-        let gap = (out.abs() - 4. * mw - (LUMPS + HEADS) * self.width(z.max(0.)) - self.billows(z.max(0.))).max(y.abs() - f.half(z.max(0.)) - 4. * mw);
+        let gap = (out.abs() - 4. * mw - (LUMPS + HEADS) * self.width(z.max(0.)) - self.billows(z.max(0.))).max(y.abs() - f.reach_across(z.max(0.)) - 4. * mw);
         if gap > 0.05 { return (0., 0.8 * gap); }
         // Over a step, the most each could be: the drops' at the nearest the step comes to
         // the path (`out` changes by at most the step, and half as much again as the path's

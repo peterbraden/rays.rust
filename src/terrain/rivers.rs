@@ -462,7 +462,7 @@ impl Fall {
     /// its mean (`river_water::Crest::height`).
     pub fn crest_height(&self, y: f64) -> f64 {
         use crate::terrain::river_water::{Crest, LIP_RELIEF, LIP_SCALE};
-        Crest { relief: LIP_RELIEF, scale: LIP_SCALE, head: 1., mean: 1., flip: 1. }.height(&self.crest.0, y)
+        Crest { relief: LIP_RELIEF, scale: LIP_SCALE, head: 1., mean: 1., flip: 1., spread: None }.height(&self.crest.0, y)
     }
 
     pub fn point(&self, x: f64, y: f64) -> Point {

@@ -28,9 +28,13 @@
 //! (`wetness`). The populations are listed largest first, trees then shrubs then the ground's
 //! plants, so that each grows in the room those before it leave (`procedural::ecosystem`).
 //!
-//! The library lacks some of the world's characteristic plants, so some stand in for others:
-//! the black tupelo among the rainforest's canopy trees (with its dipterocarps and rain trees),
-//! the stone pine (and olive) for the Mediterranean's pines. Its planted trees (Lombardy poplar, Italian cypress) aren't wild
+//! The plants are the catalogue's (`procedural::catalogue`, which says where each is native),
+//! so a community is plants of one region where it can be: oak and hornbeam in Europe, the
+//! eastern hardwoods and the coastal conifers in North America, bamboo and magnolia in
+//! China's subtropics, teak and mango in the monsoon's forests, ʻōhiʻa and koa on Hawaiʻi. Where
+//! the catalogue lacks a region's characteristic plants, others stand in: the black tupelo
+//! among the rainforest's canopy trees (with its dipterocarps and rain trees), the stone pine
+//! (and olive) for the Mediterranean's pines. Its planted trees (Lombardy poplar, Italian cypress) aren't wild
 //! anywhere, nor the cedar of Lebanon, whose mountains no biome here singles out.
 
 use crate::terrain::climate::Biome;
@@ -110,6 +114,40 @@ pub const PLANTS: &[Plant] = &[
     plant("joshua-tree", Tree, 9., 25., [0.25, 0.2, 0.15], [0.11, 0.15, 0.07]),
     plant("utah-juniper", Tree, 8., 35., [0.3, 0.27, 0.23], [0.12, 0.14, 0.1]),
     plant("saguaro", Tree, 10., 30., CACTUS, SPINES),
+    // The catalogue's (`procedural::catalogue`): temperate hardwoods and conifers.
+    plant("red-maple", Tree, 8., 35., GREY_BARK, BROADLEAF),
+    plant("sycamore-maple", Tree, 11., 35., [0.33, 0.3, 0.26], BROADLEAF),
+    plant("white-oak", Tree, 13., 30., GREY_BARK, DARK_LEAF),
+    plant("northern-red-oak", Tree, 12., 30., [0.25, 0.22, 0.19], BROADLEAF),
+    plant("tulip-tree", Tree, 11., 30., GREY_BARK, BROADLEAF),
+    wet(plant("american-elm", Tree, 12., 20., GREY_BARK, DARK_LEAF)),
+    plant("hornbeam", Tree, 8., 35., [0.42, 0.41, 0.38], BROADLEAF),
+    plant("small-leaved-lime", Tree, 10., 30., BROWN_BARK, BROADLEAF),
+    plant("common-ash", Tree, 11., 35., GREY_BARK, BROADLEAF),
+    plant("wild-cherry", Tree, 8., 35., [0.3, 0.15, 0.12], BROADLEAF),
+    plant("sweet-chestnut", Tree, 12., 30., BROWN_BARK, DARK_LEAF),
+    plant("cork-oak", Tree, 11., 30., [0.4, 0.33, 0.25], DARK_LEAF),
+    plant("holm-oak", Tree, 9., 35., [0.22, 0.2, 0.18], [0.06, 0.1, 0.05]),
+    plant("eastern-white-pine", Tree, 9., 35., BROWN_BARK, NEEDLES),
+    plant("douglas-fir", Tree, 9., 40., [0.25, 0.17, 0.12], NEEDLES),
+    plant("sitka-spruce", Tree, 9., 40., GREY_BARK, NEEDLES),
+    plant("western-red-cedar", Tree, 9., 35., [0.35, 0.2, 0.14], [0.06, 0.1, 0.04]),
+    plant("coast-redwood", Tree, 14., 35., [0.4, 0.2, 0.13], NEEDLES),
+    plant("paper-birch", Tree, 6., 35., WHITE_BARK, BROADLEAF),
+    plant("moso-bamboo", Tree, 2., 40., [0.2, 0.25, 0.12], BROADLEAF),
+    plant("japanese-black-pine", Tree, 9., 40., GREY_BARK, NEEDLES),
+    plant("southern-magnolia", Tree, 10., 30., GREY_BARK, [0.05, 0.11, 0.04]),
+    // Dry places, the monsoon's forests and the tropics'.
+    plant("river-red-gum", Tree, 14., 20., [0.6, 0.55, 0.48], GREY_LEAF),
+    plant("teak", Tree, 10., 35., [0.33, 0.28, 0.22], BROADLEAF),
+    plant("mango", Tree, 12., 30., BROWN_BARK, DARK_LEAF),
+    plant("banyan", Tree, 30., 25., GREY_BARK, DARK_LEAF),
+    plant("flame-tree", Tree, 14., 25., GREY_BARK, BROADLEAF),
+    plant("coconut-palm", Tree, 8., 25., [0.35, 0.3, 0.25], [0.09, 0.15, 0.05]),
+    plant("quiver-tree", Tree, 9., 35., [0.45, 0.4, 0.3], [0.13, 0.17, 0.1]),
+    plant("breadfruit", Tree, 12., 30., GREY_BARK, DARK_LEAF),
+    plant("ohia-lehua", Tree, 7., 40., [0.3, 0.27, 0.23], [0.1, 0.14, 0.08]),
+    plant("koa", Tree, 12., 35., [0.3, 0.24, 0.19], GREY_LEAF),
     // Shrubs, and the small trees of the understory.
     plant("tree-fern", Shrub, 4., 40., [0.18, 0.14, 0.1], [0.07, 0.15, 0.04]),
     wet(plant("mesquite", Shrub, 6., 25., [0.25, 0.2, 0.16], [0.11, 0.16, 0.06])),
@@ -127,6 +165,24 @@ pub const PLANTS: &[Plant] = &[
     plant("barrel-cactus", Shrub, 3., 40., [0.1, 0.17, 0.07], [0.5, 0.24, 0.14]),
     plant("prickly-pear", Shrub, 3., 35., [0.13, 0.21, 0.07], SPINES),
     plant("agave", Shrub, 3., 40., [0.2, 0.28, 0.24], [0.12, 0.1, 0.08]),
+    plant("holly", Shrub, 4., 40., GREY_BARK, [0.04, 0.09, 0.03]),
+    plant("european-yew", Shrub, 5., 45., [0.4, 0.22, 0.15], [0.04, 0.07, 0.03]),
+    plant("elder", Shrub, 4., 35., GREY_BARK, BROADLEAF),
+    plant("flowering-dogwood", Shrub, 5., 35., GREY_BARK, BROADLEAF),
+    plant("eastern-redbud", Shrub, 5., 35., [0.2, 0.15, 0.12], BROADLEAF),
+    plant("rhododendron", Shrub, 3., 40., BROWN_BARK, [0.05, 0.1, 0.04]),
+    plant("box", Shrub, 2., 45., GREY_BARK, [0.05, 0.1, 0.04]),
+    plant("gorse", Shrub, 2., 40., BROWN_BARK, [0.06, 0.1, 0.04]),
+    plant("bay-laurel", Shrub, 4., 35., GREY_BARK, [0.06, 0.11, 0.05]),
+    wet(plant("oleander", Shrub, 3., 25., GREY_BARK, [0.08, 0.12, 0.06])),
+    plant("manzanita", Shrub, 3., 40., [0.4, 0.12, 0.08], GREY_LEAF),
+    plant("smooth-sumac", Shrub, 3., 35., BROWN_BARK, BROADLEAF),
+    plant("grass-tree", Shrub, 4., 35., [0.12, 0.1, 0.08], [0.15, 0.18, 0.1]),
+    plant("king-protea", Shrub, 2.5, 35., BROWN_BARK, GREY_LEAF),
+    plant("banana", Shrub, 4., 30., [0.2, 0.28, 0.12], [0.1, 0.18, 0.05]),
+    plant("coffee", Shrub, 2.5, 35., GREY_BARK, [0.04, 0.1, 0.03]),
+    plant("pandanus", Shrub, 5., 30., [0.35, 0.3, 0.24], [0.08, 0.13, 0.05]),
+    wet(plant("sea-hibiscus", Shrub, 5., 20., GREY_BARK, BROADLEAF)),
 ];
 
 /// Plants that grow together, in one of a biome's regions.
@@ -168,21 +224,31 @@ pub const COMMUNITIES: &[Community] = &[
     // Taiga.
     community("spruce-fir forest", Taiga, &[("norway-spruce", 0.7), ("balsam-fir", 0.4), ("silver-birch", 0.1), ("juniper", 0.1), ("grey-alder", 0.5)],
         &["fescue", "bracken", "litter"], 200., "summer"),
-    community("pine heath", Taiga, &[("scots-pine", 0.7), ("silver-birch", 0.2), ("juniper", 0.3), ("grey-alder", 0.5)],
+    community("pine heath", Taiga, &[("scots-pine", 0.7), ("silver-birch", 0.2), ("juniper", 0.3), ("gorse", 0.1), ("grey-alder", 0.5)],
         &["heather", "fescue", "litter"], 220., "summer"),
-    community("larch and birch", Taiga, &[("european-larch", 0.6), ("silver-birch", 0.4), ("dwarf-birch", 0.2), ("grey-alder", 0.5)],
+    community("larch and birch", Taiga, &[("european-larch", 0.6), ("silver-birch", 0.3), ("paper-birch", 0.15), ("dwarf-birch", 0.2), ("grey-alder", 0.5)],
         &["fescue", "fireweed", "sedge"], 220., "summer"),
     // Temperate forest.
-    community("beech wood", TemperateForest, &[("european-beech", 0.8), ("english-oak", 0.1), ("hazel", 0.1), ("weeping-willow", 0.4), ("grey-alder", 0.4)],
+    community("beech wood", TemperateForest, &[("european-beech", 0.8), ("english-oak", 0.1), ("hazel", 0.1), ("holly", 0.2), ("european-yew", 0.05), ("weeping-willow", 0.4), ("grey-alder", 0.4)],
         &["litter", "bracken"], 150., "summer"),
     community("oak and hazel", TemperateForest, &[("english-oak", 0.6), ("silver-birch", 0.15), ("quaking-aspen", 0.1), ("hazel", 0.4), ("hawthorn", 0.2), ("weeping-willow", 0.5)],
         &["meadow", "bent", "bracken", "buttercup"], 300., "summer"),
     community("maple and tupelo", TemperateForest, &[("sugar-maple", 0.6), ("black-tupelo", 0.3), ("california-black-oak", 0.2), ("quaking-aspen", 0.1), ("shrub", 0.2), ("grey-alder", 0.4)],
         &["litter", "bracken", "meadow"], 200., "summer"),
-    community("montane mixed forest", TemperateForest, &[("norway-spruce", 0.4), ("european-beech", 0.3), ("european-larch", 0.1), ("scots-pine", 0.1), ("hazel", 0.1)],
+    community("montane mixed forest", TemperateForest, &[("norway-spruce", 0.4), ("european-beech", 0.3), ("sycamore-maple", 0.1), ("european-larch", 0.1), ("scots-pine", 0.1), ("hazel", 0.1)],
         &["litter", "fescue", "bracken"], 200., "summer"),
+    community("oak and hornbeam", TemperateForest, &[("english-oak", 0.5), ("hornbeam", 0.5), ("small-leaved-lime", 0.2), ("common-ash", 0.2), ("wild-cherry", 0.1), ("sweet-chestnut", 0.1), ("hazel", 0.3), ("elder", 0.1), ("grey-alder", 0.4)],
+        &["litter", "bracken", "meadow"], 180., "summer"),
+    community("eastern hardwoods", TemperateForest, &[("white-oak", 0.4), ("northern-red-oak", 0.4), ("tulip-tree", 0.3), ("red-maple", 0.3), ("eastern-white-pine", 0.15), ("american-elm", 0.4), ("flowering-dogwood", 0.3), ("eastern-redbud", 0.15), ("smooth-sumac", 0.1)],
+        &["litter", "bracken", "meadow"], 180., "summer"),
+    // The Pacific Northwest's temperate rainforest, crowded giants.
+    crowded(community("coastal conifers", TemperateForest, &[("douglas-fir", 0.6), ("sitka-spruce", 0.4), ("western-red-cedar", 0.4), ("coast-redwood", 0.2), ("red-maple", 0.05), ("grey-alder", 0.4)],
+        &["bracken", "litter"], 150., "lush"), 0.8),
+    // Subtropical China's and Japan's warm, wet woods.
+    community("bamboo and evergreen", TemperateForest, &[("moso-bamboo", 0.6), ("southern-magnolia", 0.2), ("japanese-black-pine", 0.1), ("rhododendron", 0.3), ("box", 0.1)],
+        &["litter", "bracken"], 150., "lush"),
     // Grassland.
-    community("flower meadow", Grassland, &[("hawthorn", 0.1), ("english-oak", 0.03), ("weeping-willow", 0.5)],
+    community("flower meadow", Grassland, &[("hawthorn", 0.1), ("elder", 0.05), ("english-oak", 0.03), ("weeping-willow", 0.5)],
         &["meadow", "timothy", "daisy", "oxeye", "buttercup", "clover", "dandelion"], 350., "wild"),
     community("parkland", Grassland, &[("english-oak", 0.12), ("quaking-aspen", 0.06), ("silver-birch", 0.05), ("hawthorn", 0.15), ("grey-alder", 0.4)],
         &["meadow", "bent", "oxeye", "red_clover"], 300., "summer"),
@@ -195,8 +261,14 @@ pub const COMMUNITIES: &[Community] = &[
         &["tussock", "fescue"], 120., "drought"),
     community("ponderosa parkland", Steppe, &[("ponderosa-pine", 0.25), ("rabbitbrush", 0.1)],
         &["fescue", "wild_oat"], 200., "drought"),
-    community("Mediterranean scrub", Steppe, &[("olive", 0.15), ("stone-pine", 0.06), ("shrub", 0.3), ("prickly-pear", 0.05)],
+    community("Mediterranean scrub", Steppe, &[("olive", 0.15), ("cork-oak", 0.06), ("holm-oak", 0.08), ("stone-pine", 0.06), ("bay-laurel", 0.1), ("shrub", 0.2), ("oleander", 0.3), ("prickly-pear", 0.05)],
         &["wild_oat", "poppy", "fescue"], 200., "drought"),
+    // California's chaparral, burning and regrowing.
+    community("chaparral", Steppe, &[("manzanita", 0.5), ("california-black-oak", 0.05), ("holm-oak", 0.05), ("shrub", 0.3)],
+        &["wild_oat", "fescue"], 150., "drought"),
+    // The fynbos and heaths of winter-rain coasts.
+    community("fynbos", Steppe, &[("king-protea", 0.5), ("shrub", 0.4)],
+        &["heather", "tussock"], 200., "drought"),
     // Cold desert.
     community("sagebrush desert", ColdDesert, &[("sagebrush", 0.7), ("rabbitbrush", 0.3), ("utah-juniper", 0.05)],
         &["tussock"], 40., "drought"),
@@ -211,23 +283,31 @@ pub const COMMUNITIES: &[Community] = &[
         &[], 0., "drought"),
     community("agave slopes", HotDesert, &[("agave", 0.3), ("ocotillo", 0.2), ("barrel-cactus", 0.15), ("prickly-pear", 0.1), ("creosote-bush", 0.1)],
         &[], 0., "drought"),
+    // The Namaqualand's quiver trees on rocky slopes.
+    community("quiver-tree desert", HotDesert, &[("quiver-tree", 0.15), ("thornbush", 0.15), ("agave", 0.05)],
+        &[], 0., "drought"),
     // Savanna.
     community("acacia savanna", Savanna, &[("acacia", 0.15), ("thornbush", 0.25)],
         &["savanna"], 300., "drought"),
     community("baobab savanna", Savanna, &[("baobab", 0.04), ("acacia", 0.08), ("thornbush", 0.15)],
         &["savanna"], 300., "drought"),
-    community("eucalypt woodland", Savanna, &[("eucalyptus", 0.3), ("thornbush", 0.1), ("acacia", 0.03)],
+    community("eucalypt woodland", Savanna, &[("eucalyptus", 0.3), ("river-red-gum", 0.1), ("grass-tree", 0.1), ("thornbush", 0.1), ("acacia", 0.03)],
         &["savanna", "tussock"], 250., "drought"),
-    community("palm savanna", Savanna, &[("palm", 0.15), ("rain-tree", 0.03), ("thornbush", 0.1)],
+    community("palm savanna", Savanna, &[("palm", 0.15), ("coconut-palm", 0.05), ("rain-tree", 0.03), ("thornbush", 0.1)],
         &["savanna"], 300., "summer"),
-    // Rainforest.
+    // The monsoon's dry deciduous forest.
+    community("monsoon forest", Savanna, &[("teak", 0.5), ("mango", 0.15), ("banyan", 0.03), ("flame-tree", 0.05), ("thornbush", 0.2)],
+        &["savanna"], 250., "drought"),
     // Rainforest: closed canopies, crowded, in layers: emergents, canopy, tree ferns, shrubs.
-    crowded(community("lowland rainforest", Rainforest, &[("dipterocarp", 0.3), ("kapok", 0.1), ("rain-tree", 0.5), ("black-tupelo", 0.3), ("palm", 0.2), ("tree-fern", 0.5), ("shrub", 0.6)],
+    crowded(community("lowland rainforest", Rainforest, &[("dipterocarp", 0.3), ("kapok", 0.1), ("rain-tree", 0.5), ("banyan", 0.04), ("black-tupelo", 0.2), ("palm", 0.2), ("tree-fern", 0.5), ("banana", 0.1), ("shrub", 0.6)],
         &["bracken", "litter"], 150., "lush"), 0.6),
     crowded(community("cloud forest", Rainforest, &[("tree-fern", 0.8), ("english-oak", 0.3), ("black-tupelo", 0.2), ("rain-tree", 0.1), ("shrub", 0.5)],
         &["bracken", "sedge"], 200., "lush"), 0.6),
-    crowded(community("palm forest", Rainforest, &[("palm", 0.9), ("rain-tree", 0.2), ("tree-fern", 0.4), ("black-tupelo", 0.1), ("shrub", 0.4)],
+    crowded(community("palm forest", Rainforest, &[("palm", 0.9), ("coconut-palm", 0.3), ("breadfruit", 0.1), ("rain-tree", 0.2), ("tree-fern", 0.4), ("pandanus", 0.2), ("sea-hibiscus", 0.4), ("shrub", 0.4)],
         &["bracken", "litter"], 150., "lush"), 0.6),
+    // A volcanic island's montane forest, Hawaiʻi's: ʻōhiʻa and koa over tree ferns.
+    crowded(community("island montane forest", Rainforest, &[("ohia-lehua", 0.6), ("koa", 0.3), ("tree-fern", 0.6), ("coffee", 0.05)],
+        &["bracken", "sedge"], 200., "lush"), 0.7),
 ];
 
 /// How wide a community's regions are, metres: the scale of each one's noise.
@@ -412,7 +492,13 @@ fn species_entry(p: &Plant, weight: f64, height: Option<f64>, materials: &mut Ma
     materials.insert(l.clone(), if succulent {
         json!({"type": "lambertian", "albedo": p.leaves})
     } else {
-        json!({"type": "leaf", "reflectance": p.leaves, "transmittance": p.leaves.map(|c| c * 0.5), "roughness": 0.4})
+        // The catalogue's leaves (their veins and autumn colours, `catalogue::leaf_material`)
+        // in the flora's own green, which is for leaves seen as woods.
+        let mut leaf = json!({"type": "leaf", "reflectance": p.leaves, "transmittance": p.leaves.map(|c| c * 0.5), "roughness": 0.4});
+        if crate::procedural::catalogue::entry_for(p.species).is_some() {
+            leaf["species"] = json!(p.species);
+        }
+        leaf
     });
     // Stunted, they crowd closer, in proportion to how much they shrank.
     let spacing = match height { Some(h) => p.spacing * (h / 2.).clamp(0.3, 1.), None => p.spacing };

@@ -806,6 +806,7 @@ pub(crate) mod look {
                 (q.stoichiometry, q.heat, q.buoyancy) = (num("stoichiometry", q.stoichiometry), num("heat", q.heat), num("buoyancy", q.buoyancy));
                 (q.soot_formation, q.soot_oxidation) = (num("soot_formation", q.soot_formation), num("soot_oxidation", q.soot_oxidation));
                 q.mixing_limited = o["mixing_limited"].as_bool().unwrap_or(q.mixing_limited);
+                q.attached = o["attached"].as_bool().unwrap_or(q.attached);
                 println!("changed: {}", j);
             }
             let start = sim.time;

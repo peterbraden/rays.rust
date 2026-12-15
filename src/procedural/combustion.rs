@@ -375,6 +375,10 @@ pub struct CombustionParams {
     /// (`Combustion::mixing_rates`), as FDS's eddy dissipation concept has them; otherwise at
     /// `burn_rate` wherever they share a cell, as if mixed through it.
     pub mixing_limited: bool,
+    /// Whether the cells the wood gives its vapour off into burn at `burn_rate` all the same
+    /// (`Combustion::mixing_rates`): the flame there stands millimetres off the wood, where the
+    /// vapour meets air by molecular diffusion, not eddies.
+    pub attached: bool,
     /// Oxygen per unit of fuel.
     pub stoichiometry: f64,
     /// The temperature rise per unit of fuel burned, K: 9,500 makes a stoichiometric mixture
@@ -440,6 +444,7 @@ impl CombustionParams {
             ignition: 650.,
             burn_rate: 60.,
             mixing_limited: true,
+            attached: true,
             stoichiometry: 4.,
             heat: 9500.,
             cooling: 2.5,
@@ -1178,10 +1183,19 @@ impl Combustion {
         let h = p.cell;
         let buoyant = (2. * h / 9.81).sqrt();
         let nu = if p.subgrid > 0. { self.eddy_viscosity() } else { vec![0.; self.fuel.data.len()] };
-        nu.par_iter().map(|nu| {
+        let mut rates: Vec<f64> = nu.par_iter().map(|nu| {
             let eddies = if *nu > 0. { MIXING_CONSTANT * h * h / nu } else { f64::INFINITY };
             p.burn_rate.min(1. / eddies.min(buoyant))
-        }).collect()
+        }).collect();
+        // At the wood the vapour burns in a sheet millimetres off it, fed by diffusion through
+        // the layer it blows off (Drysdale ch. 5), far finer and quicker than the grid's
+        // eddies: limited there, the flames stood off the logs, their base a dark gap.
+        if p.attached {
+            for (n, _, _) in &self.sources {
+                rates[*n] = p.burn_rate;
+            }
+        }
+        rates
     }
 
     fn react(&mut self, dt: f64) -> Vec<f64> {
@@ -2454,6 +2468,7 @@ mod tests {
             p.variable_density = o["variable_density"].as_bool().unwrap_or(p.variable_density);
             p.multigrid = o["multigrid"].as_bool().unwrap_or(p.multigrid);
             p.mixing_limited = o["mixing_limited"].as_bool().unwrap_or(p.mixing_limited);
+            p.attached = o["attached"].as_bool().unwrap_or(p.attached);
             p.patch = num("patch", p.patch);
             p.max_speed = num("max_speed", p.max_speed);
             p.ignition = num("ignition", p.ignition);

@@ -4,7 +4,7 @@
 //! map's pixels) is sampled on a grid seen from straight above, north up, and drawn as:
 //!
 //! - `relief`: shaded relief (lit from the north-west, heights exaggerated `RELIEF` times)
-//!   tinted by height, the sea, the rivers' water and lakes (lighter), and the outline of each patch
+//!   tinted by height over the map's own range, the sea, the rivers' water and lakes (lighter), and the outline of each patch
 //!   (`scenery::Layer`) in its colour: where its share starts, so a coarser patch's outline
 //!   inside a finer one marks the inner edge of the band where the two are blended;
 //! - `steps`: where the surface breaks more sharply than the ground about it: its second
@@ -89,6 +89,9 @@ pub struct Survey {
     samples: Vec<Sample>,
     /// Each pixel's step (`step`) less the median of those about it, row by row.
     excess: Vec<f64>,
+    /// The land's heights the relief's tint runs over (the 2nd and 98th percentiles above
+    /// the sea), metres: a fixed scale was white over every mountain range.
+    heights: (f64, f64),
 }
 
 impl Survey {
@@ -99,7 +102,7 @@ impl Survey {
         let local = options.local.unwrap_or(pixel);
         let layers = &relief.layers;
         let index = |l: &scenery::Layer| layers.iter().position(|m| std::ptr::eq(m, l)).unwrap_or(0).min(LAYERS - 1);
-        let samples = (0..n * n).into_par_iter().map(|k| {
+        let samples: Vec<Sample> = (0..n * n).into_par_iter().map(|k| {
             let [x, z] = Survey::scene_point(&options, pixel, (k % n) as f64 - 0.5, (k / n) as f64 - 0.5);
             // (The frame's tangent coordinates are east and north; the scene's z is south.)
             let d = frame.dir(x, -z);
@@ -114,7 +117,11 @@ impl Survey {
             }
             s
         }).collect();
-        let mut survey = Survey { spacings: layers.iter().map(|l| l.spacing).collect(), options, pixel, samples, excess: vec![] };
+        let mut land: Vec<f64> = samples.iter().map(|s| s.height).filter(|&h| h >= 0.).collect();
+        land.sort_by(f64::total_cmp);
+        let at = |f: f64| land.get(((land.len() as f64 - 1.) * f) as usize).copied().unwrap_or(0.);
+        let heights = (at(0.02), at(0.98).max(at(0.02) + 1.));
+        let mut survey = Survey { spacings: layers.iter().map(|l| l.spacing).collect(), options, pixel, samples, excess: vec![], heights };
         survey.excess = survey.excesses();
         survey
     }
@@ -202,7 +209,7 @@ impl Survey {
                         let deep = (-s.height / 200.).clamp(0., 1.);
                         return mix([0.55, 0.72, 0.88], [0.12, 0.22, 0.48], deep).map(|c| c * (0.8 + 0.2 * light));
                     }
-                    tint(s.height).map(|c| c * light)
+                    tint((s.height - self.heights.0) / (self.heights.1 - self.heights.0)).map(|c| c * light)
                 },
                 View::Steps => {
                     let step = self.excess(i, j);
@@ -307,10 +314,11 @@ impl std::fmt::Display for Step {
 
 fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t) }
 
-/// Land's colour by height (m): lowland green, then tan, brown, and white above 3000 m.
+/// Land's colour by height, as a share of the map's range (`Survey::heights`): green at the
+/// bottom, then tan, brown, and white at the top.
 fn tint(h: f64) -> [f64; 3] {
     const STOPS: [(f64, [f64; 3]); 5] = [
-        (0., [0.42, 0.58, 0.34]), (400., [0.62, 0.66, 0.42]), (1200., [0.72, 0.62, 0.45]), (2200., [0.58, 0.5, 0.44]), (3200., [0.95, 0.95, 0.95]),
+        (0., [0.42, 0.58, 0.34]), (0.125, [0.62, 0.66, 0.42]), (0.375, [0.72, 0.62, 0.45]), (0.7, [0.58, 0.5, 0.44]), (1., [0.95, 0.95, 0.95]),
     ];
     let k = STOPS.iter().position(|s| s.0 > h).unwrap_or(STOPS.len());
     if k == 0 { return STOPS[0].1; }
@@ -368,8 +376,8 @@ mod tests {
 
     #[test]
     fn test_tint_is_continuous() {
-        for h in [-10., 0., 399.9, 400.1, 1199.9, 1200.1, 5000.] {
-            let (a, b) = (tint(h), tint(h + 0.1));
+        for h in [-0.1, 0., 0.1249, 0.1251, 0.3749, 0.3751, 1.5] {
+            let (a, b) = (tint(h), tint(h + 0.0001));
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.01), "at {} m", h);
         }
     }

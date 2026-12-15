@@ -672,6 +672,23 @@ fn finest_spacing(o: &Value, patches: &[crate::terrain::simulation::Terrain]) ->
     }).unwrap_or_else(|| number(&o["domain"], "spacing", 750.))
 }
 
+/// A full-scale landscape's surface as it is drawn (`drawn_relief`), its frame and its finest
+/// patch's spacing: the world built (or read from its cache) as the landscape's own, for `o`
+/// as the scene gives it, its camera in it (`SceneFile::landscape_as_built`). For looking at
+/// the ground without rendering it (`terrain::inspect`).
+pub fn drawn_surface(o: &Value) -> Option<(Relief, Frame, f64)> {
+    let params = full_scale_params(o)?;
+    let p = scenery_params(o);
+    let description = world_description(o, &params, false);
+    let world = world::build(&description, world_directory(o), &mut |e| { world::report(e); true }).unwrap_or_else(|e| panic!("{}", e));
+    let frame = world.frame.clone();
+    let World { planet, climate, globe, patches, close: close_level, .. } = world;
+    let finest = finest_spacing(o, &patches);
+    let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
+    let (relief, _) = drawn_relief(o, &params, &p, layers, &planet, climate, &frame, finest);
+    Some((relief, frame, finest))
+}
+
 /// A landscape's `"cache"`: the directory its world is kept in.
 pub fn world_directory(o: &Value) -> Option<&std::path::Path> {
     o["cache"].as_str().map(std::path::Path::new)

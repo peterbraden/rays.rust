@@ -455,7 +455,7 @@ impl Layer {
     }
 
     /// The patch point of direction `d`, if it is on the patch's side of the planet.
-    fn carve_point(&self, d: &Vector3<f64>) -> Option<crate::terrain::channel::Point> {
+    pub(crate) fn carve_point(&self, d: &Vector3<f64>) -> Option<crate::terrain::channel::Point> {
         self.tangent(d).map(|(x, z)| [x, z])
     }
 

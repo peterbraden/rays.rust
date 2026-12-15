@@ -339,6 +339,62 @@ struct ReportArgs {
     json: bool,
 }
 
+/// rays map: a landscape's ground as maps, without rendering it
+#[derive(Parser, Debug)]
+#[command(name = "rays map", about = "Draw a scene's full-scale landscape from straight above, as it is drawn for a render, \
+without rendering it: shaded relief with rivers and patch outlines, where the surface breaks sharply (banks, scarps, \
+seams), and each patch's share and rivers. Writes <stem>-<view>.png beside the output", long_about = None)]
+struct MapArgs {
+    ///Scene file
+    #[arg(index = 1)]
+    scene: String,
+
+    ///Where to write: <stem>-relief.png, <stem>-steps.png and <stem>-layers.png (the scene's name with -map by default)
+    #[arg(short, long)]
+    output: Option<String>,
+
+    ///The map's centre, scene x and z (the camera's by default)
+    #[arg(long, num_args = 2, value_names = ["X", "Z"], allow_negative_numbers = true)]
+    centre: Option<Vec<f64>>,
+
+    ///Metres across (the finest patch's width by default)
+    #[arg(long)]
+    size: Option<f64>,
+
+    ///Pixels across
+    #[arg(long, default_value_t = 1024)]
+    width: usize,
+
+    ///Draw the surface as a mesh of this spacing (m) does (the pixel's size by default)
+    #[arg(long)]
+    local: Option<f64>,
+
+    ///Which maps: relief, steps, layers (all by default)
+    #[arg(long, value_delimiter = ',')]
+    views: Option<Vec<String>>,
+
+    ///How many of the largest steps to list
+    #[arg(long, default_value_t = 20)]
+    list: usize,
+}
+
+/// `rays map`: a landscape's ground as maps (`terrain::inspect`).
+fn draw_map(a: MapArgs) {
+    let fail = |e: String| -> ! { eprintln!("{}", e); std::process::exit(1) };
+    let doc = scenefile::SceneFile::read_document(&a.scene).unwrap_or_else(|e| fail(e.to_string()));
+    let views: Vec<rays::terrain::inspect::View> = match &a.views {
+        None => rays::terrain::inspect::View::ALL.to_vec(),
+        Some(names) => names.iter().map(|n| rays::terrain::inspect::View::parse(n)
+            .unwrap_or_else(|| fail(format!("No map '{}': relief, steps or layers", n)))).collect(),
+    };
+    let output = a.output.clone().unwrap_or_else(|| format!("{}-map.png", a.scene.trim_end_matches(".json")));
+    let centre = a.centre.as_ref().map(|c| [c[0], c[1]]);
+    match rays::terrain::inspect::map(doc, centre, a.size, a.width, a.local, a.list, &views, std::path::Path::new(&output)) {
+        Ok(written) => for w in written { println!("Wrote {}", w.display()); },
+        Err(e) => fail(e),
+    }
+}
+
 /// `rays report`: print a render's report.
 fn print_report(a: ReportArgs) {
     let path = if a.render.ends_with(".accum") { a.render.clone() } else { rendercontext::state_path_for(&a.render) };
@@ -367,6 +423,10 @@ fn main() {
             eprintln!("{}", e);
             std::process::exit(1);
         }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("map") {
+        draw_map(MapArgs::parse_from(std::env::args().skip(1)));
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("report") {

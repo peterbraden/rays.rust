@@ -5549,6 +5549,27 @@ impl SceneFile {
         manifests
     }
 
+    /// The scene's first landscape as it is built for a render: its camera the scene's, put
+    /// above the ground first where it is `"above_ground"` (as `from_scenefile` puts it), so
+    /// its world is nested about the same ground. None without a landscape.
+    pub fn landscape_as_built(doc: Value) -> Result<Option<Value>, String> {
+        let doc = SceneFile::substitute_variables(doc)?;
+        let Some(l) = doc["objects"].as_array().into_iter().flatten().find(|o| o["type"].as_str() == Some("landscape")) else { return Ok(None) };
+        let mut camera = doc["camera"].clone();
+        if camera["above_ground"].as_bool() == Some(true) {
+            let mut l = l.clone();
+            l["camera"] = camera.clone();
+            let at = |k: &str| SceneFile::parse_vec3_def(&camera, k, Vector3::zeros());
+            if let Some(p) = crate::terrain::object::above_ground(&l, &[at("location"), at("lookat")]) {
+                camera["location"] = serde_json::json!([p[0].x, p[0].y, p[0].z]);
+                camera["lookat"] = serde_json::json!([p[1].x, p[1].y, p[1].z]);
+            }
+        }
+        let mut l = l.clone();
+        if l.get("camera").is_none() { l["camera"] = SceneFile::axonometric(camera); }
+        Ok(Some(l))
+    }
+
     pub fn from_file(filename: &str, overrides: &Overrides) -> Scene {
         let doc = SceneFile::read_document(filename).unwrap_or_else(|e| panic!("{}", e));
         SceneFile::from_value_overridden(doc, overrides)

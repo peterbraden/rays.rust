@@ -32,3 +32,4 @@ pub mod basins;
 pub mod rivers;
 pub mod river_water;
 pub mod features;
+pub mod inspect;

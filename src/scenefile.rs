@@ -1428,6 +1428,10 @@ impl SceneFile {
             return Some(Arc::new(SceneFile::parse_harris_cumulus(&o)));
         }
 
+        if t == "smoke" {
+            return Some(Arc::new(SceneFile::parse_smoke(&o)));
+        }
+
         if t == "precipitation" {
             return Some(Arc::new(SceneFile::parse_precipitation(&o)));
         }
@@ -2686,6 +2690,86 @@ impl SceneFile {
         );
         let (bounds, field) = SceneFile::curved(o, bounds, Arc::new(layer));
         create_volume(bounds, field, SceneFile::parse_scattering(o, 0.85))
+    }
+
+    /// Smoke, simulated (`procedural::smoke`): `{"type": "smoke", "source": {"position": [x, y, z],
+    /// "radius": 0.2, "temperature": 150, "soot": 1, "speed": 1.5, "flicker": 0.3}, "time": 20}`.
+    /// The source's air is `temperature` K above the `ambient` (273 K) and leaves upwards at
+    /// `speed` m/s. The simulation's box is `grid` cells ([48, 96, 48]) of `cell` m (0.125),
+    /// its least corner at `min` (by default the source a quarter of the way in from its upwind
+    /// side and a little above its floor, which is a wall: the ground, or a roof); open on every
+    /// other side. `solids` are boxes (`[{"min", "max"}]`, scene coordinates) the smoke goes
+    /// around; `wind` ([x, z] m/s) carries it; `vorticity` (confinement, 0.2), `mixing` (the
+    /// eddy diffusivity of heat and soot over the eddy viscosity, 1.4), `dissipation` and
+    /// `cooling` (1/s), `soot_weight`, `max_step` (s), `courant` (cells the fastest air crosses
+    /// in a step) and `seed` set the simulation, run for
+    /// `time` seconds and kept in `cache` as the cumulus's are; on the GPU (`fluid::gpu`) where
+    /// there is a hardware one (`"device": "auto"`), or `"gpu"` (a software one too) or `"cpu"`.
+    ///
+    /// For rendering, a voxel-grid medium of the soot: `density` (extinction per metre where the
+    /// soot is the source's, default 6), `albedo` (default 0.6: wood smoke), the phase (`g`),
+    /// and `"fire": {"scale": 1, "cutoff": 800}` for the hot air's blackbody glow (luminance
+    /// `scale` at the hottest, none below `cutoff` K).
+    pub fn parse_smoke(o: &Value) -> SceneObject {
+        use crate::procedural::smoke::{SmokeParams, SmokeSimulation, Source};
+        let num = |k: &str, d: f64| SceneFile::parse_number(&o[k], d);
+        let mut p = SmokeParams::default();
+        if let Some(g) = o["grid"].as_array() {
+            let n = |i: usize, d: usize| g.get(i).and_then(|v| v.as_u64()).map_or(d, |v| v as usize);
+            p.size = (n(0, p.size.0), n(1, p.size.1), n(2, p.size.2));
+        }
+        p.cell = num("cell", p.cell).max(1e-3);
+        p.wind = SceneFile::parse_vec2_def(o, "wind", p.wind);
+        p.ambient = num("ambient", p.ambient).max(1.);
+        p.soot_weight = num("soot_weight", p.soot_weight);
+        p.vorticity = num("vorticity", p.vorticity).max(0.);
+        p.dissipation = num("dissipation", p.dissipation).max(0.);
+        p.cooling = num("cooling", p.cooling).max(0.);
+        p.mixing = num("mixing", p.mixing).max(0.);
+        p.max_step = num("max_step", p.max_step).max(1e-4);
+        p.courant = num("courant", p.courant).max(0.1);
+        p.seed = SceneFile::parse_seed(o).unwrap_or(0);
+        p.gpu = match o["device"].as_str().unwrap_or("auto") {
+            "cpu" => false,
+            "gpu" => SmokeSimulation::gpu_available(true),
+            _ => SmokeSimulation::gpu_available(false),
+        };
+        let s = &o["source"];
+        let d = p.source;
+        let position = SceneFile::parse_vec3_def(s, "position", Vector3::zeros());
+        let source = Source {
+            centre: Vector3::zeros(),
+            radius: SceneFile::parse_number(&s["radius"], d.radius).max(1e-3),
+            temperature: SceneFile::parse_number(&s["temperature"], d.temperature).max(0.),
+            soot: SceneFile::parse_number(&s["soot"], d.soot).max(0.),
+            speed: SceneFile::parse_number(&s["speed"], d.speed).max(0.),
+            flicker: SceneFile::parse_number(&s["flicker"], d.flicker).clamp(0., 1.),
+        };
+        let (nx, ny, nz) = p.size;
+        let extent = Vector3::new(nx as f64, ny as f64, nz as f64) * p.cell;
+        // By default the source a quarter of the way in from the upwind side, its middle where
+        // there's no wind, and over the floor by its radius and two cells.
+        let upwind = if p.wind.norm() > 0. { -p.wind.normalize() * 0.25 } else { Vector2::zeros() };
+        let inside = Vector3::new(extent.x * (0.5 + upwind.x), source.radius + 2. * p.cell, extent.z * (0.5 + upwind.y));
+        let min = SceneFile::parse_vec3_def(o, "min", position - inside);
+        p.source = Source { centre: position - min, ..source };
+        p.solids = o["solids"].as_array().map_or(vec![], |list| list.iter()
+            .map(|b| (SceneFile::parse_vec3(&b["min"]) - min, SceneFile::parse_vec3(&b["max"]) - min)).collect());
+        let time = num("time", 20.).max(0.);
+        let cache = o["cache"].as_str().map(std::path::PathBuf::from);
+        let sim = SmokeSimulation::cached(p, time, cache.as_deref());
+        let bounds = BBox::new(min, min + extent);
+        let density: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(sim.soot_grid()), num("density", 6.).max(0.)));
+        let mut scattering = SceneFile::parse_scattering(o, 0.);
+        if o.get("albedo").is_none() {
+            scattering.albedo = Color::new(0.6, 0.6, 0.6);
+        }
+        if let Some(f) = o.get("fire") {
+            let temperature: Arc<dyn DensityField> = Arc::new(GridDensity::new(bounds, Arc::new(sim.temperature_grid()), 1.));
+            scattering.emission = Some(VolumeEmission::temperature(temperature, SceneFile::parse_number(&f["cutoff"], 800.),
+                SceneFile::parse_number(&f["scale"], 1.)));
+        }
+        create_volume(bounds, density, scattering)
     }
 
     /// Cumulus grown by simulating a sunny day (see `procedural::harris_cumulus`):

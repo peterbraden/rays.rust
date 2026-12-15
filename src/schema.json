@@ -5915,6 +5915,270 @@
       "needs": ["sun", "skysphere"],
       "slow": true
     },
+    "smoke": {
+      "label": "Smoke (simulated)",
+      "group": "Volumes",
+      "doc": "Smoke from a chimney, fire or vent, simulated by the fluid solver: rising by its heat, mixing with the air, bent over by the wind and around solids, rendered as a voxel-grid medium; optionally cached.",
+      "fields": [
+        {
+          "name": "source",
+          "kind": "object",
+          "default": null,
+          "doc": "Where the smoke comes from: hot, sooty air leaving a ball upwards.",
+          "fields": [
+            {
+              "name": "position",
+              "kind": "vec3",
+              "default": [
+                0,
+                0,
+                0
+              ],
+              "doc": "The source's centre."
+            },
+            {
+              "name": "radius",
+              "kind": "number",
+              "default": 0.2,
+              "doc": "Its radius, m.",
+              "min": 0
+            },
+            {
+              "name": "temperature",
+              "kind": "number",
+              "default": 150,
+              "doc": "The air's excess temperature there over the ambient, K.",
+              "min": 0
+            },
+            {
+              "name": "soot",
+              "kind": "number",
+              "default": 1,
+              "doc": "Its soot (relative; density scales it to extinction).",
+              "min": 0
+            },
+            {
+              "name": "speed",
+              "kind": "number",
+              "default": 1.5,
+              "doc": "How fast the air leaves it upwards, m/s.",
+              "min": 0
+            },
+            {
+              "name": "flicker",
+              "kind": "number",
+              "default": 0.3,
+              "doc": "How much its output varies from step to step and cell to cell (0 to 1).",
+              "min": 0,
+              "max": 1
+            }
+          ]
+        },
+        {
+          "name": "time",
+          "kind": "number",
+          "default": 20,
+          "doc": "Seconds to simulate before rendering.",
+          "min": 0
+        },
+        {
+          "name": "cache",
+          "kind": "path",
+          "default": null,
+          "doc": "Directory in which simulation states are saved and resumed from; absent means no caching."
+        },
+        {
+          "name": "grid",
+          "kind": "list",
+          "default": [
+            48,
+            96,
+            48
+          ],
+          "doc": "Simulation cells [x, y, z].",
+          "item": "integer"
+        },
+        {
+          "name": "cell",
+          "kind": "number",
+          "default": 0.125,
+          "doc": "Size of a cell, m.",
+          "min": 0
+        },
+        {
+          "name": "min",
+          "kind": "vec3",
+          "default": null,
+          "doc": "The simulation box's least corner; absent: the source a quarter of the way in from the upwind side, just above the box's floor (a wall)."
+        },
+        {
+          "name": "solids",
+          "kind": "list",
+          "default": null,
+          "doc": "Boxes the smoke goes around, scene coordinates.",
+          "fields": [
+            {
+              "name": "min",
+              "kind": "vec3",
+              "doc": "One corner.",
+              "required": true
+            },
+            {
+              "name": "max",
+              "kind": "vec3",
+              "doc": "The opposite corner.",
+              "required": true
+            }
+          ]
+        },
+        {
+          "name": "wind",
+          "kind": "vec2",
+          "default": [
+            0.5,
+            0
+          ],
+          "doc": "Wind velocity [x, z], m/s."
+        },
+        {
+          "name": "ambient",
+          "kind": "number",
+          "default": 273,
+          "doc": "The surrounding air's temperature, K.",
+          "min": 1
+        },
+        {
+          "name": "vorticity",
+          "kind": "number",
+          "default": 0.2,
+          "doc": "Vorticity confinement's strength.",
+          "min": 0
+        },
+        {
+          "name": "mixing",
+          "kind": "number",
+          "default": 1.4,
+          "doc": "Eddy diffusivity of heat and soot over the eddy viscosity.",
+          "min": 0
+        },
+        {
+          "name": "mixing_length",
+          "kind": "number",
+          "default": 0.025,
+          "doc": "The plume's mixing length per metre from the source (calibrated to a plume's measured spread).",
+          "min": 0
+        },
+        {
+          "name": "dissipation",
+          "kind": "number",
+          "default": 0,
+          "doc": "How fast the soot thins out, 1/s.",
+          "min": 0
+        },
+        {
+          "name": "cooling",
+          "kind": "number",
+          "default": 0,
+          "doc": "How fast the heat is lost other than by mixing, 1/s.",
+          "min": 0
+        },
+        {
+          "name": "soot_weight",
+          "kind": "number",
+          "default": 0,
+          "doc": "The soot's weight in the buoyancy, m/s² per unit of soot."
+        },
+        {
+          "name": "max_step",
+          "kind": "number",
+          "default": 0.1,
+          "doc": "The longest time step, s.",
+          "min": 0
+        },
+        {
+          "name": "courant",
+          "kind": "number",
+          "default": 2,
+          "doc": "How many cells the fastest air may cross in a time step: larger is quicker, smaller follows the flow's turns more closely.",
+          "min": 0.1
+        },
+        {
+          "name": "seed",
+          "kind": "integer",
+          "default": 0,
+          "doc": "Seed for the source's flicker."
+        },
+        {
+          "name": "device",
+          "kind": "enum",
+          "default": "auto",
+          "doc": "Where to simulate: auto (a hardware GPU if there is one, else the CPU), gpu (a software GPU too) or cpu. The GPU's steps are in f32, so its smoke parts from the CPU's in detail.",
+          "options": ["auto", "gpu", "cpu"]
+        },
+        {
+          "name": "density",
+          "kind": "number",
+          "default": 6,
+          "doc": "Extinction per metre where the soot is the source's.",
+          "min": 0
+        },
+        {
+          "name": "albedo",
+          "kind": "color",
+          "default": [
+            0.6,
+            0.6,
+            0.6
+          ],
+          "doc": "The smoke's single-scattering albedo (wood smoke is pale; soot from oil is dark)."
+        },
+        {
+          "name": "g",
+          "kind": "number",
+          "default": 0,
+          "doc": "Henyey-Greenstein asymmetry of the phase function."
+        },
+        {
+          "name": "fire",
+          "kind": "object",
+          "default": null,
+          "doc": "The hot air's blackbody glow.",
+          "fields": [
+            {
+              "name": "scale",
+              "kind": "number",
+              "default": 1,
+              "doc": "Luminance at the hottest."
+            },
+            {
+              "name": "cutoff",
+              "kind": "number",
+              "default": 800,
+              "doc": "No glow below this temperature, K.",
+              "min": 0
+            }
+          ]
+        }
+      ],
+      "example": {
+        "type": "smoke",
+        "source": {
+          "position": [
+            0,
+            1,
+            0
+          ]
+        },
+        "grid": [
+          8,
+          16,
+          8
+        ],
+        "cell": 0.25,
+        "time": 1
+      },
+      "slow": true
+    },
     "fog": {
       "label": "Fog",
       "group": "Volumes",

@@ -1220,7 +1220,7 @@ impl Combustion {
     /// "Turbulent Combustion", ch. 3). Each cell's mixture fraction Z, its share of gas that
     /// came from the fuel, is conserved by burning: (s f - o + 1) / (s + 1), from 0 in air to 1
     /// in fuel vapour, stoichiometric at Z_st = 1 / (s + 1). Its spread within the cell is a
-    /// presumed β distribution (`subgrid_soot_temperature`) whose variance is the larger of the
+    /// presumed β distribution (`Pockets`) whose variance is the larger of the
     /// resolved gradient's across the cell, Δ² |∇Z|² / 12, and what fuel and oxygen still
     /// standing side by side say of it: unburned, they were never mixed, a share r =
     /// min(f, o / s) / min(Z, (1 - Z) / s) of the most Z(1 - Z), 0 where mixing has let one
@@ -1231,11 +1231,25 @@ impl Combustion {
     /// holds soot by this, the cell's mean.
     pub fn soot_temperatures(&self) -> Vec<f64> {
         let p = &self.params;
-        let cells = self.fuel.data.len();
         let mean = |n: usize| AMBIENT + self.heat.data[n].max(0.);
         if !p.subgrid_temperature {
-            return (0..cells).into_par_iter().map(mean).collect();
+            return (0..self.fuel.data.len()).into_par_iter().map(mean).collect();
         }
+        let adiabatic = p.heat / (p.stoichiometry + 1.);
+        self.mixture().into_par_iter().enumerate().map(|(n, (z, variance))| {
+            let t = mean(n);
+            if variance < 0. {
+                return t;
+            }
+            Pockets::new(z, variance, t - AMBIENT, adiabatic, p.stoichiometry).and_then(|k| k.soot_temperature()).unwrap_or(t)
+        }).collect()
+    }
+
+    /// Each cell's mixture fraction and its variance within the cell (`soot_temperatures`), in
+    /// the simulation's order; the variance -1 where the cell is wood, or cool and sootless.
+    fn mixture(&self) -> Vec<(f64, f64)> {
+        let p = &self.params;
+        let cells = self.fuel.data.len();
         let (nx, ny, nz) = p.size;
         let s = p.stoichiometry;
         let z: Vec<f64> = self.fuel.data.par_iter().zip(&self.oxygen.data)
@@ -1243,9 +1257,9 @@ impl Combustion {
         let solid = |n: usize| self.solid.get(n) == Some(&true);
         let slab = nx * nz;
         (0..cells).into_par_iter().map(|n| {
-            let t = mean(n);
+            let t = AMBIENT + self.heat.data[n].max(0.);
             if solid(n) || (t < 900. && self.soot.data[n] <= 0.) {
-                return t;
+                return (z[n], -1.);
             }
             let (i, j, k) = ((n % slab) % nx, n / slab, (n % slab) / nx);
             // A neighbour's Z, or the cell's own where the neighbour is wood.
@@ -1261,8 +1275,7 @@ impl Combustion {
             let (fuel, oxygen) = (self.fuel.data[n].max(0.), self.oxygen.data[n].clamp(0., 1.));
             let most = zn.min((1. - zn) / s);
             let unmixed = if most > 1e-6 { (fuel.min(oxygen / s) / most).min(1.) } else { 0. };
-            let variance = resolved.max(unmixed * zn * (1. - zn));
-            subgrid_soot_temperature(zn, variance, t - AMBIENT, p.heat / (s + 1.), s).unwrap_or(t)
+            (zn, resolved.max(unmixed * zn * (1. - zn)))
         }).collect()
     }
 
@@ -1994,53 +2007,88 @@ impl Combustion {
     }
 }
 
-/// The soot temperature, K, of a cell whose mixture fraction has `mean` and `variance`
+/// The pockets of gas within a cell whose mixture fraction has `mean` and `variance`
 /// (`Combustion::soot_temperatures`) and whose gas is `excess` K above ambient on average,
 /// where burning a stoichiometric mixture (`stoichiometry` oxygen per fuel) raises it by
-/// `adiabatic` K; `None` where none of its pockets hold soot. The β distribution is integrated
-/// over bins, each bin's mass by its power of x or 1 - x exactly and the other factor at its
-/// middle, so the peaks at 0 and 1 of a nearly unmixed cell are weighed right.
-fn subgrid_soot_temperature(mean: f64, variance: f64, excess: f64, adiabatic: f64, stoichiometry: f64) -> Option<f64> {
+/// `adiabatic` K: the presumed β distribution of the mixture fraction, integrated over bins,
+/// each bin's mass by its power of x or 1 - x exactly and the other factor at its middle, so
+/// the peaks at 0 and 1 of a nearly unmixed cell are weighed right; each pocket at its
+/// Burke-Schumann temperature, scaled so their mean is the cell's.
+struct Pockets {
+    /// Each bin's mixture fraction and share of the cell.
+    bins: Vec<(f64, f64)>,
+    z_st: f64,
+    adiabatic: f64,
+    /// The share of burning without loss the pockets' heat is, at most 1.
+    scale: f64,
+}
+
+impl Pockets {
     const BINS: usize = 48;
-    let z_st = 1. / (stoichiometry + 1.);
-    let rise = |z: f64| adiabatic * if z < z_st { z / z_st } else { (1. - z) / (1. - z_st) };
-    // A pocket's soot, per unit of its rise's scale, at its temperature: fuel left unburned
-    // where it is hot enough to form soot.
-    let soot = |z: f64, t: f64| (z - z_st).max(0.) / (1. - z_st) * smoothstep(1100., 1600., t);
-    let m = mean.clamp(1e-4, 1. - 1e-4);
-    let most = m * (1. - m);
-    let v = variance.clamp(0., 0.95 * most);
-    let pockets: Vec<(f64, f64)> = if v.sqrt() < 0.5 / BINS as f64 {
-        vec![(m, 1.)]
-    } else {
-        let k = most / v - 1.;
-        let (a, b) = (m * k, (1. - m) * k);
-        (0..BINS).map(|i| {
-            let (x0, x1) = (i as f64 / BINS as f64, (i + 1) as f64 / BINS as f64);
-            let x = 0.5 * (x0 + x1);
-            let w = if x < 0.5 {
-                (x1.powf(a) - x0.powf(a)) / a * (1. - x).powf(b - 1.)
-            } else {
-                ((1. - x0).powf(b) - (1. - x1).powf(b)) / b * x.powf(a - 1.)
-            };
-            (x, w)
-        }).collect()
-    };
-    let total: f64 = pockets.iter().map(|(_, w)| w).sum();
-    let mean_rise: f64 = pockets.iter().map(|(z, w)| w * rise(*z)).sum::<f64>() / total;
-    if !(total > 0.) || !(mean_rise > 0.) {
-        return None;
+
+    fn new(mean: f64, variance: f64, excess: f64, adiabatic: f64, stoichiometry: f64) -> Option<Pockets> {
+        let m = mean.clamp(1e-4, 1. - 1e-4);
+        let most = m * (1. - m);
+        let v = variance.clamp(0., 0.95 * most);
+        let mut bins: Vec<(f64, f64)> = if v.sqrt() < 0.5 / Self::BINS as f64 {
+            vec![(m, 1.)]
+        } else {
+            let k = most / v - 1.;
+            let (a, b) = (m * k, (1. - m) * k);
+            (0..Self::BINS).map(|i| {
+                let (x0, x1) = (i as f64 / Self::BINS as f64, (i + 1) as f64 / Self::BINS as f64);
+                let x = 0.5 * (x0 + x1);
+                let w = if x < 0.5 {
+                    (x1.powf(a) - x0.powf(a)) / a * (1. - x).powf(b - 1.)
+                } else {
+                    ((1. - x0).powf(b) - (1. - x1).powf(b)) / b * x.powf(a - 1.)
+                };
+                (x, w)
+            }).collect()
+        };
+        let total: f64 = bins.iter().map(|(_, w)| w).sum();
+        if !(total > 0.) {
+            return None;
+        }
+        bins.iter_mut().for_each(|(_, w)| *w /= total);
+        let mut pockets = Pockets { bins, z_st: 1. / (stoichiometry + 1.), adiabatic, scale: 1. };
+        let mean_rise: f64 = pockets.bins.iter().map(|(z, w)| w * pockets.rise(*z)).sum();
+        if !(mean_rise > 0.) {
+            return None;
+        }
+        // At most as hot as burning without loss.
+        pockets.scale = (excess / mean_rise).min(1.);
+        Some(pockets)
     }
-    // At most as hot as burning without loss.
-    let scale = (excess / mean_rise).min(1.);
-    let (mut held, mut glow) = (0., 0.);
-    for (z, w) in pockets {
-        let t = AMBIENT + scale * rise(z);
-        let s = w * soot(z, t);
-        held += s;
-        glow += s * t.powi(5);
+
+    /// The Burke-Schumann temperature rise of a pocket of mixture fraction `z` burned in full.
+    fn rise(&self, z: f64) -> f64 {
+        self.adiabatic * if z < self.z_st { z / self.z_st } else { (1. - z) / (1. - self.z_st) }
     }
-    (held > 1e-12 * total).then(|| (glow / held).powf(0.2))
+
+    /// A pocket's temperature, K.
+    fn temperature(&self, z: f64) -> f64 {
+        AMBIENT + self.scale * self.rise(z)
+    }
+
+    /// A pocket's soot, relatively: fuel left unburned where it is hot enough to form soot.
+    fn soot(&self, z: f64) -> f64 {
+        (z - self.z_st).max(0.) / (1. - self.z_st) * smoothstep(1100., 1600., self.temperature(z))
+    }
+
+
+    /// The temperature, K, at which the soot's thermal emission (as T⁵) is its pockets'; `None`
+    /// where no pocket holds soot.
+    fn soot_temperature(&self) -> Option<f64> {
+        let (mut held, mut glow) = (0., 0.);
+        for (z, w) in &self.bins {
+            let s = w * self.soot(*z);
+            held += s;
+            glow += s * self.temperature(*z).powi(5);
+        }
+        (held > 1e-12).then(|| (glow / held).powf(0.2))
+    }
+
 }
 
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
@@ -2081,17 +2129,17 @@ mod tests {
     #[test]
     fn test_soot_glows_at_its_pockets_temperature() {
         // Mixed at a rich Z, every pocket is at the mean.
-        let t = subgrid_soot_temperature(0.3, 0., 1200., 1900., 4.).unwrap();
+        let t = Pockets::new(0.3, 0., 1200., 1900., 4.).and_then(|k| k.soot_temperature()).unwrap();
         assert!((t - (AMBIENT + 1200.)).abs() < 1e-6, "{}", t);
         // Lean and mixed: no soot.
-        assert!(subgrid_soot_temperature(0.1, 0., 900., 1900., 4.).is_none());
+        assert!(Pockets::new(0.1, 0., 900., 1900., 4.).and_then(|k| k.soot_temperature()).is_none());
         // Half unmixed at the same mean: the soot's pockets are hotter than the cell, and no
         // hotter than burning without loss.
         let mean = 0.25;
-        let spread = subgrid_soot_temperature(mean, 0.5 * mean * (1. - mean), 500., 1900., 4.).unwrap();
+        let spread = Pockets::new(mean, 0.5 * mean * (1. - mean), 500., 1900., 4.).and_then(|k| k.soot_temperature()).unwrap();
         assert!(spread > AMBIENT + 500. && spread < AMBIENT + 1900., "{}", spread);
         // More spread, the cell's heat in fewer, hotter pockets.
-        let more = subgrid_soot_temperature(mean, 0.8 * mean * (1. - mean), 500., 1900., 4.).unwrap();
+        let more = Pockets::new(mean, 0.8 * mean * (1. - mean), 500., 1900., 4.).and_then(|k| k.soot_temperature()).unwrap();
         assert!(more > spread, "{} {}", more, spread);
     }
 

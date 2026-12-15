@@ -140,10 +140,24 @@ fn humic_absorption(l: f64) -> f64 { (-0.018 * (l - 440.)).exp() }
 /// The water's optics for suspended sediment `c` g/m³ and dissolved organic matter absorbing
 /// `humic` m⁻¹ at 440 nm: the colour it sends back (an irradiance reflectance) and its
 /// attenuation per metre, per channel.
-pub fn optics(c: f64, humic: f64) -> (Color, Color) {
-    let (c, humic) = (c.max(0.), humic.max(0.));
+pub fn optics(c: f64, humic: f64) -> (Color, Color) { aerated_optics(c, humic, 0.) }
+
+/// Air bubbles entrained under whitewater, at full cover: a void fraction of about 1% of
+/// bubbles about a millimetre across (as under breaking waves and plunging jets: Deane and
+/// Stokes 2002; Chanson's aeration measurements), each scattering twice its cross-section
+/// (geometric optics), so 1.5 α Q / r ≈ 30 m⁻¹, a few percent of it backwards (Zhang, Lewis
+/// and Johnson 1998: about 0.02 to 0.04). Grey and absorbing nothing, so where the water is
+/// churned it pales towards white through its own colour, tan in muddy water.
+const BUBBLE_SCATTER: f64 = 30.;
+const BUBBLE_BACKSCATTER: f64 = 0.03 * BUBBLE_SCATTER;
+
+/// `optics` for water churned white over `cover` of its surface (0 to 1), its bubbles adding
+/// their scattering (`BUBBLE_SCATTER`).
+pub fn aerated_optics(c: f64, humic: f64, cover: f64) -> (Color, Color) {
+    let (c, humic, air) = (c.max(0.), humic.max(0.), cover.clamp(0., 1.));
     let channel = |k: usize| {
         let (a, bb, b) = coefficients(c, humic, k);
+        let (bb, b) = (bb + air * BUBBLE_BACKSCATTER, b + air * BUBBLE_SCATTER);
         (0.33 * bb / (a + bb), a + b)
     };
     let [r, g, b] = [channel(0), channel(1), channel(2)];
@@ -509,11 +523,10 @@ impl RiverWater {
 
     /// The sea's water as it is here.
     fn water(&self, node: &Node, foam: f64, p: &Vector3<f64>) -> PhysicalOcean {
-        let (body, attenuation) = optics(node.turbidity, self.relief.humic(&self.frame.on_planet(p).0));
-        // Bubbles left by the foam pale the water and turn it green-blue.
-        let bubbles = Color::new(0.01, 0.05, 0.06) * foam;
+        // Bubbles under the foam scatter in the water, paling it through its own colour.
+        let (body, attenuation) = aerated_optics(node.turbidity, self.relief.humic(&self.frame.on_planet(p).0), foam);
         PhysicalOcean {
-            water: body + bubbles, roughness: RIPPLES, center: Some(self.frame.centre()),
+            water: body, roughness: RIPPLES, center: Some(self.frame.centre()),
             absorption: Some(attenuation), foam: None, surf: None,
         }
     }
@@ -1154,6 +1167,19 @@ mod tests {
         // Reflectance saturates towards 0.33 b_b / b_b's limit as the water thickens with silt.
         let (thick, _) = optics(5000., 0.);
         assert!(thick.rgb.max() < 0.33 && thick.rgb.x > silty.rgb.x);
+    }
+
+    #[test]
+    fn test_churned_water_pales_through_its_own_colour() {
+        let (muddy, muddy_c) = optics(150., 0.);
+        let (churned, churned_c) = aerated_optics(150., 0., 1.);
+        // Bubbles brighten it and hide the bed, but leave muddy water tan: reddest, least blue.
+        assert!(churned.rgb.min() > muddy.rgb.min() && churned_c.rgb.y > 20., "{:?} {:?}", churned, muddy);
+        assert!(churned.rgb.x > churned.rgb.y && churned.rgb.y > churned.rgb.z, "{:?}", churned);
+        assert!(muddy_c.rgb.y < churned_c.rgb.y);
+        // Clear water churned is nearly white (a quarter or more back), not green-blue.
+        let (white, _) = aerated_optics(0., 0., 1.);
+        assert!(white.rgb.min() > 0.2 && white.rgb.max() - white.rgb.min() < 0.1, "{:?}", white);
     }
 
     #[test]

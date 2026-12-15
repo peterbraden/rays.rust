@@ -1297,7 +1297,10 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
 }
 
 /// Fall `f`'s jet as the flow arriving at its lip leaves it: as turbulent as its shear makes it
-/// for the speed it leaves at, and aerated as far as it is whitewater already. The flow arriving
+/// for the speed it leaves at, or as the lip's rock stirs it (`lip_turbulence`, its roughness
+/// the crest's, `LIP_RELIEF`), whichever is more, and aerated as far as it is whitewater
+/// already. (By the approach alone, water spilling from a still pool left at a smooth weir's 3%,
+/// a glassy sheet breaking up only after metres.) The flow arriving
 /// is the node's on the river's own slope above the lip (`Fall::approach`; the node's slope is
 /// the simulation's bed's across the fall itself): the same discharge, by Manning's relation
 /// for a wide channel, deeper as d ∝ S^-0.3 and its Froude number F ∝ S^0.45.
@@ -1305,8 +1308,10 @@ fn leaving(f: &crate::terrain::rivers::Fall) -> crate::terrain::hydraulics::Jet 
     let n = &f.node;
     let ratio = (f.approach / n.slope.max(1e-6)).min(1.);
     let (depth, froude) = (n.depth * ratio.powf(-0.3), n.froude * ratio.powf(0.45));
+    let approach = crate::terrain::hydraulics::approach_turbulence(depth, f.approach, f.jet.speed);
+    let lip = crate::terrain::hydraulics::lip_turbulence(f.jet.brink_depth, crate::terrain::river_water::LIP_RELIEF);
     f.jet.with_turbulence(
-        crate::terrain::hydraulics::approach_turbulence(depth, f.approach, f.jet.speed),
+        approach.max(lip),
         0.5 * crate::terrain::river_water::whitewater(froude, 1.5 * depth / n.grain.max(1e-4)))
 }
 

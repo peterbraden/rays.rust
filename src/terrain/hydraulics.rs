@@ -489,6 +489,18 @@ pub fn approach_turbulence(depth: f64, slope: f64, speed: f64) -> f64 {
     (1.2 * (G * depth.max(0.) * slope.max(0.)).sqrt() / speed.max(1e-3)).clamp(0.03, 0.3)
 }
 
+/// The turbulence intensity at a lip, u' / V₀, that the lip's own roughness stirs in water
+/// `brink_depth` m deep leaving it: the brink's shear velocity over its speed by Keulegan's law
+/// for rough beds, κ / ln(12.2 h / k_s), for an equivalent roughness `roughness` m, times
+/// Nezu and Nakagawa's 1.2. A rock lip as uneven as the water over it is deep stirs it through
+/// its depth whatever the pool above (macro-roughness): water spilling from a still pool
+/// over such a lip leaves it white, not glassy as from a smooth weir. Within
+/// `approach_turbulence`'s range.
+pub fn lip_turbulence(brink_depth: f64, roughness: f64) -> f64 {
+    let ln = (12.2 * brink_depth.max(1e-3) / roughness.max(1e-3)).ln().max(1.);
+    (1.2 * 0.41 / ln).clamp(0.03, 0.3)
+}
+
 /// Air bubbles' and drops' mean radius in aerated water, metres (a millimetre or two: Chanson's
 /// bubble chords in aerated chutes and plunging jets).
 pub const BUBBLE: f64 = 0.0015;
@@ -1122,6 +1134,10 @@ mod tests {
         assert!(j.with_turbulence(0.05, 0.3).aerated(0.5, 0.05) > j.aerated(0.5, 0.05));
         // A lowland river's turbulence at a lip is a few per cent; a torrent's much more.
         assert!(approach_turbulence(1., 1e-3, 3.) < 0.05 && approach_turbulence(0.5, 0.1, 3.) > 0.2);
+        // A rock lip as rough as the water over it is deep stirs it at a fifth of its speed;
+        // a great flow over the same lip, much less.
+        assert!((lip_turbulence(0.24, 0.25) - 0.2).abs() < 0.02, "{}", lip_turbulence(0.24, 0.25));
+        assert!(lip_turbulence(3., 0.25) < 0.12);
         // Aerated water: a few centimetres of it, opaque.
         assert!(bubbles_optical_depth(0.05, AIR, BUBBLE) > 20.);
     }

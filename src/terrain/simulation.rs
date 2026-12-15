@@ -541,6 +541,15 @@ impl Terrain {
         out
     }
 
+    /// Route the water again over the ground as it now is, after something other than the
+    /// simulation has changed it (`world`'s close level, given the shape of the patch around
+    /// it): its receivers and drainage.
+    pub(crate) fn reroute(&mut self) {
+        let flow = self.route();
+        self.drainage = flow.area;
+        self.receiver = flow.receiver;
+    }
+
     fn route(&self) -> Flow {
         let mut rain = self.rain_factor();
         // What comes in at the inlets, as rain on them.

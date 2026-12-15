@@ -1857,6 +1857,18 @@ mod tests {
                 }
                 println!("    beds downstream:{}", path);
             }
+            // Its largest outlets at its edge, and where in all its water leaves.
+            let mut out: Vec<usize> = (0..t.domain.len()).filter(|&i| t.receiver[i] == i).collect();
+            out.sort_by(|&a, &b| h.mean[b].total_cmp(&h.mean[a]));
+            let total: f64 = out.iter().map(|&i| h.mean[i]).sum();
+            let largest: Vec<String> = out.iter().take(6).map(|&i| { let q = crate::terrain::channel::cell_point(&t.domain, i); format!("[{:.0}, {:.0}] {:.2} ({}, bed {:.0} m)", q[0], q[1], h.mean[i], if t.domain.boundary[i] { "edge" } else if t.sea[i] { "sea" } else { "sink" }, t.bed[i]) }).collect();
+            let outlets = t.outlets();
+            println!("  the {:.0} m patch: {} inland cells their own receiver, not outlets", t.domain.area[0].sqrt(), (0..t.domain.len()).filter(|&i| t.receiver[i] == i && !outlets[i]).count());
+            for &i in out.iter().take(6).filter(|&&i| !t.domain.boundary[i]) {
+                let lower: Vec<String> = t.domain.edges(i).iter().map(|l| format!("{:.1}", t.bed[l.to] - t.bed[i])).collect();
+                println!("    inland outlet {}: outlet {}, sea {}, inflow {:.2}, drainage {:.3e} m², neighbours' beds less its: {}", i, outlets[i], t.sea[i], t.inflow[i], t.drainage[i], lower.join(" "));
+            }
+            println!("  the {:.0} m patch's largest outlets (m³/s, of {:.1} leaving; sea level {:.0} m): {}", t.domain.area[0].sqrt(), total, t.sea_level(), largest.join(", "));
         }
         let layers = Arc::new(Layer::of_world(patches, globe, close_level, p.min_river_width, &p.hydraulics));
         let (relief, _) = drawn_relief(&o, &params, &p, layers, &planet, climate, &frame, finest);

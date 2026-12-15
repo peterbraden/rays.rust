@@ -867,6 +867,10 @@ fn build_with(d: &Description, dir: Option<&Path>, on_progress: &mut dyn FnMut(&
         let (around, close) = built.split_at_mut(n - 1);
         take_shape(&mut close[0], &around[n - 2], CLOSE_FINER);
         take_glaciers(&mut close[0], &around[n - 2]);
+        // Its water routed over its ground as reshaped: its own simulation's sea and valleys
+        // where the patch around it has land at other heights left thousands of its cells
+        // draining into pits or a sea no longer there.
+        close[0].reroute();
     }
     let mut patches = built;
     let globe = d.planet_cells.map(|_| patches.remove(0));
@@ -1180,6 +1184,9 @@ mod tests {
         };
         let (whole, edges) = (offset(&|_| true), offset(&|i| close.domain.boundary[i]));
         assert!(whole.abs() < 3. && edges.abs() < 0.01, "{} {}", whole, edges);
+        // Its water is routed over that ground: every cell drains somewhere, but the outlets.
+        let outlets = close.outlets();
+        assert!((0..close.domain.len()).all(|i| close.receiver[i] != i || outlets[i]));
         // A constant is its own average.
         assert!(box_filter(&vec![2.; 25], 5, 2).iter().all(|&v| (v - 2.).abs() < 1e-12));
     }

@@ -64,10 +64,9 @@ pub type Grids = (Vector3<f64>, Vector3<f64>, [usize; 3], Vec<f32>, Vec<f32>);
 const SOOT_FADE: (f64, f64) = (700., 1000.);
 
 /// The soot drawn for a cell's soot (relative) at `t` (K): all of it in the flames, fading out
-/// as it cools below them. The soot's scale is set by its glow (`soot_fraction`: so much soot
-/// that it radiates its share of the heat), not by its mass; what cools unburned would be
-/// drawn at that scale as black smoke, many times the real smoke, which is drawn on its own
-/// from wood's measured yield (`smoke`). So the soot is the flames' only.
+/// as it cools below them (at its pockets' temperature, `Combustion::soot_temperatures`): what
+/// leaves the flames is drawn on its own as smoke from wood's measured yield (`smoke`), a
+/// wood fire's pale organic aerosol more than black soot, so the soot is the flames' only.
 pub fn drawn_soot(soot: f64, t: f64) -> f64 {
     soot.max(0.) * smoothstep(SOOT_FADE.0, SOOT_FADE.1, t)
 }
@@ -126,6 +125,9 @@ pub struct Burns {
     pub smoke_yield: f64,
     pub smoke_extinction: f64,
     pub smoke_albedo: [f64; 3],
+    /// The soot's volume fraction for the simulation's relative 1: it radiates its heat away
+    /// at that (`Combustion::react`), and is drawn so.
+    pub soot_volume: f64,
 }
 
 impl Burns {
@@ -147,10 +149,16 @@ impl Burns {
     /// D. P. Eleuterio, "A review of biomass burning emissions part II: intensive physical
     /// properties of biomass burning particles", Atmospheric Chemistry and Physics 5, 2005):
     /// 4.5 m²/g and 0.78, 0.74, 0.68.
+    ///
+    /// Its soot: 5 × 10⁻⁸ of the volume for the simulation's relative 1, which makes the
+    /// campfire radiate about a quarter of its heat, as measured wood fires this size do (0.2 to
+    /// 0.4; Tewarson, SFPE Handbook). Measured wood flames' peaks of about 1 ppm, on the 2 cm
+    /// grid's relative soot, radiated the gas down to 1,000 K in a twentieth of a second: the
+    /// grid's soot is smeared over cells far larger than the sheets it forms in.
     pub fn wood() -> Burns {
         Burns {
             burning_rate: 0.010, heat_of_gasification: 1.8e6, heat_of_combustion: 12.4e6, surface_temperature: 620.,
-            smoke_yield: 0.015, smoke_extinction: 4.5, smoke_albedo: [0.78, 0.74, 0.68],
+            smoke_yield: 0.015, smoke_extinction: 4.5, smoke_albedo: [0.78, 0.74, 0.68], soot_volume: 5e-8,
         }
     }
 
@@ -161,12 +169,13 @@ impl Burns {
     /// it smoke (Tewarson), soot black as a lab flame's: 8.7 m²/g at 633 nm (G. W. Mulholland
     /// and C. Croarkin, "Specific extinction coefficient of flame generated smoke", Fire and
     /// Materials 24, 2000) and an albedo of 0.2 to 0.4. Its flames give back enough heat to keep
-    /// it burning all over.
+    /// it burning all over. Its soot is wood's times their smoke yields' ratio, 2.8 (a guess:
+    /// paraffin's flames are sootier as its smoke is).
     pub fn paraffin(diameter: f64) -> Burns {
         Burns {
             burning_rate: 0.039 * (1. - (-3.5 * diameter.max(0.)).exp()),
             heat_of_gasification: 0.67e6, heat_of_combustion: 43.2e6, surface_temperature: 450., smoke_yield: 0.042,
-            smoke_extinction: 8.7, smoke_albedo: [0.3, 0.27, 0.24],
+            smoke_extinction: 8.7, smoke_albedo: [0.3, 0.27, 0.24], soot_volume: 1.4e-7,
         }
     }
 
@@ -388,7 +397,9 @@ pub struct CombustionParams {
     /// The temperature rise per unit of fuel burned, K: 9,500 makes a stoichiometric mixture
     /// (a fifth fuel) burn 1,900 K hotter, as wood's volatiles do in air.
     pub heat: f64,
-    /// How fast hot gas radiates its heat away: per second at 1,800 K, as T³.
+    /// How fast hot gas radiates its heat away besides its soot's (`Burns::soot_volume`), as
+    /// water vapour and carbon dioxide do: per second at 1,800 K, as T³. None by default: a
+    /// fire this small is thin to their bands, and its soot radiates most of what leaves it.
     pub cooling: f64,
     /// A share of buoyancy: all of it for the campfire, whose gas then rises as McCaffrey
     /// measured fire plumes' centrelines to (about 2.6, 3.7 and 3.8 m/s at 0.15, 0.3 and 0.5 m
@@ -452,7 +463,7 @@ impl CombustionParams {
             subgrid_temperature: true,
             stoichiometry: 4.,
             heat: 9500.,
-            cooling: 2.5,
+            cooling: 0.,
             buoyancy: 1.,
             vorticity: 2.5,
             drag: 0.,
@@ -572,9 +583,9 @@ pub struct Combustion {
     pub iterations: (usize, usize),
     /// Where the heat and fuel have gone since it was made or loaded (`Budget`).
     pub budget: Budget,
-    /// The heat released (W) and the soot's thermal emission at a volume fraction of 1 for its
-    /// relative 1 (W, `soot_emission`), each averaged over the last `RADIANT_MEMORY` seconds
-    /// or so (exponentially), for `soot_fraction`.
+    /// The heat released (W) and the soot's thermal emission (W, `soot_emission`), each
+    /// averaged over the last `RADIANT_MEMORY` seconds or so (exponentially), for
+    /// `radiated_share`.
     pub radiant: [f64; 2],
     /// The burning surfaces' cells: each cell's index, the direction out of the fuel and the
     /// surface's area in it, in cells' faces (`Fuel::sources`).
@@ -1294,7 +1305,9 @@ impl Combustion {
                 // pockets it is in, where they are hotter than the cell, as at the flame's edge.
                 *s += p.soot_formation * *f * smoothstep(1100., 1600., hot) * dt;
                 *s *= (-p.soot_oxidation * *o * smoothstep(1200., 1700., hot) * dt).exp();
-                sums[5] += s.max(0.) * soot_emission(hot);
+                // What the soot radiates, W/m³, where it is thin (net of what the room's
+                // walls give it back).
+                let radiating = s.max(0.) * p.burns.soot_volume * (soot_emission(hot) - soot_emission(AMBIENT)).max(0.);
                 // Air finer than the grid mixes in.
                 // A share of ambient air: fuel and soot diluted, oxygen restored.
                 let mixed = 1. - (-p.entrainment * dt).exp();
@@ -1303,11 +1316,18 @@ impl Combustion {
                 *s *= 1. - mixed;
                 *k *= 1. - mixed;
                 *o += (1. - *o) * mixed;
-                // Radiated away, as T³ times the excess (a linearised T⁴ loss): the gas
-                // contracts as it cools.
+                // Radiated away by the soot, from the heat the cell holds, and by the gas (as T³
+                // times the excess, a linearised T⁴ loss): the gas contracts as it cools.
                 let content = |e: f64| heat_capacity(AMBIENT + e.max(0.)) * e.max(0.);
-                let lost = *e * (1. - (-p.cooling * (t / 1800.).powi(3) * dt).exp());
+                let by_soot = if *e > 1e-9 { radiating / (heat_capacity(t) * *e) } else { 0. };
+                let gas = p.cooling * (t / 1800.).powi(3);
+                let lost = *e * (1. - (-(gas + by_soot) * dt).exp());
                 sums[1] += heat_capacity(t) * lost;
+                // The soot's part of it: no more than the cell holds, where its hottest pockets
+                // would radiate faster than the cell's heat lasts.
+                if by_soot > 0. {
+                    sums[5] += heat_capacity(t) * lost * by_soot / (gas + by_soot) / dt;
+                }
                 *e -= lost;
                 let cooled = content(*e);
                 // Diluted by the air mixing in (which mixing at constant pressure leaves the
@@ -1753,13 +1773,12 @@ impl Combustion {
         self.heat.data.par_iter().map(|e| heat_capacity(AMBIENT + e.max(0.)) * e.max(0.)).sum::<f64>() * v
     }
 
-    /// The soot's volume fraction for its relative 1, such that it gives off `radiant_fraction`
-    /// of the heat released as thermal radiation (averaged over the last second or so,
-    /// `radiant`): so its light follows the fire's heat on any grid, however much soot the grid
-    /// resolves. 0 before anything has burned.
-    pub fn soot_fraction(&self, radiant_fraction: f64) -> f64 {
+    /// The share of the heat released that the soot radiates, averaged over the last second or
+    /// so (`radiant`): measured fires of wood and other sooty fuels this size give off 0.2 to
+    /// 0.4 (A. Tewarson, SFPE Handbook; Drysdale ch. 4). 0 before anything has burned.
+    pub fn radiated_share(&self) -> f64 {
         let [released, glow] = self.radiant;
-        if glow > 0. { radiant_fraction * released / glow } else { 0. }
+        if released > 0. { glow / released } else { 0. }
     }
 
     /// The fuel vapour, m³.

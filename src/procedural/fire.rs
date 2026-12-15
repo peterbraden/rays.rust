@@ -91,9 +91,6 @@ pub struct Fire {
     pub temperature: f64,
     /// Procedural: the soot's peak volume fraction.
     pub soot: f64,
-    /// Simulated: the share of the heat released that the soot radiates (`RADIANT_FRACTION`),
-    /// which sets how much soot there is (`Combustion::soot_fraction`).
-    pub radiant_fraction: f64,
     /// How turbulent, 0 for a still candle's flame, about 1 for a wood fire's.
     pub turbulence: f64,
     /// Voxels up the box (procedural), or twice the cells across (simulated).
@@ -158,7 +155,7 @@ impl Fire {
     pub fn campfire() -> Fire {
         Fire {
             base: Vector3::zeros(), radius: 0.25, height: 0.6, tongues: 12, time: 0., seed: 1,
-            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, radiant_fraction: RADIANT_FRACTION, turbulence: 1., resolution: 256,
+            wind: Vector3::zeros(), temperature: 1600., soot: 4e-7, turbulence: 1., resolution: 256,
             model: Model::Simulated, cache: None, detail: 1, chemiluminescence: 1., warp: 0., fuel: None,
         }
     }
@@ -380,7 +377,7 @@ impl Fire {
         let per_heat = (CHEMILUMINESCENCE * self.chemiluminescence / (4. * PI)) as f32;
         let glow = sim.heat_release().into_iter().map(|q| q * per_heat).collect();
         let (nx, ny, nz) = sim.params.size;
-        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow), sim.soot_fraction(self.radiant_fraction), sim.smoke())
+        (BBox::new(self.base + lo, self.base + hi), n, soot, kelvin, ([nx, ny, nz], glow), sim.params.burns.soot_volume, sim.smoke())
     }
 }
 
@@ -423,14 +420,6 @@ const SMOKE_G: f64 = 0.6;
 /// edges break into wisps finer than the cells; at once, they were hardly more than the
 /// simulation's own, smoothed.
 const DETAIL_STRENGTH: f64 = 2.;
-
-/// The share of a simulated fire's heat its soot radiates. Measured radiant fractions of wood
-/// and other sooty fuels' fires of this size are 0.2 to 0.4 (A. Tewarson, "Generation of Heat
-/// and Gaseous, Liquid, and Solid Products in Fires", SFPE Handbook, 2016; D. Drysdale, "An
-/// Introduction to Fire Dynamics", ch. 4); the simulation's own cooling, which shapes its
-/// temperatures, is a share of the heat too. Counted where the soot is thin, so a thick flame
-/// gives off somewhat less: its soot absorbs its own light.
-const RADIANT_FRACTION: f64 = 0.25;
 
 struct Tongue {
     /// Where it rises from, relative to the base.
@@ -500,6 +489,7 @@ fn burns_of(o: &serde_json::Value, span: f64) -> crate::procedural::combustion::
                 surface_temperature: num("surface_temperature", w.surface_temperature).max(300.),
                 smoke_yield: num("smoke_yield", w.smoke_yield).clamp(0., 1.),
                 smoke_extinction: num("smoke_extinction", w.smoke_extinction).max(0.),
+                soot_volume: num("soot_volume", w.soot_volume).max(0.),
                 smoke_albedo: match o["smoke_albedo"].as_array() {
                     Some(a) if a.len() == 3 => [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(w.smoke_albedo[i]).clamp(0., 1.)),
                     _ => match o["smoke_albedo"].as_f64() {
@@ -543,7 +533,6 @@ fn fire_of(o: &serde_json::Value) -> Fire {
         wind: o.get("wind").map_or(d.wind, SceneFile::parse_vec3),
         temperature: num("temperature", d.temperature).max(CUTOFF + 1.),
         soot: num("soot", d.soot).max(0.),
-        radiant_fraction: num("radiant_fraction", d.radiant_fraction).clamp(0., 1.),
         turbulence: num("turbulence", d.turbulence).max(0.),
         resolution: SceneFile::parse_int(&o["resolution"], d.resolution).clamp(8, 512),
         model: match o["model"].as_str() {
@@ -833,9 +822,9 @@ pub(crate) mod look {
             println!("heat {:.1} kW: half below {:.3} m, 0.9 below {:.3} m; glow half below {:.3} m, 0.9 below {:.3} m",
                 heat.iter().sum::<f64>() * h * h * h / 1e3 / power, below(&heat, 0.5), below(&heat, 0.9), below(&glow, 0.5), below(&glow, 0.9));
         }
-        // What the render's soot is: the volume fraction its scaling (`soot_fraction`, so it
-        // radiates the fire's `radiant_fraction` of the heat) makes of the simulation's soot.
-        let scale = sim.soot_fraction(fire.radiant_fraction);
+        // What the render's soot is, and the share of the heat it radiates.
+        let scale = sim.params.burns.soot_volume;
+        println!("the soot radiates {:.2} of the heat", sim.radiated_share());
         let cells = nx * ny * nz;
         let (mut weight, mut weighted_t, mut weighted_fv) = (0., 0., 0.);
         let mut peak: f64 = 0.;

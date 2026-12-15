@@ -316,7 +316,50 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
         courses[main].joins.push((end, j));
     }
     courses.sort_by(|a, b| a.area.total_cmp(&b.area));
+    carry_turbidity(&mut courses);
     courses
+}
+
+/// How fast a river's suspended load settles out of it, m/s: fine silt's, about 10 µm across,
+/// by Stokes' law ((ρs - ρ) g d² / 18 μ, 9e-5 m/s). What colours a river is its silt and clay;
+/// sand settles within metres, the silt only kilometres downstream.
+pub const SETTLING: f64 = 1e-4;
+
+/// Carry each course's suspended sediment down it and into the courses it joins (`courses`,
+/// in order of drainage area, so each after the courses arriving in it), mixed with theirs by
+/// discharge, settling out at `SETTLING` over the water's depth as it goes: each node at least
+/// what arrives from upstream. (A node's own concentration is its cell's sediment flux over
+/// its discharge, and a cell in a lake of the simulation passes none on, keeping all that
+/// reaches it: a river drawn over the filled hollow of one, or the cells below it, ran clear
+/// as glass, the colour of its bed, where the river arriving was muddy.)
+pub fn carry_turbidity(courses: &mut [Course]) {
+    // The load (concentration times discharge, g/s) and discharge arriving at each cell.
+    let mut arriving: HashMap<usize, (f64, f64)> = HashMap::new();
+    for c in courses.iter_mut() {
+        let mut carried = arriving.get(&c.start).map_or(0., |&(load, q)| if q > 0. { load / q } else { 0. });
+        let joins: HashMap<usize, usize> = c.joins.iter().map(|&(cell, j)| (j, cell)).collect();
+        for j in 0..c.nodes.len() {
+            if j > 0 {
+                let (a, b) = (c.nodes[j - 1], c.nodes[j]);
+                // Settling over the depth as the water runs the step: e^(-w x / (h U)), and
+                // h U is the discharge over the width.
+                let per_width = 0.5 * (a.discharge + b.discharge) / (a.half + b.half).max(1e-3);
+                carried *= if per_width > 0. { (-SETTLING * dist(a.p, b.p) / per_width).exp() } else { 0. };
+            }
+            let n = &mut c.nodes[j];
+            if let Some(&(load, q)) = joins.get(&j).and_then(|cell| arriving.get(cell)) {
+                let own = (n.discharge - q).max(0.);
+                if own + q > 0. { carried = (carried * own + load) / (own + q); }
+            }
+            n.turbidity = n.turbidity.max(carried);
+            carried = n.turbidity;
+        }
+        if let Some(last) = c.nodes.last() {
+            let e = arriving.entry(c.end).or_insert((0., 0.));
+            e.0 += last.turbidity * last.discharge;
+            e.1 += last.discharge;
+        }
+    }
 }
 
 /// Confluences where a tributary arrives higher than this (metres) above the river it joins
@@ -1981,6 +2024,32 @@ mod tests {
         // Without seams: the bank turns no more than some 20° from a metre to the next.
         let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
         assert!(jump < 0.35, "{}", jump);
+    }
+
+    #[test]
+    fn test_a_muddy_river_stays_muddy_across_a_hollow_that_keeps_its_sediment() {
+        // A muddy river (its cells' flux: 300 g/m³) ending at cell 7, where a course leaving
+        // it starts over cells of a hollow the simulation filled, which pass on none.
+        let mut a = course(1, 7, 1., &(0..=20).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        let mut b = course(7, 9, 2., &(20..=80).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        for n in a.nodes.iter_mut().chain(b.nodes.iter_mut()) { n.discharge = 10.; n.half = 10.; }
+        for n in a.nodes.iter_mut() { n.turbidity = 300.; }
+        let mut courses = vec![a, b];
+        carry_turbidity(&mut courses);
+        let b = &courses[1].nodes;
+        // Still muddy 600 m on: fine silt settles over kilometres in a river this deep (half
+        // a cubic metre a second a metre wide: e^(-1e-4 600 / 0.5) of it left).
+        assert!(b[0].turbidity > 299. && (b[60].turbidity - 300. * (-0.12f64).exp()).abs() < 1., "{} {}", b[0].turbidity, b[60].turbidity);
+        // And clear water joining it dilutes it by its share of the discharge.
+        let mut a = course(1, 7, 1., &[(0., 0.), (100., 0.)]);
+        let mut c = course(3, 7, 1., &[(0., 50.), (100., 0.)]);
+        let mut b = course(7, 9, 2., &[(100., 0.), (110., 0.)]);
+        for n in a.nodes.iter_mut().chain(c.nodes.iter_mut()) { n.discharge = 5.; n.half = 5.; }
+        for n in a.nodes.iter_mut() { n.turbidity = 300.; }
+        for n in b.nodes.iter_mut() { n.discharge = 10.; n.half = 8.; }
+        let mut courses = vec![a, c, b];
+        carry_turbidity(&mut courses);
+        assert!((courses[2].nodes[0].turbidity - 150.).abs() < 1., "{}", courses[2].nodes[0].turbidity);
     }
 
     #[test]

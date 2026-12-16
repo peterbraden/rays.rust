@@ -734,7 +734,7 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
     let (relief, _) = drawn_relief(o, &params, &p, layers.clone(), &planet, climate.clone(), &frame, finest);
     let undisplaced = |q: &Vector3<f64>| {
         let (d, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
-        (d, relief.height(&d, &relief.slope(&d), 1.))
+        (d, relief.surface(&d))
     };
     // The displacement is the one the landscape will be drawn with for a camera at the first
     // point's height above the ground (`procedural_displacement`).
@@ -747,6 +747,9 @@ pub fn above_ground(o: &Value, points: &[Vector3<f64>]) -> Option<Vec<Vector3<f6
         let (d, h) = undisplaced(q);
         let near = (q.x - camera.x).hypot(q.z - camera.z) < 0.9 * reach;
         let top = match (&displacement, &ground) {
+            // (Over the sea, `h` is its surface, and the ground's detail under it is the sea
+            // floor's: what stands there stands on the water.)
+            (Some(_), Some(_)) if near && h > relief.height(&d, &relief.slope(&d), 1.) + 1e-6 => h,
             (Some(g), Some(ground)) if near => {
                 let top = ground_under(&o, g, &relief, &frame, &p, ground.clone(), &d, h);
                 if top > h + 0.05 {
@@ -1113,6 +1116,7 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     if let (Some(path), Some(c)) = (o["climate_map"].as_str(), &climate) { crate::terrain::map::write_climate_map(&planet, c, path, 2048); }
     // Built first, so the displacement's graphs can read its fields.
     let ground = Arc::new(Ground::new(layers, climate, params.glacier.clone().unwrap_or_default(), time, params.planet.seed, frame.clone(), &p));
+
     if let Some(path) = o["cover_map"].as_str() {
         let half = description.levels.first().map_or(32e3, |l| l.cells as f64 * l.spacing / 2.);
         write_cover_map(&ground, &relief, &frame, half, path, 1024);
@@ -1274,20 +1278,63 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
         for f in &carve.falls {
             let d = patch_dir(&l.domain, f.node.p);
             if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { continue; }
-            let (vertices, triangles) = f.sheet(48, 8);
-            let positions: Vec<Vector3<f64>> = vertices.iter().map(|(q, h, _)| frame.to_scene(&patch_dir(&l.domain, *q), *h)).collect();
-            // Normals across the sheet: facing out along the jet, as a flat sheet's would.
-            let out_dir = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - frame.to_scene(&d, f.top);
-            let normals = vec![out_dir.normalize(); positions.len()];
-            let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
-            let material = crate::terrain::river_water::FallingWater {
-                frame: frame.clone(), top: f.top, breakup: f.jet.breakup, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
-            };
-            let geometry = crate::terrain::river_water::Curtain { mesh, frame: frame.clone(), top: f.top, breakup: f.jet.breakup };
-            out.push(SceneObject { geometry: Box::new(geometry), medium: Box::new(crate::material::texture::Solid { m: Box::new(material) }) });
+            // In the scene, by the shared builder (`procedural::waterfall`): its lip, the way
+            // it leaves and the planet's up there.
+            let lip = frame.to_scene(&d, f.top);
+            let along = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - lip;
+            let up = (lip - frame.centre()).normalize();
+            // Its water as the river's: its silt, and the stain of the ground it drains.
+            let water = crate::terrain::river_water::FallOptics::of_water(f.node.turbidity, relief.humic(&d));
+            // Seeded by the fall itself, whose crest the carving draws the brink's rock by
+            // (`Fall::crest_height`); across the lip measured as the carving measures it.
+            let mut fall = crate::procedural::waterfall::Waterfall::new(lip, along, up, f.top - f.foot, leaving(f), frame, water, f.seed());
+            let side = frame.to_scene(&patch_dir(&l.domain, f.point(0., 1.)), f.top) - lip;
+            if side.dot(&fall.across) < 0. { fall.optics.crest.flip = -1.; }
+            out.extend(fall.objects(seed));
         }
     }
     out
+}
+
+/// Fall `f`'s jet as the flow arriving at its lip leaves it: as turbulent as its shear makes it
+/// for the speed it leaves at, or as the lip's rock stirs it (`lip_turbulence`, its roughness
+/// the crest's, `LIP_RELIEF`), whichever is more, and aerated as far as it is whitewater
+/// already. (By the approach alone, water spilling from a still pool left at a smooth weir's 3%,
+/// a glassy sheet breaking up only after metres.) The flow arriving
+/// is the node's on the river's own slope above the lip (`Fall::approach`; the node's slope is
+/// the simulation's bed's across the fall itself): the same discharge, by Manning's relation
+/// for a wide channel, deeper as d ∝ S^-0.3 and its Froude number F ∝ S^0.45.
+fn leaving(f: &crate::terrain::rivers::Fall) -> crate::terrain::hydraulics::Jet {
+    let n = &f.node;
+    let ratio = (f.approach / n.slope.max(1e-6)).min(1.);
+    let (depth, froude) = (n.depth * ratio.powf(-0.3), n.froude * ratio.powf(0.45));
+    let approach = crate::terrain::hydraulics::approach_turbulence(depth, f.approach, f.jet.speed);
+    let lip = crate::terrain::hydraulics::lip_turbulence(f.jet.brink_depth, crate::terrain::river_water::LIP_RELIEF);
+    f.jet.with_turbulence(
+        approach.max(lip),
+        0.5 * crate::terrain::river_water::whitewater(froude, 1.5 * depth / n.grain.max(1e-4)))
+}
+
+/// How a fall's jet falls, for the report: its discharge per width and speed at the lip, its
+/// turbulence and aeration there, how far it falls before it is aerated through, and before it
+/// breaks up.
+fn describe_jet(f: &crate::terrain::rivers::Fall) -> String {
+    let j = leaving(f);
+    let white = (0..400).map(|k| k as f64 * 0.25).find(|&z| j.aerated(z, j.turbulence) >= 1.).unwrap_or(f64::INFINITY);
+    format!("{:.2} m²/s leaving at {:.1} m/s from a river {:.0} m wide on a slope of {:.3} (the bed's {:.3}), turbulence {:.3}, {:.0}% aerated at the lip, aerated through after {:.1} m, breaking up after {:.1} m; its plunge pool {:.1} m deep, {:.0} m wide and {:.0} m long",
+        j.q, j.speed, 2. * f.node.half, f.approach, f.node.slope, j.turbulence, 100. * j.aerated, white, j.breakup, f.scour_depth(), 2. * f.bowl(), f.pool)
+}
+
+/// Where the planet's radius through direction `d` crosses the scene's plane y = 0: the
+/// scene point whose x and z `above_ground` takes back to `d` (it reads a point's place from
+/// (x, 0, z)). (The point at sea level there is not: far from the scene's origin sea level is
+/// kilometres below y = 0, and a viewpoint printed by its x and z came back a hundred metres
+/// and more away, behind the hill it had been chosen to see over.)
+pub fn level_crossing(frame: &Frame, d: &Vector3<f64>) -> Vector3<f64> {
+    let (a, b) = (frame.to_scene(d, 0.), frame.to_scene(d, 1.));
+    let up = b.y - a.y;
+    if up.abs() < 1e-12 { return a; }
+    frame.to_scene(d, -a.y / up)
 }
 
 /// A camera at scene point `eye` looking at `at`, as a scene gives it: heights above the
@@ -1297,8 +1344,8 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
 fn viewpoint(relief: &Relief, frame: &Frame, eye: &Vector3<f64>, at: &Vector3<f64>) -> String {
     let above = |p: &Vector3<f64>| {
         let (d, h) = frame.on_planet(p);
-        let ground = relief.height(&d, &relief.slope(&d), 1.);
-        let q = frame.to_scene(&d, 0.);
+        let ground = relief.surface(&d);
+        let q = level_crossing(frame, &d);
         format!("[{:.0}, {:.1}, {:.0}]", q.x, h - ground, q.z)
     };
     format!("\"location\": {}, \"lookat\": {}, \"above_ground\": true", above(eye), above(at))
@@ -1344,27 +1391,35 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         let length: f64 = r.courses.iter().map(|c| c.nodes.windows(2).map(|w| crate::terrain::rivers::dist(w[0].p, w[1].p)).sum::<f64>()).sum();
         say(format!("Landscape: the {:.0} m patch has {} river courses, {:.0} km of them", l.spacing, r.courses.len(), length / 1000.));
     }
-    // Where the nearest river is, to frame it.
-    let near = relief.layers.iter().filter_map(|l| {
+    // Where the nearest river is, and the largest the finest patch draws, to frame them.
+    type Pick<'a> = &'a dyn Fn(&crate::terrain::rivers::Carve, &dyn Fn(crate::terrain::channel::Point) -> bool) -> Option<(crate::terrain::channel::Point, f64, crate::terrain::rivers::Node)>;
+    let river_view = |l: &Layer, pick: Pick| {
         let carve = l.rivers.as_ref()?.carve.get()?;
-        let (foot, _) = frame.on_planet(&view.location);
-        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
-        let (p, level, node) = carve.nearest(q)?;
-        // Only rivers drawn: where this layer is the finest.
-        let d = patch_dir(&l.domain, p);
-        if !relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l)) { return None; }
+        // Only rivers drawn: where this layer is the finest. (Taking each layer's nearest and
+        // dropping it where a finer layer covers it passed over the rivers a layer draws for
+        // one a coarser layer drew hundreds of kilometres away.)
+        let drawn = |p: crate::terrain::channel::Point| {
+            let d = patch_dir(&l.domain, p);
+            relief.layers.iter().find(|m| m.contains(&d)).is_some_and(|m| std::ptr::eq(m, l))
+        };
+        let (p, level, node) = pick(carve, &drawn)?;
         let at = frame.to_scene(&patch_dir(&l.domain, p), level);
         // A place to see it from: on a bank a few metres from the water, eyes 1.7 m above the
-        // ground, looking along it 150 m, where the relief doesn't hide the water.
+        // ground, looking along it 150 m, where the relief doesn't hide the water; or further
+        // back, or higher (a wide river's banks hid it from standing height); and nearer
+        // along it, where it bends within 150 m.
         let (_, along, _) = carve.water_at(p)?;
         let across = [-along[1], along[0]];
         let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
         let shift = |o: crate::terrain::channel::Point, a: f64, c: f64| [o[0] + along[0] * a + across[0] * c, o[1] + along[1] * a + across[1] * c];
-        let views = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter().flat_map(|(dir, side)| [4., 10., 25.].map(|off| (dir, side * (node.half + off))));
-        let seen = views.filter_map(|(dir, side)| {
+        let views = [150., 80., 40.].into_iter().flat_map(|reach| [1.7, 6., 20.].into_iter().flat_map(move |up| [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)].into_iter()
+            .flat_map(move |(dir, side)| [4., 10., 25., 60.].map(|off| (reach, up, dir, side * (node.half + off))))));
+        let seen = views.filter_map(|(reach, up, dir, side)| {
             let eye_q = shift(p, 0., side);
-            let eye = ground(eye_q) + 1.7;
-            let target = shift(p, 150. * dir, 0.);
+            let eye = ground(eye_q) + up;
+            // (Along the course, round its bends: straight on from a bend, the line met the
+            // bank.)
+            let (target, level) = carve.along(p, reach * dir)?;
             let clear = (1..30).all(|k| {
                 let t = k as f64 / 30.;
                 let q = [eye_q[0] + (target[0] - eye_q[0]) * t, eye_q[1] + (target[1] - eye_q[1]) * t];
@@ -1373,10 +1428,16 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             clear.then(|| (frame.to_scene(&patch_dir(&l.domain, eye_q), eye), frame.to_scene(&patch_dir(&l.domain, target), level)))
         }).next();
         Some(((at - view.location).norm(), at, node, seen))
+    };
+    let near = relief.layers.iter().filter_map(|l| {
+        let (foot, _) = frame.on_planet(&view.location);
+        let q = crate::terrain::rivers::patch_point(&l.domain, &foot)?;
+        river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.nearest(q, keep))
     }).min_by(|a, b| a.0.total_cmp(&b.0));
-    // The nearest lake, and a place on its shore to look across it from: walking out from
-    // one of its stretches of water until the ground rises above it, eyes 1.7 m above the
-    // ground there, looking back across.
+    let largest = relief.layers.first().and_then(|l| river_view(l, &|c: &crate::terrain::rivers::Carve, keep: &dyn Fn(crate::terrain::channel::Point) -> bool| c.largest(keep)));
+    // The nearest lake, and a place by its shore to look across it from: walking out from
+    // one of its stretches of water until the ground rises above it, then back to where the
+    // water is half a metre deep, eyes 1.7 m above it there, looking back across.
     let lake = relief.layers.iter().filter_map(|l| {
         let r = l.rivers.as_ref()?;
         let (foot, _) = frame.on_planet(&view.location);
@@ -1398,8 +1459,13 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                 let (dx, dz) = (a.cos(), a.sin());
                 (1..200).map(|i| i as f64 * 0.05 * half).find(|&r| ground([c[0] + dx * r, c[1] + dz * r]) > level + 0.5)
                     .map(|r| {
-                        let shore = [c[0] + dx * (r + 2.), c[1] + dz * (r + 2.)];
-                        let eye = frame.to_scene(&patch_dir(&l.domain, shore), ground(shore) + 1.7);
+                        // Over the water just off the shore, where it is half a metre deep,
+                        // eyes 1.7 m above it (as from a jetty): on the shore itself the woods
+                        // planted about the lake (which keep out of its water) stood in the way.
+                        let off = (0..200).map(|i| r - i as f64 * 0.05 * half).take_while(|&o| o > 0.)
+                            .find(|&o| ground([c[0] + dx * o, c[1] + dz * o]) < level - 0.5).unwrap_or(0.);
+                        let stand = [c[0] + dx * off, c[1] + dz * off];
+                        let eye = frame.to_scene(&patch_dir(&l.domain, stand), level + 1.7);
                         let across = [c[0] - dx * 4. * half, c[1] - dz * 4. * half];
                         (dist, eye, frame.to_scene(&patch_dir(&l.domain, across), level))
                     })
@@ -1412,7 +1478,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     // The waterfalls, the tallest and the nearest, to frame them; and a place to see the
     // tallest from: downstream and to one side, a little above the ground.
     // Each fall's height, discharge, lip, middle and viewpoint.
-    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>);
+    type Seen = (f64, f64, Vector3<f64>, Vector3<f64>, Vector3<f64>, String, Option<crate::terrain::geology::Rock>);
     let falls: Vec<Seen> = relief.layers.iter().filter_map(|l| Some((l, l.rivers.as_ref()?.carve.get()?)))
         .flat_map(|(l, carve)| carve.falls.iter().filter(move |f| {
             // Only where this layer is the finest: elsewhere a finer one's rivers are drawn.
@@ -1425,10 +1491,16 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             let (mx, mh) = (f.jet.speed * f.jet.time_to(h / 2.), f.top - h / 2.);
             // A viewpoint that sees the fall's middle over the relief: downstream first, then
             // round to either side, near then farther.
-            let ground = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.height(&d, &relief.slope(&d), 1.) };
+            // (The surface, water included, which the report's heights are above: by the bed
+            // alone a viewpoint in the pool stood under its water.)
+            let ground = |q: crate::terrain::channel::Point| relief.surface(&patch_dir(&l.domain, q));
+            let dry = |q: crate::terrain::channel::Point| { let d = patch_dir(&l.domain, q); relief.surface(&d) <= relief.height(&d, &relief.slope(&d), 1.) + 0.05 };
             let candidates = [3. * h + 60., 6. * h + 150.].into_iter().flat_map(|r| [0., 30., -30., 60., -60., 90., -90., 120., -120.].map(|deg: f64| (r, deg.to_radians())));
-            let from = candidates.filter_map(|(r, a)| {
+            let candidates: Vec<(f64, f64)> = candidates.collect();
+            let at_ground = |(r, a): (f64, f64)| { let q = f.point(mx + r * a.cos(), r * a.sin()); frame.to_scene(&patch_dir(&l.domain, q), ground(q) + 2.) };
+            let from = candidates.iter().copied().filter_map(|(r, a)| {
                 let q = f.point(mx + r * a.cos(), r * a.sin());
+                if !dry(q) { return None; }
                 let eye = ground(q) + 2.;
                 let clear = (1..40).all(|k| {
                     let t = k as f64 / 40.;
@@ -1436,8 +1508,13 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
                     t > 0.9 || ground(p) + 1. < eye + (mh - eye) * t
                 });
                 clear.then(|| frame.to_scene(&patch_dir(&l.domain, q), eye))
-            }).next().unwrap_or(middle);
-            (h, f.node.discharge, at, middle, from)
+            // (None clear: the first, downstream, whatever is in the way. From the fall's own
+            // middle, the camera looked at itself.)
+            }).next().unwrap_or_else(|| at_ground(candidates[0]));
+            // The rock its face is cut in, halfway down (beneath any sediment over it).
+            let rock = l.fields.at(&l.domain, crate::graph::Field::Bedrock, &patch_dir(&l.domain, f.node.p), f.top - h / 2.)
+                .map(|r| crate::terrain::geology::Rock::ALL[(r.round().max(0.) as usize).min(crate::terrain::geology::Rock::ALL.len() - 1)]);
+            (h, f.node.discharge, at, middle, from, describe_jet(f), rock)
         })).collect();
     if let Some(tallest) = falls.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
         let nearest = falls.iter().min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())).unwrap();
@@ -1446,16 +1523,36 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
             falls.len(), tallest.0, tallest.1, v(&tallest.2), (tallest.2 - view.location).norm(), viewpoint(relief, frame, &tallest.4, &tallest.3)));
         say(format!("Landscape: the nearest waterfall, {:.0} m, is {:.0} m away at {}: see it with {}",
             nearest.0, (nearest.2 - view.location).norm(), v(&nearest.2), viewpoint(relief, frame, &nearest.4, &nearest.3)));
+        say(format!("Landscape: its jet: {}, in {}", nearest.5, nearest.6.map_or("unknown rock", |r| r.name())));
+        // And the nearest in each other rock: the rock shapes and colours its cliffs.
+        for rock in crate::terrain::geology::Rock::ALL {
+            if nearest.6 == Some(rock) { continue; }
+            let Some(f) = falls.iter().filter(|f| f.6 == Some(rock)).min_by(|a, b| (a.2 - view.location).norm().total_cmp(&(b.2 - view.location).norm())) else { continue };
+            say(format!("Landscape: the nearest waterfall in {}, {:.0} m, is {:.0} m away: see it with {}",
+                rock.name(), f.0, (f.2 - view.location).norm(), viewpoint(relief, frame, &f.4, &f.3)));
+        }
     }
-    if let Some((distance, at, n, seen)) = near {
-        say(format!("Landscape: the nearest river, {:.0} m wide and {:.2} m deep (Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
-            2. * n.half, 1.5 * n.depth, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
+    for (which, found) in [("nearest", near), ("largest near", largest)] {
+        let Some((distance, at, n, seen)) = found else { continue };
+        say(format!("Landscape: the {} river, {:.0} m wide and {:.2} m deep ({:.1} m³/s, Froude {:.2}, {:.0} mg/L of silt, grains {:.1} mm), is {:.0} m away at [{:.0}, {:.1}, {:.0}]",
+            which, 2. * n.half, 1.5 * n.depth, n.discharge, n.froude, n.turbidity, 1000. * n.grain, distance, at.x, at.y, at.z));
         if let Some((from, to)) = seen {
             say(format!("Landscape: see the river with {}", viewpoint(relief, frame, &from, &to)));
         }
     }
     if triangles.is_empty() { return None; }
     say(format!("Landscape: rivers' water in {} triangles", triangles.len()));
+    // Each vertex's normal from the faces about it, each turned away from the planet's centre
+    // whichever way it winds, so a cascade's water slopes as it is drawn (with normals all
+    // straight up, rays climbing into a steep cascade from below its level met it from
+    // underneath, as light leaving the water: black). Away from them, straight up.
+    let mut sums = vec![Vector3::zeros(); positions.len()];
+    for &[a, b, c] in &triangles {
+        let n: Vector3<f64> = (positions[b] - positions[a]).cross(&(positions[c] - positions[a]));
+        let n = if n.dot(&normals[a]) < 0. { -n } else { n };
+        for i in [a, b, c] { sums[i] += n; }
+    }
+    let normals: Vec<Vector3<f64>> = sums.into_iter().zip(normals).map(|(n, up)| n.try_normalize(1e-12).unwrap_or(up)).collect();
     let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
     // Clear water, a little more absorbing than the sea's (its colour from suspended sediment
     // is for step 3).
@@ -1466,7 +1563,9 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
         waves, currents: crate::terrain::river_water::RiverWaves::new(seed.wrapping_add(0x71de)),
     });
     let lookup = water.clone();
-    let surface = crate::terrain::rivers::WaterSurface { mesh, centre: frame.centre(), attenuation: Box::new(move |p| lookup.attenuation(p)) };
+    let (held, at) = (relief.clone(), frame.clone());
+    let holds: Box<dyn Fn(&Vector3<f64>) -> bool + Send + Sync> = Box::new(move |p| { let (d, h) = at.on_planet(p); held.holds_water(&d, h) });
+    let surface = crate::terrain::rivers::WaterSurface { mesh, centre: frame.centre(), attenuation: Box::new(move |p| lookup.attenuation(p)), clear: None, holds: Some(holds) };
     Some(SceneObject { geometry: Box::new(surface), medium: Box::new(crate::material::texture::Solid { m: Box::new(ArcMaterial(water)) }) })
 }
 
@@ -1572,25 +1671,41 @@ pub fn boulders(o: &Value, landscape: &SceneObject) -> Option<(Value, Value)> {
     let seed = o["seed"].as_u64().unwrap_or(0);
     use serde_json::json;
     let none_on = |field: &str, from: f64, to: f64| json!({"node": "field", "field": field, "from": from, "to": to});
-    let density = json!({"node": "multiply", "inputs": [
-        {"node": "max", "inputs": [
-            // Fallen blocks on scree, thin sediment below steep ground.
-            {"node": "multiply", "inputs": [
-                {"node": "slope", "from": 18, "to": 30},
-                {"node": "slope", "from": 48, "to": 38},
-                none_on("sediment", 6., 0.3),
-                // In patches: a talus apron isn't all blocks.
-                {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
-                1.2]},
-            // Boulders on till, in patches.
-            {"node": "multiply", "inputs": [
-                none_on("till", 1., 4.),
-                {"node": "fractal", "scale": 60, "smallest": 10, "amplitude": 0.8},
-                3.]}]},
-        none_on("sand", 2., 0.5),
-        none_on("playa", 0.5, 0.1),
-        none_on("water", 0.5, 0.1),
-        none_on("ice", 5., 1.)]});
+    // Blocks fallen from a fall's face, about its foot: a fall retreats as its pool undercuts
+    // the face and the rock above breaks away (Niagara's caprock over its shale is the
+    // classic case), leaving blocks heaped beside the pool and in its shallows, where the
+    // river can't move them (blocks of a metre or two against its gravel). Where the spray
+    // reaches (those in the deep of the pool lie under its water), on all but sheer ground.
+    // (Kept out of the water with the rest, none were left: all the ground the spray reaches
+    // is cliff or the river's channel.)
+    let fallen = json!({"node": "multiply", "inputs": [
+        {"node": "field", "field": "spray", "from": 0.3, "to": 0.8},
+        {"node": "slope", "from": 55, "to": 40},
+        // Heaped where they fell, thinner between (the noise is about zero: as a factor
+        // alone it left half the ground bare, and ten blocks about a pool).
+        {"node": "add", "inputs": [0.7, {"node": "fractal", "scale": 12, "smallest": 3, "amplitude": 0.5}]},
+        4.]});
+    let density = json!({"node": "max", "inputs": [
+        {"node": "multiply", "inputs": [
+            {"node": "max", "inputs": [
+                // Fallen blocks on scree, thin sediment below steep ground.
+                {"node": "multiply", "inputs": [
+                    {"node": "slope", "from": 18, "to": 30},
+                    {"node": "slope", "from": 48, "to": 38},
+                    none_on("sediment", 6., 0.3),
+                    // In patches: a talus apron isn't all blocks.
+                    {"node": "fractal", "scale": 30, "smallest": 5, "amplitude": 0.5},
+                    1.2]},
+                // Boulders on till, in patches.
+                {"node": "multiply", "inputs": [
+                    none_on("till", 1., 4.),
+                    {"node": "fractal", "scale": 60, "smallest": 10, "amplitude": 0.8},
+                    3.]}]},
+            none_on("sand", 2., 0.5),
+            none_on("playa", 0.5, 0.1),
+            none_on("water", 0.5, 0.1),
+            none_on("ice", 5., 1.)]},
+        fallen]});
     let scatter = json!({
         "type": "scatter", "seed": seed.wrapping_add(17), "surface": "landscape",
         "area": {"min": [camera.x - reach, camera.z - reach], "max": [camera.x + reach, camera.z + reach]},
@@ -1798,6 +1913,25 @@ fn displaced_patches(o: &Value, d: &Value, relief: &Relief, frame: &Frame, view:
 
 #[cfg(test)]
 mod tests {
+    /// A place printed by `level_crossing`'s x and z comes back to itself the way
+    /// `above_ground` reads it, from (x, 0, z): even hundreds of kilometres from the scene's
+    /// origin, where sea level is kilometres below y = 0.
+    #[test]
+    fn test_a_printed_place_comes_back_to_itself() {
+        let frame = crate::terrain::scenery::Frame::new(-0.8, 4.07, crate::planet::EARTH_RADIUS, 1.);
+        for (x, z) in [(0., 0.), (-160e3, -230e3), (300e3, 50e3)] {
+            let (d, _) = frame.on_planet(&Vector3::new(x, -4000., z));
+            let q = level_crossing(&frame, &d);
+            assert!(q.y.abs() < 1e-3, "{}", q.y);
+            let (back, _) = frame.on_planet(&Vector3::new(q.x, 0., q.z));
+            assert!((back - d).norm() * frame.radius < 0.01, "{} m off", (back - d).norm() * frame.radius);
+            // (Its sea-level point's x and z, read so, were well off this far out.)
+            let sea = frame.to_scene(&d, 0.);
+            let (wrong, _) = frame.on_planet(&Vector3::new(sea.x, 0., sea.z));
+            if x != 0. { assert!((wrong - d).norm() * frame.radius > 10.); }
+        }
+    }
+
     use super::*;
 
     #[test]

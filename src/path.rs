@@ -215,6 +215,9 @@ pub const NOT_PATH_STATE: &[(&str, &str)] = &[
     ("src/weather/fields.rs", "HEAP_CELLS"),
     ("src/scheduler.rs", "OBJECTS"),
     ("src/path.rs", "TRACING"),
+    // Caches keyed by all their answer depends on.
+    ("src/patterns.rs", "SCANS"),
+    ("src/shapes/displaced.rs", "LAST_BASE"),
 ];
 
 #[cfg(test)]

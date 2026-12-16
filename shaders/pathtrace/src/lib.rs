@@ -3725,6 +3725,11 @@ pub const PATH_DEFERRED: u32 = 1 << 25;
 /// vertices, in crevices, are the costliest of all to trace on the host.
 pub const PATH_SHADOWS_ONLY: u32 = 1 << 26;
 
+/// Its last vertex, the host's in a medium lit by diffusion, counted the sky's light along
+/// with the rest (the renderer's `LightSampling::Diffused`, with `PATH_LIGHTS_COUNTED`): a sky
+/// its ray escapes to adds nothing.
+pub const PATH_SKY_COUNTED: u32 = 1 << 27;
+
 /// `pack_distance`'s code for no bound.
 pub const DISTANCE_UNBOUNDED: u32 = 0xffff;
 
@@ -4683,6 +4688,9 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         if !specular && !counted && flags & FLAG_SAMPLE_ENV != 0 {
             w = power_heuristic(prev_pdf, env_pdf(s, rd));
         }
+        if flags_p & PATH_SKY_COUNTED != 0 {
+            w = 0.0;
+        }
         q0 = SkyQuery::sky(ro, rd, beta * w);
         if flags & FLAG_SUN != 0 {
             let ws = if specular { 1.0 } else if counted { 0.0 } else { power_heuristic(prev_pdf, sun_disc_pdf(s, rd)) };
@@ -4919,10 +4927,10 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
             return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
         }
         beta *= attenuate;
-        return carry_on(p, next_from, next_dir.normalize(), beta, l, rays, rng, (flags_p | PATH_SPECULAR) & !(PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL), prev_pdf, depth + 1, q0, q1);
+        return carry_on(p, next_from, next_dir.normalize(), beta, l, rays, rng, (flags_p | PATH_SPECULAR) & !(PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL | PATH_SKY_COUNTED), prev_pdf, depth + 1, q0, q1);
     }
 
-    let mut flags_p = (flags_p | PATH_SCATTERED) & !(PATH_SPECULAR | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL);
+    let mut flags_p = (flags_p | PATH_SCATTERED) & !(PATH_SPECULAR | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL | PATH_SKY_COUNTED);
     if in_medium {
         // Light leaving this vertex, towards the lights and onwards, has scattered here.
         flags_p = scattered_in(flags_p, hit.prim & 0xff, scatterings);

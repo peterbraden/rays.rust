@@ -987,12 +987,11 @@ impl WaveField {
     fn measure_slope(&self) -> f64 {
         let (m, size) = (1024, self.tiles[0].size);
         let step = size / m as f64;
-        let sum: f64 = (0..m).into_par_iter().map(|j| {
-            (0..m).map(|i| {
-                let s = self.at((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
-                s.y * s.y + s.z * s.z
-            }).sum::<f64>()
-        }).sum();
+        let row = |j: usize| (0..m).map(|i| {
+            let s = self.at((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
+            s.y * s.y + s.z * s.z
+        }).sum::<f64>();
+        let sum: f64 = if on_worker() { (0..m).map(row).sum() } else { (0..m).into_par_iter().map(row).sum() };
         sum / (m * m) as f64
     }
 
@@ -1005,17 +1004,25 @@ impl WaveField {
         if self.lambda == 0. {
             return plain;
         }
-        let sharpened = (0..m).into_par_iter().map(|j| {
-            (0..m).map(|i| {
-                let (x, z) = ((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
-                let p = self.source(x, z);
-                let det = self.squeeze(p).0.max(MIN_JACOBIAN);
-                let s: Vector3<f64> = self.tiles[..DISPLACED].iter().map(|t| t.at(p.0, p.1)).sum();
-                (s.y * s.y + s.z * s.z).sqrt() / det.min(1.)
-            }).fold(0., f64::max)
-        }).reduce(|| 0., f64::max);
+        let row = |j: usize| (0..m).map(|i| {
+            let (x, z) = ((i as f64 + 0.37) * step, (j as f64 + 0.61) * step);
+            let p = self.source(x, z);
+            let det = self.squeeze(p).0.max(MIN_JACOBIAN);
+            let s: Vector3<f64> = self.tiles[..DISPLACED].iter().map(|t| t.at(p.0, p.1)).sum();
+            (s.y * s.y + s.z * s.z).sqrt() / det.min(1.)
+        }).fold(0., f64::max);
+        let sharpened = if on_worker() { (0..m).map(row).fold(0., f64::max) } else { (0..m).into_par_iter().map(row).reduce(|| 0., f64::max) };
         plain.max(sharpened)
     }
+}
+
+/// Whether this is one of rayon's worker threads: a render's. Wave fields built there, lazily
+/// when the first ray reaches the water they are for (`river_water::LakeWaves`), inside a
+/// `OnceLock`, measure themselves serially: in parallel, the thread waiting for its share
+/// took other pixels from the render's queue, one of which reached the same water and waited on
+/// the lock the thread itself was filling, and the render stopped for good.
+fn on_worker() -> bool {
+    rayon::current_thread_index().is_some()
 }
 
 /// The sea: the planet's surface (a sphere of `planet_radius`) or, with none, the plane y = 0,
@@ -1033,6 +1040,10 @@ pub struct Ocean {
     /// The waves breaking over the shallows, drawn in relief where the surf has a grid
     /// (`Surf::with_grid`), in place of the open sea's waves there.
     pub surf: Option<Surf>,
+    /// Over a landscape, whether a point of the surface is over its sea (`graph::Field::Sea`):
+    /// the sea is drawn only there, so ground below sea level that the landscape's sea doesn't
+    /// reach is land (or holds a lake of its own), not flooded.
+    pub sea: Option<SeaMask>,
     /// The displaced surface as triangles (`Ocean::build_mesh`), which rays meet in place of the
     /// march; none for a sea with swell or surf, which is marched.
     pub mesh: Option<Mesh>,
@@ -1040,6 +1051,9 @@ pub struct Ocean {
     /// meets only the smooth sea beyond (`intersects_rest`), as `group::Group`'s does.
     pub flattened: std::sync::OnceLock<()>,
 }
+
+/// Whether a point is over the sea (`Ocean::sea`).
+pub type SeaMask = std::sync::Arc<dyn Fn(&Vector3<f64>) -> bool + Send + Sync>;
 
 /// The sea mesh's finest spacing, about the detail centre: half the finest displaced tile's
 /// texels (61.3 m over 128), so its facets follow the bilinear surface the march found.
@@ -1405,11 +1419,16 @@ impl Geometry for Ocean {
             },
             _ => None,
         };
-        match (displaced, smooth) {
+        let found = match (displaced, smooth) {
             (Some(a), Some(b)) => hit(a.min(b)),
             (Some(a), None) => hit(a),
             (None, Some(b)) => hit(b),
             (None, None) => None,
+        };
+        // Not over the landscape's sea: the ray goes on to the ground.
+        match (&self.sea, found) {
+            (Some(sea), Some(h)) if !sea(&h.point) => None,
+            (_, found) => found,
         }
     }
 
@@ -2629,6 +2648,10 @@ pub fn create_ocean_over(opts: &Value, ground: Option<std::sync::Arc<crate::scen
     let planet_radius = (radius > 0.).then_some(radius);
     let detail_center = SceneFile::parse_vec2_def(opts, "detail_center", Vector2::zeros());
     let detail_distance = SceneFile::parse_number(&opts["detail_distance"], 300.).max(1.);
+    // The sea is where the landscape's is: ground below sea level elsewhere is dry, or a lake.
+    let sea: Option<SeaMask> = ground.clone().map(|ground| std::sync::Arc::new(move |p: &Vector3<f64>| {
+        ground.medium.fields().and_then(|f| f.field(crate::graph::Field::Sea, p)).is_none_or(|s| s > 0.)
+    }) as SeaMask);
     let surf = ground.map(|ground| {
         // The waves' height as they arrive: the open sea's significant height, four times
         // its surface's standard deviation; H_rms = H_s / √2 for Rayleigh-distributed waves.
@@ -2687,7 +2710,7 @@ pub fn create_ocean_over(opts: &Value, ground: Option<std::sync::Arc<crate::scen
         m.surf = surf.clone();
         Box::new(m)
     };
-    let mut ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf, mesh: None, flattened: Default::default() };
+    let mut ocean = Ocean { planet_radius, waves, detail_center, detail_distance, absorption: absorption(opts), surf, sea, mesh: None, flattened: Default::default() };
     // The displaced sea as triangles, unless `"mesh": false` asks for the march.
     if opts["mesh"].as_bool() != Some(false) {
         let started = web_time::Instant::now();
@@ -2721,6 +2744,7 @@ pub fn surface(opts: &Value) -> std::sync::Arc<Ocean> {
         detail_distance: SceneFile::parse_number(&opts["detail_distance"], 300.).max(1.),
         absorption: absorption(opts),
         surf: None,
+        sea: None,
         // (Floating things read its heights, `above`, not its triangles.)
         mesh: None,
         flattened: Default::default(),
@@ -2746,7 +2770,7 @@ mod mesh_tests {
     /// the same sea marched.
     fn seas(planet_radius: Option<f64>, centre: Vector2<f64>) -> (Ocean, Ocean) {
         let make = || Ocean { planet_radius, waves: WaveField::sea(Vector2::new(7., 2.), 0., 3, SeaState::default()),
-            detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
+            detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, sea: None, mesh: None, flattened: Default::default() };
         let mut meshed = make();
         meshed.mesh = meshed.build_mesh(centre);
         assert!(meshed.mesh.is_some() && meshed.waves.lambda != 0.);
@@ -2859,9 +2883,23 @@ mod curved_tests {
             detail_distance: 300.,
             absorption: None,
             surf: None,
+            sea: None,
             mesh: None,
             flattened: Default::default(),
         }
+    }
+
+    /// Over a landscape the sea is only where the landscape's sea is: a ray coming down
+    /// elsewhere passes on to the ground.
+    #[test]
+    fn test_the_sea_is_only_where_the_landscapes_is() {
+        let mut ocean = ocean_with(None);
+        ocean.sea = Some(std::sync::Arc::new(|p: &Vector3<f64>| p.x > 1000.));
+        let down = |x: f64| Ray { ro: Vector3::new(x, 50., 0.), rd: Vector3::new(0., -1., 0.) };
+        assert!(ocean.intersects(&down(2000.)).is_some());
+        assert!(ocean.intersects(&down(-2000.)).is_none());
+        ocean.sea = None;
+        assert!(ocean.intersects(&down(-2000.)).is_some());
     }
 
     /// Transparent water lets light up through it from below, red least; light from above
@@ -3121,7 +3159,7 @@ mod curved_tests {
         assert!(surf.through(&Vector3::new(trough.0, trough.1 - 0.05, 3.), &-Vector3::y(), &level).is_none());
         // An ocean with it has the surf's relief, and is the CPU's.
         let ocean = Ocean { planet_radius: None, waves: WaveField::sea(Vector2::new(1., 0.), 0., 1, SeaState::default()),
-            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf), mesh: None, flattened: Default::default() };
+            detail_center: Vector2::new(150., 0.), detail_distance: 300., absorption: None, surf: Some(surf), sea: None, mesh: None, flattened: Default::default() };
         assert!(ocean.ocean().is_none());
         let hit = |x: f64| ocean.intersects(&Ray { ro: Vector3::new(x, 20., 3.), rd: -Vector3::y() }).map(|h| 20. - h.dist);
         let crest = heights.iter().filter(|h| h.0 > 20. && h.0 < 150.).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -3155,7 +3193,7 @@ mod curved_tests {
         }
         assert!(along > 3. * across, "{} {}", along, across);
         // And such a sea is the CPU's (the kernels have no swell).
-        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
+        let ocean = Ocean { planet_radius: None, waves: swell, detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, sea: None, mesh: None, flattened: Default::default() };
         assert!(ocean.ocean().is_none());
     }
 
@@ -3398,7 +3436,7 @@ mod mesh_measure {
     fn measure_the_mesh_against_the_march() {
         for spacing_scale in [1.0, 0.5] {
             let make = || Ocean { planet_radius: None, waves: WaveField::sea(Vector2::new(7., 2.), 0., 3, SeaState::default()),
-                detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, mesh: None, flattened: Default::default() };
+                detail_center: Vector2::zeros(), detail_distance: 300., absorption: None, surf: None, sea: None, mesh: None, flattened: Default::default() };
             let marched = make();
             let (h, _) = marched.waves.height_exceeded(0.5);
             let _ = h;

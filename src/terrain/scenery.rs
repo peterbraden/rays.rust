@@ -289,10 +289,12 @@ pub struct Layer {
     /// Width of the band inside a patch's edge over which it blends into what is around it.
     blend: f64,
     /// What the simulation left, for graphs' `field` nodes.
-    fields: crate::terrain::fields::SimFields,
+    pub(crate) fields: crate::terrain::fields::SimFields,
     /// The prevailing wind, a unit vector in the patch's tangent plane at its centre, and the
     /// direction across it there (None for no wind, or a whole planet): the dunes' trend.
     wind: Option<(Vector3<f64>, Vector3<f64>)>,
+    /// Each cell's mean discharge, m³/s, for the patches nested in it to take in.
+    discharge: Vec<f64>,
 }
 
 impl Layer {
@@ -302,11 +304,15 @@ impl Layer {
     }
 
     /// The layer drawn from `t`, nested in the layer `around` (the next coarser), whose sea
-    /// decides where its own is (`sea`).
+    /// decides where its own is (`sea`), and whose rivers bring their water in across its edge
+    /// (`Terrain::inflow`).
     pub fn within(t: Terrain, around: Option<&Layer>, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Layer {
         let corners = corner_heights(&t);
         let sea = sea(&t, around.map(|l| (&l.domain, &l.sea[..])));
-        let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics);
+        let inflow: Vec<(usize, f64)> = around.map_or(vec![], |a| t.inflow.iter()
+            .filter_map(|&(cell, from, _)| a.discharge.get(from as usize).map(|&q| (cell as usize, q))).collect());
+        let water = crate::terrain::hydraulics::Hydraulics::of(&t, hydraulics).with_inflow(&t, &inflow, hydraulics);
+        let discharge = water.mean.clone();
         let fields = crate::terrain::fields::SimFields::with_hydraulics(&t, &water);
         let rivers = matches!(t.domain.layout, Layout::Patch { .. }).then(|| crate::terrain::rivers::Rivers::new(&t, &water, &sea));
         let water = map::water_lines(&t, min_river_width);
@@ -335,7 +341,7 @@ impl Layer {
             }
             _ => None,
         };
-        Layer { spacing, corners, class, sea, borrowed_class: false, basin_spacing: spacing, water, rivers, min_river_width, blend, fields, wind, domain: t.domain }
+        Layer { spacing, corners, class, sea, borrowed_class: false, basin_spacing: spacing, water, rivers, min_river_width, blend, fields, wind, discharge, domain: t.domain }
     }
 
     /// Tangent coordinates of `d` on a patch, if it is on the patch's side of the planet.
@@ -344,6 +350,16 @@ impl Layer {
             Layout::Patch { up, east, north, .. } if d.dot(up) > 0.1 => Some(Domain::tangent(*up, *east, *north, self.domain.radius, d)),
             _ => None,
         }
+    }
+
+    /// The level of the water drawn over `d` by this layer's rivers (`rivers::Carve::level`)
+    /// or lakes (the flat water of `Basins::water`, over the squares between samples about a
+    /// lake), if any: the ground may stand above it, hiding it.
+    fn water_surface(&self, d: &Vector3<f64>) -> Option<f64> {
+        let q = self.tangent(d).map(|(x, z)| [x, z])?;
+        let rivers = self.rivers.as_ref()?;
+        rivers.carve.get().and_then(|c| c.level(q, self.min_river_width)).map(|(level, ..)| level)
+            .or_else(|| rivers.basins.get()?.water_level(q))
     }
 
     fn half(&self) -> f64 {
@@ -404,15 +420,19 @@ impl Layer {
             Some(carve) => match carve.level(q, self.min_river_width) {
                 Some((level, half, grain)) if h < level - 0.05 || surfaced(half) => if h < level + 0.05 { RiverAt::Bed(grain) } else { RiverAt::Land },
                 Some(_) => RiverAt::Water,
-                None => match self.rivers.as_ref().and_then(|r| r.basins.get()?.lake(q)) {
+                // (By where the lakes' water is drawn, `Basins::water`, so that nothing is
+                // planted in it: by the sample nearest alone, trees stood in its shallows.)
+                None => match self.rivers.as_ref().and_then(|r| r.basins.get()?.water_level(q)) {
                     // Under a lake's surface (`terrain::basins`), its bed.
                     Some(level) if h < level + 0.05 => RiverAt::Bed(0.0005),
                     // In a river's channel above its water, where the mesh draws the channel:
                     // a bare bar, its edge ragged where plants take hold (up to 0.6 m either
-                    // way over a few metres, a model choice; the rim is a smooth curve).
+                    // way over a few metres, a model choice; the rim is a smooth curve). Not
+                    // above the bankfull level: a fall's cliffs and its pool's walls stand
+                    // within the channel's rim, and were drawn as gravel all the way up.
                     _ => match carve.channel(q) {
                         // Wet up to where water wicks from the river (`capillary_rise`).
-                        Some((level, half, grain, out)) if out < ragged(q) && surfaced(half) =>
+                        Some((level, half, grain, out, bankfull)) if out < ragged(q) && surfaced(half) && h < bankfull + 0.5 =>
                             if h < level + capillary_rise(grain) { RiverAt::Bed(grain) } else { RiverAt::Bar(grain) },
                         _ => wet(water.wet_oxbow(point_cell(&self.domain, q), q)),
                     },
@@ -427,7 +447,8 @@ impl Layer {
     /// (`SimFields::take_basins`), and its ground classes.
     pub fn of_world(patches: Vec<Terrain>, globe: Option<Terrain>, close: bool, min_river_width: f64, hydraulics: &crate::terrain::hydraulics::HydraulicParams) -> Vec<Layer> {
         let n = patches.len();
-        // Coarsest first, each finer one's sea joined to the one around it.
+        // Coarsest first, each finer one's sea joined to the one around it, and taking in its
+        // rivers.
         let mut layers: Vec<Layer> = vec![];
         for t in patches.into_iter().chain(globe).rev() {
             let layer = Layer::within(t, layers.last(), min_river_width, hydraulics);
@@ -445,6 +466,19 @@ impl Layer {
             fine[0].borrowed_class = true;
         }
         layers
+    }
+
+    /// Whether `d` is in or beside a cell of this layer's own sea (`sea`), as its rivers' basins
+    /// drain into it (`Rivers::new`): the sea the ocean is drawn over, so that the two agree. (By
+    /// the ground's classes, which a close level borrows from the layer around it, the ocean and
+    /// the basins disagreed along a close level's coast, and the basins' lakes at sea level lay
+    /// over the sea in squares, brown with their wooded catchments.)
+    fn near_sea(&self, d: &Vector3<f64>) -> bool {
+        let i = match self.domain.layout {
+            Layout::Patch { .. } => { let Some((x, z)) = self.tangent(d) else { return false }; point_cell(&self.domain, [x, z]) },
+            Layout::Sphere { .. } => self.domain.cell_at(d),
+        };
+        self.sea.get(i).copied().unwrap_or(false) || self.domain.links(i).iter().any(|l| self.sea.get(l.to).copied().unwrap_or(false))
     }
 
     /// Whether `d` is by the sea: in a cell of sea floor or beside one.
@@ -615,12 +649,24 @@ const ECOTONE_RAIN: f64 = 0.25;
 const ECOTONE_PATCHES: f64 = 0.6;
 const ECOTONE_DITHER: f64 = 0.4;
 
-/// Heights of the landscape, from its layers and the planet's own topography.
 /// The large-scale surface's slope at a point: its gradient (uphill, metres per metre, in the
 /// planet's frame, along the surface) and the steepness, its length up to 1.5.
 #[derive(Clone, Copy, Debug)]
 pub struct Slope { pub steepness: f64, pub gradient: Vector3<f64> }
 
+/// What a fall plunging into a river makes of its water at a point (`Relief::plunge`): how
+/// white it is with the bubbles rising about the landing (`white`), how much of the surface
+/// is foam they left floating downstream (`foam`), and how churned the water is by the jet's
+/// turbulence (`churn`), each 0 to 1; and the depth of the pool the churn is from, metres.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Plunge {
+    pub white: f64,
+    pub foam: f64,
+    pub churn: f64,
+    pub depth: f64,
+}
+
+/// Heights of the landscape, from its layers and the planet's own topography.
 pub struct Relief {
     pub layers: Arc<Vec<Layer>>,
     planet: Planet,
@@ -767,15 +813,97 @@ impl Relief {
         self.treeline.or_else(|| self.climate.as_ref().map(|c| c.local(d, 0.).treeline(0.)))
     }
 
+    /// How much dissolved organic matter the water at `d` carries, as its absorption at 440 nm
+    /// (m⁻¹, `river_water::HUMIC` at most): water draining wet, wooded ground (from 400 to
+    /// 1200 mm of rain a year), none above the treeline, where little grows to stain it.
+    pub fn humic(&self, d: &Vector3<f64>) -> f64 {
+        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return 0. };
+        let rain = l.fields.at(&l.domain, crate::graph::Field::Precipitation, d, 0.).unwrap_or(0.);
+        // (Above the snowline is how far over the treeline plus `TREELINE_BELOW_SNOWLINE`.)
+        let h = self.base(d);
+        let above = l.fields.at(&l.domain, crate::graph::Field::Treeline, d, h).unwrap_or(0.);
+        crate::terrain::river_water::HUMIC * smoothstep(400., 1200., rain) * (1. - smoothstep(-200., 200., above))
+    }
+
+    /// Whether a river or lake holds water `h` metres up at `d`, where the finest layer draws
+    /// them: over a lake's cells, or within a river's banks with the ground under it no
+    /// deeper than the river's channel (`Carve::water_at`), or in a plunge pool below a fall
+    /// than the jet scours it (`Carve::scoured`). Anywhere without rivers. (The river's strip
+    /// is drawn wider than the river so its edges tuck under the banks, and where the ground
+    /// beside it drops away, as about a fall, that margin hung in the air:
+    /// `WaterSurface::holds`.)
+    pub fn holds_water(&self, d: &Vector3<f64>, h: f64) -> bool {
+        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return true };
+        let Some(rivers) = l.rivers.as_ref() else { return true };
+        let Some(q) = l.carve_point(d) else { return true };
+        if rivers.basins.get().is_some_and(|b| b.water_level(q).is_some()) { return true; }
+        let Some(carve) = rivers.carve.get() else { return true };
+        let Some((node, _, _)) = carve.water_at(q) else { return false };
+        // As deep as the channel (one and a half times the water's mean depth at its deepest)
+        // and its plunge pool as `Carve::fall_step` scours it, all down the pool, and a metre for
+        // the ground's detail. (Allowing a pool's depth only near the fall, the rest of a pool
+        // scoured a hundred metres down an inlet stood dry, a trench down the middle of it.)
+        h - self.height(d, &self.slope(d), 1.) <= 2. * node.depth + carve.scoured(q) + 1.
+    }
+
+    /// What a fall plunging into the water at `d` makes of it (`Plunge`), from each fall's jet
+    /// (`hydraulics::Jet::plunge` and `churn`) in its pool as `Carve::fall_step` scours it
+    /// (`Fall::scour_depth`), the water leaving at the river's speed there.
+    pub fn plunge(&self, d: &Vector3<f64>) -> Plunge {
+        let Some((q, carve)) = self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) else { return Plunge::default() };
+        // The bubbles' boil about each landing, bounded to its sides (`Jet::plunge`).
+        let white = carve.falls.iter().map(|f| {
+            let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
+            let ahead = dx * f.along[0] + dz * f.along[1];
+            let across = (dx * f.along[1] - dz * f.along[0]).abs();
+            f.jet.plunge(f.scour_depth(), ahead, across)
+        }).fold(0., f64::max);
+        // What the nearest fall up this river leaves in it, by how far down its course (a fall
+        // on another river, its jet's line passing near, left nothing here).
+        let Some((f, below)) = carve.below_fall(q) else { return Plunge { white, ..Plunge::default() } };
+        let outflow = carve.water_at(q).map_or(0., |(n, _, _)| n.froude * (9.81 * n.depth.max(0.)).sqrt());
+        let depth = f.scour_depth();
+        let (foam, churn) = f.jet.churn(depth, below, outflow);
+        Plunge { white, foam, churn, depth }
+    }
+
+    /// What a thing stands on at `d`: the ground (`height`), or the water over it where that is
+    /// higher: a river's or a lake's the finest layer there draws (`Layer::water_surface`), or
+    /// over the sea (`Layer::near_sea`, where an `ocean` after the landscape is drawn) its
+    /// surface at sea level. (A camera put a height above the ground over the sea was under
+    /// the water.)
+    pub fn surface(&self, d: &Vector3<f64>) -> f64 {
+        let h = self.height(d, &self.slope(d), 1.);
+        let finest = self.layers.iter().find(|l| l.contains(d));
+        // Rivers' and lakes' water, where the finest layer draws them (a camera placed by
+        // the ground alone stood under a lake 3 m deep, seeing only its underside).
+        let h = finest.and_then(|l| l.water_surface(d)).map_or(h, |w| h.max(w));
+        if h >= 0. { return h; }
+        if finest.is_some_and(|l| l.near_sea(d)) { 0. } else { h }
+    }
+
     /// The large-scale height at `d`, before synthetic detail: each layer blending into the
     /// next, coarser layers with the planet's own relief finer than their cells put back.
     pub fn base(&self, d: &Vector3<f64>) -> f64 {
         let h = self.splined(d);
-        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`).
-        let Some(l) = self.layers.iter().find(|l| l.contains(d)) else { return h };
-        let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) else { return h };
-        let w = l.weight(d) * (1. - smoothstep(n.half, n.half + l.spacing, n.centre));
-        h + w * (n.bed - h)
+        // Valley floors at the simulation's beds, where its rivers run (`terrain::rivers`):
+        // each layer's, blended between layers as their surfaces are (`splined`). (From the
+        // finest layer about `d` alone, by its weight, the pull vanished towards that layer's
+        // edge and came back whole from the next layer's rivers past it: walls tens of metres
+        // high along the edge where that layer's river bed stood above the drawn ground.)
+        let mut rest = 1.;
+        let mut pull = 0.;
+        for l in self.layers.iter() {
+            let w = l.weight(d) * rest;
+            if w > 0. {
+                if let Some(n) = l.rivers.as_ref().zip(l.carve_point(d)).and_then(|(r, q)| r.skeleton.nearest(q)) {
+                    pull += w * (1. - smoothstep(n.half, n.half + l.spacing, n.centre)) * (n.bed - h);
+                }
+                rest -= w;
+            }
+            if rest <= 1e-12 { break; }
+        }
+        h + pull
     }
 
     /// The large-scale height from the layers' splines and the planet's relief.
@@ -791,8 +919,15 @@ impl Relief {
                 let mut v = l.simulated(d);
                 if l.spacing > 1.01 * self.finest {
                     // Relief between twice this layer's spacing and twice the finest's: none on
-                    // a closed basin's level floor (as the finest has none there).
-                    let floor = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
+                    // a closed basin's level floor (as the finest has none there), nor on the
+                    // floors of its valleys, from two of its cells' drainage to twenty, as a
+                    // patch refining it leaves them (`world::start_from`): the planet's noise
+                    // there, tens of metres up or down over a kilometre, stood the layer's
+                    // rivers on embankments and dug hollows on its valley floors, which filled
+                    // as lakes.
+                    let playa = l.fields.at(&l.domain, crate::graph::Field::Playa, d, 0.).unwrap_or(0.);
+                    let flow = l.fields.at(&l.domain, crate::graph::Field::Flow, d, 0.).unwrap_or(0.);
+                    let valley = smoothstep(0.3, 1.3, flow - (l.spacing * l.spacing).log10());
                     let (f, coarse) = match fine {
                         Some(f) => (f, self.planet.elevation(d, 2. * l.spacing)),
                         None => {
@@ -801,7 +936,7 @@ impl Relief {
                             (f, coarse)
                         },
                     };
-                    v += (f - coarse) * (1. - smoothstep(0.02, 0.2, floor));
+                    v += (f - coarse) * (1. - smoothstep(0.02, 0.2, playa)) * (1. - valley);
                 }
                 h += w * v;
                 rest -= w;
@@ -1066,18 +1201,23 @@ impl Relief {
     /// The surface's height at `d` with detail down to spacing `local`, given its large-scale
     /// slope there.
     pub fn height(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
-        let g = self.uncarved(d, slope, local);
-        let g = shoreface(g, slope.steepness);
+        let (smooth, detail) = self.uncarved_parts(d, slope, local);
+        let g = shoreface(smooth + detail, slope.steepness);
+        // The rivers carve the ground under its synthetic detail, which goes back on after:
+        // carved with it, the carving's surface replaced the ground where it lay below, and
+        // every valley side it cut was a plane at its slope, the gullies and noise gone (a
+        // trough of planes below a waterfall, like earthworks). The detail is cleared from
+        // rivers' channels and floodplains anyway (`detail`), so they stay as carved.
         let g = match self.layers.iter().find(|l| l.contains(d)).and_then(|l| l.carve(d)) {
-            Some((q, carve)) => carve.carved(q, g, local),
+            Some((q, carve)) => carve.carved(q, g - detail, local) + detail,
             None => g,
         };
         self.pits.iter().fold(g, |g, pit| pit.cut(self.radius * (d - pit.centre).norm(), g))
     }
 
-    /// The river at direction `d`, if `d` is on a river's surface: the flow there, and its
-    /// direction (a unit vector in the planet's frame).
-    pub fn river_at(&self, d: &Vector3<f64>) -> Option<(crate::terrain::rivers::Node, Vector3<f64>, [f64; 2])> {
+    /// The river at direction `d`, if `d` is on a river's surface: the flow there, its
+    /// direction (a unit vector in the planet's frame), and where on it (`Carve::water_at`).
+    pub fn river_at(&self, d: &Vector3<f64>) -> Option<(crate::terrain::rivers::Node, Vector3<f64>, [f64; 3])> {
         let l = self.layers.iter().find(|l| l.contains(d))?;
         let (q, carve) = l.carve(d)?;
         let (node, along, station) = carve.water_at(q)?;
@@ -1097,6 +1237,15 @@ impl Relief {
         let buried = (1. - 0.8 * smoothstep(0.5, 4., sand)) * floor;
         // (Nor do dunes cross it: its damp crust holds the sand, which heaps at its margins.)
         self.base(d) + buried * self.detail(d, slope, local) + floor * self.dunes_on(d, local, sand, wind)
+    }
+
+    /// `uncarved` in two parts: the ground without the synthetic relief (`detail`), dunes
+    /// included, and that relief.
+    fn uncarved_parts(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> (f64, f64) {
+        let (sand, wind) = self.sand(d);
+        let floor = 1. - smoothstep(0.02, 0.2, self.playa(d));
+        let buried = (1. - 0.8 * smoothstep(0.5, 4., sand)) * floor;
+        (self.base(d) + floor * self.dunes_on(d, local, sand, wind), buried * self.detail(d, slope, local))
     }
 
     /// The surface's normal at `d` (outwards, in planet coordinates), by finite differences
@@ -1926,7 +2075,13 @@ impl Ground {
             let (x, z) = self.frame.tangent(&d);
             c.local(x, z).is_some_and(|s| s < half)
         });
-        self.layer_at(&d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced))
+        match self.layer_at(&d).map_or(RiverAt::Land, |l| l.river_at(&d, h, surfaced)) {
+            // A bar the falls' spray soaks is wet (`spray`): the pool's banks beside the
+            // fall, and the brink beside the jet, scoured to rock and splashed (drawn as a
+            // dry bar, it stood as a pale slab across the top of the fall).
+            RiverAt::Bar(grain) if self.spray(p) > 0.5 => RiverAt::Bed(grain),
+            r => r,
+        }
     }
 
     /// The shore at `p` (`h` metres above sea level), where the sea's waves wash it, up to the
@@ -2317,7 +2472,12 @@ impl Ground {
             exposure(&self.layers, r, &w, Some(tree))
         };
         let exposed = ex.as_ref().map_or(0., |e| smoothstep(0.35, 0.65, e.bare + 0.6 * (n(90., 0.57) - 0.5)));
-        let bare_rock = exposed.max(1. - smoothstep(0.4, 0.55, flat));
+        // (And the faces of falls and the walls of the gorges they leave: fresh rock, steep
+        // below the simulation's cells. Drawn by their slope there, a plateau's, the walls of a
+        // fall's pool were grassed over, and from afar its lumps of bedded rock stood as a row
+        // of bushes.)
+        let face = self.layer_at(&d).and_then(|l| l.carve(&d)).map_or(0., |(q, c)| c.fall_face(q));
+        let bare_rock = exposed.max(1. - smoothstep(0.4, 0.55, flat)).max(face);
         // Scree below the rock that sheds it: aprons at the foot of cliff bands and cones below
         // gullies, wherever bare rock lies upslope within a few hundred metres, on ground steep
         // enough for it to rest on as it falls.
@@ -2556,9 +2716,56 @@ impl Ground {
                 tilt: out.tilt + (tilt - out.tilt) * w,
             };
         }
+        // Ground the falls' spray keeps wet: darker by its film (`bed_albedo`) and glossy.
+        let spray = self.spray(&i.point);
+        if spray > 0. {
+            let a = out.bare.albedo.rgb;
+            let wet = Baked { albedo: bed_albedo([a.x, a.y, a.z]), refractive_index: 1.33, roughness: WET_ROUGHNESS, coat: 1. };
+            out.bare = out.bare.mix(&wet, spray);
+        }
         out
     }
+
+    /// How wet the falls' spray keeps the ground at scene point `p`, 0 to 1. Drops thrown up
+    /// where a jet lands (`waterfall::SPLASH_LAUNCH`) come down within u² / g of it, and the
+    /// finer mist drifts farther, wetting rock about a plunge pool for some distance; the
+    /// spray-rain about spillways' plunges thins roughly exponentially with distance, out to
+    /// of the order of the drop's height. So: an exponential in the distance from the jet's
+    /// landing sheet (beyond its sides, and before it back to the face behind), over the
+    /// splash's reach plus half the fall (a model choice), up to the lip's banks. And rock
+    /// is wet or dry, not between: soaked where the spray arrives faster than it dries, so
+    /// wet out to where the spray has thinned to `WET_SPRAY` of its rate at the landing, the
+    /// edge ragged as hollows and overhangs catch more or less of it. (Rock round the fall was
+    /// as dry as the hillside, pale beside the water; then, wetted by the spray's rate, barely
+    /// darker.)
+    pub fn spray(&self, p: &Vector3<f64>) -> f64 {
+        let (d, h) = self.frame.on_planet(p);
+        let Some((q, carve)) = self.layer_at(&d).and_then(|l| l.carve(&d)) else { return 0. };
+        carve.falls.iter().map(|f| {
+            // (Up to the lip's banks: its bare bed beside the water stands up to the bankfull
+            // level, and cut off a metre over the water, it was a pale slab across the top.)
+            let top = f.top + f.node.freeboard.max(0.) + 1.;
+            if h > top { return 0.; }
+            let (dx, dz) = (q[0] - f.landing[0], q[1] - f.landing[1]);
+            let ahead = dx * f.along[0] + dz * f.along[1];
+            let across = ((dx * f.along[1] - dz * f.along[0]).abs() - 0.5 * f.jet.width).max(0.);
+            let u = crate::procedural::waterfall::SPLASH_LAUNCH * f.jet.impact_speed();
+            let reach = u * u / 9.81 + 0.5 * (f.top - f.foot).max(0.);
+            let rate = (-(ahead * ahead + across * across).sqrt() / reach.max(1.)).exp();
+            let catch = 0.6 + 0.8 * self.noise.noise(p.x / 4. + 0.3, p.y / 4. + 1.7, p.z / 4. + 5.1);
+            smoothstep(0.5 * WET_SPRAY, WET_SPRAY, rate * catch) * (1. - smoothstep(top - 1., top, h))
+        }).fold(0., f64::max)
+    }
 }
+
+/// The share of the spray's rate at a fall's landing that keeps rock wet against its drying
+/// (`Ground::spray`): a model choice, wetting rock out to a little over twice the spray's
+/// reach.
+const WET_SPRAY: f64 = 0.1;
+
+/// A wet film's roughness, as a coat's (`Baked::roughness`): water over rock, smooth but for
+/// the rock's own grain under it.
+const WET_ROUGHNESS: f64 = 0.15;
 
 impl crate::graph::Fields for Ground {
     /// Round the planet, whose centre is the planet's radius below the scene's origin.
@@ -2628,7 +2835,10 @@ impl crate::graph::Fields for Ground {
                 .map(|l| l.fields.bedrock(&l.domain, &d, h).index() as f64),
             Field::Hardness => return self.rock(&d, h).map(|r| -r.scores().0),
             Field::Canopy => return Some(self.canopy.under(p.x, p.z).0),
+            // In the sea or beside it (`near_sea`), on the finest layer here.
+            Field::Sea => return Some(self.layer_at(&d).map_or(0., |l| if l.near_sea(&d) { 1. } else { 0. })),
             Field::Debris => return Some(self.glacier_surface(&d, h, self.snowline(&d)).1),
+            Field::Spray => return Some(self.spray(p)),
             _ => {},
         }
         let (mut sum, mut left) = (0., 1.);
@@ -2732,8 +2942,25 @@ impl MaterialModel for Land {
             sr.attenuate = Color { rgb: sr.attenuate.rgb.component_mul(&hue) } * f;
             sr.emit = Color { rgb: sr.emit.rgb.component_mul(&hue) } * f;
         }
+        // Wet with a fall's spray, darker by the film (`bed_albedo`), as the baked cover is.
+        let spray = g.spray(&i.point);
+        if spray > 0. {
+            let a = sr.attenuate.rgb;
+            let film = |x: f64| 1. + spray * (wet_factor(x) - 1.);
+            let f = Vector3::new(film(a.x), film(a.y), film(a.z));
+            sr.attenuate = Color { rgb: a.component_mul(&f) };
+            sr.emit = Color { rgb: sr.emit.rgb.component_mul(&f) };
+        }
         sr
     }
+}
+
+/// What a film of water leaves of a surface of albedo `a`, as a factor on it: Ångström's
+/// (1 - x) / (1 - a x) (`bed_albedo`).
+fn wet_factor(a: f64) -> f64 {
+    let a = a.clamp(0., 1.);
+    let w = bed_albedo([a, a, a]).rgb.x;
+    if a > 0. { w / a } else { 1. }
 }
 
 /// How much of bare rock's hue is the cover's rather than its library material's

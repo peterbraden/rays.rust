@@ -64,6 +64,7 @@ value otherwise; either moved first by a `breakup`; `default`, 0, on surfaces wi
 | `flow` | log10 of the area draining through the point, m² |
 | `wetness` | Topographic wetness index, ln(a / tan β): high in hollows and on flats, low on ridges |
 | `convexity` | Metres above the mean of the neighbouring cells: ridges positive, gullies negative (depends on the simulation's cell size) |
+| `sea` | 1 over the sea (ground below sea level joined to the sea around, and a cell beside it), else 0: a hollow below sea level the sea can't reach is not, and holds a lake; an `ocean` after the landscape is drawn only there |
 | `elevation` | Metres above sea level, the planet's curvature and the scale taken out |
 | `snowline`, `treeline` | Metres above the snowline and treeline, from the climate model (or by latitude) |
 | `temperature`, `precipitation` | The climate's mean annual °C and mm a year (full scale only; on a scaled landscape, `precipitation` is the simulation's, with the rain the terrain makes) |
@@ -73,6 +74,7 @@ value otherwise; either moved first by a `breakup`; `default`, 0, on surfaces wi
 | `river` | Metres from the nearest river's water (0 in it), up to 1 km: for banks, riparian plants, and keeping trees, rocks and displacement out of rivers (full scale only) |
 | `channel` | Metres beyond the nearest river's channel (0 in it): the channel is as wide as the river in flood, its bed bare beside the water, where floods scour too often for plants (full scale only; far from rivers, as `river`) |
 | `water` | 1 where water covers the ground: a lake, a river or its bars, the sea or its swash, as the landscape draws them (full scale only; else 0) |
+| `spray` | 0 to 1: how wet the spray of falls keeps the ground about their feet, fading with distance from where each jet lands (full scale only; else 0) |
 | `rock` | The rock exposed, by number: 0 sediment, 1 shale, 2 sandstone, 3 limestone, 4 quartzite, 5 schist, 6 gneiss, 7 granite, 8 basalt (docs/geology.md) |
 | `hardness` | How hard that rock is to rivers, from -1.4 (sediment) to 1.5 (basalt) |
 | `playa` | 0 to 1: the dry floor of a closed basin, where its terminal lake comes and goes (docs/geology.md) |

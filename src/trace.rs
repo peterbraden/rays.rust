@@ -78,6 +78,8 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
         },
         None => (1, s.render.background.radiance(&r.rd) * mis),
     };
+    // A sky the vertex before counted, diffused through its medium (`LightSampling::Diffused`).
+    let color = if prior == LightSampling::Diffused && reaches_sky { Color::black() } else { color };
     // A sky sampled directly (`environment`) is weighted against that, as the lights are.
     let color = match (&s.environment, prior) {
         (Some(env), LightSampling::MIS { bsdf_pdf }) if reaches_sky => color * power_heuristic(bsdf_pdf, env.pdf(&r.rd.normalize())),
@@ -104,7 +106,7 @@ fn trace_from(r: &Ray, depth: u64, s: &Scene, prior: LightSampling) -> (u64, Col
 fn light_weight(prior: LightSampling, light_pdf: impl FnOnce() -> f64) -> f64 {
     match prior {
         LightSampling::None => 1.,
-        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Diffused | LightSampling::Probed { .. } => 0.,
         LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, light_pdf()),
     }
 }
@@ -166,7 +168,7 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     crate::volume::at_vertex();
     // Whether the vertex the ray left counted the point lights, which stand in for glowing
     // lava lakes (`terrain::eruption::ActiveLava::lights`).
-    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. }));
+    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Diffused | LightSampling::Probed { .. }));
     // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`).
     let interaction = crate::path::arriving(prior, || material.scatter(r, &shaded, s));
     if matches!(interaction.light_sampling, LightSampling::None) {
@@ -264,6 +266,26 @@ mod tests {
         // Survivors carry 0.5 / 0.5 = 1, the rest 0; the expectation is unchanged.
         assert!(samples.iter().any(|x| *x == 0.) && samples.iter().any(|x| (*x - 1.).abs() < 1e-9));
         assert!((mean - 0.5).abs() < 0.03, "mean {}", mean);
+    }
+
+    #[test]
+    fn test_a_conservative_deck_diffuses_a_uniform_sky_unchanged() {
+        // A deck that absorbs nothing, under and over a sky of 0.5 all round, is 0.5 wherever
+        // it is seen from: the diffusion's skylight must come in through its base as well as
+        // its top (by its top alone, from below it was 0.08), as later vertices count no sky.
+        let s = SceneFile::from_string(r#"{
+            "width": 4, "height": 4, "supersamples": 1, "max_depth": 6,
+            "path_termination": "russian_roulette", "background": [0.5, 0.5, 0.5],
+            "camera": { "location": [0, -5, 0], "lookat": [0, 10, 1], "up": [0, 0, 1], "angle": 0.3 },
+            "objects": [ { "type": "volume", "min": [-500, 0, -500], "max": [500, 10, 500],
+                "density": 3, "albedo": [1, 1, 1], "g": 0.85, "diffusion": true } ]
+        }"#.to_string());
+        for (from, way) in [(-5., 1.), (15., -1.)] {
+            let r = Ray { ro: Vector3::new(0., from, 0.), rd: Vector3::new(0.05, way, 0.).normalize() };
+            let n = 4000;
+            let mean = (0..n).map(|_| trace(&r, 0, &s).1.rgb[0]).sum::<f64>() / n as f64;
+            assert!((mean - 0.5).abs() < 0.03, "from {}: {}", from, mean);
+        }
     }
 
     #[test]

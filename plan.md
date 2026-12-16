@@ -3842,8 +3842,177 @@ Steps:
 3. Measure (suite, ocean-boat stages), update the module's documentation (it still describes
    the old tiled mesh), CLAUDE.md, and the stale imports.
 
+## 28. Nested patches refine the coarser simulation, not re-simulate it (December 2026)
 
-## 28. Codebase review (November 2026)
+Status: built (`world::start_from`, `inlets`, `inflow`, `take_shape`; `Terrain::sea_cells`, the
+`sea` field, `Ocean::sea`). The problem it answers, the design, and how it measured.
+
+### What went wrong
+
+A full-scale landscape is simulated at nested scales: the planet, then patches 18.75 km, 3.75
+km, 750 m and (near the ground) 150 m a cell, each about the camera or a pinned focus. Each
+finer patch was a simulation of its own: it started at time zero from its own noise
+topography and ran the whole span (100 000 years), the patch around it only holding its edge
+cells at its heights. So two levels were two landscapes that happened to share an edge, and
+over gentle ground they diverged: a river 300 to 500 m from where the coarser one had it,
+valleys hundreds of metres deeper, coasts in other places; a close level about the camera
+drew a different river at each camera move. Rendering showed it as rivers missing or
+moving between levels, walls where a finer patch's ground met the coarser one's at its edge,
+and drowned basins.
+
+What was tried, in order, each a constraint added afterwards to pull the levels together,
+each exposing the next mismatch: water flowing in across a patch's edge (`Terrain::inflow`,
+kept: rivers rising outside a patch must carry their catchment through it); the coarser
+rivers' courses kept as lines (staircases of cell centres), then as corridors walked or
+routed within (fragile at junctions, edges, coasts and basins); course cuts clamped above the
+sea. The lesson: consistency between levels has to come by construction, not by constraint.
+
+### Land below sea level
+
+Two definitions of the sea disagreed. The simulation's sea is what lies below the sea level
+of its time and is connected to the open sea (`Terrain::outlets`): a closed basin below sea
+level is land or a lake (the Dead Sea, Death Valley). The renderer's `ocean` was a surface at
+sea level everywhere, flooding such basins. And sea level falls 120 m in the ice ages
+(`Terrain::sea_level`), so rivers rightly cut below today's level; where those valleys
+connect to the sea today they are drowned, as rias and fjords are, which is the sea's, not
+the land's.
+
+### The design
+
+- A finer patch starts from the coarser simulation's evolved landscape: its ground at each
+  cell interpolated from the coarser one's at the end of its run, plus the finer patch's own
+  noise relief at the scales the coarser cells don't resolve (the noise topography less its
+  smoothing over a coarser cell). Its sediment likewise from the coarser one's. Its edges
+  stay where the coarser one's ground is.
+- It then runs its simulation as before, which grows the detail of its scale (banks,
+  gullies, meanders, its own small valleys) on valleys that are already there, so its rivers
+  run where the coarser one's do without being forced to.
+- At the end it takes the coarser one's shape at the coarser scale (`world::take_shape`, as
+  the close level already did): its ground raised or lowered by the difference between the
+  two smoothed over a coarser cell, its own finer relief kept. So the levels agree on all
+  that the coarser one resolves, and patches meet at their edges.
+- Water still flows in across edges (`Terrain::inflow`).
+- One sea: the renderer's ocean is the simulation's sea, not a level surface everywhere;
+  ground below sea level that the simulation counts as land is drawn as land (its lakes as
+  lakes).
+
+### Checks
+
+Before rendering: the finer patch's rivers along each coarser river (the test of
+`world::tests::test_a_patchs_rivers_run_where_the_coarser_patchs_do`); the ground's
+mismatch along patch edges at the coarser scale (near zero, as the close level's test has
+it); two cameras' close levels drawing the same rivers (the overlay of their courses). Then
+renders of rivers, a lake and a waterfall in the coast world.
+
+### As built
+
+- `world::start_from`: the coarser simulation's bed and sediment at its cells' corners,
+  interpolated; the patch's own relief (its noise less that box-filtered over a coarser cell)
+  faded in from the edge and kept off the coarser valleys' floors (from two coarser cells'
+  drainage to twenty); the coarser streams of two cells' drainage or more laid along their
+  cell-to-cell lines at the coarser beds' heights (only lowering). Only for a patch spanning
+  `REFINED_CELLS` (8) of the coarser cells: the globe's few hundred cells don't resolve a
+  patch, and refined from them the patch was all sea.
+- Edges: a patch's edge cell is an outlet only where the coarser simulation's water, followed
+  from its cell there down the receivers, leaves the patch within two coarser cells of it and
+  doesn't come back (`world::inlets`, kept as `Terrain::inlets`). Edges that were all outlets
+  drained rivers out a kilometre after they came in; edges open wherever the coarse water
+  eventually left drained a river entering at a corner out along the nearest edge, its water
+  leaving the patch only on the far side.
+- Inflow enters at the lowest cell along the coarser river's line within a cell and a half of
+  where it crosses into the patch (off the line was often another valley's).
+- It runs only the last `1 / finer` of the span, to the same present
+  (`Terrain::time` set before `evolve`). Run from time zero, it wore down ground the
+  simulation around it had already worn down through the whole span, and cut its rivers a
+  second time: on the coast world's close level, beds 85 m below those of the rivers about
+  them, which `take_shape` (a coarser cell's mean) barely moved, drawn by `Relief::base` as
+  trenches with 55° walls. With the shorter run the same valley is a V of slopes under 25°,
+  the close level's river along the 750 m patch's. Its bed is some 50 m below the 750 m
+  patch's, which is as it should be: a coarse cell's height is its ground's mean over the
+  cell, not its channel's floor, which a finer simulation resolves; taking the coarser shape
+  keeps the means equal (the finer patch's interfluves stand higher where its valley is
+  deeper).
+- `world::take_shape` after the run, for every refined patch and the close level.
+- Drawn, the layers meet without steps: `Relief::base` pulls valley floors to every layer's
+  river beds blended by the layers' weights (from the finest layer alone, the pull vanished
+  at its edge and came back whole past it: a straight cliff 43 m high along the close level's
+  edge, a river falling over it); and the planet's noise put back below a coarser layer's
+  cells (`Relief::splined`) is kept off that layer's valley floors, as a refined patch keeps
+  its own relief off them (it stood the layer's rivers on embankments 50 m high and dug
+  hollows on their floors that filled as lakes).
+- One sea: `Terrain::sea_cells` (below sea level among the outlets), a `sea` field, and an
+  `ocean` after a landscape drawn only where it is above 0 (`Ocean::sea`); the drawn ground's
+  basins (`basins::Basins::build`) flood from the sea only there (widened a cell), so a hollow
+  below sea level the sea can't reach fills to its rim as a lake.
+
+### Measured
+
+- `test_a_patchs_rivers_run_where_the_coarser_patchs_do` on three small worlds of 100 000
+  years: at least 90% of the coarser rivers' stretches (seven seeds: five all, two all but
+  one). Worlds of 3000 years have no rivers to compare: their coarser "rivers" are routes
+  across filled lakes, which any path over the level serves, so the test leaves those out.
+- The coast world (`near: coast`, 750 m patch of 128 cells, focus pinned): of the 3750 m
+  patch's river points over the 750 m patch, 88% are within 750 m of the 750 m patch's
+  rivers, 99% within 1.5 km (median 336 m); the 150 m close level's rivers lie along the
+  750 m patch's within about 100 m but where they meander. The same 750 m patch about two
+  foci 20 km apart agrees less (median 526 m), as every level then moves with its focus; so a
+  scene pins its `focus`.
+
+### Next: rivers that hold still, and falls the rock places (December 2026)
+
+Drawing is now one swept shape a course (`rivers.rs`: a cross-section of channel, floodplain
+or gorge walls along a long profile, each fall a step in it, `Vertex::below`, with its face
+and amphitheatre, `Carve::fall_step`). What is left wrong is upstream of drawing, in where
+the courses and falls are, and most of it comes from how patches are made:
+
+1. **Rivers move with the focus.** Each patch is snapped to an eighth of its width about the
+   focus and evolved afresh from the coarser patch, which was itself placed about the focus;
+   so a camera moved a few kilometres gets a different chain of patches, each simulation
+   wandering its own way, and rivers and falls move (two foci 20 km apart: median 526 m
+   between the same level's rivers). Pinning `focus` hides it for one scene. The fix is
+   tiles: each level a fixed lattice of tiles in the planet's tangent frames, a tile's key
+   its level and index (not the focus), evolved from the coarser tiles under it and its
+   neighbours' inflows (`world::inlets` already finds those from the coarser water); a
+   camera loads the tiles about it, each identical whoever asks. A tile's edges then meet a
+   neighbour evolved separately, so edges are where the work is: both take their shared
+   rivers' crossings from the coarser level (the same point and bed), and the ground along
+   the edge from the coarser shape (`take_shape`), as patches already do along their outer
+   edges.
+2. **The finer simulation re-decides where the trunk rivers run.** `start_from` lays the
+   coarser streams in, but only lowers, and the finer run is free to leave them. Rivers of
+   more than a few coarser cells' drainage should be held: their coarser course (its
+   polyline, densified, `channel::trace`) carved before the run and kept as fixed receivers
+   through it, the finer simulation adding its tributaries and the long profile's detail
+   (each node's bed), not moving the trunk. That also makes the courses the same at every
+   level that resolves them, so the fine and coarse drawings of one river agree.
+3. **Falls are where the levelled profile is steep, not where the rock is.** Today a fall is
+   any run steeper than `STEP` (`knickpoints`) or a confluence arriving `FALL` above its
+   main river. Many are artefacts: steps between coarse cells, at patch edges, and the
+   tallest (784 m to 1266 m in the coast world) vanish when a finer patch is laid over them.
+   Real falls stand where the river crosses from resistant rock onto weaker below it
+   (Niagara's dolomite cap over shale) or where a glacier left a tributary hanging. The
+   simulation already knows both: the rock and its hardness per cell (`Planet::structure`,
+   `Rock`, the `hardness` field) and where glaciers were and how thick (`Terrain` ice). So:
+   - Contacts: along each course, where the hardness drops downstream across a bed's base
+     by more than a threshold, a knickpoint, its height the hard bed's exposed thickness
+     limited by the drop the profile has there; retreating upstream through the run at a
+     rate from discharge, height and the cap rock's strength (Hayakawa and Matsukura's
+     index), so its place is the simulation's, recorded per course as `lava_time` is.
+   - Hanging valleys: a tributary whose glacier joined a thicker trunk glacier, the
+     difference in their beds at the confluence when the ice left; not any confluence above
+     its main river.
+   - Coarse runs steeper than a fall only for want of resolution become cascades (`STEP`)
+     unless the rock or the ice says otherwise, so the finer patches find the same falls.
+   Falls then are a stage output with the courses, keyed in the world, the same from every
+   camera, and `rivers::falls` reads them rather than finding them.
+
+Order: tiles (1) first, as both others are only checkable once a river is the same from two
+cameras; then held trunks (2), measured by the test of rivers along coarser rivers tightened
+to the same course; then falls from the rock (3), measured by falls found the same at two
+levels and from two foci.
+
+
+## 29. Codebase review (November 2026)
 
 Status: **pending a decision, every item.** Nothing here is agreed or scheduled; each item
 waits for a decision to fix it, defer it or drop it. Found by reading the code (three

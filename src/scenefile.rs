@@ -967,6 +967,10 @@ impl SceneFile {
                 SceneFile::parse_tree(&obj, materials, media)
             } else if obj["type"] == "cottage" {
                 SceneFile::parse_cottage(&obj, materials)
+            } else if obj["type"] == "waterfall" {
+                SceneFile::parse_waterfall(&obj)
+            } else if obj["type"] == "stream" {
+                SceneFile::parse_stream(&obj, materials, media)
             } else if obj["type"] == "forest" {
                 SceneFile::parse_forest(&obj, materials, media, geometries, landscape.as_deref()).into_iter().collect()
             } else if obj["type"] == "grass" && (obj.get("where").is_some() || matches!(obj["heightmap"].as_str(), Some("landscape" | "surface"))) {
@@ -4541,6 +4545,77 @@ impl SceneFile {
     /// `stone_3`), `dressed_stone`, `mortar`, `pots`, `roof`, `trim`, `door`, `iron`, `snow`,
     /// `icicles`, `wreath`, `ribbon`, and `window`: by default glass over a lamplit room,
     /// `"light"` (4) bright at `"light_temperature"` (2700 K); `"lit": false` for dark glass.
+    /// A waterfall (`procedural::waterfall`): `{"type": "waterfall", "lip": [x, y, z] (the
+    /// middle of its lip), "direction": [x, y, z] (the way the water leaves it, made level;
+    /// [0, 0, 1]), "width": metres (6), "height": metres it falls to its pool (18),
+    /// "discharge": m³/s (3.3), "turbulence": the approach flow's u'/V (0.03, a smooth
+    /// lip's), "aerated": share of it white as it leaves the lip (0), "turbidity": suspended
+    /// sediment, g/m³ (10, a river in spate a few hundred), "humic": dissolved organic matter's
+    /// absorption at 440 nm, m⁻¹ (0.5; 1.5 for a forest's tea-stained water), "seed"}`: the
+    /// sheet, its drops and mist, and the spray at its foot.
+    pub fn parse_waterfall(o: &Value) -> Vec<Arc<SceneObject>> {
+        let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let lip = SceneFile::parse_vec3_def(o, "lip", Vector3::new(0., 0., 0.));
+        let along = SceneFile::parse_vec3_def(o, "direction", Vector3::new(0., 0., 1.));
+        let (width, height, discharge) = (n("width", 6.).max(0.1), n("height", 18.).max(0.5), n("discharge", 3.3).max(1e-3));
+        let jet = crate::terrain::hydraulics::Jet::new(discharge, width, height)
+            .with_turbulence(n("turbulence", 0.03).clamp(0.01, 0.3), n("aerated", 0.).clamp(0., 1.));
+        let frame = crate::terrain::scenery::Frame::new(0., 0., 6.371e6, 1.);
+        let water = crate::terrain::river_water::FallOptics::of_water(n("turbidity", 10.), n("humic", 0.5));
+        let fall = crate::procedural::waterfall::Waterfall::new(lip, along, Vector3::new(0., 1., 0.), height, jet, &frame, water, SceneFile::parse_int(&o["seed"], 0) as u64);
+        fall.objects(SceneFile::parse_int(&o["seed"], 0) as u64).into_iter().map(Arc::new).collect()
+    }
+
+    /// A steep rocky stream's reach (`procedural::stream`): `{"type": "stream", "start": [x, y,
+    /// z] (where its bed's crest line starts), "direction": [dx, dy, dz] (downstream, made
+    /// level), "slope": 0.08, "bankfull": 3 (the flood that shapes it, m³/s), "length": 30,
+    /// "seed": 0}`, its ground `"ground_material"` (river gravel) and its stones
+    /// `"stone_material"` (granite); and its water at `"flow"` (0.3) times the bankfull
+    /// discharge, coloured by `"turbidity"` (3 g/m³) and `"humic"` (0.2 per metre), or none
+    /// with a flow of 0.
+    pub fn parse_stream(o: &Value, materials: &Map<String, Value>, media: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
+        use crate::procedural::stream::{Bed, Reach};
+        let n = |k: &str, v: f64| SceneFile::parse_number(&o[k], v);
+        let seed = SceneFile::parse_int(&o["seed"], 0) as u64;
+        let reach = Reach::new(n("bankfull", 3.).max(1e-3), n("slope", 0.08).clamp(0.005, 0.4));
+        let bed = Bed::new(reach, n("length", 30.).clamp(1., 500.), seed);
+        println!("Stream: {:.1} m wide, {:.2} m deep in flood, D50 {:.0} mm, D84 {:.0} mm, {} steps, {} stones",
+            bed.reach.width, bed.reach.depth, 1e3 * bed.reach.d50, 1e3 * bed.reach.d84(), bed.steps.len(), bed.stones.len());
+        let frame = Bed::frame(SceneFile::parse_vec3_def(o, "start", Vector3::zeros()), SceneFile::parse_vec3_def(o, "direction", Vector3::new(0., 0., 1.)));
+        let of = |key: &str, default: Value| -> Box<dyn Medium + Sync + Send> {
+            let m = o.get(key).cloned().unwrap_or(default);
+            SceneFile::parse_object_medium(&serde_json::json!({"material": m}), materials, media)
+        };
+        let ground = of("ground_material", serde_json::json!({"type": "library", "name": "river_gravel"}));
+        let stones: Box<dyn Medium + Sync + Send> = match o.get("stone_material") {
+            Some(m) => SceneFile::parse_object_medium(&serde_json::json!({"material": m}), materials, media),
+            None => Box::new(Solid { m: Box::new(Rock::new(RockStyle::preset("granite"), 1., seed)) }),
+        };
+        let mut out: Vec<Arc<SceneObject>> = bed.objects(frame, ground, stones, seed).into_iter().map(Arc::new).collect();
+        // Its water, at `flow` times the bankfull discharge.
+        let flow = n("flow", 0.3).max(0.);
+        if flow > 0. {
+            let flow = Arc::new(bed.flow_cached(flow * bed.reach.bankfull, o["cache"].as_str().map(|dir| (dir, seed))));
+            let (body, attenuation) = crate::terrain::river_water::optics(n("turbidity", 3.), n("humic", 0.2));
+            let waves = crate::procedural::stream::LeeWaves::new(&bed, &flow);
+            println!("Stream: {} stones raise standing waves", waves.len());
+            let water = Arc::new(crate::procedural::stream::StreamWater::new(flow, waves, frame.inverse(), body, attenuation, seed));
+            let mesh = water.surface(&frame);
+            let below = frame.transform_point(&crate::na::Point3::new(0., -1e7, 0.)).coords;
+            let bubbles = water.clone();
+            out.push(Arc::new(SceneObject {
+                geometry: Box::new(crate::terrain::rivers::WaterSurface {
+                    mesh: crate::shapes::mesh::SmoothMesh::from_indexed(&[mesh]), centre: below,
+                    attenuation: Box::new(move |_| attenuation),
+                    clear: Some(Box::new(move |p| bubbles.clear(p))),
+                    holds: None,
+                }),
+                medium: Box::new(Solid { m: Box::new(water) }),
+            }));
+        }
+        out
+    }
+
     pub fn parse_cottage(o: &Value, materials: &Map<String, Value>) -> Vec<Arc<SceneObject>> {
         use crate::procedural::building::{Chimney, Cottage, Part, Style};
         let d = match o["style"].as_str().unwrap_or("log") {

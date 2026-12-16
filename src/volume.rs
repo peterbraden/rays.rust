@@ -254,6 +254,13 @@ pub trait DensityField: Sync + Send {
         (self.majorant(), f64::INFINITY)
     }
 
+    /// The slab the medium is at `p`, for `ScatteringApproximation::diffusion`, where it isn't
+    /// a horizontal deck: its normal (unit), how far along it either way the medium can reach
+    /// from `p`, and the size of the lumps on its face, metres (over which its surface is
+    /// found from the density's gradient). None (by default) for a deck, measured up and down
+    /// (`column_depths`).
+    fn slab(&self, _p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> { None }
+
     /// The optical depths of the vertical column through `p` from height `lo` to `hi`, below
     /// `p` and above it, from `steps` jittered steps (for `ScatteringApproximation::diffusion`).
     /// Fields whose density is largely the same all the way up a column can work it out once.
@@ -382,6 +389,9 @@ impl DensityField for Sum {
     fn column_depths(&self, p: &Vector3<f64>, lo: f64, hi: f64, steps: u32) -> (f64, f64) {
         self.fields.iter().map(|f| f.column_depths(p, lo, hi, steps)).fold((0., 0.), |(b, a), (fb, fa)| (b + fb, a + fa))
     }
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> {
+        self.fields.iter().find_map(|f| f.slab(p))
+    }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> {
         self.fields.iter().find_map(|f| f.particle_radius(p))
     }
@@ -409,6 +419,7 @@ impl DensityField for Scaled {
         let (below, above) = self.field.column_depths(p, lo, hi, steps);
         (self.by * below, self.by * above)
     }
+    fn slab(&self, p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> { self.field.slab(p) }
     fn particle_radius(&self, p: &Vector3<f64>) -> Option<f64> { self.field.particle_radius(p) }
     fn phase_at(&self, p: &Vector3<f64>) -> Option<crate::material::phase::PhaseFunction> { self.field.phase_at(p) }
 }
@@ -852,7 +863,10 @@ pub struct ScatteringApproximation {
     /// whatever lies above the column's top. Later vertices of the path in such a medium skip
     /// the sun, which the first has counted; they still gather the sky, and light off the
     /// ground. Columns are measured with `diffusion` jittered steps; the medium's box sets
-    /// how far. Point and area lights (lightning in a thunderstorm) are diffused the same way,
+    /// how far. A medium that is a slab standing some other way (a waterfall's curtain,
+    /// `DensityField::slab`) has its column along its normal instead, lit on the face the sun
+    /// is over, the point's depth under that face measured towards the sun (so its lumps are
+    /// lit on their sunward sides). Point and area lights (lightning in a thunderstorm) are diffused the same way,
     /// along the line to each light sample rather than a column (`diffused_gain`).
     pub diffusion: Option<u32>,
 }
@@ -1055,6 +1069,31 @@ impl VolumeMaterial {
         self.albedo.rgb.mean()
     }
 
+    /// What absorption leaves of the light diffused `depth` optical depths in from the face it
+    /// entered by, through a slab `column` deep, in each channel. With absorption the diffuse
+    /// field decays as e^(-σ_tr z), σ_tr = √(3 σ_a σ_t'), κ = √(3 (1 - ω) (1 - ω g)) per optical
+    /// depth, ω the albedo; and by the dipole (a source z₀ = 1/σ_t' in, its image beyond the
+    /// extrapolated boundary z_b = 2/(3 σ_t') out) the fluence relative to the conservative one
+    /// is e^(-σ_tr (max(z, z₀) + z_b)): light found near the face has still wandered some
+    /// z₀ + z_b in before coming back out, so it is tinted there too (by κ z alone, light near
+    /// the face was untouched, and a muddy fall's skylight stayed blue where the paths through
+    /// its drops were tan). No further than the slab is deep, past which light leaves it. The
+    /// slabs' diffusion is otherwise conservative. (For slabs only, so far: decks of cloud in the
+    /// scenes are given an albedo of 0.99, by which a deck a hundred optical depths thick would
+    /// be dark at its base; cloud water's is nearer 0.9999.)
+    fn diffusion_absorbed(&self, depth: f64, column: f64) -> Color {
+        if self.extinction.is_some() {
+            return Color::white();
+        }
+        let g = self.phase.mean_cosine();
+        Color { rgb: self.albedo.as_reflectance().rgb.map(|w| {
+            let w = w.clamp(0., 1.);
+            let reduced = (1. - w * g).max(1e-6);
+            let walked = (depth.max(1. / reduced) + 2. / (3. * reduced)).min(column.max(depth)).max(0.);
+            (-(3. * (1. - w) * reduced).max(0.).sqrt() * walked).exp()
+        }) }
+    }
+
     /// The density scale for the path's segments after `scatterings` volume scatterings:
     /// truncation's, then similarity's on what remains.
     pub fn density_scale(&self, scatterings: u32) -> f64 {
@@ -1163,6 +1202,10 @@ impl VolumeMaterial {
                 Some(_) => Color::black(),
             };
         }
+        // The sky's, likewise.
+        if diffusing == Some(true) {
+            direct = direct + self.diffused_skylight(point, s);
+        }
         // Moonlight, by the plain phase function (no halos: their tables are the sun's).
         if let Some(moon) = &s.moonlight {
             let m = &moon.light;
@@ -1262,19 +1305,110 @@ impl VolumeMaterial {
     /// `point` from all around (`ScatteringApproximation::diffusion`).
     fn diffused_sunlight(&self, point: &Vector3<f64>, s: &Scene) -> Color {
         let sun = s.sun.as_ref().unwrap();
-        let mu = sun.direction.normalize().y;
         let steps = self.approximation.diffusion.unwrap_or(32).max(1);
+        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
+        // A slab standing some other way than a deck (a waterfall's curtain): its column along
+        // its normal, lit on whichever face the sun is over.
+        if let Some((normal, reach, lumps)) = self.field.slab(point) {
+            let toward = sun.direction.normalize();
+            let lit = if toward.dot(&normal) >= 0. { normal } else { -normal };
+            if toward.dot(&lit) <= 0. {
+                return Color::black();
+            }
+            // The sunlight injected through the face goes as the cosine of the sun to it: to
+            // the lump's own face, out of the density's gradient over the lumps' size (blended
+            // with the slab's, as a lump's sides still gather light diffused round from its
+            // top), not the slab's, so a lump facing the sun is bright and its sides and
+            // underside dimmer, as a cumulus' are. (By the slab's, every lump was lit alike:
+            // its face, by the diffusion solution, about as bright at any depth near it. Over
+            // half the lumps' size, and more the lump's than the slab's, its finest structure
+            // was shaded too, dark pockets like cobbles.)
+            let h = lumps;
+            let at = |e: Vector3<f64>| self.field.density(&(point + e * h)) - self.field.density(&(point - e * h));
+            let g = Vector3::new(at(Vector3::x()), at(Vector3::y()), at(Vector3::z()));
+            let face = if g.norm() > 1e-9 { (lit * 0.5 - g.normalize() * 0.5).normalize() } else { lit };
+            let mu = toward.dot(&face).max(0.25 * toward.dot(&lit));
+            // Its whole column along its normal; and how deep the point is under the lit face
+            // along the way to the sun, as a depth along the normal, so that what stands out of
+            // the face towards the sun (a billow) is lit and what lies behind it is in its
+            // shade. (By the normal alone, every lump was lit as the slab, flat.)
+            let step = 2. * reach / steps as f64;
+            let mut column = 0.;
+            for k in 0..steps {
+                let t = -reach + (k as f64 + rand()) * step;
+                column += self.field.density(&(point + lit * t)) * step;
+            }
+            let slant = reach / toward.dot(&lit);
+            let step = slant / steps as f64;
+            let mut above = 0.;
+            for k in 0..steps {
+                above += self.field.density(&(point + toward * (k as f64 + rand()) * step)) * step;
+            }
+            let above = (above * toward.dot(&lit)).min(column);
+            let radiance = diffused_radiance(mu, column * reduce, (column - above) * reduce);
+            let top = point + lit * (reach + 1e-3);
+            return sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * self.diffusion_absorbed(above, column) * radiance;
+        }
+        let mu = sun.direction.normalize().y;
         if mu <= 0. {
             return Color::black();
         }
         // The optical depths of the column below the point and above it.
         let (lo, hi) = self.column;
         let (below, above) = self.field.column_depths(point, lo, hi, steps);
-        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
         let radiance = diffused_radiance(mu, (below + above) * reduce, below * reduce);
         // Sunlight arriving at the top of the column, past anything above it.
         let top = Vector3::new(point.x, hi, point.z) + sun.direction.normalize() * 1e-3;
         sun.irradiance_at(&top) * sun.transmittance_from(&top, s) * radiance
+    }
+
+    /// The diffusion approximation's skylight, as radiance arriving at `point` from all
+    /// around, as `diffused_sunlight` has the sun's: the sky over each face (a slab's two; a
+    /// deck's top and base) sampled in `SKY_SAMPLES` cosine-weighted directions past what the scene
+    /// blocks, each direction's flux diffused through the column as the sun's is. Counted at a
+    /// path's first vertex in the medium, its later vertices' rays don't count the sky they
+    /// escape to (`LightSampling::Diffused`). (Gathered only by escaping, the skylight in a
+    /// cloud tens of optical depths thick came from a few rare paths: a fall in its cliff's
+    /// shadow was grainy at hundreds of samples, and darker for every bounce a path was cut
+    /// short of.)
+    fn diffused_skylight(&self, point: &Vector3<f64>, s: &Scene) -> Color {
+        let steps = self.approximation.diffusion.unwrap_or(32).max(1);
+        let reduce = 1. - self.mean_albedo() * self.phase.mean_cosine();
+        let gather = |top: &Vector3<f64>, face: &Vector3<f64>, column: f64, below: f64| {
+            let mut sum = Color::black();
+            for _ in 0..SKY_SAMPLES {
+                let (d, mu) = cosine_about(face);
+                // Cosine-weighted, the flux's estimate is π L.
+                let per = diffused_per_flux(mu, column * reduce, below * reduce);
+                if per > 0. {
+                    sum = sum + sky_along(&Ray { ro: *top, rd: d }, s) * (std::f64::consts::PI * per);
+                }
+            }
+            sum / SKY_SAMPLES as f64
+        };
+        if let Some((normal, reach, _)) = self.field.slab(point) {
+            // The column along the normal, and how deep the point lies under each face.
+            let step = reach / steps as f64;
+            let (mut ahead, mut behind) = (0., 0.);
+            for k in 0..steps {
+                let t = (k as f64 + rand()) * step;
+                ahead += self.field.density(&(point + normal * t)) * step;
+                behind += self.field.density(&(point - normal * t)) * step;
+            }
+            let column = ahead + behind;
+            let mut out = Color::black();
+            for (face, under) in [(normal, ahead), (-normal, behind)] {
+                let top = point + face * (reach + 1e-3);
+                out = out + gather(&top, &face, column, column - under) * self.diffusion_absorbed(under, column);
+            }
+            return out;
+        }
+        // A deck's top and its base: under it is mostly ground, which its own vertices light,
+        // but the sky at the horizon too, which the path's later vertices here no longer count.
+        let (lo, hi) = self.column;
+        let (below, above) = self.field.column_depths(point, lo, hi, steps);
+        let (top, base) = (Vector3::new(point.x, hi + 1e-3, point.z), Vector3::new(point.x, lo - 1e-3, point.z));
+        gather(&top, &Vector3::y(), below + above, below) + gather(&base, &-Vector3::y(), below + above, above)
     }
 
     /// Wrenninge et al.'s sum over octaves, per unit sun irradiance: Σ b^i p_i(θ) T(a^i σ),
@@ -1393,9 +1527,41 @@ impl VolumeMaterial {
 /// thickness `column`, at a reduced depth `below` above its base, per unit irradiance from a
 /// sun at cosine `mu` from the zenith (`ScatteringApproximation::diffusion`).
 fn diffused_radiance(mu: f64, column: f64, below: f64) -> f64 {
+    mu * diffused_per_flux(mu, column, below)
+}
+
+/// `diffused_radiance` per unit of the flux the light brings across the slab's face (its
+/// irradiance there, rather than across its beam): for diffuse light, which brings each
+/// direction's at its own cosine.
+fn diffused_per_flux(mu: f64, column: f64, below: f64) -> f64 {
     let injection = 3. / 7. * (1. + 2. * mu);
-    let flux = mu * injection / (1. + 0.75 * column);
-    3. * flux / (4. * std::f64::consts::PI) * (below + 2. / 3.)
+    injection / (1. + 0.75 * column) * 3. / (4. * std::f64::consts::PI) * (below + 2. / 3.)
+}
+
+/// How many directions over a face's hemisphere a medium lit by diffusion samples the sky in
+/// (`VolumeMaterial::diffused_skylight`).
+const SKY_SAMPLES: usize = 4;
+
+/// The sky's light along `ray`, past what the scene lets through, the sun's disc apart.
+fn sky_along(ray: &Ray, s: &Scene) -> Color {
+    let through = s.objects.transmittance(ray, crate::light::SUN_SHADOW_DISTANCE, f64::MIN_POSITIVE);
+    if through.rgb.max() <= 0. {
+        return Color::black();
+    }
+    let sky = match &s.environment {
+        Some(env) => env.radiance(ray, s),
+        None => s.render.background.radiance(&ray.rd),
+    };
+    sky * through
+}
+
+/// A direction about the unit `n`, cosine-weighted, and its cosine.
+fn cosine_about(n: &Vector3<f64>) -> (Vector3<f64>, f64) {
+    let a = if n.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() };
+    let (e1, e2) = (n.cross(&a).normalize(), n.cross(&n.cross(&a).normalize()));
+    let (u, phi) = (rand(), std::f64::consts::TAU * rand());
+    let (r, mu) = (u.sqrt(), (1. - u).sqrt());
+    ((n * mu + e1 * (r * phi.cos()) + e2 * (r * phi.sin())).normalize(), mu)
 }
 
 impl MaterialModel for VolumeMaterial {
@@ -1462,6 +1628,9 @@ impl MaterialModel for VolumeMaterial {
         // On a ray whose stretch through this medium was also sampled equi-angularly, where along
         // it the collision is (`equiangular_inscattering`).
         let stretch = i.object.geometry.medium().filter(|v| v.equiangular).and_then(|v| Stretch::of(v, r, i.dist));
+        // A later vertex of a path that has gathered the light diffused through such a medium:
+        // that counted the sky's light, so the ray from here mustn't again.
+        let sky_counted = self.approximation.diffusion.is_some() && DIFFUSED.with(|d| d.get());
         let mut emit = albedo * self.direct_lighting(&incoming, &i.point, s, &phase, scatterings, first, sun_weight, stretch);
         // The next vertex's sunlight, by two techniques combined: along the continuation, and
         // by a probe towards the sun.
@@ -1476,7 +1645,7 @@ impl MaterialModel for VolumeMaterial {
         }
         // And the sea's glitter of the sun, by the continuation and a probe towards it.
         let glitter = match (&s.sea, &s.sun) {
-            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
+            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && !sky_counted && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
             _ => None,
         };
         let glint_share = glitter.map(|(sea, sun)| {
@@ -1500,6 +1669,8 @@ impl MaterialModel for VolumeMaterial {
             // vertex's share of the sunlight and the glitter goes with the ray.
             light_sampling: if sun_share.is_some() || glint_share.is_some() {
                 LightSampling::Probed { sun_share: sun_share.unwrap_or(1.), glint_share: glint_share.unwrap_or(1.) }
+            } else if sky_counted {
+                LightSampling::Diffused
             } else {
                 LightSampling::Exclusive
             },
@@ -2083,6 +2254,38 @@ mod tests {
         assert!(((at(4.) - at(2.)) - (at(2.) - at(0.))).abs() < 1e-12);
         // Darker under a thicker deck: the light under it goes as 1 / (1 + ¾ τ*).
         assert!(diffused_radiance(mu, 16., 0.) < 0.55 * diffused_radiance(mu, 8., 0.));
+    }
+
+    #[test]
+    fn test_a_standing_slab_diffuses_a_uniform_sky_unchanged() {
+        // A wall of cloud 10 m thick across x, 30 optical depths, in a sky of 0.5 all round:
+        // the light at any depth in it, diffused in through both faces, is the sky's 0.5 if it
+        // absorbs nothing, and less, more so deep in, if it does.
+        struct Wall;
+        impl DensityField for Wall {
+            fn density(&self, p: &Vector3<f64>) -> f64 { if p.x.abs() < 5. { 3. } else { 0. } }
+            fn majorant(&self) -> f64 { 3. }
+            fn slab(&self, _p: &Vector3<f64>) -> Option<(Vector3<f64>, f64, f64)> { Some((Vector3::x(), 10., 0.)) }
+        }
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "width": 2, "height": 2, "background": [0.5, 0.5, 0.5],
+            "camera": { "location": [0, 0, -50], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.3 },
+            "objects": []
+        }"#.to_string());
+        let wall = |albedo: f64| VolumeMaterial {
+            albedo: Color::white() * albedo, phase: PhaseFunction::HenyeyGreenstein { g: 0.85 },
+            approximation: ScatteringApproximation { diffusion: Some(64), ..ScatteringApproximation::default() },
+            diffraction: None, halos: None, rainbow: None, field: Arc::new(Wall), emission: None, extinction: None,
+            sun_probes: false, column: (-1e3, 1e3),
+        };
+        seed_rand(7, 0);
+        let mean = |m: &VolumeMaterial, x: f64| (0..2000).map(|_| m.diffused_skylight(&Vector3::new(x, 0., 0.), &s).rgb[0]).sum::<f64>() / 2000.;
+        for x in [-4.9, -2., 0., 3.] {
+            let l = mean(&wall(1.), x);
+            assert!((l - 0.5).abs() < 0.02, "at {}: {}", x, l);
+        }
+        let (face, middle) = (mean(&wall(0.995), 4.9), mean(&wall(0.995), 0.));
+        assert!(middle < face && face < 0.45, "{} {}", face, middle);
     }
 
     #[test]

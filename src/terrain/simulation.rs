@@ -284,6 +284,18 @@ pub struct Terrain {
     /// in a coarser simulation, the change the coarser one went through there, so the patch's
     /// base level follows its surroundings.
     pub boundary_rate: Vec<f64>,
+    /// The water a patch nested in a coarser simulation takes in across its edge from outside:
+    /// (its cell the water enters by, the coarser simulation's cell it comes from, the
+    /// drainage it brings, square metres weighted by the rain as `drainage` is). Rivers that
+    /// rise outside a patch and cross it carry their whole catchment's water through it, and
+    /// cut their valleys for it; with none, a river entering began again from nothing at the
+    /// edge, and the finest patch, a few kilometres wide, drew none of its largest rivers.
+    pub inflow: Vec<(u32, u32, f64)>,
+    /// A nested patch's edge cells where the water of the simulation around it flows in, not
+    /// out (empty for none): not outlets, so hollows beside them fill and spill on into the
+    /// patch as there. (Every edge cell draining out, a river crossing in through a hollow at
+    /// the edge ran straight back out over it.)
+    pub inlets: Vec<bool>,
     /// Meandering rivers and ox-bow lakes.
     pub rivers: Rivers,
     /// Each cell's equilibrium line altitude in today's climate, if there is a climate model.
@@ -353,7 +365,7 @@ impl Terrain {
             precipitation: base_precipitation.clone(), base_precipitation, wind, temperature,
             domain, params, planet, time: 0., ela, bed, uplift, structure, exhumed: vec![0.; n], rebound: vec![0.; n], ground0: vec![], belt_uplift, velocity, displacement: (0., 0.), shifted: (0, 0), finest, banks: vec![0.; n], channel: vec![], latitude, sea, vents, rivers: Rivers::default(),
             sediment: vec![0.; n], till: vec![0.; n], sand: vec![0.; n], settled: vec![], lava, shield, lava_time, lava_aa, sediment_flux: vec![0.; n],
-            ice: vec![0.; n], boundary_rate: vec![0.; n], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
+            ice: vec![0.; n], boundary_rate: vec![0.; n], inflow: vec![], inlets: vec![], drainage: vec![0.; n], receiver: (0..n).collect(), sliding: vec![0.; n], ice_steps: 0, ice_iterations: 0,
         };
         // The noise topography may stand steeper than its rock can: it is cut down to what the
         // rock holds, as if worn back before time zero (as landslides, its debris buried half a
@@ -377,6 +389,17 @@ impl Terrain {
         t
     }
 
+    /// Work out again what follows from the first ground (the sea, the rain, the drainage),
+    /// after it was set from outside (`world::start_from`).
+    pub fn restart(&mut self) {
+        for i in 0..self.domain.len() { self.sea[i] = self.bed[i] < 0.; }
+        self.ground0 = self.bed.clone();
+        self.rain();
+        let flow = self.route();
+        self.drainage = flow.area;
+        self.receiver = flow.receiver;
+    }
+
     /// Sea level at the present time, metres: 0 at time zero, falling by `eustasy` towards
     /// the glacial cycle's maximum, as the snowline does (`GlacierParams::period`).
     pub fn sea_level(&self) -> f64 {
@@ -396,7 +419,7 @@ impl Terrain {
         let n = self.domain.len();
         let level = self.sea_level();
         let wet: Vec<bool> = (0..n).map(|i| self.bed[i] < level).collect();
-        let mut outlet: Vec<bool> = (0..n).map(|i| self.domain.boundary[i]).collect();
+        let mut outlet: Vec<bool> = (0..n).map(|i| self.domain.boundary[i] && !self.inlets.get(i).copied().unwrap_or(false)).collect();
         let sphere = matches!(self.domain.layout, Layout::Sphere { .. });
         let mut seen = vec![false; n];
         for start in 0..n {
@@ -420,6 +443,14 @@ impl Terrain {
             }
         }
         outlet
+    }
+
+    /// The sea: cells below sea level among the outlets (`outlets`), so joined to the open
+    /// sea (or, on a patch, to its edge). Ground below sea level elsewhere is a basin the sea
+    /// can't reach, where water stands as a lake.
+    pub fn sea_cells(&self) -> Vec<bool> {
+        let level = self.sea_level();
+        self.outlets().into_iter().enumerate().map(|(i, o)| o && self.bed[i] < level).collect()
     }
 
     /// The lava at cell `i` erupted in the landscape's time, metres, beyond what it started
@@ -514,7 +545,12 @@ impl Terrain {
     }
 
     fn route(&self) -> Flow {
-        let rain = self.rain_factor();
+        let mut rain = self.rain_factor();
+        // The water coming in from outside the patch, as rain on the cells it enters by.
+        for &(cell, _, area) in &self.inflow {
+            let i = cell as usize;
+            rain[i] += area / self.domain.area[i];
+        }
         let mut flow = route(&self.domain, &self.surface(), &self.outlets(), &rain);
         let persisted = self.persist(&mut flow);
         if self.one_exit(&mut flow) || persisted { crate::terrain::flow::accumulate(&self.domain, &mut flow, &rain); }
@@ -671,6 +707,18 @@ impl Terrain {
             if r != i { area[r] -= flow.area[i]; }
         }
         let mut water = net.clone();
+        // And the water coming in across a patch's edge: its drainage, weighted by the rain as
+        // the cells' is, at the runoff land where it enters would have for its rain (not the
+        // cell's own, which in a lake is its rain less what it evaporates: taken so, a river
+        // flowing into a lake at the patch's edge brought nothing, and the lake, never
+        // spilling, cut the river off).
+        let factor = self.rain_factor();
+        for &(cell, _, inflow) in &self.inflow {
+            let i = cell as usize;
+            let (p, e) = (self.precipitation[i].max(0.) / 1000., evaporation[i]);
+            let land = if e <= 0. { p } else { p - e * (1. - (-p / e).exp()) };
+            if factor[i] > 0. && p > 0. { water[i] += inflow * land / factor[i]; }
+        }
         // What each lake passes to the cell it spills into: water and drainage.
         let mut pending: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
         for &i in flow.stack.iter().rev() {
@@ -1186,6 +1234,10 @@ pub struct Snapshot {
     sand: Vec<f64>,
     #[serde(default)]
     settled: Vec<f64>,
+    /// The rain over the surface as it last was worked out (`Terrain::rain`), which the
+    /// rivers' discharge follows: absent from older snapshots.
+    #[serde(default)]
+    precipitation: Vec<f64>,
     channels: Vec<crate::terrain::channel::Channel>,
     oxbows: Vec<crate::terrain::channel::Oxbow>,
     rivers_found: Option<f64>,
@@ -1209,7 +1261,7 @@ impl Terrain {
             time: self.time, bed: self.bed.clone(), sediment: self.sediment.clone(), lava: self.lava.clone(),
             sediment_flux: self.sediment_flux.clone(), ice: self.ice.clone(), sea: self.sea.clone(),
             drainage: self.drainage.clone(), receiver: self.receiver.clone(), sliding: self.sliding.clone(), exhumed: self.exhumed.clone(), rebound: self.rebound.clone(),
-            displacement: self.displacement, shifted: self.shifted, ground0: self.ground0.clone(), banks: self.banks.clone(), channel: self.channel.clone(), till: self.till.clone(), lava_time: self.lava_time.clone(), lava_aa: self.lava_aa.clone(), sand: self.sand.clone(), settled: self.settled.clone(),
+            displacement: self.displacement, shifted: self.shifted, ground0: self.ground0.clone(), banks: self.banks.clone(), channel: self.channel.clone(), till: self.till.clone(), lava_time: self.lava_time.clone(), lava_aa: self.lava_aa.clone(), sand: self.sand.clone(), settled: self.settled.clone(), precipitation: self.precipitation.clone(),
             channels: self.rivers.channels.clone(), oxbows: self.rivers.oxbows.clone(), rivers_found: self.rivers.found,
         }
     }
@@ -1239,6 +1291,7 @@ impl Terrain {
         self.lava_time = if s.lava_time.len() == self.domain.len() { s.lava_time } else { vec![NO_LAVA; self.domain.len()] };
         self.lava_aa = if s.lava_aa.len() == self.domain.len() { s.lava_aa } else { vec![0.; self.domain.len()] };
         self.settled = s.settled;
+        if s.precipitation.len() == self.domain.len() { self.precipitation = s.precipitation; } else { self.rain(); }
         self.displacement = s.displacement;
         if s.shifted != self.shifted {
             self.shifted = s.shifted;
@@ -1255,7 +1308,7 @@ impl Terrain {
     pub fn run_cached(&mut self, time: f64, cache: &std::path::Path, key: &str) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?} {} {:?}", self.params, key, self.boundary_rate).hash(&mut hasher);
+        format!("{:?} {} {:?} {:?} {:?}", self.params, key, self.boundary_rate, self.inflow, self.inlets).hash(&mut hasher);
         let prefix = format!("landscape-{:016x}-", hasher.finish());
         let _ = std::fs::create_dir_all(cache);
         let mut saved: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache).into_iter().flatten().flatten()

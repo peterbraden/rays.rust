@@ -198,10 +198,18 @@ pub enum Field {
     /// How much of that lava is ʻaʻā, rubble of clinker, rather than pāhoehoe, its smooth,
     /// ropy skin unbroken, 0 to 1.
     Aa,
+    /// Whether the point is over the sea, 1, or not, 0: ground below sea level joined to the
+    /// sea around (`scenery::sea`), and a cell beside it. Ground below sea level that the sea
+    /// can't reach (a basin behind a ridge, the floor of a rift) is not, and holds a lake. An
+    /// `ocean` after the landscape is drawn only there.
+    Sea,
     /// How much of a glacier's surface below the snowline rock debris covers, 0 to 1, as a
     /// full-scale landscape's ground cover draws it (`scenery::Ground::glacier_surface`;
     /// wherever there is ice, read with `ice`); 0 elsewhere.
     Debris,
+    /// How wet the spray of falls keeps the ground, 0 to 1: about a fall's foot, fading with
+    /// distance from where its jet lands (`scenery::Ground::spray`); 0 elsewhere.
+    Spray,
 }
 
 /// The `lava_age` field where no lava has flowed, years.
@@ -238,8 +246,10 @@ impl Field {
             "canopy" => Field::Canopy,
             "lava_age" => Field::LavaAge,
             "aa" => Field::Aa,
+            "sea" => Field::Sea,
             "debris" => Field::Debris,
-            _ => return Err(format!("unknown field \"{}\": sediment, ice, debris, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, rock, bedrock, hardness, playa, till, sand or canopy", s)),
+            "spray" => Field::Spray,
+            _ => return Err(format!("unknown field \"{}\": sediment, ice, debris, lava, lava_age, aa, flow, wetness, convexity, elevation, snowline, treeline, temperature, precipitation, discharge, water_depth, flow_speed, froude, grain, river, channel, water, sea, rock, bedrock, hardness, playa, till, sand, spray or canopy", s)),
         })
     }
 }

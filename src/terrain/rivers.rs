@@ -70,7 +70,13 @@
 //! greatest), meeting the water's edge at the level and rising on to its rim at the bankfull
 //! level, the freeboard above: as wide as the river in flood, its bed bare beside the water at
 //! the mean flow. Beyond the rim the floodplain is flat at that level for `FLOODPLAIN` widths,
-//! and the valley's side rises at `VALLEY_SIDE` to meet the drawn ground. The ground is the
+//! and the valley's side rises at `VALLEY_SIDE` to meet the drawn ground; on steep rivers
+//! and about falls (`Vertex::gorge`), a gorge: no floodplain, its walls rising at
+//! `GORGE_SIDE`. Each course is one swept shape, this cross-section along its long profile, and
+//! a fall is a step in that profile (`Vertex::below`): at its lip the level drops to its foot,
+//! the plunge pool below flat at the foot and deepened under the jet, and the step between is
+//! the fall's face (`Carve::fall_step`), near vertical across the river and curving downstream
+//! beside it into the gorge's walls, the amphitheatre a retreating fall leaves. The ground is the
 //! lower of itself and that surface (`Carve::surface`). The carving is drawn only where the
 //! mesh is fine enough to show it: fully where its spacing is under a quarter of the river's
 //! width, fading out by half (`Carve::weight`), so far away the mask draws the river as before.
@@ -310,7 +316,58 @@ pub fn courses(t: &Terrain, h: &Hydraulics) -> Vec<Course> {
         courses[main].joins.push((end, j));
     }
     courses.sort_by(|a, b| a.area.total_cmp(&b.area));
+    carry_turbidity(&mut courses);
     courses
+}
+
+/// How fast a river's suspended load settles out of it, m/s: fine silt's, about 10 µm across,
+/// by Stokes' law ((ρs - ρ) g d² / 18 μ, 9e-5 m/s). What colours a river is its silt and clay;
+/// sand settles within metres, the silt only where the water is nearly still.
+pub const SETTLING: f64 = 1e-4;
+
+/// The share of the suspended load settling out at Rouse number `rouse` (the settling speed
+/// over von Kármán's 0.4 times the shear velocity): none below about 0.8, where turbulence
+/// keeps it mixed through the depth (wash load), all of it above 2.5, where none of it is held
+/// up (the usual bounds of suspension: García, "Sedimentation Engineering", 2008, ch. 2).
+pub fn settling_share(rouse: f64) -> f64 { smoothstep(0.8, 2.5, rouse) }
+
+/// Carry each course's suspended sediment down it and into the courses it joins (`courses`,
+/// in order of drainage area, so each after the courses arriving in it), as a load
+/// (concentration times discharge) mixed with what joins it and diluted as clear water does:
+/// each node's load at least what arrives from upstream, settling out at `SETTLING` over the
+/// water's depth only where the flow is too slack to hold it (`settling_share`). (A node's own
+/// concentration is its cell's sediment flux over its discharge, and a cell in a lake of the
+/// simulation passes none on, keeping all that reaches it: a river drawn over the filled hollow
+/// of one, or the cells below it, ran clear as glass, the colour of its bed, where the river
+/// arriving was muddy. And settling everywhere at the silt's speed lost it within tens of
+/// kilometres, where a river's turbulence carries it to the sea.)
+pub fn carry_turbidity(courses: &mut [Course]) {
+    // The load (concentration times discharge, g/s) and discharge arriving at each cell.
+    let mut arriving: HashMap<usize, (f64, f64)> = HashMap::new();
+    for c in courses.iter_mut() {
+        let mut load = arriving.get(&c.start).map_or(0., |&(load, _)| load);
+        let joins: HashMap<usize, usize> = c.joins.iter().map(|&(cell, j)| (j, cell)).collect();
+        for j in 0..c.nodes.len() {
+            if j > 0 {
+                let (a, b) = (c.nodes[j - 1], c.nodes[j]);
+                // Settling over the depth as the water runs the step: e^(-w x / (h U)), and
+                // h U is the discharge over the width.
+                let per_width = 0.5 * (a.discharge + b.discharge) / (a.half + b.half).max(1e-3);
+                let shear = (9.81 * 0.5 * (a.depth + b.depth) * 0.5 * (a.slope + b.slope)).max(0.).sqrt();
+                let share = settling_share(SETTLING / (0.4 * shear).max(1e-12));
+                if share > 0. { load *= if per_width > 0. { (-share * SETTLING * dist(a.p, b.p) / per_width).exp() } else { 0. }; }
+            }
+            let n = &mut c.nodes[j];
+            if let Some(&(joined, _)) = joins.get(&j).and_then(|cell| arriving.get(cell)) { load += joined; }
+            load = load.max(n.turbidity * n.discharge);
+            if n.discharge > 0. { n.turbidity = load / n.discharge; }
+        }
+        if let Some(last) = c.nodes.last() {
+            let e = arriving.entry(c.end).or_insert((0., 0.));
+            e.0 += last.turbidity * last.discharge;
+            e.1 += last.discharge;
+        }
+    }
 }
 
 /// Confluences where a tributary arrives higher than this (metres) above the river it joins
@@ -332,34 +389,85 @@ pub struct Fall {
     pub foot: f64,
     /// Where it lands: the point of the river it joins.
     pub landing: Point,
+    /// How far along its course below the lip its plunge pool reaches, metres: the water
+    /// there stands at the foot, past where the jet lands.
+    pub pool: f64,
+    /// The slope of the river arriving at the lip, its drawn levels' over the stretch above it
+    /// (`approach_slope`; the node's own is the simulation's bed's, over the fall itself).
+    pub approach: f64,
     /// The jet's hydraulics (`hydraulics::Jet`).
     pub jet: crate::terrain::hydraulics::Jet,
+    /// The noise its lip's uneven crest is drawn from (`river_water::Crest`), seeded by where
+    /// it is (`Fall::seed`), so the rock of the brink and the water leaving it agree.
+    pub crest: CrestNoise,
+}
+
+/// A fall's crest's noise (`Fall::crest`).
+#[derive(Clone)]
+pub struct CrestNoise(pub crate::noise::PerlinNoise);
+
+impl std::fmt::Debug for CrestNoise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "CrestNoise") }
+}
+
+impl CrestNoise {
+    /// For a fall seeded `seed`: the noise `procedural::waterfall::Waterfall::new` draws its
+    /// water from for that seed.
+    pub fn new(seed: u64) -> CrestNoise { CrestNoise(crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11))) }
+}
+
+/// A fall's seed from where its lip is, patch point `p`.
+fn fall_seed(p: Point) -> u64 {
+    crate::sobol::hash(crate::sobol::hash(0xfa115eed, p[0].to_bits()), p[1].to_bits())
 }
 
 /// How a fall's jet widens as it falls: its half width grows by this much a metre of fall (a
 /// model choice of the order of the spread Ervine and Falvey measured in turbulent jets).
 pub const SPREAD: f64 = 0.04;
 
+/// The slope of a plunge pool's sides, rise over run: the angle of repose of loose gravel,
+/// about 32° (Carrigy 1970 gives 30-35° for natural sands and gravels), at which the scoured
+/// bed slumps back into the hole.
+const REPOSE: f64 = 0.62;
+
 impl Fall {
+    /// How deep the jet scours its plunge pool below the water's surface, metres: Veronese's
+    /// (1937) equilibrium scour of a plunging jet, d = 1.9 H^0.225 q^0.54 for a fall of H
+    /// metres carrying q m²/s per metre of its width, as dam engineers still use it (Mason
+    /// and Arumugam 1985 compare it with prototype scour); never shallower than the river.
+    pub fn scour_depth(&self) -> f64 {
+        (1.9 * (self.top - self.foot).max(0.).powf(0.225) * self.jet.q.max(0.).powf(0.54)).max(1.5 * self.node.depth)
+    }
+
+    /// How far its plunge pool is scoured below the river's own bed under the jet, metres
+    /// (`scour_depth` less the river's depth).
+    pub fn scour(&self) -> f64 { self.scour_depth() - 1.5 * self.node.depth }
+
+    /// The plunge pool's half width: the jet's own where it lands (`SPREAD`), and beyond it the
+    /// hole's sides rising from its floor to the water's edge at the angle of repose
+    /// (`REPOSE`), so a fall stands in a bowl wider than itself, as the jet scours it and the
+    /// fall's retreat undercuts the walls beside it. Never narrower than the river.
+    pub fn bowl(&self) -> f64 {
+        let landing = self.jet.width / 2. + SPREAD * (self.top - self.foot);
+        (landing + self.scour_depth() / REPOSE).max(self.node.half)
+    }
+
     /// The point `x` metres out from the lip along the jet and `y` across it (patch
     /// coordinates).
+    /// Its seed, for drawing its water (`procedural::waterfall::Waterfall::new`): from where
+    /// it is.
+    pub fn seed(&self) -> u64 { fall_seed(self.node.p) }
+
+    /// How high its lip's crest stands at `y` across it (as `point` measures), metres about
+    /// its mean (`river_water::Crest::height`).
+    pub fn crest_height(&self, y: f64) -> f64 {
+        use crate::terrain::river_water::{Crest, LIP_RELIEF, LIP_SCALE};
+        Crest { relief: LIP_RELIEF, scale: LIP_SCALE, head: 1., mean: 1., flip: 1., spread: None }.height(&self.crest.0, y)
+    }
+
     pub fn point(&self, x: f64, y: f64) -> Point {
         let (a, n) = (self.along, [-self.along[1], self.along[0]]);
         [self.node.p[0] + a[0] * x + n[0] * y, self.node.p[1] + a[1] * x + n[1] * y]
-    }
-
-    /// The alcove the fall drops into, cut into the ground below its lip: past the lip, as far
-    /// as the river it lands in, widening from the stream's width, its floor the pool at the
-    /// foot. The surface there and its half width at `q`; None outside it.
-    pub fn alcove(&self, q: Point) -> Option<(f64, f64)> {
-        let d = [q[0] - self.node.p[0], q[1] - self.node.p[1]];
-        let x = d[0] * self.along[0] + d[1] * self.along[1];
-        let y = (d[1] * self.along[0] - d[0] * self.along[1]).abs();
-        let reach = dist(self.node.p, self.landing) + 2.;
-        let half = 1.5 * self.node.half + 2. + 0.3 * x.max(0.);
-        if x <= 0. || x > reach || y > half { return None; }
-        // A pool a little below the river it joins, under where the jet lands.
-        Some((self.foot - 0.5, half))
     }
 
     /// The jet as a curtain of triangles: rows down its trajectory from the lip to the foot,
@@ -391,6 +499,56 @@ impl Fall {
     }
 }
 
+/// How far a fall's face's blocks stand out or are set back, from the most to the least, in
+/// the run of a bed (its thickness over the face's slope), and how far apart its joints are,
+/// in beds (model choices: rock breaks along joints about as far apart as its beds are thick,
+/// and its blocks fall from the face one by one, so it stands in blocks of their size, not a
+/// smooth wall; a joint's face then drops a bed or two, within the face's own height).
+const JOINT_SETBACK: f64 = 1.6;
+const JOINT_SPACING: f64 = 1.5;
+
+/// The block of a face's jointed rock that `q` (patch coordinates) is in, as a number in 0 to 1:
+/// Voronoi cells about points jittered on a grid `size` metres across, so the joints run every
+/// way; blended across a joint over a twentieth of the cell, so the ground stays continuous,
+/// and over at least `blur` metres either side of it: two of the spacings of the mesh drawing
+/// it (`Carve::carved`). (Blended over a fifth of a metre, a joint was a step a couple of
+/// metres high within one cell of the mesh about it, which drew it as a comb of teeth a cell
+/// wide wherever the joint ran across the grid.)
+fn joint_blocks(q: Point, size: f64, blur: f64) -> f64 {
+    let (u, v) = (q[0] / size, q[1] / size);
+    let (iu, iv) = (u.floor() as i64, v.floor() as i64);
+    let (mut f1, mut f2, mut id1, mut id2) = (f64::MAX, f64::MAX, 0., 0.);
+    for du in -1..=1 {
+        for dv in -1..=1 {
+            let (cu, cv) = ((iu + du) as u32, (iv + dv) as u32);
+            let h = |s: u32| crate::noise::worley_hash(cu, cv, s, 0x101e);
+            let d = (iu as f64 + du as f64 + h(0) - u).hypot(iv as f64 + dv as f64 + h(1) - v);
+            if d < f1 { (f2, id2, f1, id1) = (f1, id1, d, h(2)); } else if d < f2 { (f2, id2) = (d, h(2)); }
+        }
+    }
+    // (f2 - f1 is about twice the distance from the joint, in cells.)
+    let w = 0.5 * smoothstep(0., (0.05f64).max(2. * blur / size), f2 - f1);
+    (0.5 + w) * id1 + (0.5 - w) * id2
+}
+
+/// Noise in [-1, 1] at `q` (patch coordinates) on features about `scale` metres across, for
+/// the ragged faces of falls (`Carve::fall_surface`).
+fn face_noise(q: Point, scale: f64) -> f64 {
+    static NOISE: std::sync::OnceLock<crate::noise::PerlinNoise> = std::sync::OnceLock::new();
+    let n = NOISE.get_or_init(|| crate::noise::PerlinNoise::shuffled(0xa1c0));
+    2. * n.fbm(q[0] / scale, q[1] / scale, 0.5, 3, 0.5, 2.) - 1.
+}
+
+/// The slope of a course arriving at its node `lip`, from its `levels` at distances `along` it:
+/// over the stretch above the lip some widths long (twenty, and at least 30 m: the reach that
+/// sets the flow arriving), not less than a gentle river's.
+fn approach_slope(along: &[f64], levels: &[f64], lip: usize, half: f64) -> f64 {
+    let reach = (40. * half).max(30.);
+    let from = (0..lip).rev().find(|&j| along[lip] - along[j] >= reach).unwrap_or(0);
+    if from == lip { return 1e-3; }
+    ((levels[from] - levels[lip]) / (along[lip] - along[from]).max(1e-6)).max(1e-4)
+}
+
 /// Slopes steeper than this are bedrock steps: Montgomery and Buffington's steepest alluvial
 /// channels, cascades, reach about 0.3.
 pub const STEP: f64 = 0.3;
@@ -398,11 +556,12 @@ pub const STEP: f64 = 0.3;
 pub const TRICKLE: f64 = 0.1;
 
 /// The falls on course `k` (`c`, its `levels` and `kind`): each run of the river steeper than
-/// `STEP` drops what a cascade can't hold at its head, a fall of height Δ - `STEP` L for a run
-/// that drops Δ over L, and runs on below as a cascade at `STEP` to the run's foot, in a gorge
-/// that tapers out (the gorge a waterfall leaves as it retreats). Its levels are lowered to match. At the
-/// simulation's resolution a hanging valley's step is such a run over the tributary's last
-/// cell.
+/// `STEP` drops what a cascade can't hold at its head into a plunge pool, flat at the foot as
+/// far as the jet lands and a little beyond (`Fall::pool`), and runs on below as a cascade at
+/// `STEP` to the run's foot: a fall of height Δ - `STEP` (L - pool) for a run that drops Δ over
+/// L. Its levels are set to match (the cascade in a gorge, `Carve`; the gorge a waterfall
+/// leaves as it retreats). At the simulation's resolution a hanging valley's step is such a run
+/// over the tributary's last cell.
 fn knickpoints(k: usize, c: &Course, levels: &mut [f64], kind: &[Kind]) -> Vec<Fall> {
     let n = c.nodes.len();
     let mut along = vec![0.; n];
@@ -418,20 +577,33 @@ fn knickpoints(k: usize, c: &Course, levels: &mut [f64], kind: &[Kind]) -> Vec<F
         while i + 1 < n && steep(i) { i += 1; }
         let (top, bottom) = (levels[start], levels[i]);
         let length = along[i] - along[start];
-        let height = (top - bottom) - STEP * length;
         let node = c.nodes[start];
-        if height >= FALL && start > 0 && node.discharge >= TRICKLE {
-            for j in start + 1..=i {
-                levels[j] = levels[j].min(top - height - STEP * (along[j] - along[start]));
-            }
-            let prev = c.nodes[start - 1].p;
-            let (dx, dz) = (node.p[0] - prev[0], node.p[1] - prev[1]);
-            let len = dx.hypot(dz).max(1e-9);
+        if (top - bottom) - STEP * length < FALL || start == 0 || node.discharge < TRICKLE { continue; }
+        // The pool's length depends on how far the jet carries, which depends on the height,
+        // which the pool takes from the cascade: twice round.
+        let mut pool = 0.;
+        for _ in 0..3 {
+            let height = (top - bottom) - STEP * (length - pool).max(0.);
             let jet = crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, height);
-            let out_to = jet.speed * jet.time_to(height) + 3. + node.half;
-            let landing = [node.p[0] + dx / len * out_to, node.p[1] + dz / len * out_to];
-            out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot: top - height, landing, jet });
+            pool = jet.speed * jet.time_to(height) + 3. + 3. * node.half;
         }
+        let height = (top - bottom) - STEP * (length - pool).max(0.);
+        let foot = top - height;
+        for j in start + 1..n {
+            let x = along[j] - along[start];
+            if j > i && x > pool { break; }
+            levels[j] = if x <= pool && j <= i { foot } else { levels[j].min(foot - STEP * (x - pool).max(0.)) };
+        }
+        // Never rising downstream past the pool.
+        for j in start + 2..n { levels[j] = levels[j].min(levels[j - 1]); }
+        let prev = c.nodes[start - 1].p;
+        let (dx, dz) = (node.p[0] - prev[0], node.p[1] - prev[1]);
+        let len = dx.hypot(dz).max(1e-9);
+        let jet = crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, height);
+        let out_to = jet.speed * jet.time_to(height) + 3. + node.half;
+        let landing = [node.p[0] + dx / len * out_to, node.p[1] + dz / len * out_to];
+        let approach = approach_slope(&along, levels, start, node.half);
+        out.push(Fall { course: k, lip: start, node, along: [dx / len, dz / len], top, foot, landing, pool, approach, jet, crest: CrestNoise::new(fall_seed(node.p)) });
     }
     out
 }
@@ -442,8 +614,9 @@ pub type Sheet = (Vec<(Point, f64, f64)>, Vec<[usize; 3]>);
 /// The waterfalls and rapids where courses join: each tributary that arrives above the level
 /// of the river it joins (`levels` takes the lower of the two from there on) either runs down
 /// to it over its last stretch (rapids, a drop under `FALL`) or leaves its channel at a lip on
-/// the main river's bank and falls (a hanging valley's waterfall). `levels` are ramped for the
-/// rapids; the stretch beyond a lip is marked `Falling`.
+/// the main river's bank and falls (a hanging valley's waterfall) into an inlet of the main
+/// river, its pool, at the main river's level. `levels` are ramped for the rapids and set to
+/// the foot past a lip.
 pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]) -> Vec<Fall> {
     let start_of: HashMap<usize, usize> = courses.iter().enumerate().map(|(k, c)| (c.start, k)).collect();
     let mut joined: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -475,29 +648,76 @@ pub fn falls(courses: &[Course], levels: &mut [Vec<f64>], kind: &mut [Vec<Kind>]
             }
             continue;
         }
-        // A fall: the lip stands on the main river's bank, a little back from its water.
-        let setback = courses[d].nodes[j].half + (0.05 * drop).clamp(2., 30.);
-        let Some(lip) = (0..n).rev().find(|&i| back[i] >= setback) else { continue };
+        // A fall: the lip stands where the main river's valley side (`Carve::profile`) rises
+        // to the tributary's level, beyond its channel and floodplain (nearer, the main
+        // river's carving cut the lip away, and the tributary ran down its valley side); the
+        // stretch between is the fall's pool, an inlet of the main river.
+        let main = courses[d].nodes[j];
+        // How far each node is from the main river's course, across its valley (not back
+        // along the tributary: one running beside the main river for a while, within its
+        // floodplain, kept the plain's level there, its water standing metres over the
+        // floodplain the main river carved, and its fall hung in the air).
+        // The main river is the course leaving the junction and, above it, the other courses
+        // arriving there (a course runs between junctions): a tributary beside the main river
+        // upstream of their junction is in that river's valley, however far it is from the
+        // stretch below.
+        let mains: Vec<&Course> = courses.iter().enumerate()
+            .filter(|&(m, o)| m == d || (m != k && o.end == c.end))
+            .map(|(_, o)| o).collect();
+        let across: Vec<f64> = c.nodes.iter().map(|n| mains.iter().flat_map(|o| {
+            let m = &o.nodes;
+            (0..m.len().max(2) - 1).map(move |i| nearest_on(m[i].p, m[(i + 1).min(m.len() - 1)].p, n.p).1)
+        }).fold(f64::INFINITY, f64::min)).collect();
+        let plain = main.half * (1. + 2. * FLOODPLAIN) + 2.;
+        let setback = plain + (drop - main.freeboard).max(0.) / VALLEY_SIDE;
+        // A tributary hanging so high over a broad valley that its lip would stand far up the
+        // valley's side comes down that side instead, as steep rapids: its levels the side's,
+        // from the floodplain's edge up to where they meet its own. (As a fall, its pool, an
+        // inlet at the main river's level, was a slot kilometres long and hundreds of metres
+        // deep up the tributary, and the falls already found along it hung in the air.)
+        // (And one that never leaves the main valley far enough for a fall.)
+        let lip = (0..n).rev().find(|&i| back[i] >= setback && across[i] >= setback);
+        let Some(lip) = lip.filter(|_| setback <= plain + HANGING) else {
+            for i in 0..n {
+                let side = foot + main.freeboard + (across[i].min(back[i]) - plain).max(0.) * VALLEY_SIDE;
+                levels[k][i] = levels[k][i].min(side);
+            }
+            continue;
+        };
         // The lip and the stretch beyond it are river, not lake (whose levels mean nothing).
         if kind[k][lip..].iter().any(|&x| x != Kind::River) || levels[k][lip] - foot < FALL { continue; }
-        for x in kind[k].iter_mut().skip(lip + 1) { *x = Kind::Falling; }
+        for l in levels[k].iter_mut().skip(lip + 1) { *l = foot; }
         let node = c.nodes[lip];
         let prev = c.nodes[lip.saturating_sub(1)].p;
         let (dx, dz) = (node.p[0] - prev[0], node.p[1] - prev[1]);
         let len = dx.hypot(dz).max(1e-9);
         let top = levels[k][lip];
         out.push(Fall {
-            course: k, lip, node, along: [dx / len, dz / len], top, foot, landing,
+            course: k, lip, node, along: [dx / len, dz / len], top, foot, landing, pool: back[lip],
+            approach: approach_slope(&back.iter().map(|b| back[0] - b).collect::<Vec<_>>(), &levels[k], lip, node.half),
             jet: crate::terrain::hydraulics::Jet::new(node.discharge, 2. * node.half, top - foot),
+            crest: CrestNoise::new(fall_seed(node.p)),
         });
     }
+    // Only the falls whose lips still stand at their tops: a confluence's pool or a
+    // tributary's descent of the valley side lowers the levels along a stretch, and falls
+    // found there before no longer are.
+    out.retain(|f| (levels[f.course][f.lip] - f.top).abs() < 1e-6);
     out
 }
 
+/// How far up a main valley's side a confluence's fall's lip may stand beyond the floodplain,
+/// metres (a model choice): farther, the tributary runs down the valley's side.
+const HANGING: f64 = 100.;
+
 /// A river vertex with its level, and how far below the drawn ground that is; or in a lake.
-/// With how far it is along its course, metres.
+/// With how far it is along its course, metres, and how many pool-riffle sequences
+/// (`river_water::RIFFLE_SPACING` widths each) down it; the level just below it (`level` but at
+/// a fall's lip, where it is the fall's foot: the step in the course's long profile); and how
+/// much of a gorge its valley is, 0 to 1 (`Carve::new`); and how far its banks' wander has
+/// run (`Segment::at`), in its stretches (`BANK_LENGTH` widths) down the course.
 #[derive(Clone, Copy, Debug)]
-struct Vertex { node: Node, level: f64, cut: f64, kind: Kind, along: f64 }
+struct Vertex { node: Node, level: f64, below: f64, cut: f64, kind: Kind, along: f64, riffles: f64, gorge: f64, wander: f64 }
 
 /// What a stretch of a course is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,8 +725,6 @@ pub enum Kind {
     River,
     /// In a basin the water would fill (`lakes`): drawn by the mask, not carved.
     Lake,
-    /// Beyond a waterfall's lip (`falls`), where the water is in the air.
-    Falling,
 }
 
 /// The level at which water arrives at each junction cell, metres: the lowest of the courses
@@ -575,24 +793,79 @@ const FLOODPLAIN: f64 = 3.;
 /// Beyond the floodplain, the ground rises back to the drawn ground at this slope (rise over
 /// run): the valley's side, or a terrace's scarp.
 const VALLEY_SIDE: f64 = 0.5;
+/// A gorge's walls' slope (rise over run; `Segment::gorge`).
+const GORGE_SIDE: f64 = 2.;
 /// The water's surface reaches this much beyond its edge, as a fraction of the half width and
 /// in metres, to tuck under the banks: enough that its straight edges between nodes stay under
 /// the banks round a bend (the channel's bed rises beyond the edge, so it is hidden there).
 const TUCK: (f64, f64) = (0.15, 2.);
+/// How much a river's width wanders about the hydraulics' (`Segment::at`): a share of it times
+/// a noise of deviation about 0.16 (so a tenth either way, a quarter at most), over stretches
+/// `BANK_LENGTH` widths long (model choices: a channel narrows and widens along its course at
+/// bedrock, bars and bends, over a few widths, about the width its discharge sets).
+const BANK_WANDER: f64 = 0.6;
+const BANK_LENGTH: f64 = 3.;
+/// The most the wander widens or narrows it, as a factor (for the water's strip, `ribbon`).
+const BANK_MOST: f64 = 1. + 0.5 * BANK_WANDER;
 /// The banks are sampled this far out (fraction of the half width, and metres).
 const BANK_SAMPLE: (f64, f64) = (0.15, 1.);
 
 /// A segment of a levelled river.
 #[derive(Clone, Copy, Debug)]
-struct Segment { a: Vertex, b: Vertex, course: u32 }
+struct Segment { a: Vertex, b: Vertex, course: u32, pool: Option<Pool>, banks: f64 }
+
+/// A fall's plunge pool, for the segments below its lip that it widens (`Fall::pool_half`):
+/// the lip's distance along the course, the pool's length and the bowl's half width.
+#[derive(Clone, Copy, Debug)]
+struct Pool { lip: f64, length: f64, bowl: f64 }
 
 impl Segment {
     fn river(&self) -> bool { self.a.kind == Kind::River && self.b.kind == Kind::River }
 
-    /// The river's half width, level and greatest depth at fraction `t` along.
+    /// The river's half width, level and greatest depth at fraction `t` along: from the level
+    /// below its first vertex (the foot, if that is a fall's lip) to its second's.
+    /// In a fall's plunge pool, as wide as its bowl (`Fall::pool_half`).
     fn at(&self, t: f64) -> (f64, f64, f64) {
         let l = |x: f64, y: f64| x + (y - x) * t;
-        (l(self.a.node.half, self.b.node.half), l(self.a.level, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+        let mut half = l(self.a.node.half, self.b.node.half);
+        // Its banks wandering about the hydraulics' width (`BANK_WANDER`), over stretches
+        // counted width by width down the course (`Vertex::wander`). (Read at metres along
+        // over the width here, and the course's offset over it too, the noise swept through
+        // whole stretches as the width changed by centimetres, far down a course: the banks
+        // jumped by metres between points half a metre apart, a comb of fins along them.)
+        if self.banks > 0. {
+            let most = 0.5 * self.banks;
+            half *= 1. + (self.banks * face_noise([l(self.a.wander, self.b.wander), 7.919 * self.course as f64], 1.)).clamp(-most, most);
+        }
+        (self.in_pool(t, half), l(self.a.below, self.b.level), 1.5 * l(self.a.node.depth, self.b.node.depth))
+    }
+
+    /// The half width `half` at fraction `t` along, widened in a fall's plunge pool to its bowl.
+    fn in_pool(&self, t: f64, half: f64) -> f64 {
+        let Some(p) = self.pool else { return half };
+        let x = self.a.along + (self.b.along - self.a.along) * t - p.lip;
+        if !(0. ..=p.length).contains(&x) { return half; }
+        half.max(half + (p.bowl - half) * (1. - smoothstep(0.5 * p.length, p.length, x)))
+    }
+
+    /// The half width the valley floor is laid out from at fraction `t` along: the hydraulics',
+    /// as `at` but for the banks' wander, which moves the channel's banks, not the valley's
+    /// walls. (Laid out from the wandering banks, the valley's side, tens of metres out, swung
+    /// in and out by the floodplain's width with each wander of the bank nearest, and from a
+    /// little way off, where the nearest point sweeps quickly along the bank, it stood in lumps
+    /// metres high a few metres apart.)
+    fn floor_half(&self, t: f64) -> f64 {
+        self.in_pool(t, self.a.node.half + (self.b.node.half - self.a.node.half) * t)
+    }
+
+    /// How much of a gorge the valley is at fraction `t` along, 0 to 1 (`Vertex::gorge`).
+    fn gorge(&self, t: f64) -> f64 { self.a.gorge + (self.b.gorge - self.a.gorge) * t }
+
+    /// The floodplain's width either side of the channel's rim, and the slope of the valley's
+    /// side beyond it (rise over run), for a gorge as much as `gorge`.
+    fn valley(&self, t: f64, gorge: f64) -> (f64, f64) {
+        let half = self.a.node.half + (self.b.node.half - self.a.node.half) * t;
+        ((1. - gorge) * FLOODPLAIN * 2. * half, VALLEY_SIDE + gorge * (GORGE_SIDE - VALLEY_SIDE))
     }
 
     /// How high the banks stand over the water at fraction `t` along: to the bankfull level.
@@ -612,7 +885,8 @@ impl Segment {
             let rim = (v.node.half * (1. + BANK_SAMPLE.0) + BANK_SAMPLE.1) * (1. + v.node.freeboard / (1.5 * v.node.depth).max(1e-3)).sqrt();
             rim + FLOODPLAIN * 2. * v.node.half + (v.cut + 2.) / VALLEY_SIDE
         };
-        s(&self.a).max(s(&self.b))
+        let pool = self.pool.map_or(0., |p| 1.5 * (p.bowl - self.a.node.half.min(self.b.node.half)).max(0.));
+        s(&self.a).max(s(&self.b)) * BANK_MOST + pool
     }
 }
 
@@ -627,45 +901,119 @@ pub struct Carve {
     pub falls: Vec<Fall>,
 }
 
+/// How steep a fall's face is overall (rise over run); it stands in beds, near vertical risers
+/// and ledges between them (`Carve::fall_step`), so its risers are some seven times this.
+const FACE: f64 = 2.;
+/// How far a valley's slope is averaged over, metres at least and in widths of the river,
+/// to decide how much of a gorge it is (`Vertex::gorge`).
+const GORGE_WINDOW: (f64, f64) = (10., 2.);
+
 impl Carve {
     /// `levels`, the drawn `ground` and what each stretch is (`kind`), at each course's nodes;
     /// and the course's `falls`.
     pub fn new(courses: &[Course], levels: &[Vec<f64>], ground: &[Vec<f64>], kind: &[Vec<Kind>], falls: Vec<Fall>) -> Carve {
-        let courses: Vec<Vec<Vertex>> = courses.iter().zip(levels).zip(ground).zip(kind)
+        let mut courses: Vec<Vec<Vertex>> = courses.iter().zip(levels).zip(ground).zip(kind)
             .map(|(((c, l), g), k)| {
-                let mut along = 0.;
+                let (mut along, mut riffles, mut wander) = (0., 0., 0.);
                 c.nodes.iter().enumerate().zip(l).zip(g).zip(k).map(|((((j, &node), &level), &g), &kind)| {
-                    if j > 0 { along += dist(c.nodes[j - 1].p, node.p); }
-                    Vertex { node, level, cut: if kind == Kind::River { (g - level).max(0.) } else { 0. }, kind, along }
+                    if j > 0 {
+                        let (step, last) = (dist(c.nodes[j - 1].p, node.p), &c.nodes[j - 1]);
+                        along += step;
+                        // Counted width by width, so the rhythm keeps its spacing where the
+                        // river widens (metres along over the width here would jump by
+                        // sequences between neighbouring points far down a course).
+                        riffles += step / crate::terrain::river_water::riffle_spacing(last.half + node.half);
+                        // Likewise the banks' wander, so its stretches stay a few widths long.
+                        wander += step / (BANK_LENGTH * (last.half + node.half)).max(1e-6);
+                    }
+                    let cut = if kind == Kind::River { (g - level).max(0.) } else { 0. };
+                    Vertex { node, level, below: level, cut, kind, along, riffles, gorge: 0., wander }
                 }).collect()
             }).collect();
+        for f in &falls { courses[f.course][f.lip].below = f.foot; }
+        // How much of a gorge each valley is, by the river's slope about it, the falls' steps
+        // left out: none on a gentle river, whole on a cascade (a model choice: from 2% to
+        // 10%). A steep river cuts down through rock, between steep walls, with no floodplain.
+        // Averaged along the course (a segment's own slope stepped from one to the next, and
+        // with it the valley's walls), and whole about a fall, whose gorge it has cut as it
+        // retreated.
+        for (k, c) in courses.iter_mut().enumerate() {
+            let n = c.len();
+            // The drop, falls left out, from the start to each vertex.
+            let mut fallen = vec![0.; n];
+            for j in 1..n { fallen[j] = fallen[j - 1] + (c[j - 1].below - c[j].level).max(0.); }
+            let gorges: Vec<f64> = (0..n).map(|j| {
+                let w = GORGE_WINDOW.0.max(GORGE_WINDOW.1 * 2. * c[j].node.half);
+                let lo = c[..j].iter().rposition(|v| v.along <= c[j].along - w / 2.).unwrap_or(0);
+                let hi = c[j..].iter().position(|v| v.along >= c[j].along + w / 2.).map_or(n - 1, |i| i + j);
+                let run = (c[hi].along - c[lo].along).max(1e-6);
+                let mut g = if hi > lo { smoothstep(0.02, 0.1, (fallen[hi] - fallen[lo]) / run) } else { 0. };
+                for f in falls.iter().filter(|f| f.course == k) {
+                    let (x, margin) = (c[j].along - c[f.lip].along, 2. * f.node.half + 5.);
+                    if x >= -margin && x <= f.pool + margin { g = 1.; }
+                }
+                g
+            }).collect();
+            for (v, g) in c.iter_mut().zip(gorges) { v.gorge = g; }
+        }
         // Lakes are drawn as before (the mask; step 8 of the plan), so neither carved nor
-        // given a surface; nor is water in the air.
+        // given a surface.
         let segments: Vec<Segment> = courses.iter()
-            .enumerate().flat_map(|(k, c)| c.windows(2).filter(|w| w[0].kind != Kind::Falling && w[1].kind != Kind::Falling).map(move |w| Segment { a: w[0], b: w[1], course: k as u32 })).collect();
+            .enumerate().flat_map(|(k, c)| {
+                let falls = &falls;
+                c.windows(2).map(move |w| {
+                    // A segment below a fall's lip, within its pool.
+                    let pool = falls.iter().filter(|f| f.course == k).find_map(|f| {
+                        let lip = c[f.lip].along;
+                        (w[1].along > lip && w[0].along < lip + f.pool).then(|| Pool { lip, length: f.pool, bowl: f.bowl() })
+                    });
+                    Segment { a: w[0], b: w[1], course: k as u32, pool, banks: BANK_WANDER }
+                })
+            })
+            .collect();
         let mut reaches: Vec<f64> = segments.iter().filter(|s| s.river()).map(|s| s.reach()).collect();
         reaches.sort_by(|a, b| a.total_cmp(b));
         let cell = reaches.get(reaches.len() / 2).map_or(32., |r| (2. * r).clamp(32., 1024.));
         let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
         for (k, s) in segments.iter().enumerate() {
-            {
-                let (w, r) = ([s.a, s.b], s.reach());
-                let (lo, hi) = (
-                    [w[0].node.p[0].min(w[1].node.p[0]) - r, w[0].node.p[1].min(w[1].node.p[1]) - r],
-                    [w[0].node.p[0].max(w[1].node.p[0]) + r, w[0].node.p[1].max(w[1].node.p[1]) + r]);
-                for gx in (lo[0] / cell).floor() as i64..=(hi[0] / cell).floor() as i64 {
-                    for gz in (lo[1] / cell).floor() as i64..=(hi[1] / cell).floor() as i64 {
-                        grid.entry((gx, gz)).or_default().push(k as u32);
-                    }
+            let (w, r) = ([s.a, s.b], s.reach());
+            let (lo, hi) = (
+                [w[0].node.p[0].min(w[1].node.p[0]) - r, w[0].node.p[1].min(w[1].node.p[1]) - r],
+                [w[0].node.p[0].max(w[1].node.p[0]) + r, w[0].node.p[1].max(w[1].node.p[1]) + r]);
+            for gx in (lo[0] / cell).floor() as i64..=(hi[0] / cell).floor() as i64 {
+                for gz in (lo[1] / cell).floor() as i64..=(hi[1] / cell).floor() as i64 {
+                    grid.entry((gx, gz)).or_default().push(k as u32);
                 }
             }
         }
         Carve { courses, segments, grid, cell, falls }
     }
 
+    /// With its rivers' banks wandering `banks` times a noise about their width (`BANK_WANDER`;
+    /// 0 for the hydraulics' width alone).
+    pub fn with_banks(mut self, banks: f64) -> Carve {
+        for s in &mut self.segments { s.banks = banks; }
+        self
+    }
+
     /// The river segments that may reach `q` (not lakes').
     fn near(&self, q: Point) -> impl Iterator<Item = &Segment> {
         self.near_any(q).filter(|s| s.river())
+    }
+
+    /// Each course's segment nearest `q` (within `near`), with where on it `q` is nearest
+    /// (`nearest_on`: the fraction along and the distance). What a course is at `q` is its
+    /// nearest segment's: the least of every segment's (the distance beyond the rim, for one)
+    /// took the segments' ends' too, each segment's own width carried past its end, so the
+    /// edges scalloped, one scallop a segment, where the river widens along them (a fall's
+    /// pool), and the grass beside its banks came down to the water in a sawtooth.
+    fn nearest_each(&self, q: Point) -> impl Iterator<Item = (&Segment, f64, f64)> {
+        let mut nearest: BTreeMap<u32, (&Segment, f64, f64)> = BTreeMap::new();
+        for s in self.near(q) {
+            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+            if nearest.get(&s.course).is_none_or(|n| r < n.2) { nearest.insert(s.course, (s, t, r)); }
+        }
+        nearest.into_values()
     }
 
     fn near_any(&self, q: Point) -> impl Iterator<Item = &Segment> {
@@ -678,22 +1026,21 @@ impl Carve {
     pub fn edge(&self, q: Point) -> Option<f64> { self.nearest_bed(q).map(|b| b.0) }
 
     /// The river channel `q` is in or nearest: its level, half width (the water's), its bed's
-    /// median grain, and how far `q` is beyond its rim (negative inside the channel: its bed,
-    /// under the water or bare beside it), metres. None beyond the carving's reach.
-    pub fn channel(&self, q: Point) -> Option<(f64, f64, f64, f64)> {
-        self.near(q).filter_map(|s| {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+    /// median grain, how far `q` is beyond its rim (negative inside the channel: its bed,
+    /// under the water or bare beside it) and its bankfull level (the rim's), metres. None
+    /// beyond the carving's reach.
+    pub fn channel(&self, q: Point) -> Option<(f64, f64, f64, f64, f64)> {
+        self.nearest_each(q).filter_map(|(s, t, r)| {
             if r > s.reach() { return None; }
             let (half, level, deepest) = s.at(t);
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
-            Some((level, half, grain, r - s.rim(t, half, deepest)))
+            Some((level, half, grain, r - s.rim(t, half, deepest), level + s.freeboard(t)))
         }).min_by(|a, b| a.3.total_cmp(&b.3))
     }
 
     /// As `edge`, with the median grain of that river's bed there, metres.
     pub fn nearest_bed(&self, q: Point) -> Option<(f64, f64)> {
-        self.near(q).filter_map(|s| {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+        self.nearest_each(q).filter_map(|(s, t, r)| {
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
             (r <= s.reach()).then(|| ((r - s.at(t).0).max(0.), grain))
         }).min_by(|a, b| a.0.total_cmp(&b.0))
@@ -706,35 +1053,144 @@ impl Carve {
     /// As `surface`, the channel at least `least` metres deep at its centre and `widen` metres
     /// wider each side, its bank's toe that far out.
     fn surface_deeper(&self, q: Point, least: f64, widen: f64) -> Option<(f64, f64)> {
+        self.surface_and_face(q, least, widen).map(|(h, half, _)| (h, half))
+    }
+
+    /// How much `q` is on the face of a fall or the walls of the gorge it cut as it retreated
+    /// (`fall_step`), 0 to 1: fresh rock, which the river and its spray strip, too steep for a
+    /// soil (the simulation's slopes, at its cells, know nothing of it).
+    pub fn fall_face(&self, q: Point) -> f64 {
+        self.surface_and_face(q, 0., 0.).map_or(0., |(_, _, face)| face)
+    }
+
+    /// As `surface_deeper`, with how much of the surface there is a fall's face (`fall_face`).
+    fn surface_and_face(&self, q: Point, least: f64, widen: f64) -> Option<(f64, f64, f64)> {
         // Each course's channel from its segment nearest `q` (the lowest of every segment's
         // would scallop the inside of each bend, one scallop a segment, which showed as a row
         // of bank above the water); the lowest of the courses' (where they meet).
-        let mut nearest: BTreeMap<u32, (f64, f64, f64)> = BTreeMap::new();
+        let mut nearest: BTreeMap<u32, (f64, f64, f64, f64)> = BTreeMap::new();
         for s in self.near(q) {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             if r > s.reach() || nearest.get(&s.course).is_some_and(|n| n.0 <= r) { continue; }
             let (half, level, deepest) = s.at(t);
-            let deepest = deepest.max(least);
-            let wide = half + widen.min(TUCK.0 * half + 0.5 * TUCK.1);
-            // The channel the hydraulics have (`hydraulics::parabola`): a parabola as deep as
-            // the water at its centre plus the freeboard, through the water's edge, so as wide
-            // as the river in flood, its bed above the water bare beside it; the floodplain at
-            // its rim, flat at the bankfull level; and the valley's side rising beyond it.
-            let freeboard = s.freeboard(t);
-            let rim = s.rim(t, wide, deepest);
-            let plain = rim + FLOODPLAIN * 2. * half;
-            let h = if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
-                else { level + freeboard + (r - plain).max(0.) * VALLEY_SIDE };
-            nearest.insert(s.course, (r, h, half));
+            let mut h = Carve::profile(s, t, r, (half, level, deepest), least, widen);
+            let mut face: f64 = 0.;
+            for f in self.falls.iter().filter(|f| f.course == s.course as usize) {
+                if let Some((x, on)) = self.fall_step(f, s, (t, r), q, (least, widen), h) { h = x; face = face.max(on); }
+            }
+            nearest.insert(s.course, (r, h, half, face));
         }
-        let mut best: Option<(f64, f64)> = None;
-        for &(_, h, half) in nearest.values() {
-            if best.is_none_or(|(b, _)| h < b) { best = Some((h, half)); }
-        }
-        for f in &self.falls {
-            if let Some((h, half)) = f.alcove(q) && best.is_none_or(|(b, _)| h < b) { best = Some((h, half)); }
-        }
-        best
+        nearest.into_values().map(|(_, h, half, face)| (h, half, face)).min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// The ground about fall `f` at `q`, where its course's segment nearest is `s` (`q` at
+    /// fraction `t` along it, `r` from it) and the channel there is `h`; None away from the
+    /// fall. The course's long profile steps down at the lip: above it the river's valley at
+    /// the top's level, below it at the foot's, its pool deepened; between them the fall's
+    /// face, near vertical (`FACE`), straight across the river and curving downstream either
+    /// side of it, the amphitheatre a fall cuts as it retreats, its walls the gorge's below,
+    /// ragged with noise.
+    /// With how much of the ground there is the face (`fall_face`).
+    fn fall_step(&self, f: &Fall, s: &Segment, (t, r): (f64, f64), q: Point, (least, widen): (f64, f64), h: f64) -> Option<(f64, f64)> {
+        let lip = &self.courses[f.course][f.lip];
+        let along = s.a.along + (s.b.along - s.a.along) * t;
+        let height = f.top - f.foot;
+        let reach = s.reach() + height / FACE;
+        if along < lip.along - reach || along > lip.along + f.pool + reach { return None; }
+        // How far downstream of the lip `q` is, across its line.
+        let ahead = (q[0] - f.node.p[0]) * f.along[0] + (q[1] - f.node.p[1]) * f.along[1];
+        let (half, _, deepest) = s.at(t);
+        // The pool: deepest under the jet, shoaling to the river's own depth at its end.
+        let pool = f.scour() * (1. - smoothstep(0.6 * f.pool, f.pool.max(1e-6), ahead));
+        let below = Carve::profile(s, t, r, (half, f.foot, deepest + pool), least, widen);
+        // Above the lip the course's own channel is the top's; below it the foot's.
+        let (above, below) = if along <= lip.along {
+            (h, below)
+        } else {
+            (Carve::profile(s, t, r, (half, f.top, deepest), least, widen), below.min(h))
+        };
+        // The brink as uneven as the crest the water leaves by (`Fall::crest_height`, which
+        // shares the water out into lobes): its high places standing dry between them, as far
+        // as the water is wide and a crest's features upstream. (Drawn level, the lip was a
+        // plank across the top of the fall, the lobes leaving it from nowhere in particular.)
+        let y = -(q[0] - f.node.p[0]) * f.along[1] + (q[1] - f.node.p[1]) * f.along[0];
+        let brink = smoothstep(-crate::terrain::river_water::LIP_SCALE, 0., ahead)
+            * (1. - smoothstep(f.node.half, f.node.half + 1., y.abs()));
+        let above = above + brink * f.crest_height(y);
+        // The face's line: across the pool at the lip, the cliff standing beside the curtain
+        // out to the bowl's sides (`Fall::bowl`), and from there turning downstream at once,
+        // the pool's walls (a circle about half the water's width across); ragged.
+        let half = f.bowl();
+        let radius = (0.5 * half).max(2.);
+        let line = |r: f64| {
+            let beyond = (r - half).max(0.);
+            beyond * beyond / (2. * radius)
+        };
+        let beyond = (r - half).max(0.);
+        // (Its outline wanders at the scale of the cliff, the joints breaking it into blocks
+        // below that: wandering as far as its own wavelength, a face as steep as this stood in
+        // a row of fins a couple of metres apart, along the whole pool.)
+        let rough = (0.25 * height).min(half + 3.) * face_noise(q, (2. * height).max(8.)) * smoothstep(0., half + 1., beyond);
+        // (Across the face's line, not along the river, so the face is as steep where it
+        // turns.)
+        let slope = (line(r + 0.5) - line((r - 0.5).max(0.))) / (r + 0.5 - (r - 0.5).max(0.));
+        let dry = smoothstep(0., 0.25 * half + 2., beyond);
+        let bed = (height / 5.).clamp(1.5, 6.);
+        let wander = 0.35 * face_noise([q[1], q[0]], (3. * bed).max(4.));
+        // Jointed into blocks, each weathered back its own way (`joint_blocks`), where the
+        // face is dry.
+        let blocks = JOINT_SETBACK * bed / FACE * (joint_blocks(q, JOINT_SPACING * bed, 2. * widen) - 0.5) * dry;
+        let drop = |rough: f64| {
+            let across = (ahead - line(r) - rough - blocks) / (1. + slope * slope).sqrt();
+            // Down the face in beds: each a near vertical riser and a ledge, the beds' edges
+            // wandering across the face, each bed's riser in its own place, so the ledges are
+            // of uneven widths and the steps of uneven heights.
+            let phase = FACE * across / bed + wander;
+            let k = phase.floor();
+            let at = 0.25 + 0.5 * crate::noise::worley_hash(k as i64 as u32, 7, 3, 0xbed5);
+            // Each bed as thick as its own: its top and its base moved up or down by up to
+            // three tenths of the mean.
+            let base = |k: f64| k + 0.6 * (crate::noise::worley_hash(k as i64 as u32, 11, 5, 0xbed5) - 0.5);
+            let (top, foot) = (base(k), base(k + 1.));
+            // Only as sharp as the mesh drawing it can show (`widen`, its spacing: `carved`):
+            // each riser at least a spacing wide, and the beds fading to the ramp they make
+            // where a bed's riser and ledge are under four spacings across. (Sharp risers a
+            // metre apart, met by vertices half a metre to a metre apart, were drawn as rows of
+            // spikes: fins all over a fall's walls.)
+            let riser = (0.1f64).max(0.5 * FACE * widen / bed);
+            let shown = 1. - smoothstep(0.25, 0.5, widen * FACE / bed);
+            let stepped = top + (foot - top) * smoothstep(at - riser, at + riser, phase - k);
+            let beds = bed * (phase + (stepped - phase) * shown - wander);
+            // Under the water the face drops sheer from the lip, cut back by the plunge (ledges
+            // there stood out in front of the curtain and hid it); beds where it is dry.
+            let sheer = 7.5 * FACE * across;
+            sheer + (beds - sheer) * dry
+        };
+        let drop = drop(rough);
+        // On the face where it has dropped from the top and not yet reached the foot.
+        let face = smoothstep(0.2, 1., drop) * smoothstep(0.2, 1., above - drop - below);
+        Some((below.max(above.min(above - drop)), face))
+    }
+
+    /// The surface of segment `s`'s channel `r` from its centreline at fraction `t` along (where
+    /// its half width, level and deepest are `at`), at least `least` deep and `widen` wider
+    /// (`surface_deeper`): the channel the hydraulics have (`hydraulics::parabola`), a parabola
+    /// as deep as the water at its centre plus the freeboard, through the water's edge, so as
+    /// wide as the river in flood, its bed above the water bare beside it; the floodplain at its
+    /// rim, flat at the bankfull level (none in a gorge); and the valley's side rising beyond.
+    fn profile(s: &Segment, t: f64, r: f64, at: (f64, f64, f64), least: f64, widen: f64) -> f64 {
+        let (half, level, deepest) = at;
+        let deepest = deepest.max(least);
+        let wide = half + widen.min(TUCK.0 * half + 0.5 * TUCK.1);
+        let freeboard = s.freeboard(t);
+        let rim = s.rim(t, wide, deepest);
+        let (floodplain, side) = s.valley(t, s.gorge(t));
+        // The floodplain's edge from the valley floor's width, not the wandering banks'; and at
+        // least as far out as the channel's rim.
+        let floor = s.floor_half(t);
+        let plain = (s.rim(t, floor + widen.min(TUCK.0 * floor + 0.5 * TUCK.1), deepest) + floodplain).max(rim);
+        if r < rim { level - deepest + (deepest + freeboard) * (r / rim).powi(2) }
+            else { level + freeboard + (r - plain).max(0.) * side }
     }
 
     /// How much of the carving a mesh of spacing `local` draws, for a river of half width
@@ -759,8 +1215,7 @@ impl Carve {
     /// are).
     pub fn level(&self, q: Point, min_width: f64) -> Option<(f64, f64, f64)> {
         let mut best: Option<(f64, f64, f64)> = None;
-        for s in self.near(q) {
-            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+        for (s, t, r) in self.nearest_each(q) {
             let (half, level, _) = s.at(t);
             let grain = s.a.node.grain + (s.b.node.grain - s.a.node.grain) * t;
             if r < half.max(min_width / 2.) && best.is_none_or(|b| level < b.0) { best = Some((level, half, grain)); }
@@ -770,9 +1225,10 @@ impl Carve {
 
     /// The flow at `q` if it is on a river's surface (as `ribbon` draws it): the node there,
     /// interpolated, the direction of flow (patch coordinates, unit), and where `q` is on the
-    /// river: metres along its course and across it.
-    pub fn water_at(&self, q: Point) -> Option<(Node, Point, [f64; 2])> {
-        let mut best: Option<(f64, Node, Point, [f64; 2])> = None;
+    /// river: metres along its course and across it, and how many pool-riffle sequences down
+    /// it (`Vertex::riffles`).
+    pub fn water_at(&self, q: Point) -> Option<(Node, Point, [f64; 3])> {
+        let mut best: Option<(f64, Node, Point, [f64; 3])> = None;
         for s in self.near(q) {
             let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
             let (half, _, _) = s.at(t);
@@ -788,18 +1244,68 @@ impl Carve {
             let (dx, dz) = (b.p[0] - a.p[0], b.p[1] - a.p[1]);
             let len = dx.hypot(dz).max(1e-12);
             let (ux, uz) = (dx / len, dz / len);
-            // Where on the river: how far along its course, and how far across (left of the
-            // flow positive).
-            let station = [l(s.a.along, s.b.along), (q[0] - a.p[0]) * -uz + (q[1] - a.p[1]) * ux];
+            // Where on the river: how far along its course, how far across (left of the flow
+            // positive), and how many pool-riffle sequences down it.
+            let station = [l(s.a.along, s.b.along), (q[0] - a.p[0]) * -uz + (q[1] - a.p[1]) * ux, l(s.a.riffles, s.b.riffles)];
             best = Some((r, node, [ux, uz], station));
         }
         best.map(|(_, n, d, s)| (n, d, s))
     }
 
-    /// The river node nearest `q`, not in a lake: its point, level and node.
-    pub fn nearest(&self, q: Point) -> Option<(Point, f64, Node)> {
-        self.courses.iter().flatten().filter(|v| v.kind == Kind::River)
+    /// How much deeper than the river's own channel the plunge pool of the fall above `q` is
+    /// scoured at `q`, metres, as `fall_step` carves it: deepest under the jet, shoaling to
+    /// nothing at the pool's end; none above the lip or away from a fall.
+    pub fn scoured(&self, q: Point) -> f64 {
+        self.below_fall(q).map_or(0., |(f, _)| {
+            let ahead = (q[0] - f.node.p[0]) * f.along[0] + (q[1] - f.node.p[1]) * f.along[1];
+            if ahead < 0. { 0. } else { f.scour() * (1. - smoothstep(0.6 * f.pool, f.pool.max(1e-6), ahead)) }
+        })
+    }
+
+    /// The fall above `q` on the river `q` is on, nearest upstream, and how far down its course
+    /// `q` is from where its jet lands, metres (negative between the lip and the landing).
+    pub fn below_fall(&self, q: Point) -> Option<(&Fall, f64)> {
+        let s = self.near(q).filter_map(|s| {
+            let (t, r) = nearest_on(s.a.node.p, s.b.node.p, q);
+            let (half, _, _) = s.at(t);
+            (r <= half * (1. + TUCK.0) + TUCK.1 + 0.5).then_some((s, t, r))
+        }).min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let (s, t, _) = s;
+        let along = s.a.along + (s.b.along - s.a.along) * t;
+        self.falls.iter().filter(|f| f.course == s.course as usize)
+            .map(|f| (f, along - self.courses[f.course][f.lip].along))
+            .filter(|&(_, below)| below >= 0.)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(f, below)| (f, below - f.jet.speed * f.jet.time_to(f.top - f.foot)))
+    }
+
+    /// The river node nearest `q` among those `keep` accepts, not in a lake: its point, level
+    /// and node.
+    pub fn nearest(&self, q: Point, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {
+        self.courses.iter().flatten().filter(|v| v.kind == Kind::River && keep(v.node.p))
             .min_by(|a, b| dist(a.node.p, q).total_cmp(&dist(b.node.p, q)))
+            .map(|v| (v.node.p, v.level, v.node))
+    }
+
+    /// The point `metres` along the course from its vertex nearest `q` (downstream, or upstream
+    /// if negative), following its bends: the point and the water's level there; None past
+    /// the course's end or off its river stretches.
+    pub fn along(&self, q: Point, metres: f64) -> Option<(Point, f64)> {
+        let (c, j) = self.courses.iter().enumerate().flat_map(|(c, vs)| vs.iter().enumerate().map(move |(j, v)| (c, j, v)))
+            .min_by(|a, b| dist(a.2.node.p, q).total_cmp(&dist(b.2.node.p, q))).map(|(c, j, _)| (c, j))?;
+        let course = &self.courses[c];
+        let goal = course[j].along + metres;
+        let k = course.iter().position(|v| v.along >= goal).filter(|_| metres >= 0.)
+            .or_else(|| (metres < 0.).then(|| course.iter().rposition(|v| v.along <= goal)).flatten())?;
+        let v = &course[k];
+        (v.kind == Kind::River).then_some((v.node.p, v.level))
+    }
+
+    /// The river node carrying the most water among those `keep` accepts, not in a lake: its
+    /// point, level and node.
+    pub fn largest(&self, keep: impl Fn(Point) -> bool) -> Option<(Point, f64, Node)> {
+        self.courses.iter().flatten().filter(|v| v.kind == Kind::River && keep(v.node.p))
+            .max_by(|a, b| a.node.discharge.total_cmp(&b.node.discharge))
             .map(|v| (v.node.p, v.level, v.node))
     }
 
@@ -809,8 +1315,15 @@ impl Carve {
     pub fn ribbon(&self, keep: impl Fn(Point, f64) -> bool) -> (Vec<(Point, f64)>, Vec<[usize; 3]>) {
         let mut vertices = vec![];
         let mut triangles = vec![];
-        for c in &self.courses {
+        for (k, c) in self.courses.iter().enumerate() {
             let mut previous: Option<(usize, usize)> = None;
+            // As wide as a fall's bowl at the vertices in its pool and the first beyond, so the
+            // pool's water, narrowing between them (`Segment::at`), stays within the strip.
+            let bowl = |j: usize| self.falls.iter().filter(|f| f.course == k).find_map(|f| {
+                let lip = c[f.lip].along;
+                let after = c[..j].last().is_some_and(|w| w.along > lip && w.along < lip + f.pool);
+                ((c[j].along > lip && c[j].along < lip + f.pool) || after).then(|| f.bowl())
+            });
             for (j, v) in c.iter().enumerate() {
                 // (Lakes are drawn by their cells, `Rivers::lake_cells`.)
                 let half = v.node.half;
@@ -818,7 +1331,7 @@ impl Carve {
                 let (a, b) = (c[j.saturating_sub(1)].node.p, c[(j + 1).min(c.len() - 1)].node.p);
                 let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
                 let len = dx.hypot(dz).max(1e-9);
-                let w = half * (1. + TUCK.0) + TUCK.1;
+                let w = bowl(j).map_or(BANK_MOST * half, |b| b.max(BANK_MOST * half)) * (1. + TUCK.0) + TUCK.1;
                 let (nx, nz) = (-dz / len * w, dx / len * w);
                 let p = v.node.p;
                 let k = vertices.len();
@@ -829,6 +1342,16 @@ impl Carve {
                     triangles.push([r, k + 1, k]);
                 }
                 previous = Some((k, k + 1));
+                // At a fall's lip the water goes on from the foot (its jet is drawn over the
+                // step), across its pool.
+                if v.below != v.level {
+                    let w = self.falls.iter().find(|f| f.course == k && f.lip == j).map_or(w, |f| f.bowl() * (1. + TUCK.0) + TUCK.1);
+                    let (nx, nz) = (-dz / len * w, dx / len * w);
+                    let k = vertices.len();
+                    vertices.push(([p[0] + nx, p[1] + nz], v.below));
+                    vertices.push(([p[0] - nx, p[1] - nz], v.below));
+                    previous = Some((k, k + 1));
+                }
             }
         }
         (vertices, triangles)
@@ -1052,6 +1575,12 @@ pub struct WaterSurface {
     pub centre: Vector3<f64>,
     /// The water's attenuation per metre, per channel, at a point of the surface.
     pub attenuation: Attenuation,
+    /// The share of light passing a point of the surface unscattered by what is in it (a
+    /// stream's bubbles: `stream::StreamWater::clear`); all of it if none.
+    pub clear: Option<Box<dyn Fn(&Vector3<f64>) -> f64 + Send + Sync>>,
+    /// Where the water is (`scenery::Relief::holds_water`), if the mesh reaches beyond it:
+    /// hits elsewhere are passed through. All of it if none.
+    pub holds: Option<Box<dyn Fn(&Vector3<f64>) -> bool + Send + Sync>>,
 }
 
 /// The water's attenuation at a point (`WaterSurface`).
@@ -1064,14 +1593,42 @@ impl WaterSurface {
             h
         })
     }
+
+    /// The nearest hit on the water between `min` and `max` along `r`: on the mesh where it
+    /// `holds` water. (A river's strip is drawn wider than the river so its edges tuck under
+    /// the banks; where the ground beside the river drops below its level, as about a fall's
+    /// amphitheatre, that margin hung in the air, black from below, sloping from the lip.)
+    fn hit(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> {
+        use crate::shapes::geometry::Geometry as _;
+        let Some(holds) = &self.holds else { return self.mesh.intersects_range(r, min, max) };
+        let mut from = min;
+        for _ in 0..8 {
+            let h = self.mesh.intersects_range(r, from, max)?;
+            if holds(&h.point) { return Some(h); }
+            from = h.dist + 1e-4 * h.dist.max(1.);
+        }
+        None
+    }
 }
 
 impl crate::shapes::geometry::Geometry for WaterSurface {
-    fn intersects(&self, r: &crate::ray::Ray) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects(r)) }
-    fn intersects_beyond(&self, r: &crate::ray::Ray, min: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects_beyond(r, min)) }
-    fn intersects_range(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.mesh.intersects_range(r, min, max)) }
-    fn occludes(&self, r: &crate::ray::Ray, min: f64, max: f64) -> bool { self.mesh.occludes(r, min, max) }
-    fn fast_intersects(&self, r: &crate::ray::Ray) -> bool { self.mesh.fast_intersects(r) }
+    fn intersects(&self, r: &crate::ray::Ray) -> Option<crate::intersection::RawIntersection> {
+        if self.holds.is_none() { return self.up(self.mesh.intersects(r)); }
+        self.up(self.hit(r, 0., f64::INFINITY))
+    }
+    fn intersects_beyond(&self, r: &crate::ray::Ray, min: f64) -> Option<crate::intersection::RawIntersection> {
+        if self.holds.is_none() { return self.up(self.mesh.intersects_beyond(r, min)); }
+        self.up(self.hit(r, min, f64::INFINITY))
+    }
+    fn intersects_range(&self, r: &crate::ray::Ray, min: f64, max: f64) -> Option<crate::intersection::RawIntersection> { self.up(self.hit(r, min, max)) }
+    fn occludes(&self, r: &crate::ray::Ray, min: f64, max: f64) -> bool {
+        if self.holds.is_none() { return self.mesh.occludes(r, min, max); }
+        self.hit(r, min, max).is_some()
+    }
+    fn fast_intersects(&self, r: &crate::ray::Ray) -> bool {
+        if self.holds.is_none() { return self.mesh.fast_intersects(r); }
+        self.hit(r, 0., f64::INFINITY).is_some()
+    }
     fn bounds(&self) -> crate::shapes::bbox::BBox { self.mesh.bounds() }
     fn primitives(&self) -> u64 { self.mesh.primitives() }
     fn kind(&self) -> &'static str { "river water" }
@@ -1087,14 +1644,15 @@ impl crate::shapes::geometry::Geometry for WaterSurface {
     /// blocked (what is under water is reached through the surface's own shading).
     fn transmittance_color(&self, r: &crate::ray::Ray, min: f64, max: f64) -> crate::color::Color {
         use crate::color::Color;
-        let Some(hit) = self.up(self.mesh.intersects_range(r, min, max)) else { return Color::white() };
+        let Some(hit) = self.up(self.hit(r, min, max)) else { return Color::white() };
         let rd = r.rd.normalize();
         let cos_air = rd.dot(&hit.normal);
         if cos_air <= 0. { return Color::black(); }
         let depth = (hit.dist - min) * cos_air;
         let cos_water = (1. - (1. - cos_air * cos_air) / (crate::ocean::WATER_INDEX * crate::ocean::WATER_INDEX)).max(1e-3).sqrt();
         let a = (self.attenuation)(&hit.point).as_unbounded();
-        Color { rgb: a.rgb.map(|k| (-k * depth / cos_water).exp()) } * (1. - crate::ocean::fresnel(cos_air))
+        let clear = self.clear.as_ref().map_or(1., |c| c(&hit.point));
+        Color { rgb: a.rgb.map(|k| (-k * depth / cos_water).exp()) } * ((1. - crate::ocean::fresnel(cos_air)) * clear)
     }
 }
 
@@ -1120,6 +1678,29 @@ pub fn patch_dir(domain: &Domain, p: Point) -> Vector3<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_water_surface_is_only_where_it_holds_water() {
+        use crate::shapes::geometry::Geometry;
+        // A strip 20 m wide at y = 0, the water only on its half x < 0.
+        let mesh = crate::shapes::mesh::SmoothMesh::from_indexed(&[crate::shapes::mesh::IndexedMesh {
+            positions: vec![Vector3::new(-10., 0., -10.), Vector3::new(10., 0., -10.), Vector3::new(10., 0., 10.), Vector3::new(-10., 0., 10.)],
+            normals: vec![], triangles: vec![[0, 2, 1], [0, 3, 2]], texcoords: vec![],
+        }]);
+        let water = WaterSurface { mesh, centre: Vector3::new(0., -100., 0.), attenuation: Box::new(|_| crate::color::Color::black()), clear: None,
+            holds: Some(Box::new(|p| p.x < 0.)) };
+        let down = |x: f64| crate::ray::Ray { ro: Vector3::new(x, 5., 0.), rd: Vector3::new(0., -1., 0.) };
+        assert!(water.intersects(&down(-3.)).is_some_and(|h| (h.dist - 5.).abs() < 1e-9));
+        assert!(water.intersects(&down(3.)).is_none());
+        assert!(!water.occludes(&down(3.), 0., 10.) && water.occludes(&down(-3.), 0., 10.));
+        // A sheet hanging over the water where none is held: passed through to the water.
+        let mesh = crate::shapes::mesh::SmoothMesh::from_indexed(&[0., 2.].map(|y| crate::shapes::mesh::IndexedMesh {
+            positions: vec![Vector3::new(-10., y, -10.), Vector3::new(10., y, -10.), Vector3::new(10., y, 10.), Vector3::new(-10., y, 10.)],
+            normals: vec![], triangles: vec![[0, 2, 1], [0, 3, 2]], texcoords: vec![],
+        }));
+        let water = WaterSurface { holds: Some(Box::new(|p| p.y < 1.)), mesh, ..water };
+        assert!(water.intersects(&down(3.)).is_some_and(|h| h.point.y.abs() < 1e-9));
+    }
 
     fn node(x: f64, z: f64) -> Node { Node { p: [x, z], half: 5., depth: 1., freeboard: 0.5, bed: 0., slope: 1e-3, meanders: false, grain: 0.01, turbidity: 0., froude: 0.3, discharge: 1. } }
 
@@ -1182,24 +1763,90 @@ mod tests {
     }
 
     #[test]
+    fn test_a_tributary_hanging_high_over_a_broad_valley_runs_down_its_side() {
+        // A tributary 1 km long, with a fall of its own 300 m from its end, arriving 400 m
+        // above a river 5 m wide: its lip would stand 800 m up the valley's side.
+        let pts: Vec<(f64, f64)> = (0..=1000).map(|x| (x as f64, 0.)).collect();
+        let high = course(1, 9, 1., &pts);
+        let main = course(9, 20, 5., &[(1000., 0.), (1100., 0.)]);
+        let mut levels = vec![(0..=1000).map(|i| if i < 700 { 520. } else { 500. }).collect::<Vec<f64>>(), vec![100., 99.]];
+        let mut kind = vec![vec![Kind::River; 1001], vec![Kind::River; 2]];
+        let courses = [high, main];
+        let f = falls(&courses, &mut levels, &mut kind);
+        // No fall into a pool kilometres long, nor the knickpoint along the stretch it would have
+        // flooded: the tributary comes down the valley's side, never below its foot plus the
+        // freeboard, its levels never rising downstream.
+        assert!(f.iter().all(|f| (levels[f.course][f.lip] - f.top).abs() < 1e-9), "{:?}", f.iter().map(|f| (f.lip, f.top)).collect::<Vec<_>>());
+        assert!(f.iter().all(|f| f.top - f.foot < 100.), "{:?}", f.iter().map(|f| f.top - f.foot).collect::<Vec<_>>());
+        let l = &levels[0];
+        assert!(l.windows(2).all(|w| w[1] <= w[0] + 1e-9));
+        let m = courses[1].nodes[0];
+        assert!(l[1000] >= 100. + m.freeboard - 1e-9 && l[1000] < 110., "{}", l[1000]);
+        assert!(l[900] > l[1000] + 30., "{} {}", l[900], l[1000]);
+    }
+
+    #[test]
+    fn test_a_tributary_beside_its_river_comes_down_to_it() {
+        // A tributary whose last 200 m run 20 m beside a river 10 m wide (its floodplain 35 m
+        // out), its own level 12 m
+        // above the river's: within the river's floodplain, it comes down to it, its fall (if
+        // any) where it leaves the valley floor, not 200 m back along it where it still runs
+        // beside the river.
+        let mut pts: Vec<(f64, f64)> = (0..=100).map(|x| (x as f64, 120. - x as f64)).collect();
+        pts.extend((1..=200).map(|x| (100. + x as f64, 20.)));
+        let trib = course(1, 9, 1., &pts);
+        let main = course(9, 20, 1., &(0..=300).map(|x| (x as f64, 0.)).collect::<Vec<_>>());
+        let mut levels = vec![vec![112.; pts.len()], (0..=300).map(|x| 100. - 0.001 * x as f64).collect()];
+        let mut kind = vec![vec![Kind::River; pts.len()], vec![Kind::River; 301]];
+        let courses = [trib, main];
+        let f = falls(&courses, &mut levels, &mut kind);
+        let beside = 150; // 50 m into the stretch beside the river
+        assert!(levels[0][beside] < 106., "{}", levels[0][beside]);
+        for fall in &f { assert!(fall.lip < 100, "{}", fall.lip); }
+    }
+
+    #[test]
+    fn test_a_tributary_beside_the_river_above_their_junction_comes_down_to_it() {
+        // As above, but the river it runs beside is the stretch above their junction (another
+        // course ending there), and the stretch below turns away south: it is still in the
+        // river's valley.
+        let mut pts: Vec<(f64, f64)> = (0..=100).map(|x| (x as f64, 120. - x as f64)).collect();
+        pts.extend((1..=200).map(|x| (100. + x as f64, 20.)));
+        let trib = course(1, 9, 1., &pts);
+        let above = course(2, 9, 10., &(0..=300).map(|x| (x as f64, 0.)).collect::<Vec<_>>());
+        let below = course(9, 20, 10., &(0..=300).map(|z| (300., -(z as f64))).collect::<Vec<_>>());
+        let mut levels = vec![vec![112.; pts.len()], (0..=300).map(|x| 100.3 - 0.001 * x as f64).collect(),
+            (0..=300).map(|z| 100. - 0.001 * z as f64).collect()];
+        let mut kind = vec![vec![Kind::River; pts.len()], vec![Kind::River; 301], vec![Kind::River; 301]];
+        let courses = [trib, above, below];
+        let f = falls(&courses, &mut levels, &mut kind);
+        assert!(levels[0][150] < 106., "{}", levels[0][150]);
+        for fall in f.iter().filter(|f| f.course == 0) { assert!(fall.lip < 100, "{}", fall.lip); }
+    }
+
+    #[test]
     fn test_hanging_valleys_fall_and_small_steps_run_down() {
         // A tributary 100 m long joins, at cell 9, a river 5 m wide whose level is 30 m below
         // its own; another arrives at cell 9 only 2 m above it.
         let pts: Vec<(f64, f64)> = (0..=100).map(|x| (x as f64, 0.)).collect();
         let high = course(1, 9, 1., &pts);
-        let low = course(2, 9, 1., &pts.iter().map(|&(x, z)| (x, z + 50.)).collect::<Vec<_>>());
+        let low = course(2, 9, 1., &pts.iter().map(|&(x, z)| (x, z + 300.)).collect::<Vec<_>>());
         let main = course(9, 20, 5., &[(100., 0.), (200., 0.)]);
         let mut levels = vec![vec![130.; 101], vec![102.; 101], vec![100., 99.]];
         let mut kind = vec![vec![Kind::River; 101], vec![Kind::River; 101], vec![Kind::River; 2]];
-        let f = falls(&[high, low, main], &mut levels, &mut kind);
+        let courses = [high, low, main];
+        let f = falls(&courses, &mut levels, &mut kind);
         assert_eq!(f.len(), 1);
         let fall = &f[0];
         assert_eq!(fall.course, 0);
         assert!((fall.top - fall.foot - 30.).abs() < 1e-9);
-        // The lip is on the bank, beyond the main river's half width; past it the water is in
-        // the air.
-        assert!(100. - fall.node.p[0] >= 5. + 2. && 100. - fall.node.p[0] < 12.);
-        assert!(kind[0][fall.lip + 1..].iter().all(|&k| k == Kind::Falling) && kind[0][fall.lip] == Kind::River);
+        // The lip is on the bank, beyond the main river's half width; past it the tributary's
+        // water is its pool, an inlet of the main river, at its level.
+        let m = courses[2].nodes[0];
+        let setback = m.half * (1. + 2. * FLOODPLAIN) + 2. + (30. - m.freeboard) / VALLEY_SIDE;
+        assert!(100. - fall.node.p[0] >= setback && 100. - fall.node.p[0] < setback + 1.5, "{:?}", fall.node.p);
+        assert!(levels[0][fall.lip + 1..].iter().all(|&l| l == fall.foot) && levels[0][fall.lip] == fall.top);
+        assert!((fall.pool - (100. - fall.node.p[0])).abs() < 1e-9);
         assert!(fall.jet.speed > 0. && fall.jet.height == 30.);
         // Its curtain runs from the lip down to the foot, widening; the ground is cut away
         // past the lip, not before it.
@@ -1208,8 +1855,56 @@ mod tests {
         assert!((v[0].1 - fall.top).abs() < 1e-9 && (v[v.len() - 1].1 - fall.foot).abs() < 1e-9);
         let width = |r: usize| dist(v[r * 3].0, v[r * 3 + 2].0);
         assert!(width(10) > width(0) && (width(0) - fall.jet.width).abs() < 1e-9);
-        assert_eq!(fall.alcove(fall.point(0.5, 0.)).map(|a| a.0), Some(fall.foot - 0.5));
-        assert!(fall.alcove(fall.point(-0.5, 0.)).is_none());
+        // The ground: the tributary's channel up to the lip, then the fall's face, near
+        // vertical, then its pool, deeper than the river.
+        let ground: Vec<Vec<f64>> = levels.iter().map(|l| l.iter().map(|x| x + 40.).collect()).collect();
+        let carve = Carve::new(&courses, &levels, &ground, &kind, f.clone());
+        let fall = &carve.falls[0];
+        let at = |x: f64, y: f64| carve.surface(fall.point(x, y)).unwrap().0;
+        let deepest = 1.5 * fall.node.depth;
+        assert!((at(-3., 0.) - (fall.top - deepest)).abs() < 1e-6, "{}", at(-3., 0.));
+        let (height, run) = (fall.top - fall.foot, (fall.top - fall.foot) / FACE);
+        // Under the water it drops sheer from the lip to the pool's floor, as deep as the jet
+        // scours it (`Fall::scour_depth`; this trickle, 0.1 m²/s, no deeper than the river).
+        let floor = fall.foot - fall.scour_depth();
+        assert!(fall.scour_depth() >= deepest);
+        // A stream of half a cubic metre a second a metre falling 30 m scours about 3 m.
+        let mut strong = fall.clone();
+        strong.jet.q = 0.55;
+        assert!((strong.scour_depth() - 1.9 * 30f64.powf(0.225) * 0.55f64.powf(0.54)).abs() < 1e-9 && (strong.scour_depth() - 2.96).abs() < 0.01, "{}", strong.scour_depth());
+        assert!((at(0.5 * run, 0.) - floor).abs() < 1e-6, "{} {}", at(0.5 * run, 0.), floor);
+        assert!((at(run + 3., 0.) - floor).abs() < 1e-6, "{} {}", at(run + 3., 0.), floor);
+        // Beside the water the rock stands out downstream, and further out the face curves
+        // downstream round the pool: the amphitheatre.
+        // The pool is a bowl scoured wider than the fall (`Fall::bowl`), its water reaching
+        // out to the bowl's sides beside the curtain; beyond them the rock stands out
+        // downstream.
+        let bowl = fall.bowl();
+        assert!(bowl > 1.2 * fall.node.half && bowl < 3. * fall.node.half, "{} {}", bowl, fall.node.half);
+        assert!(at(0.5 * run, 0.9 * bowl) < fall.foot, "{}", at(0.5 * run, 0.9 * bowl));
+        assert!(carve.water_at(fall.point(0.5 * run, 0.9 * bowl)).is_some());
+        assert!(at(0.5 * run, bowl + 6.) > at(0.5 * run, 0.) + 5., "{} {}", at(0.5 * run, bowl + 6.), at(0.5 * run, 0.));
+        assert!(at(run + 3., 40.) > at(run + 3., 0.) + 10., "{} {}", at(run + 3., 40.), at(run + 3., 0.));
+        // And the whole is one surface: no step on a fine grid steeper than the face.
+        // (The face is a cliff, so its risers and the pool's walls are near vertical: a quarter
+        // metre may span metres of it; a seam, where the long profile's levels met unmatched,
+        // is the fall's whole height.)
+        let step = 0.25;
+        let grid: Vec<Vec<f64>> = (0..240).map(|i| (0..200).map(|k| at(-20. + step * i as f64, -25. + step * k as f64)).collect()).collect();
+        for i in 0..239 {
+            for k in 0..199 {
+                for d in [grid[i + 1][k] - grid[i][k], grid[i][k + 1] - grid[i][k]] {
+                    assert!(d.abs() < 0.5 * height, "{} at {} {}", d, i, k);
+                }
+            }
+        }
+        // Down the river below it, how far from where the jet lands; not above the lip, nor on
+        // the other tributary beside it.
+        let landing = fall.jet.speed * fall.jet.time_to(height);
+        let (f2, below) = carve.below_fall(fall.point(30., 1.)).unwrap();
+        assert!(f2.lip == fall.lip && (below - (30. - landing)).abs() < 0.5, "{} {}", below, 30. - landing);
+        assert!(carve.below_fall(fall.point(-5., 0.)).is_none());
+        assert!(carve.below_fall([50., 300.]).is_none());
         // The rapids: down to the main river's level at the junction, never rising.
         assert!((levels[1][100] - 100.).abs() < 1e-9);
         assert!(levels[1].windows(2).all(|w| w[1] <= w[0]));
@@ -1230,15 +1925,58 @@ mod tests {
         assert_eq!(f.len(), 1);
         let fall = &f[0];
         assert_eq!(fall.lip, 500);
-        // It drops what a cascade can't hold over the run: 60 - 0.3 * 100 m.
-        assert!((fall.top - fall.foot - (60. - STEP * 100.)).abs() < 1e-6, "{}", fall.top - fall.foot);
+        // It drops what a cascade can't hold over the run beyond its pool: 60 - 0.3 (100 -
+        // pool) m; the pool flat at its foot past where the jet lands.
+        assert!(fall.pool > 5. && fall.pool < 100., "{}", fall.pool);
+        let landing = dist(fall.node.p, fall.landing);
+        assert!(fall.pool > landing, "{} {}", fall.pool, landing);
+        assert!((fall.top - fall.foot - (60. - STEP * (100. - fall.pool))).abs() < 1e-6, "{}", fall.top - fall.foot);
+        assert!((501..=500 + fall.pool.floor() as usize).all(|j| levels[j] == fall.foot));
         // Below, the river runs on as a cascade to the run's foot, never rising.
-        assert!((levels[501] - (fall.foot - STEP)).abs() < 1e-6);
+        assert!((levels[500 + fall.pool.ceil() as usize] - (fall.foot - STEP * (fall.pool.ceil() - fall.pool))).abs() < 1e-6);
         assert!((levels[600] - 135.).abs() < 1e-6);
         assert!(levels.windows(2).all(|w| w[1] <= w[0] + 1e-12));
         // A gentle river has none.
         let mut gentle: Vec<f64> = (0..=1000).map(|x| 100. - 0.1 * x as f64).collect();
         assert!(knickpoints(0, &c, &mut gentle, &kind).is_empty());
+    }
+
+    #[test]
+    fn test_a_falls_beds_are_no_sharper_than_the_mesh_drawing_them() {
+        // The fall of `test_bedrock_steps_fall`, carved: its walls stand in beds, risers and
+        // ledges a metre or two apart. Drawn by a mesh of spacing `local`, the surface between
+        // two vertices is their line: so the carving, sampled halfway between, should be near
+        // that line, or the mesh draws it as spikes (fins along the walls). Finely drawn, the
+        // beds show.
+        let pts: Vec<(f64, f64)> = (0..=1000).map(|x| (x as f64, 0.)).collect();
+        let c = course(1, 2, 1., &pts);
+        let mut levels: Vec<f64> = (0..=1000).map(|x| {
+            let x = x as f64;
+            if x < 500. { 200. - 0.01 * x } else if x < 600. { 195. - 0.6 * (x - 500.) } else { 135. - 0.01 * (x - 600.) }
+        }).collect();
+        let kind = vec![Kind::River; 1001];
+        let f = knickpoints(0, &c, &mut levels, &kind);
+        let ground = vec![210.; 1001];
+        let carve = Carve::new(std::slice::from_ref(&c), &[levels], &[ground], &[kind], f);
+        let stray = |local: f64| {
+            let (mut sum, mut n) = (0., 0.);
+            for i in 0..400 {
+                for j in 0..160 {
+                    let (x, y) = (440. + 0.5 * i as f64, -40. + 0.5 * j as f64);
+                    for (dx, dy) in [(local, 0.), (0., local)] {
+                        let g = |x: f64, y: f64| carve.carved([x, y], 210., local);
+                        let mid = g(x + dx / 2., y + dy / 2.);
+                        sum += (mid - 0.5 * (g(x, y) + g(x + dx, y + dy))).abs();
+                        n += 1.;
+                    }
+                }
+            }
+            sum / n
+        };
+        // (Its risers sharp at any spacing, 0.17 m on average; its cliffs' edges, which any
+        // mesh cuts, are most of what is left.)
+        let coarse = stray(1.);
+        assert!(coarse < 0.14, "drawn at 1 m, the carving strays {coarse} m from the mesh's lines on average");
     }
 
     #[test]
@@ -1264,10 +2002,120 @@ mod tests {
     }
 
     #[test]
+    fn test_riffles_keep_their_spacing_where_a_long_river_widens() {
+        // A river 30 km long, widening from 10 m to 30 m: its pool-riffle sequences counted
+        // width by width, so a metre down it is a metre's worth of sequences at its width there
+        // (30 km over the width there moved by tens of sequences between points metres apart).
+        let mut c = course(1, 2, 1., &(0..=300).map(|k| (100. * k as f64, 0.)).collect::<Vec<_>>());
+        for (k, n) in c.nodes.iter_mut().enumerate() { n.half = 5. + 10. * k as f64 / 300.; }
+        let n = c.nodes.len();
+        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]).with_banks(0.);
+        for x in [50., 15_020., 29_950.] {
+            let (node, _, s) = carve.water_at([x, 0.]).unwrap();
+            let (_, _, t) = carve.water_at([x + 1., 0.]).unwrap();
+            let per_metre = t[2] - s[2];
+            let spacing = crate::terrain::river_water::riffle_spacing(2. * node.half);
+            assert!((per_metre * spacing - 1.).abs() < 0.01, "{} m: {} sequences a metre, spacing {}", x, per_metre, spacing);
+        }
+    }
+
+    #[test]
+    fn test_a_rivers_banks_wander_about_its_width() {
+        // A straight river 10 m wide and 2 km long: its width wanders along it, a tenth or so
+        // either way, never past BANK_MOST, its mean the hydraulics'.
+        let c = course(1, 2, 1., &(0..=40).map(|k| (50. * k as f64, 0.)).collect::<Vec<_>>());
+        let carve = Carve::new(&[c], &[vec![100.; 41]], &[vec![104.; 41]], &[vec![Kind::River; 41]], vec![]);
+        let halves: Vec<f64> = (0..2000).map(|x| carve.surface([x as f64, 0.]).unwrap().1).collect();
+        let mean = halves.iter().sum::<f64>() / halves.len() as f64;
+        let (lo, hi) = halves.iter().fold((f64::MAX, 0f64), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+        assert!((mean - 5.).abs() < 0.3 && lo < 4.6 && hi > 5.4 && hi <= 5. * BANK_MOST && lo >= 5. * (2. - BANK_MOST), "{} {} {}", mean, lo, hi);
+        // Without seams: the bank turns no more than some 20° from a metre to the next.
+        let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
+        assert!(jump < 0.35, "{}", jump);
+    }
+
+    #[test]
+    fn test_a_muddy_river_stays_muddy_across_a_hollow_and_settles_only_where_still() {
+        // A muddy river (its cells' flux: 300 g/m³) ending at cell 7, where a course leaving
+        // it starts over cells of a hollow the simulation filled, which pass on none.
+        let mut a = course(1, 7, 1., &(0..=20).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        let mut b = course(7, 9, 2., &(20..=80).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        for n in a.nodes.iter_mut().chain(b.nodes.iter_mut()) { n.discharge = 10.; n.half = 10.; }
+        for n in a.nodes.iter_mut() { n.turbidity = 300.; }
+        let mut courses = vec![a, b];
+        carry_turbidity(&mut courses);
+        let b = &courses[1].nodes;
+        // Still as muddy 600 m on: its turbulence keeps fine silt suspended (a metre deep on a
+        // slope of 1e-3, shear velocity 0.1 m/s, Rouse number 0.0025).
+        assert!(b[0].turbidity > 299. && b[60].turbidity > 299., "{} {}", b[0].turbidity, b[60].turbidity);
+        // But where the water lies still, the silt settles out over the depth: e^(-1e-4 600 /
+        // 0.5) of it left (half a cubic metre a second a metre wide).
+        let mut a = course(1, 7, 1., &(0..=60).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        for n in a.nodes.iter_mut() { (n.discharge, n.half, n.slope, n.turbidity) = (10., 10., 0., 0.); }
+        a.nodes[0].turbidity = 300.;
+        let mut courses = vec![a];
+        carry_turbidity(&mut courses);
+        let t = courses[0].nodes[60].turbidity;
+        assert!((t - 300. * (-0.12f64).exp()).abs() < 1., "{t}");
+        // Clear water flowing in along it dilutes it: twice the discharge, half as muddy.
+        let mut a = course(1, 7, 1., &(0..=10).map(|k| (10. * k as f64, 0.)).collect::<Vec<_>>());
+        for (k, n) in a.nodes.iter_mut().enumerate() { (n.discharge, n.turbidity) = (5. + 0.5 * k as f64, 0.); }
+        a.nodes[0].turbidity = 300.;
+        let mut courses = vec![a];
+        carry_turbidity(&mut courses);
+        assert!((courses[0].nodes[10].turbidity - 150.).abs() < 1., "{}", courses[0].nodes[10].turbidity);
+        // And clear water joining it dilutes it by its share of the discharge.
+        let mut a = course(1, 7, 1., &[(0., 0.), (100., 0.)]);
+        let mut c = course(3, 7, 1., &[(0., 50.), (100., 0.)]);
+        let mut b = course(7, 9, 2., &[(100., 0.), (110., 0.)]);
+        for n in a.nodes.iter_mut().chain(c.nodes.iter_mut()) { n.discharge = 5.; n.half = 5.; }
+        for n in a.nodes.iter_mut() { n.turbidity = 300.; }
+        for n in b.nodes.iter_mut() { n.discharge = 10.; n.half = 8.; }
+        let mut courses = vec![a, c, b];
+        carry_turbidity(&mut courses);
+        assert!((courses[2].nodes[0].turbidity - 150.).abs() < 1., "{}", courses[2].nodes[0].turbidity);
+    }
+
+    #[test]
+    fn test_a_rivers_banks_wander_smoothly_far_down_a_course_whose_width_changes() {
+        // 60 km of river whose width changes by centimetres from node to node, as the
+        // hydraulics' does: the banks still wander over stretches a few widths long, not
+        // jumping from one point to the next (read at metres along over the width, the noise
+        // swept through whole stretches as the width changed, far down the course: fins).
+        let pts: Vec<(f64, f64)> = (0..=6000).map(|k| (10. * k as f64, 0.)).collect();
+        let mut c = course(1, 2, 1., &pts);
+        for (k, n) in c.nodes.iter_mut().enumerate() { n.half = 10. + 0.5 * (0.37 * k as f64).sin(); }
+        let n = c.nodes.len();
+        let carve = Carve::new(&[c], &[vec![100.; n]], &[vec![104.; n]], &[vec![Kind::River; n]], vec![]);
+        let halves: Vec<f64> = (0..800).map(|k| carve.surface([50000. + 0.25 * k as f64, 0.]).unwrap().1).collect();
+        let jump = halves.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
+        assert!(jump < 0.06, "the bank moves {jump} m in a quarter metre");
+    }
+
+    #[test]
+    fn test_the_valley_side_does_not_wander_with_the_banks() {
+        // A straight river whose banks wander: its channel's width changes along it, but the
+        // valley's side beyond the floodplain stands where it would without the wander.
+        let pts: Vec<(f64, f64)> = (0..=40).map(|k| (10. * k as f64, 0.)).collect();
+        let c = course(1, 2, 1., &pts);
+        let carve = |banks: f64| Carve::new(&[c.clone()], &[vec![100.; 41]], &[vec![104.; 41]], &[vec![Kind::River; 41]], vec![]).with_banks(banks);
+        let (plain, wandering) = (carve(0.), carve(BANK_WANDER));
+        let mut widths = vec![];
+        for k in 0..200 {
+            let x = 100. + k as f64;
+            widths.push(wandering.surface([x, 0.]).unwrap().1);
+            let (a, b) = (plain.surface([x, 45.]).unwrap().0, wandering.surface([x, 45.]).unwrap().0);
+            assert!((a - b).abs() < 1e-9, "at {x}: {a} without the wander, {b} with");
+        }
+        let (lo, hi) = widths.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &w| (lo.min(w), hi.max(w)));
+        assert!(hi - lo > 0.5, "the banks wander: {lo} to {hi}");
+    }
+
+    #[test]
     fn test_carved_channel() {
         // A straight river along x, level 100, 10 m wide, 1 m deep on average.
         let c = course(1, 2, 1., &[(0., 0.), (50., 0.), (100., 0.)]);
-        let carve = Carve::new(&[c], &[vec![100., 100., 100.]], &[vec![104., 104., 104.]], &[vec![Kind::River; 3]], vec![]);
+        let carve = Carve::new(&[c], &[vec![100., 100., 100.]], &[vec![104., 104., 104.]], &[vec![Kind::River; 3]], vec![]).with_banks(0.);
         let (centre, half) = carve.surface([50., 0.]).unwrap();
         assert_eq!(half, 5.);
         assert!((centre - 98.5).abs() < 1e-9, "{}", centre);

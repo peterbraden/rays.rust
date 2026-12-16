@@ -83,6 +83,8 @@ struct Path {
     /// Of those, only the distant ones (`LightSampling::Directional`): an area light the ray
     /// finds counts in full.
     directional: bool,
+    /// And the sky too (`LightSampling::Diffused`): a sky the ray escapes to adds nothing.
+    sky_counted: bool,
     hit: Option<Hit>,
     done: bool,
     /// Its scatterings in media and the scale they left on densities (`HostVertex::volume`).
@@ -645,7 +647,13 @@ impl Kernels<'_> {
         let prior = if flags & pathtrace::PATH_SPECULAR != 0 {
             LightSampling::None
         } else if flags & pathtrace::PATH_LIGHTS_COUNTED != 0 {
-            if flags & pathtrace::PATH_DIRECTIONAL != 0 { LightSampling::Directional } else { LightSampling::Exclusive }
+            if flags & pathtrace::PATH_DIRECTIONAL != 0 {
+                LightSampling::Directional
+            } else if flags & pathtrace::PATH_SKY_COUNTED != 0 {
+                LightSampling::Diffused
+            } else {
+                LightSampling::Exclusive
+            }
         } else {
             LightSampling::MIS { bsdf_pdf: p.d.w as f64 }
         };
@@ -666,14 +674,15 @@ impl Kernels<'_> {
         }
         if miss {
             // The sky, the background, or the sun's disc.
-            let mut color = sky_radiance(ray, s, flat);
+            // (None, where the vertex before counted it: `LightSampling::Diffused`.)
+            let mut color = if prior == LightSampling::Diffused { Color::black() } else { sky_radiance(ray, s, flat) };
             if let (Some(env), LightSampling::MIS { bsdf_pdf }) = (&s.environment, prior) {
                 color = color * power_heuristic(bsdf_pdf, env.pdf(&ray.rd));
             }
             if let Some(sun) = &s.sun {
                 let w = match prior {
                     LightSampling::None => 1.,
-                    LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => 0.,
+                    LightSampling::Exclusive | LightSampling::Directional | LightSampling::Diffused | LightSampling::Probed { .. } => 0.,
                     LightSampling::MIS { bsdf_pdf } => power_heuristic(bsdf_pdf, sun.disc_pdf(&ray.rd)),
                 };
                 if w > 0. {
@@ -804,10 +813,11 @@ fn host_bounce_deferring(p: &mut Path, s: &Scene, o: &std::sync::Arc<crate::scen
     (p.specular, p.lights_counted, p.prev_pdf) = match interaction.light_sampling {
         LightSampling::None => (true, false, 0.),
         // (A host vertex sends no probes, `volume::without_probes`, so no shares to carry.)
-        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Probed { .. } => (false, true, 0.),
+        LightSampling::Exclusive | LightSampling::Directional | LightSampling::Diffused | LightSampling::Probed { .. } => (false, true, 0.),
         LightSampling::MIS { bsdf_pdf } => (false, false, bsdf_pdf),
     };
     p.directional = interaction.light_sampling == LightSampling::Directional;
+    p.sky_counted = interaction.light_sampling == LightSampling::Diffused;
     p.ray = Ray { ro: ray.ro, rd: ray.rd.normalize() };
     p.depth += 1;
     deferred
@@ -824,6 +834,7 @@ pub struct HostVertex {
     pub specular: bool,
     pub lights_counted: bool,
     pub directional: bool,
+    pub sky_counted: bool,
     pub prev_pdf: f64,
     pub scattered: bool,
     /// How many times the path has scattered in media, and the factor that left on their
@@ -885,7 +896,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     }
     let mut p = Path {
         pixel: 0, ray: v.ray, beta: v.beta, l: v.l, weight: 1., depth: v.depth, specular: v.specular, prev_pdf: v.prev_pdf, sampler,
-        scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, hit: Some(*hit), done: false, volume: v.volume,
+        scattered: v.scattered, lights_counted: v.lights_counted, directional: v.directional, sky_counted: v.sky_counted, hit: Some(*hit), done: false, volume: v.volume,
         diffused: v.diffused,
     };
     let covered = (hit.prim as usize) < listed && !flat.prim_cover.is_empty();
@@ -904,7 +915,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
         }
     }
     *v = HostVertex {
-        ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, prev_pdf: p.prev_pdf,
+        ray: p.ray, beta: p.beta, l: p.l, depth: p.depth, specular: p.specular, lights_counted: p.lights_counted, directional: p.directional, sky_counted: p.sky_counted, prev_pdf: p.prev_pdf,
         scattered: p.scattered, done: p.done, volume: p.volume, diffused: p.diffused, defer: v.defer, deferred,
     };
 }

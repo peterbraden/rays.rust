@@ -443,12 +443,19 @@ impl Channel {
 /// y_c = (q² / g)^(1/3) for discharge q per unit width, and leaves the lip at the brink depth,
 /// about 0.715 y_c (Rouse 1936, as Rajaratnam and Muralidhar give it), at the speed continuity
 /// gives, V₀ = q / y_b. From there it is ballistic: x = V₀ t, z = g t² / 2 (drag is small until
-/// it breaks up), thinning as it speeds up, its thickness q / |V| by continuity. Turbulence
-/// roughens and spreads it, and after falling some distance it is no longer a sheet but drops
-/// and spray: the break-up length, here Horeni's L_b ≈ 6 q^0.32 m (q in m²/s; as cited in the
-/// plunge-pool literature, eg. Castillo et al.; to verify). A fall taller than that arrives as a
-/// column of spray, its drops slowed to their terminal speed (about 9 m/s for raindrop-sized
-/// drops) rather than at √(2gH).
+/// it breaks up), thinning as it speeds up, its thickness q / |V| by continuity.
+///
+/// Turbulence roughens it and takes air into it. The approach flow's turbulence at the lip,
+/// Tu = u' / V₀, is its fluctuating velocity, about 1.2 times its shear velocity √(g d S)
+/// (depth-averaged, after Nezu and Nakagawa), over the speed the jet leaves at
+/// (`approach_turbulence`). The disturbance of its surfaces grows into it as it falls,
+/// δ ≈ 0.38 Tu s over a path s (Ervine and Falvey 1987's spread of a turbulent jet), while
+/// the jet thins: the aerated share of its thickness is δ over its half thickness, whole once
+/// they meet (`Jet::aerated`). A little further on there is no core left, only drops and
+/// spray: the break-up length, Castillo's for rectangular jets, L_b = B F² 1.05 / (1.14 Tu
+/// F²)^0.82, B the brink depth and F its Froude number (Castillo et al. 2015). A fall taller
+/// than that arrives as a column of spray, its drops slowed to their terminal speed (about
+/// 9 m/s for raindrop-sized drops) rather than at √(2gH).
 #[derive(Clone, Copy, Debug)]
 pub struct Jet {
     /// Discharge per unit width, m²/s.
@@ -463,8 +470,53 @@ pub struct Jet {
     pub speed: f64,
     /// How far it falls before breaking up, metres.
     pub breakup: f64,
+    /// The turbulence it leaves the lip with, u' / V₀ (`approach_turbulence`).
+    pub turbulence: f64,
+    /// How much of its thickness is aerated as it leaves the lip: whitewater above it.
+    pub aerated: f64,
 }
 
+/// A jet's turbulence at the lip when nothing is known of its approach (Ervine and Falvey's
+/// range for spillways and rivers, 0.01 to 0.08 and more).
+pub const TURBULENCE: f64 = 0.05;
+
+/// The turbulence intensity at a lip, u' / V₀, of a flow `depth` m deep on `slope` arriving at
+/// a lip it leaves at `speed` m/s: its fluctuating velocity about 1.2 times its shear velocity
+/// √(g d S) (Nezu and Nakagawa's profile, averaged over the depth), within the range natural
+/// approach flows have: from 3%, a smooth weir's (Ervine and Falvey's 3 to 8% for jets off
+/// smooth and rough lips: a river's bed and banks stir even water spilling from a pool), to 0.3.
+pub fn approach_turbulence(depth: f64, slope: f64, speed: f64) -> f64 {
+    (1.2 * (G * depth.max(0.) * slope.max(0.)).sqrt() / speed.max(1e-3)).clamp(0.03, 0.3)
+}
+
+/// The turbulence intensity at a lip, u' / V₀, that the lip's own roughness stirs in water
+/// `brink_depth` m deep leaving it: the brink's shear velocity over its speed by Keulegan's law
+/// for rough beds, κ / ln(12.2 h / k_s), for an equivalent roughness `roughness` m, times
+/// Nezu and Nakagawa's 1.2. A rock lip as uneven as the water over it is deep stirs it through
+/// its depth whatever the pool above (macro-roughness): water spilling from a still pool
+/// over such a lip leaves it white, not glassy as from a smooth weir. Within
+/// `approach_turbulence`'s range.
+pub fn lip_turbulence(brink_depth: f64, roughness: f64) -> f64 {
+    let ln = (12.2 * brink_depth.max(1e-3) / roughness.max(1e-3)).ln().max(1.);
+    (1.2 * 0.41 / ln).clamp(0.03, 0.3)
+}
+
+/// Air bubbles' and drops' mean radius in aerated water, metres (a millimetre or two: Chanson's
+/// bubble chords in aerated chutes and plunging jets).
+pub const BUBBLE: f64 = 0.0015;
+/// The mean air concentration of an aerated layer (about half, as in self-aerated chute
+/// flows).
+pub const AIR: f64 = 0.5;
+
+/// The scattering optical depth through `thickness` metres of water aerated to `air` (its
+/// volume fraction of air) in bubbles of radius `radius`: each bubble's cross section is twice
+/// its geometric one (extinction efficiency 2 for particles much larger than the wavelength),
+/// so σ = 2 π r² n = 1.5 air / r.
+pub fn bubbles_optical_depth(thickness: f64, air: f64, radius: f64) -> f64 { 1.5 * air * thickness / radius }
+
+/// How deep a jet's surface disturbance grows before it takes in air, metres: ripples smaller
+/// than this are held by surface tension (a model choice, of a centimetre or two).
+pub const AERATION_ONSET: f64 = 0.015;
 /// Brink depth over critical depth at a free overfall (Rouse).
 pub const BRINK: f64 = 0.715;
 /// Terminal speed of falling drops, m/s.
@@ -476,7 +528,29 @@ impl Jet {
         let q = discharge.max(1e-6) / width;
         let critical_depth = (q * q / G).cbrt();
         let brink_depth = BRINK * critical_depth;
-        Jet { q, width, height, critical_depth, brink_depth, speed: q / brink_depth, breakup: (6. * q.powf(0.32)).min(height) }
+        let speed = q / brink_depth;
+        Jet { q, width, height, critical_depth, brink_depth, speed, breakup: height, turbulence: 0., aerated: 0. }.with_turbulence(TURBULENCE, 0.)
+    }
+
+    /// The jet leaving with turbulence `tu` (u' / V₀) and `aerated` of its thickness already
+    /// aerated: its break-up length by Castillo's relation for rectangular jets.
+    pub fn with_turbulence(self, tu: f64, aerated: f64) -> Jet {
+        let froude2 = self.speed * self.speed / (G * self.brink_depth);
+        let breakup = self.brink_depth * froude2 * 1.05 / (1.14 * tu * froude2).powf(0.82);
+        Jet { breakup: breakup.min(self.height), turbulence: tu, aerated: aerated.clamp(0., 1.), ..self }
+    }
+
+    /// How much of the jet's thickness is aerated `z` metres below the lip, for turbulence `tu`
+    /// there (the fall's own, or more or less in a streak of it): the surfaces' disturbance,
+    /// 0.38 tu over the path fallen, over the half thickness, from what was aerated at the lip;
+    /// its first `AERATION_ONSET` only ripples the surface without taking in air, so a smooth
+    /// lip's jet falls glassy for a metre or two (as photographs of falls show: a translucent
+    /// band under the lip, then white; from the first millimetre it was white at the lip).
+    pub fn aerated(&self, z: f64, tu: f64) -> f64 {
+        let t = self.time_to(z);
+        let (x, z, thickness, _) = self.at(t);
+        let disturbed = (0.38 * tu * x.hypot(z) - AERATION_ONSET).max(0.);
+        (self.aerated + disturbed / (0.5 * thickness).max(1e-6)).min(1.)
     }
 
     /// Where the jet's centre is `t` seconds after the lip: how far out and how far down
@@ -489,7 +563,109 @@ impl Jet {
 
     /// The time to fall `z` metres.
     pub fn time_to(&self, z: f64) -> f64 { (2. * z.max(0.) / G).sqrt() }
+
+    /// The speed it meets the pool at, m/s: ballistic while whole; once broken up, its drops
+    /// slow towards their terminal speed (about 9 m/s), so no faster than that or than it
+    /// was when it broke.
+    pub fn impact_speed(&self) -> f64 {
+        let at = |z: f64| self.speed.hypot((2. * G * z).sqrt());
+        if self.height <= self.breakup { at(self.height) } else { at(self.height).min(at(self.breakup).max(DROP_TERMINAL)) }
+    }
+
+    /// How white a pool `depth` metres deep is with the air the jet plunging into it carries
+    /// down, `ahead` metres downstream of where it lands and `across` to its side, 0 to 1.
+    ///
+    /// A plunging jet entrains air once it meets the water faster than about 1 m/s, the more
+    /// the faster (Ervine et al. 1980; whitewater by 4 m/s). Its bubbles go down with it only
+    /// so far: about Dp = 2.6 (V d)^0.7 metres (McKeogh and Ervine 1981, measured under round
+    /// jets; here d the sheet's thickness, so V d its discharge per width), where the jet,
+    /// slowed and turned by their buoyancy, lets them go. In a pool deeper than that they
+    /// rise in a boil about the landing, as far out as they went down, the pool's outflow
+    /// (q / depth) carrying them on while they rise (Dp / their rise speed). Where they reach
+    /// the floor the jet turns along it instead, carrying them downstream as a plane jet
+    /// whose centre slows as √(thickness / distance), u ≈ 2.4 V √(b / x), while they rise
+    /// through the depth (T = depth / rise speed): integrating dx/dt = 2.4 V √b x^-1/2,
+    /// x = (3.6 V √b T)^(2/3), tens of metres below a tall fall. (So carried in every pool, a
+    /// small fall's white ran thirty metres down a pool four deep its bubbles never reached
+    /// the floor of.) Upstream and to the sides they surface within about the depth they
+    /// went to, the plume spreading as it goes. Each size of bubble's white is whole within
+    /// half its reach and fades out to it; the bubbles are of a spread of sizes
+    /// (`PLUNGE_BUBBLES`), the finer rising slower and carried further, so the white thins
+    /// out downstream over a tail (with the millimetre bubbles alone, all of it ended at
+    /// once, a line across the river).
+    pub fn plunge(&self, depth: f64, ahead: f64, across: f64) -> f64 {
+        let v = self.impact_speed();
+        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., v);
+        if strength <= 0. { return 0.; }
+        let depth = depth.max(0.1);
+        let b = self.q / v;
+        let reached = self.penetration().min(depth);
+        // How far the jet's floor current carries them: none in a pool deeper than they go.
+        let floor = crate::math::smoothstep(0.6, 1.2, self.penetration() / depth);
+        PLUNGE_BUBBLES.iter().map(|&(rise, share)| {
+            let drift = self.q / depth * reached / rise;
+            let wall = (3.6 * v * b.sqrt() * depth / rise).powf(2. / 3.);
+            let carried = drift + floor * (wall - drift).max(0.);
+            let along = if ahead > 0. { ahead / (reached + carried) } else { -ahead / reached };
+            let side = across / (0.5 * self.width + reached + 0.25 * carried);
+            let r = along.hypot(side);
+            share * (1. - crate::math::smoothstep(0.5, 1., r))
+        }).sum::<f64>() * strength
+    }
+
+    /// What the jet leaves the pool `depth` metres deep carrying downstream, `ahead` metres
+    /// below where it lands, the water leaving at `outflow` m/s: the share of the surface that
+    /// is foam its bubbles left as they surfaced (`plunge`), and how churned the water still is
+    /// by its turbulence, each 0 to 1 (`strength` as `plunge` takes it).
+    ///
+    /// The jet's energy goes into turbulence in the pool, eddies the size of the depth that
+    /// well up at the surface as boils and decay as the water flows on: downstream of a
+    /// hydraulic jump its intensity falls back to the river's own over some twenty to thirty
+    /// depths (as Wu and Rajaratnam 1996 measured below jumps; unverified here), so here an
+    /// e-folding of `TURBULENCE_DECAY` depths. The foam floats on with the surface water,
+    /// fading with `RIVER_FOAM_LIFE` (an e-folding time) from where the bubbles rose. Upstream
+    /// of the landing, within the depth, as `plunge`.
+    pub fn churn(&self, depth: f64, ahead: f64, outflow: f64) -> (f64, f64) {
+        let strength = crate::math::smoothstep(ENTRAINMENT_ONSET, 4., self.impact_speed());
+        if strength <= 0. { return (0., 0.); }
+        let depth = depth.max(0.1);
+        if ahead < 0. {
+            let near = 1. - crate::math::smoothstep(0.5 * depth, depth, -ahead);
+            return (strength * near, strength * near);
+        }
+        let turbulence = (-ahead / (TURBULENCE_DECAY * depth)).exp();
+        let risen = (ahead - self.penetration().min(depth)).max(0.);
+        let foam = (-risen / (outflow.max(0.2) * RIVER_FOAM_LIFE)).exp();
+        (strength * foam, strength * turbulence)
+    }
+
+    /// How deep its bubbles go under the pool's surface, metres, in water deep enough:
+    /// McKeogh and Ervine's 2.6 (V d)^0.7, V d the discharge per width.
+    pub fn penetration(&self) -> f64 {
+        2.6 * self.q.max(0.).powf(0.7)
+    }
 }
+
+/// Raindrop-sized drops' terminal speed in air, m/s.
+pub const DROP_TERMINAL: f64 = 9.;
+/// The speed a plunging jet entrains air from, m/s (Ervine et al. 1980: about 1).
+pub const ENTRAINMENT_ONSET: f64 = 1.;
+/// The speed bubbles a millimetre or more across rise through water, m/s.
+pub const BUBBLE_RISE: f64 = 0.25;
+/// The bubbles a plunging jet carries down: their rise speeds, m/s, and the share of the
+/// white each makes. Bubbles from about a millimetre across up rise at about 0.25 m/s
+/// whatever their size; smaller ones, rounder and slower, down to about 0.1 m/s at half a
+/// millimetre (Clift, Grace and Weber 1978). Plunging jets' bubbles are mostly a few
+/// millimetres across, with a tail of finer ones (Chanson 1997); the shares are a model
+/// choice.
+/// How far a plunge pool's turbulence carries downstream before falling by e, in depths of the
+/// pool (`Jet::churn`).
+pub const TURBULENCE_DECAY: f64 = 8.;
+/// How long the foam a fall leaves on its river lasts, its e-folding time, seconds (a model
+/// choice: river foam, held by suspended sediment and dissolved organic matter, outlasts the
+/// sea's whitecaps, `ocean`'s few seconds).
+pub const RIVER_FOAM_LIFE: f64 = 10.;
+const PLUNGE_BUBBLES: [(f64, f64); 3] = [(BUBBLE_RISE, 0.6), (0.17, 0.25), (0.1, 0.15)];
 
 /// The flow of mean discharge `mean` (m³/s), at `p`'s multiple of it, down a parabolic channel
 /// `width` wide on `slope`, its bed of sediment or (`bedrock`) bare rock.
@@ -569,6 +745,19 @@ pub fn discharge(area: &[f64], runoff: &[f64], receiver: &[usize], drainage: &[f
     q
 }
 
+/// The flow through cell `i` of `t` for a mean discharge `q`, m³/s, down the slope to its
+/// receiver.
+fn reach_at(t: &Terrain, i: usize, q: f64, p: &HydraulicParams) -> Reach {
+    let d = &t.domain;
+    let r = t.receiver[i];
+    let slope = if r == i { MIN_SLOPE } else {
+        let dist = d.links(i).iter().find(|l| l.to == r).map_or_else(
+            || d.dirs[i].angle(&d.dirs[r]) * d.radius, |l| l.dist);
+        (t.bed[i] - t.bed[r]) / dist.max(1e-9)
+    };
+    alluvial(q, slope, t.sediment[i] < BARE, p)
+}
+
 /// Sediment thinner than this (metres) leaves the bed bare rock.
 const BARE: f64 = 0.1;
 
@@ -584,16 +773,28 @@ impl Hydraulics {
             runoff(&local, t.latitude[i], p.budyko_w)
         }).collect();
         let q = discharge(&d.area, &runoff, &t.receiver, &t.drainage);
-        let reaches = (0..n).map(|i| {
-            let r = t.receiver[i];
-            let slope = if r == i { MIN_SLOPE } else {
-                let dist = d.links(i).iter().find(|l| l.to == r).map_or_else(
-                    || d.dirs[i].angle(&d.dirs[r]) * d.radius, |l| l.dist);
-                (t.bed[i] - t.bed[r]) / dist.max(1e-9)
-            };
-            alluvial(q[i], slope, t.sediment[i] < BARE, p)
-        }).collect();
+        let reaches = (0..n).map(|i| reach_at(t, i, q[i], p)).collect();
         Hydraulics { runoff, reaches, mean: q }
+    }
+
+    /// With the water a nested patch takes in across its edge (`Terrain::inflow`): each entry's
+    /// discharge, m³/s, the coarser simulation's at the cell it comes from, added from the
+    /// cell it enters by down to where the patch's water leaves it.
+    pub fn with_inflow(mut self, t: &Terrain, inflow: &[(usize, f64)], p: &HydraulicParams) -> Hydraulics {
+        let n = t.domain.len();
+        let mut touched = std::collections::BTreeSet::new();
+        for &(cell, q) in inflow {
+            let mut i = cell;
+            for _ in 0..n {
+                self.mean[i] += q;
+                touched.insert(i);
+                let r = t.receiver[i];
+                if r == i { break; }
+                i = r;
+            }
+        }
+        for i in touched { self.reaches[i] = reach_at(t, i, self.mean[i], p); }
+        self
     }
 
     /// As `new`, with the terrain's own climate model if it has one.
@@ -819,6 +1020,80 @@ mod tests {
     }
 
     #[test]
+    fn test_a_plunge_pools_white_thins_out_over_a_tail() {
+        // Its finer bubbles carried further, the white fades from nine tenths to a tenth over
+        // at least as far again as it is whole for, not at a line.
+        let j = Jet::new(5., 5., 20.);
+        let at = |cover: f64| (0..4000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(3., x, 0.) > cover).last().unwrap();
+        let (whole, most, little) = (at(0.99), at(0.9), at(0.1));
+        assert!(little - most > whole, "{} {} {}", whole, most, little);
+        // And it goes on falling.
+        let mut last = 1.;
+        for i in 0..400 {
+            let w = j.plunge(3., i as f64 * 0.2, 0.);
+            assert!(w <= last + 1e-12, "{} {} {}", i, w, last);
+            last = w;
+        }
+    }
+
+    #[test]
+    fn test_a_plunge_pools_white_reaches_past_a_jumps_roller() {
+        // Where the jet's water leaves the pool along its floor it is a jump's inflow: as thick
+        // as the jet (b = q / V) and as fast. A hydraulic jump's roller, the white of its
+        // surface, is 8 (F1 - 1.5) inflow depths long (Hager, Bremen and Kawagoshi 1990, for
+        // F1 of 2.5 to 8 and somewhat beyond); a pool's white is whole over at least that, its
+        // bubbles surfacing past it, but not several times it in the pools a fall carves
+        // (a few metres).
+        // (Pools no deeper than its bubbles go, so the jet runs on along the floor.)
+        for (discharge, width, height, depth) in [(1.5, 5., 5., 0.8), (5., 5., 10., 2.), (5., 5., 20., 2.), (25., 5., 20., 5.)] {
+            let j = Jet::new(discharge, width, height);
+            let v = j.impact_speed();
+            let b = j.q / v;
+            let roller = 8. * (v / (G * b).sqrt() - 1.5) * b;
+            let whole = (0..2000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(depth, x, 0.) > 0.99).last().unwrap();
+            assert!(whole > roller && whole < 4. * roller, "{} {} {}: white {} roller {}", discharge, height, depth, whole, roller);
+        }
+    }
+
+    #[test]
+    fn test_a_pool_carries_its_churn_and_foam_downstream() {
+        // An 18 m fall into a pool 2.6 m deep, the water leaving at 1.4 m/s.
+        let j = Jet::new(0.55 * 16., 16., 18.);
+        let (depth, u) = (2.6, 1.4);
+        let (f0, t0) = j.churn(depth, 0., u);
+        assert!(f0 > 0.99 && t0 > 0.99, "{} {}", f0, t0);
+        // The turbulence falls by e over TURBULENCE_DECAY depths, and is all but gone by 30.
+        let (_, t) = j.churn(depth, TURBULENCE_DECAY * depth, u);
+        assert!((t - (-1f64).exp()).abs() < 1e-6, "{}", t);
+        assert!(j.churn(depth, 30. * depth, u).1 < 0.03);
+        // The foam floats on at the water's speed, fading over its lifetime from where the
+        // bubbles surface: a tenth left after 2.3 lifetimes' travel past them.
+        let risen = j.penetration().min(depth);
+        let (f, _) = j.churn(depth, risen + 2.3 * u * RIVER_FOAM_LIFE, u);
+        assert!((f - (-2.3f64).exp()).abs() < 1e-6, "{}", f);
+        // Upstream of the landing, nothing beyond the depth; a trickle's slow jet, nothing.
+        assert_eq!(j.churn(depth, -depth - 0.1, u), (0., 0.));
+        assert_eq!(Jet::new(0.01, 1., 0.01).churn(depth, 1., u), (0., 0.));
+    }
+
+    #[test]
+    fn test_a_deep_pools_white_is_a_boil_about_the_landing() {
+        // 1 m³/s over a 5 m lip, 18 m down into a pool 4.6 m deep: its bubbles go down under a
+        // metre, so they come up within a few metres, not along tens of metres of floor.
+        let j = Jet::new(1., 5., 18.);
+        let dp = j.penetration();
+        assert!(dp > 0.6 && dp < 1.1, "{}", dp);
+        let at = |depth: f64, cover: f64| (0..20000).map(|i| i as f64 * 0.05).take_while(|&x| j.plunge(depth, x, 0.) > cover).last().unwrap_or(0.);
+        let (whole, faint) = (at(4.6, 0.99), at(4.6, 0.1));
+        assert!(whole > 0.3 * dp && whole < 2. * dp, "{} {}", whole, dp);
+        assert!(faint < 4., "{}", faint);
+        // In a pool shallower than that the jet runs along its floor, carrying them further.
+        assert!(at(0.6, 0.1) > 2. * faint, "{} {}", at(0.6, 0.1), faint);
+        // And still whitest where it lands.
+        assert!(j.plunge(4.6, 0., 0.) > 0.99 * j.plunge(4.6, 0.5, 0.));
+    }
+
+    #[test]
     fn test_a_waterfalls_jet() {
         // 20 m³/s over a 10 m lip, falling 100 m.
         let j = Jet::new(20., 10., 100.);
@@ -832,9 +1107,39 @@ mod tests {
         let (x, z, h, v) = j.at(t);
         assert!((z - 30.).abs() < 1e-9 && (x - j.speed * t).abs() < 1e-9);
         assert!((h * v - j.q).abs() < 1e-12 && h < j.brink_depth);
-        // It breaks up after some metres, well before the foot of a tall fall.
+        // It breaks up after some metres, well before the foot of a tall fall; sooner the more
+        // turbulent it leaves the lip.
         assert!(j.breakup > 3. && j.breakup < 20., "{}", j.breakup);
         assert_eq!(Jet::new(20., 10., 2.).breakup, 2.);
+        // A tall fall's spray meets its pool no faster than its drops fall; a low one's jet
+        // as fast as it fell.
+        let tall = Jet::new(5., 5., 300.);
+        assert!(tall.impact_speed() < 0.5 * (2. * G * 300.).sqrt());
+        let low = Jet::new(5., 5., 1.);
+        assert!((low.impact_speed() - low.speed.hypot((2. * G).sqrt())).abs() < 1e-9);
+        // White where it lands, further downstream than upstream, fading away.
+        let j = Jet::new(5., 5., 20.);
+        assert!(j.plunge(3., 0., 0.) > 0.99);
+        assert!(j.plunge(3., 4., 0.) > j.plunge(3., -4., 0.));
+        // Carried far along a pool's floor where its bubbles reach it (2.6 m down).
+        assert!(j.plunge(2., 15., 0.) > 0.5, "{}", j.plunge(2., 15., 0.));
+        assert_eq!(j.plunge(3., 200., 0.), 0.);
+        assert_eq!(j.plunge(3., 0., 40.), 0.);
+        assert!(j.with_turbulence(0.15, 0.).breakup < 0.5 * j.breakup);
+        // Glassy at the lip, aerated through within a few metres, sooner when turbulent or
+        // already white.
+        assert_eq!(j.aerated(0., 0.05), 0.);
+        assert!(j.aerated(0.5, 0.05) < 0.5 && j.aerated(5., 0.05) == 1., "{} {}", j.aerated(0.5, 0.05), j.aerated(5., 0.05));
+        assert!(j.aerated(0.5, 0.15) > j.aerated(0.5, 0.05));
+        assert!(j.with_turbulence(0.05, 0.3).aerated(0.5, 0.05) > j.aerated(0.5, 0.05));
+        // A lowland river's turbulence at a lip is a few per cent; a torrent's much more.
+        assert!(approach_turbulence(1., 1e-3, 3.) < 0.05 && approach_turbulence(0.5, 0.1, 3.) > 0.2);
+        // A rock lip as rough as the water over it is deep stirs it at a fifth of its speed;
+        // a great flow over the same lip, much less.
+        assert!((lip_turbulence(0.24, 0.25) - 0.2).abs() < 0.02, "{}", lip_turbulence(0.24, 0.25));
+        assert!(lip_turbulence(3., 0.25) < 0.12);
+        // Aerated water: a few centimetres of it, opaque.
+        assert!(bubbles_optical_depth(0.05, AIR, BUBBLE) > 20.);
     }
 
 }

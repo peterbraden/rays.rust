@@ -13,6 +13,10 @@
 //!   plane, lime's three);
 //! - parallel: veins running the leaf's length, converging at its base and tip (grasses,
 //!   palms, bamboo, lilies);
+//! - penniparallel: a stout midrib and, off it, many fine parallel veins, nearly straight
+//!   and nearly at right angles to it, every few a stronger one, and no net between them
+//!   (bananas, heliconias, gingers, cannas: the order Zingiberales), so the blade tears
+//!   along them;
 //! and between them, on the broad leaves, a net of finer veins enclosing areoles (cells of a
 //! Worley pattern: Steven Worley, "A Cellular Texture Basis Function", SIGGRAPH '96).
 
@@ -23,14 +27,15 @@ pub const VEINS_NONE: u32 = 0;
 pub const VEINS_PINNATE: u32 = 1;
 pub const VEINS_PALMATE: u32 = 2;
 pub const VEINS_PARALLEL: u32 = 3;
+pub const VEINS_PENNIPARALLEL: u32 = 4;
 
 /// What a leaf's texture is made of (`load` reads one from numbers, in this order).
 #[derive(Clone, Copy)]
 pub struct LeafPattern<F: Real> {
     /// `VEINS_*`.
     pub veins: u32,
-    /// Pairs of secondary veins (pinnate), primary veins (palmate), or veins across the leaf
-    /// (parallel).
+    /// Pairs of secondary veins (pinnate), primary veins (palmate), veins across the leaf
+    /// (parallel), or veins each side (penniparallel).
     pub count: F,
     /// The angle between a secondary vein and the midrib, or the spread of a palmate leaf's
     /// outermost primaries from it, radians.
@@ -61,13 +66,16 @@ impl<F: Real> LeafPattern<F> {
 }
 
 /// What the texture says of a point: how much of it is vein (0 to 1), how far it is from the
-/// veins (0 on one, 1 in the middle of the blade between them), and the mottling there (about
-/// -1 to 1).
+/// veins (0 on one, 1 in the middle of the blade between them), the mottling there (about -1
+/// to 1), and the leaf's own tone: how much darker or lighter (`tone`) and yellower or bluer
+/// (`hue`) it is than its species' mean, each -1 to 1.
 #[derive(Clone, Copy)]
 pub struct LeafTexel<F: Real> {
     pub vein: F,
     pub between: F,
     pub mottle: F,
+    pub tone: F,
+    pub hue: F,
 }
 
 /// A hash of two integers and a seed, as 32 bits (after PCG's output permutation).
@@ -202,6 +210,21 @@ impl<F: Real> LeafPattern<F> {
             vein = line(a, mid_w).max(major * line(d, F::ratio(3, 10) * mid_w));
             near = near.min(d.min(a));
         }
+        if self.veins == VEINS_PENNIPARALLEL {
+            // Straight veins from the midrib at `angle`, `count` each side, every fifth
+            // stronger, bending a little towards the tip near the margin.
+            let cot = self.angle.cos() / self.angle.sin().max(F::ratio(1, 100));
+            let spacing = one / self.count.max(one);
+            let k = (v - a * cot - F::ratio(4, 10) * a * a) / spacing;
+            let i = k.round();
+            // Each vein a little off the even spacing, and of its own strength.
+            let h = hash(i.to_i32(), if u < zero { 1 } else { 0 }, seed ^ 0x9a11);
+            let jitter = (unit::<F>(h) - F::ratio(1, 2)) * F::ratio(3, 10);
+            let d = (k - i - jitter).abs() * spacing * self.angle.sin();
+            let major = if (i.to_i32() % 5) == 0 { one } else { F::ratio(2, 10) + F::ratio(25, 100) * unit::<F>(h >> 3) };
+            vein = line(a, mid_w).max(major * line(d, F::ratio(7, 100) * self.width * (one + major)));
+            near = a.min(d);
+        }
         // The net of fine veins between the large ones, on the broad leaves.
         if self.net > zero && (self.veins == VEINS_PINNATE || self.veins == VEINS_PALMATE) {
             // Tertiary veins, faint, and the quaternaries' finer, fainter net within them: on
@@ -216,7 +239,10 @@ impl<F: Real> LeafPattern<F> {
         // Patches of uneven chlorophyll, about a tenth of the leaf across, and finer.
         let s = seed.wrapping_mul(0x9e37_79b9);
         let mottle = F::ratio(7, 10) * value_noise(u * F::of(9), v * F::of(9), s) + F::ratio(3, 10) * value_noise(u * F::of(23), v * F::of(23), s ^ 0x77);
-        LeafTexel { vein, between, mottle }
+        // Each leaf a little different: in sun or shade as it grew, young or old.
+        let tone = unit::<F>(hash(seed as i32, 11, 0x70e)) * F::of(2) - one;
+        let hue = unit::<F>(hash(seed as i32, 13, 0x70e)) * F::of(2) - one;
+        LeafTexel { vein, between, mottle, tone, hue }
     }
 
     /// A leaf's colours, reflectance `r` and transmittance `t` (each per channel), at a point
@@ -227,7 +253,9 @@ impl<F: Real> LeafPattern<F> {
     pub fn colours(&self, r: [F; 3], t: [F; 3], texel: &LeafTexel<F>, under: bool) -> ([F; 3], [F; 3]) {
         let one = F::of(1);
         let c = self.contrast * if under { F::ratio(16, 10) } else { one };
-        let blade = self.gain * (one + self.mottle * F::ratio(12, 100) * texel.mottle);
+        let blade = self.gain * (one + self.mottle * F::ratio(12, 100) * texel.mottle) * (one + F::ratio(12, 100) * texel.tone);
+        // Yellower leaves more red and less blue, bluer ones the other way.
+        let shade = [one + F::ratio(14, 100) * texel.hue, one, one - F::ratio(14, 100) * texel.hue];
         // The veins: brighter, most in red, least in blue (towards yellow-green).
         let lift = [F::ratio(16, 10), one, F::ratio(3, 10)];
         let under_tint = [F::ratio(130, 100), F::ratio(118, 100), F::ratio(140, 100)];
@@ -236,8 +264,8 @@ impl<F: Real> LeafPattern<F> {
         let mut k = 0;
         while k < 3 {
             let vein = one + c * lift[k] * texel.vein;
-            ro[k] = r[k] * blade * vein * if under { under_tint[k] } else { one };
-            to[k] = t[k] * blade * (one + F::ratio(7, 10) * c * lift[k] * texel.vein);
+            ro[k] = r[k] * blade * shade[k] * vein * if under { under_tint[k] } else { one };
+            to[k] = t[k] * blade * shade[k] * (one + F::ratio(7, 10) * c * lift[k] * texel.vein);
             let total = ro[k] + to[k];
             let most = F::ratio(98, 100);
             if total > most {

@@ -18,6 +18,9 @@ pub struct Triangle {
     /// barycentric coordinates, as `triangle_uv` gives them without texture coordinates; a
     /// leaf's give where on the leaf each vertex is (`procedural::tree`), for its texture.
     pub uv: [[f32; 2]; 3],
+    /// Normals at its vertices to shade with, octahedral in 16 bits a coordinate
+    /// (`lod::encode_normal`): a leaf's, curved; none for a flat triangle.
+    pub normals: Option<[[i16; 2]; 3]>,
 }
 
 /// A triangle's texture coordinates when it has none of its own: (b1 + b2, b2), from its
@@ -45,6 +48,7 @@ impl Triangle {
             v2,
             normal,
             uv: BARYCENTRIC_UV,
+            normals: None,
         }
     }
     pub fn new_with_normal(v0: Vector3<f64>, v1: Vector3<f64>, v2: Vector3<f64>, normal: Vector3<f64>) -> Triangle{
@@ -54,6 +58,25 @@ impl Triangle {
             v2,
             normal,
             uv: BARYCENTRIC_UV,
+            normals: None,
+        }
+    }
+
+    /// This triangle with normals `n` at its vertices to shade with (each on the side of its
+    /// face's normal, as a smooth surface's are).
+    pub fn with_normals(self, n: [Vector3<f64>; 3]) -> Triangle {
+        Triangle { normals: Some(n.map(|n| crate::shapes::lod::encode_normal(&n))), ..self }
+    }
+
+    /// Its normal to shade with at `p`.
+    pub fn shading_normal(&self, p: &Vector3<f64>) -> Vector3<f64> {
+        match self.normals {
+            Some(n) => {
+                let b = barycentric([self.v0, self.v1, self.v2], p);
+                let n = n.map(crate::shapes::lod::decode_normal);
+                (n[0] * b[0] + n[1] * b[1] + n[2] * b[2]).try_normalize(1e-12).unwrap_or(self.normal)
+            },
+            None => self.normal,
         }
     }
 
@@ -74,6 +97,7 @@ impl Triangle {
             v2: self.v2 - v,
             normal: self.normal,
             uv: self.uv,
+            normals: self.normals,
         }
     }
 }
@@ -227,12 +251,20 @@ impl Geometry for Triangle {
     fn flatten(&self) -> Option<Vec<crate::wavefront::flat::Prim>> {
         // Wound so that the winding's normal is the triangle's.
         // (Its texture coordinates, if it has its own, with their corners.)
-        let (v, uv) = if (self.v1 - self.v0).cross(&(self.v2 - self.v0)).dot(&self.normal) >= 0. {
-            ([self.v0, self.v1, self.v2], self.uv)
+        use crate::wavefront::flat::TriangleCorners;
+        let corners = if self.has_uv() {
+            TriangleCorners::Leaf(self.uv, self.normals)
+        } else if let Some(n) = self.normals {
+            TriangleCorners::Smooth(n.map(crate::shapes::lod::decode_normal))
         } else {
-            ([self.v0, self.v2, self.v1], [self.uv[0], self.uv[2], self.uv[1]])
+            TriangleCorners::Flat
         };
-        Some(vec![crate::wavefront::flat::Prim::Triangle { v, n: if self.has_uv() { crate::wavefront::flat::TriangleCorners::Leaf(uv) } else { crate::wavefront::flat::TriangleCorners::Flat } }])
+        let v = [self.v0, self.v1, self.v2];
+        Some(vec![if (self.v1 - self.v0).cross(&(self.v2 - self.v0)).dot(&self.normal) >= 0. {
+            crate::wavefront::flat::Prim::Triangle { v, n: corners }
+        } else {
+            crate::wavefront::flat::Prim::Triangle { v: [v[0], v[2], v[1]], n: corners.swapped() }
+        }])
     }
 
     fn uv(&self, p: &Vector3<f64>, _face: u32) -> Option<crate::na::Vector2<f64>> {
@@ -250,9 +282,9 @@ impl Geometry for Triangle {
 
     fn intersects(&self, r: &Ray) -> Option<RawIntersection> {
         intersects_dist(self.v0, self.v1, self.v2, r).map(|x| RawIntersection { face: 0, part: 0,
-                dist: x.dist, 
+                dist: x.dist,
                 point: x.point,
-                normal: self.normal 
+                normal: self.shading_normal(&x.point),
             })
     }
 

@@ -77,16 +77,33 @@ impl SharedPrims {
 pub enum TriangleCorners {
     Flat,
     Smooth([Vector3<f64>; 3]),
-    Leaf([[f32; 2]; 3]),
+    /// A leaf's: where on its leaf each corner is, and perhaps the corners' normals,
+    /// octahedral in 16 bits a coordinate (`lod::encode_normal`), as the kernels keep them.
+    Leaf([[f32; 2]; 3], Option<[[i16; 2]; 3]>),
 }
 
 impl TriangleCorners {
+    /// The corners' normals, if they're a smooth triangle's.
     pub fn normals(&self) -> Option<[Vector3<f64>; 3]> {
         if let TriangleCorners::Smooth(n) = self { Some(*n) } else { None }
     }
 
+    /// The normals to shade with: a smooth triangle's, or a leaf's.
+    pub fn shading_normals(&self) -> Option<[Vector3<f64>; 3]> {
+        match self {
+            TriangleCorners::Smooth(n) => Some(*n),
+            TriangleCorners::Leaf(_, Some(n)) => Some(n.map(crate::shapes::lod::decode_normal)),
+            _ => None,
+        }
+    }
+
     pub fn uv(&self) -> Option<[[f32; 2]; 3]> {
-        if let TriangleCorners::Leaf(t) = self { Some(*t) } else { None }
+        if let TriangleCorners::Leaf(t, _) = self { Some(*t) } else { None }
+    }
+
+    /// A leaf's corners' normals as kept.
+    pub fn leaf_normals(&self) -> Option<[[i16; 2]; 3]> {
+        if let TriangleCorners::Leaf(_, n) = self { *n } else { None }
     }
 
     /// The same, its second and third corners swapped (as a triangle's are when it's mirrored).
@@ -94,7 +111,7 @@ impl TriangleCorners {
         match self {
             TriangleCorners::Flat => TriangleCorners::Flat,
             TriangleCorners::Smooth(n) => TriangleCorners::Smooth([n[0], n[2], n[1]]),
-            TriangleCorners::Leaf(t) => TriangleCorners::Leaf([t[0], t[2], t[1]]),
+            TriangleCorners::Leaf(t, n) => TriangleCorners::Leaf([t[0], t[2], t[1]], n.map(|n| [n[0], n[2], n[1]])),
         }
     }
 }
@@ -429,7 +446,7 @@ impl Prim {
                     return None;
                 }
                 let g = e1.cross(&e2).normalize();
-                let shading = match n.normals() {
+                let shading = match n.shading_normals() {
                     Some(n) => (n[0] * (1. - b1 - b2) + n[1] * b1 + n[2] * b2).try_normalize(1e-12).unwrap_or(g),
                     None => g,
                 };
@@ -524,6 +541,8 @@ impl Prim {
                 let v = [point(&v[0]), point(&v[1]), point(&v[2])];
                 let n = match n {
                     TriangleCorners::Smooth(n) => TriangleCorners::Smooth(n.map(|n| (normal_matrix * n).normalize())),
+                    TriangleCorners::Leaf(t, Some(n)) => TriangleCorners::Leaf(*t, Some(n.map(|n|
+                        crate::shapes::lod::encode_normal(&(normal_matrix * crate::shapes::lod::decode_normal(n)).normalize())))),
                     other => *other,
                 };
                 // A mirroring transformation reverses the winding, and with it the geometric

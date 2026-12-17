@@ -3896,10 +3896,10 @@ impl SceneFile {
     }
 
     /// A leaf's texture (`LeafTexture`): `true` for the defaults, or `{"veins": "pinnate" |
-    /// "palmate" | "parallel" | "none", "count", "angle" (degrees), "width", "contrast",
+    /// "palmate" | "parallel" | "penniparallel" | "none", "count", "angle" (degrees), "width", "contrast",
     /// "mottle", "net"}`; nothing, or `false`, for none.
     pub fn parse_leaf_texture(o: &Value) -> Option<crate::material::leaf::LeafTexture> {
-        use shared::leaf::{VEINS_NONE, VEINS_PALMATE, VEINS_PARALLEL, VEINS_PINNATE};
+        use shared::leaf::{VEINS_NONE, VEINS_PALMATE, VEINS_PARALLEL, VEINS_PENNIPARALLEL, VEINS_PINNATE};
         let o = match o {
             Value::Null | Value::Bool(false) => return None,
             Value::Bool(true) => &serde_json::json!({}),
@@ -3909,11 +3909,12 @@ impl SceneFile {
             "pinnate" => VEINS_PINNATE,
             "palmate" => VEINS_PALMATE,
             "parallel" => VEINS_PARALLEL,
+            "penniparallel" => VEINS_PENNIPARALLEL,
             "none" => VEINS_NONE,
-            other => panic!("A leaf's veins are pinnate, palmate, parallel or none, not {:?}", other),
+            other => panic!("A leaf's veins are pinnate, palmate, parallel, penniparallel or none, not {:?}", other),
         };
-        let default_count = match veins { VEINS_PALMATE => 5., VEINS_PARALLEL => 9., _ => 7. };
-        let default_angle = if veins == VEINS_PALMATE { 60. } else { 45. };
+        let default_count = match veins { VEINS_PALMATE => 5., VEINS_PARALLEL => 9., VEINS_PENNIPARALLEL => 150., _ => 7. };
+        let default_angle = match veins { VEINS_PALMATE => 60., VEINS_PENNIPARALLEL => 75., _ => 45. };
         Some(crate::material::leaf::LeafTexture::new(veins,
             SceneFile::parse_number(&o["count"], default_count),
             SceneFile::parse_number(&o["angle"], default_angle),

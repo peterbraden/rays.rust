@@ -154,7 +154,7 @@ pub fn take_deferred() -> Vec<Deferred> {
 
 /// The light from a light along `ray` (a unit direction), up to `distance`: `light` of what
 /// gets through. Kept rather than traced (`defer`) if keeping, as `light` unshadowed.
-fn through_to(ray: &Ray, distance: f64, sun: bool, s: &Scene, light: impl Fn(Color) -> Color) -> Color {
+pub(crate) fn through_to(ray: &Ray, distance: f64, sun: bool, s: &Scene, light: impl Fn(Color) -> Color) -> Color {
     {
         let kept = DEFERRED.with(|d| match d.borrow_mut().as_mut() {
             Some(v) if v.len() < DEFERRED_MOST => {

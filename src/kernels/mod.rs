@@ -34,9 +34,17 @@ const SAMPLING_HEIGHT: usize = 64;
 
 /// A flat triangle's own texture coordinates (`Prim::Triangle`'s `uv`) in its shading
 /// record's normals' place: each corner's in its normal's x and y, and n2.w 1 to say they are
-/// there (`pathtrace::leaf_uv`). (n1.w is its face's.)
-fn leaf_uv_slots(uv: &[[f32; 2]; 3]) -> (Vec4, Vec4, Vec4) {
-    (Vec4::new(uv[0][0], uv[0][1], 0., 0.), Vec4::new(uv[1][0], uv[1][1], 0., 0.), Vec4::new(uv[2][0], uv[2][1], 0., 1.))
+/// there (`pathtrace::leaf_uv`), or 2 if its corners' normals are there too. (n1.w is its
+/// face's.)
+fn leaf_uv_slots(uv: &[[f32; 2]; 3], normals: Option<[[i16; 2]; 3]>) -> (Vec4, Vec4, Vec4) {
+    // Its corners' normals, if it has them, octahedral, in n0.z, n1.z and n2.z, and n2.w 2
+    // to say so (`pathtrace::normals`).
+    let bits = |n: [i16; 2]| f32::from_bits(((n[0] as u16 as u32) << 16) | n[1] as u16 as u32);
+    let (a, b, c, flag) = match normals {
+        Some(n) => (bits(n[0]), bits(n[1]), bits(n[2]), 2.),
+        None => (0., 0., 0., 1.),
+    };
+    (Vec4::new(uv[0][0], uv[0][1], a, 0.), Vec4::new(uv[1][0], uv[1][1], b, 0.), Vec4::new(uv[2][0], uv[2][1], c, flag))
 }
 
 pub(crate) fn v4(v: &Vector3<f64>, w: f32) -> Vec4 {
@@ -675,7 +683,7 @@ impl Buffers {
                         g.n0 = v4(&n[0], 0.); g.n1 = v4(&n[1], 0.); g.n2 = v4(&n[2], 0.);
                         g.info.w = 1;
                     } else if let Some(uv) = n.uv() {
-                        (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv);
+                        (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv, n.leaf_normals());
                     }
                     if let Some((_, c)) = ground {
                         (g.v0.w, g.n1.w, g.n2.w) = (f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(c[2]));
@@ -778,7 +786,7 @@ impl Buffers {
                     (g.n0, g.n1, g.n2) = (at(&n[0]), at(&n[1]), at(&n[2]));
                     g.info.w = 1;
                 } else if let Some(uv) = n.uv() {
-                    (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv);
+                    (g.n0, g.n1, g.n2) = leaf_uv_slots(&uv, n.leaf_normals());
                 }
                 // Its face, for a leaf's state (`pathtrace::leaf_face`).
                 g.n1.w = f32::from_bits(p.faces[local]);

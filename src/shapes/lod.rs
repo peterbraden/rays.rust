@@ -561,6 +561,13 @@ impl Detail {
                     for x in t.item.uv.as_flattened() {
                         w.f32(*x);
                     }
+                    match t.item.normals {
+                        Some(n) => {
+                            w.u8(1);
+                            n.as_flattened().iter().for_each(|x| w.u16(*x as u16));
+                        },
+                        None => w.u8(0),
+                    }
                     w.u32(t.face);
                 }
             },
@@ -594,7 +601,7 @@ impl Detail {
 
 /// Marks a part encoded by `Detail::encode`, and its format: change the number when the
 /// format, or what makes a level (cards, their shadowing), changes.
-const MAGIC: &[u8; 8] = b"RAYSLOD3";
+const MAGIC: &[u8; 8] = b"RAYSLOD4";
 
 /// A part of a model encoded by `Detail::encode`, made again; `None` if `bytes` aren't one.
 pub fn decode(bytes: &[u8]) -> Option<Arc<dyn Geometry + Sync + Send>> {
@@ -618,7 +625,11 @@ pub fn decode(bytes: &[u8]) -> Option<Arc<dyn Geometry + Sync + Send>> {
             for _ in 0 .. n {
                 let v: Vec<Vector3<f64>> = (0 .. 4).map(|_| r.vector()).collect::<Option<_>>()?;
                 let uv: Vec<f32> = (0 .. 6).map(|_| r.f32()).collect::<Option<_>>()?;
-                let item = Triangle::new_with_normal(v[0], v[1], v[2], v[3]).with_uv([[uv[0], uv[1]], [uv[2], uv[3]], [uv[4], uv[5]]]);
+                let mut item = Triangle::new_with_normal(v[0], v[1], v[2], v[3]).with_uv([[uv[0], uv[1]], [uv[2], uv[3]], [uv[4], uv[5]]]);
+                if r.u8()? == 1 {
+                    let n: Vec<i16> = (0 .. 6).map(|_| r.u16().map(|x| x as i16)).collect::<Option<_>>()?;
+                    item.normals = Some([[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]]);
+                }
                 t.push(Arc::new(Tagged { item, face: r.u32()? }));
             }
             Arc::new(GeometrySet::new(&t))

@@ -506,11 +506,12 @@ fn leaf_colours(s: &Scene, mat: &Material, face: u32, offset: f32) -> (Vec3, Vec
 }
 
 /// Where on its leaf a hit `h` on triangle `prim` is (`Prim::Triangle`'s own texture
-/// coordinates, kept in its normals' place, n2.w 1 to say so: `kernels::leaf_uv_slots`), or
+/// coordinates, kept in its normals' place, n2.w 1 to say so, or 2 with its corners' normals
+/// too: `kernels::leaf_uv_slots`), or
 /// None for a triangle without them, or a card.
 pub fn leaf_uv(s: &Scene, prim: u32, h: Vec4) -> Option<Vec2> {
     let p = whole_prim(s, prim);
-    if p.info.x != PRIM_TRIANGLE || p.info.w != 0 || p.n2.w != 1.0 || p.v0.w != 0.0 {
+    if p.info.x != PRIM_TRIANGLE || p.info.w != 0 || (p.n2.w != 1.0 && p.n2.w != 2.0) || p.v0.w != 0.0 {
         return None;
     }
     Some(p.n0.xy() * (1.0 - h.y - h.z) + p.n1.xy() * h.y + p.n2.xy() * h.z)
@@ -1938,6 +1939,13 @@ pub fn normals(s: &Scene, i: u32, ro: Vec3, rd: Vec3, h: Vec4) -> (Vec3, Vec3) {
         let mut n = g;
         if p.info.w == 1 {
             let i = p.n0.xyz() * (1.0 - h.y - h.z) + p.n1.xyz() * h.y + p.n2.xyz() * h.z;
+            if i.dot(i) > 0.0 {
+                n = i.normalize();
+            }
+        } else if p.info.w == 0 && p.n2.w == 2.0 && p.v0.w == 0.0 {
+            // A leaf's triangle with its corners' normals, octahedral (`kernels::leaf_uv_slots`).
+            let i = decode_octahedral(p.n0.z.to_bits()) * (1.0 - h.y - h.z) + decode_octahedral(p.n1.z.to_bits()) * h.y
+                + decode_octahedral(p.n2.z.to_bits()) * h.z;
             if i.dot(i) > 0.0 {
                 n = i.normalize();
             }
@@ -4839,6 +4847,9 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
     // the surface pale the water.
     let mut foamed = false;
     let mut leaf = false;
+    // A leaf's chance of following its coat (`Leaf::scatter`'s `chance`).
+    let mut leaf_shine = 0.0;
+    let mut coat = Lobe::new(1, ns);
     let mut water_body = mat.c0.xyz();
     if water && has_sea(s) {
         let foam = sea_foam(s, point.x, point.z, &mut rng);
@@ -4902,8 +4913,8 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
             attenuate = lobe.fresnel(wo.dot(ns).abs());
         }
     } else if C::SURFACE && mat.kind == MAT_LEAF {
-        // As `Leaf::scatter`: its waxy coat reflects with Fresnel's chance, fuzzed (a
-        // reflection fuzzed into the leaf is lost); the rest is diffuse, both ways.
+        // As `Leaf::scatter`: its waxy coat, a GGX lobe followed with Fresnel's chance (at
+        // most a half); the rest is diffuse, both ways.
         leaf = true;
         // Its colours at this leaf, through the seasons (`b` leaves with states), and at this
         // place on it, with a texture (`pad`).
@@ -4912,15 +4923,34 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
             mat.c0 = r.extend(0.0);
             mat.c1 = t.extend(0.0);
         }
+        // Its coat, GGX of α = roughness (`leaf::coat_alpha`), about the normal facing the ray.
         let ior = mat.p.x;
-        if ior > 1.0 && rand(&mut rng) < fresnel_reflectance(wo.dot(ns).abs(), 1.0 / ior, ior) {
-            let ball = uniform_sphere(rand(&mut rng), rand(&mut rng)) * rand(&mut rng).powf(1.0 / 3.0);
-            let d = reflect_about(rd.normalize(), ns) + ball * mat.p.y;
-            if d.dot(ns) <= 0.0 {
+        // (Its own lobe: the diffuse vertex's lights are weighed against its diffuse density.)
+        coat = Lobe::new(1, if wo.dot(ns) >= 0.0 { ns } else { -ns });
+        coat.fresnel = 1;
+        coat.ior = ior;
+        coat.alpha = mat.p.y.max(0.01);
+        // How much it reflects, and the chance of following it, no more than a half
+        // (`leaf::MAX_COAT_CHANCE`); the diffuse part over the chance of being here.
+        let shine = if ior > 1.0 { fresnel_reflectance(wo.dot(ns).abs(), 1.0 / ior, ior) } else { 0.0 };
+        leaf_shine = shine.min(0.5);
+        let kept = (1.0 - shine) / (1.0 - leaf_shine);
+        mat.c0 *= kept;
+        mat.c1 *= kept;
+        if shine > 0.0 && rand(&mut rng) < leaf_shine {
+            // A direction from the coat's lobe, weighted by what it reflects over the chance of
+            // choosing it; the sun's disc left to the glints (`PATH_DIRECTIONAL`).
+            let d = coat.ggx_sample(wo, rand(&mut rng), rand(&mut rng));
+            let (f, pdf) = coat.ggx_eval_pdf(wo, d);
+            if pdf <= 0.0 {
                 return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
             }
-            delta = true;
-            next_dir = d;
+            attenuate = f / (pdf * leaf_shine);
+            if depth >= max_depth || !survives(s, depth, attenuate, &mut beta, &mut rng) {
+                return finish(p, ro, rd, beta, l, rays, rng, flags_p, prev_pdf, depth, q0, q1);
+            }
+            beta *= attenuate;
+            return carry_on(p, next_from, d, beta, l, rays, rng, (flags_p | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL) & !PATH_SPECULAR, prev_pdf, depth + 1, q0, q1);
         }
     } else if C::SURFACE && mat.kind == MAT_DIELECTRIC {
         // As `functions::scatter_dielectric`.
@@ -5045,7 +5075,9 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         if li.dot(li) > 0.0 {
             let (mut f, lobe_pdf) = lobe.eval_pdf(wo, wi);
             if leaf {
-                f = if behind { mat.c1.xyz() } else { mat.c0.xyz() } * (wi.dot(ns).abs() / PI);
+                // The coat's glints of the sun (`Leaf::glints`), over the chance of being here.
+                let glint = if k == n_lights && !behind && leaf_shine > 0.0 { coat.ggx_eval_pdf(wo, wi).0 / (1.0 - leaf_shine) } else { Vec3::ZERO };
+                f = if behind { mat.c1.xyz() } else { mat.c0.xyz() } * (wi.dot(ns).abs() / PI) + glint;
             }
             let mut w = if pdf > 0.0 { power_heuristic(pdf, lobe_pdf) / pdf } else { 1.0 };
             if exclusive && pdf > 0.0 {

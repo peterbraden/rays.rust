@@ -3,9 +3,11 @@ use crate::color::Color;
 use crate::ray::Ray;
 use crate::intersection::Intersection;
 use crate::scene::Scene;
-use crate::geometry::{random_point_in_unit_ball, rand};
+use crate::geometry::rand;
+use crate::material::bsdf::BSDF;
+use crate::material::ggx::{GGX, Fresnel};
 use crate::material::model::{MaterialModel, ScatteredRay};
-use crate::material::functions::{scatter_lambertian, direct_lighting, fresnel_reflectance, reflect};
+use crate::material::functions::{scatter_lambertian, direct_lighting, fresnel_reflectance};
 use std::sync::Arc;
 
 /// Distance to move a transmitted ray's origin, and the point its lights are sampled from,
@@ -27,9 +29,14 @@ pub const THROUGH: f64 = 0.001;
 ///   See Stéphane Jacquemoud and Frédéric Baret, "PROSPECT: A Model of Leaf Optical Properties
 ///   Spectra", Remote Sensing of Environment 34(2), 75-91, 1990,
 ///   doi:10.1016/0034-4257(90)90100-Z, whose measured and modelled spectra show this.
-/// - The coat is the leaf's waxy cuticle: a specular reflection with the Fresnel probability
-///   for `refractive_index` (about 1.5 for plant waxes), fuzzed by `roughness`, as in `Plastic`.
-///   It gives leaves their sheen, and their pale, sky-tinted look at grazing angles.
+/// - The coat is the leaf's waxy cuticle: a glossy reflection, chosen with the Fresnel
+///   probability for `refractive_index` (about 1.5 for plant waxes) and drawn from a GGX
+///   microfacet lobe of α = `roughness` (`coat`, `coat_alpha`). It gives leaves their
+///   sheen, their pale, sky-tinted look at grazing angles, and their glints of the sun. The sun
+///   (and moonlight) it reflects is counted by sampling the sun from the diffuse vertex
+///   (`glints`), and the coat's own rays leave the sun's disc uncounted
+///   (`LightSampling::Directional`), so a leaf doesn't sparkle with the rare coat ray that
+///   happens to meet the sun.
 ///
 /// Shadow rays are still all-or-nothing, so leaves cast opaque shadows: light transmitted
 /// through one leaf onto another is lost. At around 10% transmission, that's small beside the
@@ -235,6 +242,44 @@ fn luminance(c: &Color) -> f64 {
     0.2126 * c.rgb.x + 0.7152 * c.rgb.y + 0.0722 * c.rgb.z
 }
 
+impl Leaf {
+    /// The coat's lobe at `near` (its normal facing the ray): GGX of α = `roughness`.
+    fn coat(&self, near: &Intersection) -> GGX {
+        GGX::new(coat_alpha(self.roughness), Fresnel::Dielectric(self.refractive_index), near.normal)
+    }
+
+    /// The sun's and moonlight's glints off the coat, seen along `wo`: each light's
+    /// irradiance through what is in the way, times the coat's f |cos θ|.
+    fn glints(&self, coat: &GGX, wo: &crate::na::Vector3<f64>, near: &Intersection, s: &Scene) -> Color {
+        let mut total = Color::black();
+        for sun in s.directional_lights() {
+            let f = coat.eval(wo, &sun.direction);
+            if f.rgb.max() <= 0. {
+                continue;
+            }
+            let ray = Ray { ro: near.point, rd: sun.direction };
+            total = total + crate::material::functions::through_to(&ray, sun.shadow_distance, true, s,
+                |transmitted| f * sun.irradiance_at(&near.point) * transmitted);
+        }
+        total
+    }
+}
+
+/// The most often a leaf's coat is followed, however much it reflects (`pathtrace::MAT_LEAF`
+/// the same).
+pub const MAX_COAT_CHANCE: f64 = 0.5;
+
+/// The coat's GGX α for a leaf's `roughness`: the roughness itself, the cuticle's rms slope,
+/// which Bousquet et al. measure as 0.1 to 0.5 on leaves of many species (not its square, as
+/// for plastics: leaves have no mirror-like coat); no sharper than 0.01 (a mirror would need
+/// its own sampling). See Laurent Bousquet, Sophie Lachérade, Stéphane Jacquemoud and Ismaël
+/// Moya, "Leaf BRDF measurements and model for specular and diffuse components
+/// differentiation", Remote Sensing of Environment 98(2-3), 201-211, 2005,
+/// doi:10.1016/j.rse.2005.07.005.
+pub fn coat_alpha(roughness: f64) -> f64 {
+    roughness.max(0.01)
+}
+
 impl MaterialModel for Leaf {
     // The kernels' (`pathtrace::MAT_LEAF`): of one colour where every leaf is still green
     // (summer's), else with its seasons' colours and each leaf's state.
@@ -251,21 +296,32 @@ impl MaterialModel for Leaf {
     fn scatter(&self, r: &Ray, intersection: &Intersection, s: &Scene) -> ScatteredRay {
         let near = intersection.facing(r);
         let cos_i = (r.rd.dot(&near.normal) / r.rd.norm()).abs();
-        if self.refractive_index > 1. && rand() < fresnel_reflectance(cos_i, 1. / self.refractive_index, self.refractive_index) {
-            // The coat: reflect, untinted.
-            let rd = reflect(r.rd, near.normal) + random_point_in_unit_ball() * self.roughness;
-            if rd.dot(&near.normal) <= 0. {
-                // Fuzz has pushed the reflection into the surface: absorb it.
-                return ScatteredRay { light_sampling: LightSampling::None, emit: Color::black(), attenuate: Color::black(), ray: None };
-            }
-            return ScatteredRay { light_sampling: LightSampling::None, emit: Color::black(), attenuate: Color::white(), ray: Some(Ray { ro: near.point, rd }) };
+        let wo = -r.rd.normalize();
+        let coat = self.coat(&near);
+        // How much the coat reflects, and the chance of following it: as much, but no more
+        // than `MAX_COAT_CHANCE`, so the diffuse vertex, which counts the sun's glints, is
+        // never rare.
+        let shine = if self.refractive_index > 1. { fresnel_reflectance(cos_i, 1. / self.refractive_index, self.refractive_index) } else { 0. };
+        let chance = shine.min(MAX_COAT_CHANCE);
+        if shine > 0. && rand() < chance {
+            // The coat: a direction from its lobe, weighted by what it reflects there over
+            // the chance of choosing it. Its sun is counted by the diffuse vertex's glints.
+            let lost = ScatteredRay { light_sampling: LightSampling::None, emit: Color::black(), attenuate: Color::black(), ray: None };
+            let Some(sample) = coat.sample(&wo, [rand(), rand(), rand()]) else { return lost };
+            return ScatteredRay {
+                light_sampling: LightSampling::Directional, emit: Color::black(),
+                attenuate: sample.weight * (1. / chance), ray: Some(Ray { ro: near.point, rd: sample.wi }),
+            };
         }
+        // What passes the coat, over the chance of being here.
+        let kept = (1. - shine) / (1. - chance);
 
         // Its texture where it was hit, seen from above (the side its normal is on) or below.
         let LeafColor { reflectance, transmittance } = match self.texture {
             Some(_) => self.color_at(intersection.face, intersection.uv(), r.rd.dot(&intersection.normal) > 0.),
             None => self.color(intersection.face),
         };
+        let (reflectance, transmittance) = (reflectance * kept, transmittance * kept);
 
         // The far side, for light transmitted through the leaf.
         let far = Intersection { point: near.point - near.normal * THROUGH.max(crate::material::functions::surface_offset(&near, s)), normal: -near.normal, ..near };
@@ -273,7 +329,12 @@ impl MaterialModel for Leaf {
         // Direct light from both sides: lights on each side are only seen from that side.
         // At the sample's wavelengths, for light transport; the choice of side below may use RGB.
         let (spectral_r, spectral_t) = (reflectance.as_reflectance(), transmittance.as_reflectance());
-        let emit = direct_lighting(spectral_r, &near, s) + direct_lighting(spectral_t, &far, s);
+        let mut emit = direct_lighting(spectral_r, &near, s) + direct_lighting(spectral_t, &far, s);
+        if shine > 0. {
+            // The coat's glints of the sun, for both choices: this one is made 1 - chance of
+            // the time.
+            emit = emit + self.glints(&coat, &wo, &near, s) * (1. / (1. - chance));
+        }
 
         // Continue the path by reflecting or transmitting, in proportion to how much of each the
         // leaf does, and weight by the inverse of that probability.
@@ -399,7 +460,8 @@ mod tests {
         let fraction = |rd: Vector3<f64>| {
             let i = Intersection { dist: 1., point: Vector3::zeros(), normal: Vector3::new(0., 1., 0.), face: 0, part: 0, object };
             let r = Ray { ro: -rd, rd };
-            (0 .. 20000).filter(|_| leaf.scatter(&r, &i, &s).ray.is_some()).count() as f64 / 20000.
+            // What the coat reflects on average: each reflection's weight, counted.
+            (0 .. 20000).map(|_| leaf.scatter(&r, &i, &s)).filter(|o| o.ray.is_some()).map(|o| o.attenuate.rgb.y).sum::<f64>() / 20000.
         };
         assert!((fraction(Vector3::new(0., -1., 0.)) - 0.04).abs() < 0.01);
         assert!(fraction(Vector3::new(1., -0.02, 0.).normalize()) > 0.6);

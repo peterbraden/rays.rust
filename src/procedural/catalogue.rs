@@ -16,7 +16,7 @@
 //! outlines (`tree::LeafShape`), larger than life where a species has fewer, larger leaves
 //! standing for many, as the first species' do.
 
-use crate::procedural::tree::{level, split, LeafShape, TreeParams};
+use crate::procedural::tree::{level, split, LeafShape, PlantForm, TreeParams};
 use serde_json::{json, Value};
 
 /// The biogeographic realms of the world's land, as in David M. Olson et al., "Terrestrial
@@ -65,6 +65,9 @@ pub enum Veins {
     Palmate { primaries: f64, spread: f64 },
     /// Veins along the leaf, this many across it.
     Parallel { veins: f64 },
+    /// Parallel veins off a midrib, this many each side, at an angle to it, degrees, with no
+    /// net between them: bananas, gingers, cannas.
+    Penniparallel { veins: f64, angle: f64 },
 }
 
 /// What colour a leaf turns before it falls (Lee et al., cited by `material::leaf::Leaf`):
@@ -124,6 +127,7 @@ const fn look(green: Green, veins: Veins, autumn: Autumn) -> LeafLook {
 const fn pinnate(pairs: f64, angle: f64) -> Veins { Veins::Pinnate { pairs, angle } }
 const fn palmate(primaries: f64, spread: f64) -> Veins { Veins::Palmate { primaries, spread } }
 const fn parallel(veins: f64) -> Veins { Veins::Parallel { veins } }
+const fn penniparallel(veins: f64, angle: f64) -> Veins { Veins::Penniparallel { veins, angle } }
 
 /// A plant of the catalogue.
 #[derive(Clone, Copy, Debug)]
@@ -417,7 +421,7 @@ pub const CATALOGUE: &[Entry] = &[
           look(GREY_GREEN, parallel(8.), Evergreen)),
     entry("banana", "Banana", "Musa acuminata", "Musaceae", &[Indomalayan, Australasian],
           "Southeast Asia and New Guinea, where it was first grown; now through the wet tropics.",
-          look(LIGHT, pinnate(40., 80.), Evergreen)),
+          look(LIGHT, penniparallel(180., 74.), Evergreen)),
     entry("moso-bamboo", "Moso bamboo", "Phyllostachys edulis", "Poaceae", &[Palearctic, Indomalayan],
           "Subtropical China, south of the Yangtze, and Taiwan; planted in Japan: dense groves on hills.",
           look(LIGHT, parallel(7.), Evergreen)),
@@ -550,11 +554,17 @@ pub fn leaf_material(species: &str) -> Option<Value> {
         m["autumn"] = json!({"reflectance": r, "transmittance": t});
         m["autumn_sun"] = json!({"reflectance": rs, "transmittance": ts});
     }
+    // Leaves of parallel veins (grasses, palms, bananas: monocots) dry to a pale, greyish
+    // straw, with little of the tannins that brown a broad leaf.
+    if matches!(e.leaf.veins, Veins::Parallel { .. } | Veins::Penniparallel { .. }) {
+        m["dead"] = json!({"reflectance": [0.27, 0.21, 0.13], "transmittance": [0.08, 0.05, 0.02]});
+    }
     let texture = match e.leaf.veins {
         Veins::None => None,
         Veins::Pinnate { pairs, angle } => Some(json!({"veins": "pinnate", "count": pairs, "angle": angle})),
         Veins::Palmate { primaries, spread } => Some(json!({"veins": "palmate", "count": primaries, "angle": spread})),
         Veins::Parallel { veins } => Some(json!({"veins": "parallel", "count": veins})),
+        Veins::Penniparallel { veins, angle } => Some(json!({"veins": "penniparallel", "count": veins, "angle": angle, "width": 0.012})),
     };
     if let Some(t) = texture {
         m["texture"] = t;
@@ -1173,18 +1183,13 @@ pub fn grown(name: &str) -> Option<TreeParams> {
             ],
             ..broad(LeafShape::Lanceolate)
         },
-        // A false trunk of leaf sheaths crowned by a few huge, oblong leaves, their veins
-        // running from the midrib to the margin, torn along them by the wind.
+        // A pseudostem of leaf sheaths, 3 m to the crown and 30 cm across at its swollen base,
+        // crowned by a dozen leaves of 2 m on stalks half a metre long, the older ones arching
+        // over and torn by the wind; three dead hanging (`musa`).
         "banana" => TreeParams {
-            shape: 4, base_size: 0.75, scale: 5., scale_v: 1., levels: 1,
-            ratio: 0.03, ratio_power: 1., flare: 0.4,
-            leaves: 10., leaf_scale: 2.4, leaf_scale_x: 0.32, leaf_bend: 0.2, attraction_up: 0.,
-            leaf_fold: 0.08, leaf_curl: -0.35, wander: 0.01,
-            stems: vec![
-                level(0., 0., 0., 0., 0., 1., 0., 0.3, 6, 0., 0., 5.),
-                level(35., -20., 137.5, 20., 0., 0., 0., 1., 1, 0., 0., 0.),
-            ],
-            leaf_shape: LeafShape::Elliptic,
+            form: PlantForm::Musa, scale: 2.8, scale_v: 0.4, ratio: 0.062, lobes: 8,
+            leaf_scale: 2.4, leaf_scale_x: 0.27, dead_branches: 0.4, lean: 3., lean_v: 3.,
+            stems: vec![level(0., 0., 0., 0., 0., 1., 0., 0., 1, 0., 0., 0.), level(0., 0., 0., 0., 11., 0., 0., 0., 1, 0., 0., 0.)],
             ..d
         },
         // A grove: many straight, unbranched culms from one rhizome, with short side

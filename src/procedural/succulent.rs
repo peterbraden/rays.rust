@@ -630,7 +630,7 @@ pub fn generate(p: &TreeParams, seed: u64, origin: Vector3<f64>) -> TreeMesh {
         PlantForm::Agave => b.agave(origin),
         PlantForm::Ocotillo => b.ocotillo(origin),
         PlantForm::Mound => b.mound(origin),
-        PlantForm::Branching => panic!("Branching plants are grown by tree::generate"),
+        PlantForm::Branching | PlantForm::Musa => panic!("{:?} plants are grown elsewhere", p.form),
     }
     let (low, high) = b.tuft_heights.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &y| (lo.min(y), hi.max(y)));
     let leaf_states = b.tuft_heights.iter().map(|&y| LeafState {

@@ -47694,5 +47694,392 @@
       }
     ],
     "scale": 0.786
+  },
+  "banana_pseudostem": {
+    "show": "bark",
+    "doc": "A banana's pseudostem: the outermost leaf sheaths, yellow-green with fine streaks along their fibres, blotched dark brown and purple-black (as Musa acuminata's are, the more towards the crown), and drying to straw in long strips near the ground. Its blotches and streaks run up the stem, so the pattern is upright (y up).",
+    "variables": {
+      "green": [
+        0.1,
+        0.17,
+        0.05
+      ],
+      "green2": [
+        0.16,
+        0.24,
+        0.07
+      ],
+      "yellow": [
+        0.22,
+        0.26,
+        0.09
+      ],
+      "blotch": [
+        0.07,
+        0.045,
+        0.025
+      ],
+      "dark": [
+        0.03,
+        0.018,
+        0.012
+      ],
+      "straw": [
+        0.2,
+        0.14,
+        0.08
+      ],
+      "straw2": [
+        0.26,
+        0.2,
+        0.12
+      ]
+    },
+    "material": {
+      "type": "lambertian",
+      "albedo": {
+        "pattern": {
+          "node": "add",
+          "inputs": [
+            {
+              "node": "transform",
+              "scale": [
+                1,
+                25,
+                1
+              ],
+              "input": {
+                "node": "fractal",
+                "scale": 0.03,
+                "seed": 5110
+              }
+            },
+            {
+              "node": "multiply",
+              "inputs": [
+                -0.35,
+                {
+                  "node": "gradient",
+                  "direction": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "scale": 1
+                }
+              ]
+            }
+          ]
+        },
+        "color_map": [
+          [
+            -1,
+            {
+              "pattern": {
+                "node": "add",
+                "inputs": [
+                  {
+                    "node": "transform",
+                    "scale": [
+                      1,
+                      3.5,
+                      1
+                    ],
+                    "input": {
+                      "node": "fractal",
+                      "scale": 0.08,
+                      "seed": 5109,
+                      "smallest": 0.01
+                    }
+                  },
+                  {
+                    "node": "multiply",
+                    "inputs": [
+                      0.25,
+                      {
+                        "node": "gradient",
+                        "direction": [
+                          0,
+                          1,
+                          0
+                        ],
+                        "scale": 6
+                      }
+                    ]
+                  }
+                ]
+              },
+              "color_map": [
+                [
+                  0.0,
+                  {
+                    "pattern": {
+                      "node": "add",
+                      "inputs": [
+                        {
+                          "node": "transform",
+                          "scale": [
+                            1,
+                            20,
+                            1
+                          ],
+                          "input": {
+                            "node": "fractal",
+                            "scale": 0.008,
+                            "seed": 5107,
+                            "smallest": 0.001,
+                            "amplitude": 1.6
+                          }
+                        },
+                        {
+                          "node": "multiply",
+                          "inputs": [
+                            0.7,
+                            {
+                              "node": "fractal",
+                              "scale": 0.25,
+                              "seed": 5108
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "color_map": [
+                      [
+                        -0.5,
+                        "$green"
+                      ],
+                      [
+                        0.0,
+                        "$green2"
+                      ],
+                      [
+                        0.4,
+                        "$yellow"
+                      ]
+                    ]
+                  }
+                ],
+                [
+                  0.3,
+                  {
+                    "pattern": {
+                      "node": "add",
+                      "inputs": [
+                        {
+                          "node": "transform",
+                          "scale": [
+                            1,
+                            20,
+                            1
+                          ],
+                          "input": {
+                            "node": "fractal",
+                            "scale": 0.008,
+                            "seed": 5107,
+                            "smallest": 0.001,
+                            "amplitude": 1.6
+                          }
+                        },
+                        {
+                          "node": "multiply",
+                          "inputs": [
+                            0.7,
+                            {
+                              "node": "fractal",
+                              "scale": 0.25,
+                              "seed": 5108
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "color_map": [
+                      [
+                        -0.5,
+                        "$green"
+                      ],
+                      [
+                        0.0,
+                        "$green2"
+                      ],
+                      [
+                        0.4,
+                        "$yellow"
+                      ]
+                    ]
+                  }
+                ],
+                [
+                  0.36,
+                  "$blotch"
+                ],
+                [
+                  0.6,
+                  "$dark"
+                ]
+              ]
+            }
+          ],
+          [
+            0.12,
+            {
+              "pattern": {
+                "node": "add",
+                "inputs": [
+                  {
+                    "node": "transform",
+                    "scale": [
+                      1,
+                      3.5,
+                      1
+                    ],
+                    "input": {
+                      "node": "fractal",
+                      "scale": 0.08,
+                      "seed": 5109,
+                      "smallest": 0.01
+                    }
+                  },
+                  {
+                    "node": "multiply",
+                    "inputs": [
+                      0.25,
+                      {
+                        "node": "gradient",
+                        "direction": [
+                          0,
+                          1,
+                          0
+                        ],
+                        "scale": 6
+                      }
+                    ]
+                  }
+                ]
+              },
+              "color_map": [
+                [
+                  0.0,
+                  {
+                    "pattern": {
+                      "node": "add",
+                      "inputs": [
+                        {
+                          "node": "transform",
+                          "scale": [
+                            1,
+                            20,
+                            1
+                          ],
+                          "input": {
+                            "node": "fractal",
+                            "scale": 0.008,
+                            "seed": 5107,
+                            "smallest": 0.001,
+                            "amplitude": 1.6
+                          }
+                        },
+                        {
+                          "node": "multiply",
+                          "inputs": [
+                            0.7,
+                            {
+                              "node": "fractal",
+                              "scale": 0.25,
+                              "seed": 5108
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "color_map": [
+                      [
+                        -0.5,
+                        "$green"
+                      ],
+                      [
+                        0.0,
+                        "$green2"
+                      ],
+                      [
+                        0.4,
+                        "$yellow"
+                      ]
+                    ]
+                  }
+                ],
+                [
+                  0.3,
+                  {
+                    "pattern": {
+                      "node": "add",
+                      "inputs": [
+                        {
+                          "node": "transform",
+                          "scale": [
+                            1,
+                            20,
+                            1
+                          ],
+                          "input": {
+                            "node": "fractal",
+                            "scale": 0.008,
+                            "seed": 5107,
+                            "smallest": 0.001,
+                            "amplitude": 1.6
+                          }
+                        },
+                        {
+                          "node": "multiply",
+                          "inputs": [
+                            0.7,
+                            {
+                              "node": "fractal",
+                              "scale": 0.25,
+                              "seed": 5108
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "color_map": [
+                      [
+                        -0.5,
+                        "$green"
+                      ],
+                      [
+                        0.0,
+                        "$green2"
+                      ],
+                      [
+                        0.4,
+                        "$yellow"
+                      ]
+                    ]
+                  }
+                ],
+                [
+                  0.36,
+                  "$blotch"
+                ],
+                [
+                  0.6,
+                  "$dark"
+                ]
+              ]
+            }
+          ],
+          [
+            0.16,
+            "$straw"
+          ],
+          [
+            0.6,
+            "$straw2"
+          ]
+        ]
+      }
+    }
   }
 }

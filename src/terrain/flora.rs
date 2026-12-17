@@ -487,7 +487,11 @@ fn ground_rule(stratum: Stratum, max_slope: f64) -> Vec<Value> {
 /// materials added to `materials`.
 fn species_entry(p: &Plant, weight: f64, height: Option<f64>, materials: &mut Map<String, Value>) -> Value {
     let (b, l) = (format!("FLORA_{}_BARK", p.species), format!("FLORA_{}_LEAVES", p.species));
-    materials.insert(b.clone(), json!({"type": "lambertian", "albedo": p.bark}));
+    materials.insert(b.clone(), match p.species {
+        // Not bark but leaf sheaths, blotched and streaked.
+        "banana" => json!({"type": "library", "name": "banana_pseudostem"}),
+        _ => json!({"type": "lambertian", "albedo": p.bark}),
+    });
     let succulent = matches!(p.species, "saguaro" | "barrel-cactus" | "prickly-pear" | "agave");
     materials.insert(l.clone(), if succulent {
         json!({"type": "lambertian", "albedo": p.leaves})

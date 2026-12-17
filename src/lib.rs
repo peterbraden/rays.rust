@@ -143,6 +143,7 @@ pub mod procedural {
     pub mod tree;
     pub mod catalogue;
     pub mod succulent;
+    pub mod musa;
     pub mod forest;
     pub mod tree_cache;
     pub mod ecosystem;

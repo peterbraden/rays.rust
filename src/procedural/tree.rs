@@ -218,6 +218,9 @@ pub enum PlantForm {
     Ocotillo,
     /// A dense, rounded mound of small leaves on a few twisted stems: sagebrush, rabbitbrush.
     Mound,
+    /// A pseudostem of leaf sheaths crowned by huge, arching, wind-torn leaves: bananas
+    /// (`musa`).
+    Musa,
 }
 
 /// The shape of a leaf: its outline, `leaf_scale` long and `leaf_scale_x` of that wide (see
@@ -938,6 +941,9 @@ fn strip(outline: &[[f64; 3]], width: f64) -> Vec<LeafTriangle> {
 
 /// Generate the tree `p` describes, chosen by `seed`, with its base at `origin`.
 pub fn generate(p: &TreeParams, seed: u64, origin: Vector3<f64>) -> TreeMesh {
+    if p.form == PlantForm::Musa {
+        return crate::procedural::musa::generate(p, seed, origin);
+    }
     if p.form != PlantForm::Branching {
         return crate::procedural::succulent::generate(p, seed, origin);
     }

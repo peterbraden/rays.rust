@@ -120,7 +120,7 @@ pub fn scatter_dielectric(
 }
 
 
-/// A shadow ray to the sun or the sky kept rather than traced (`defer`): the ray, whether it is
+/// A shadow ray to the sun or the sky kept rather than traced (`deferring`): the ray, whether it is
 /// along the sun's direction exactly, and the light it would bring unshadowed.
 #[derive(Clone, Copy, Debug)]
 pub struct Deferred {
@@ -130,7 +130,7 @@ pub struct Deferred {
     pub light: Color,
 }
 
-/// The most shadow rays a vertex keeps (`defer`): what a path's next round traces for it
+/// The most shadow rays a vertex keeps (`deferring`): what a path's next round traces for it
 /// (`pathtrace::find_all`'s second and third jobs).
 pub const DEFERRED_MOST: usize = 2;
 
@@ -138,22 +138,21 @@ thread_local! {
     static DEFERRED: std::cell::RefCell<Option<Vec<Deferred>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Keep the shadow rays of the sun, the sky and point lights from here on, rather than trace them, up to
-/// `DEFERRED_MOST` (more are traced): for a vertex whose shadow rays the device traces
-/// (`kernels::host::shade`). Only for a material whose `emit` is the light these functions
-/// return, unscaled (`MaterialModel::direct_emit`): what a kept ray returns is its light
-/// unshadowed, to be taken back if the ray is blocked.
-pub fn defer() {
-    DEFERRED.with(|d| *d.borrow_mut() = Some(Vec::with_capacity(DEFERRED_MOST)));
-}
-
-/// The shadow rays kept since `defer`, which stops keeping them.
-pub fn take_deferred() -> Vec<Deferred> {
-    DEFERRED.with(|d| d.borrow_mut().take()).unwrap_or_default()
+/// Run `f` (a vertex's shading), with `keep`, keeping the shadow rays of the sun, the sky and
+/// point lights it would trace, rather than trace them, up to `DEFERRED_MOST` (more are
+/// traced): for a vertex whose shadow rays the device traces (`kernels::host::shade`). Only for
+/// a material whose `emit` is the light these functions return, unscaled
+/// (`MaterialModel::direct_emit`): what a kept ray returns is its light unshadowed, to be taken
+/// back if the ray is blocked. What `f` returns, and the rays kept (none without `keep`).
+pub fn deferring<R>(keep: bool, f: impl FnOnce() -> R) -> (R, Vec<Deferred>) {
+    let was = DEFERRED.with(|d| d.replace(keep.then(|| Vec::with_capacity(DEFERRED_MOST))));
+    let r = f();
+    let kept = DEFERRED.with(|d| d.replace(was)).unwrap_or_default();
+    (r, kept)
 }
 
 /// The light from a light along `ray` (a unit direction), up to `distance`: `light` of what
-/// gets through. Kept rather than traced (`defer`) if keeping, as `light` unshadowed.
+/// gets through. Kept rather than traced (`deferring`) if keeping, as `light` unshadowed.
 fn through_to(ray: &Ray, distance: f64, sun: bool, s: &Scene, light: impl Fn(Color) -> Color) -> Color {
     {
         let kept = DEFERRED.with(|d| match d.borrow_mut().as_mut() {
@@ -489,6 +488,28 @@ mod tests {
     use crate::material::texture::Solid;
     use crate::material::legacy::FlatColor;
     use std::sync::Arc;
+
+    #[test]
+    fn test_shadow_rays_are_kept_only_within_deferring() {
+        let s = crate::scenefile::SceneFile::from_string(r#"{
+            "background": [0, 0, 0],
+            "sun": { "direction": [0.3, 1, 0.2], "intensity": 1 },
+            "camera": { "location": [0, 3, 0], "lookat": [0, 0, 0], "up": [0, 0, 1], "angle": 0.5 },
+            "objects": [ { "type": "plane", "y": 0, "material": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } } ]
+        }"#.to_string());
+        let r = Ray { ro: Vector3::new(0., 3., 0.), rd: Vector3::new(0., -1., 0.) };
+        let hit = s.objects.nearest_intersection(&r, f64::INFINITY, 0.).unwrap();
+        let light = || direct_lighting(Color::new(0.5, 0.5, 0.5), &hit, &s);
+        // Kept: the sun's ray, its light unshadowed returned in its place.
+        let (kept_light, kept) = deferring(true, light);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].sun && kept_light.rgb.max() > 0.);
+        // Not asked to keep, or after: traced, and nothing kept.
+        assert!(deferring(false, light).1.is_empty());
+        let (inner, outer) = deferring(true, || deferring(false, light).1.len());
+        assert_eq!((inner, outer.len()), (0, 0));
+        assert_eq!(light(), kept_light);
+    }
 
     #[test]
     fn test_lambertian_is_cosine_weighted() {

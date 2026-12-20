@@ -164,11 +164,10 @@ fn trace_sample(r: &Ray, intersection: &Intersection, depth: u64, s: &Scene, pri
     // Rays leaving here cross media truncated (`volume::Volume::truncated`), unless it turns out
     // to be a mirror or glass, through which the camera sees as directly.
     crate::volume::at_vertex();
-    // Whether the vertex the ray left counted the point lights, which stand in for glowing
-    // lava lakes (`terrain::eruption::ActiveLava::lights`).
-    crate::terrain::eruption::set_lights_sampled(matches!(prior, LightSampling::MIS { .. } | LightSampling::Exclusive | LightSampling::Probed { .. }));
-    // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`).
-    let interaction = crate::path::arriving(prior, || material.scatter(r, &shaded, s));
+    // Shaded knowing what the vertex the ray left sent along with it (`path::arriving`): its
+    // probes' shares, and whether it counted the point lights, which stand in for glowing lava
+    // lakes (`terrain::eruption::ActiveLava::lights`).
+    let interaction = crate::path::arriving(crate::path::Arriving::after(prior), || material.scatter(r, &shaded, s));
     if matches!(interaction.light_sampling, LightSampling::None) {
         crate::volume::specular_vertex();
     }
@@ -1275,7 +1274,7 @@ mod tests {
                         assert!(probes && sun_share > 0. && sun_share <= 1. && glint_share == 1., "{} {}", sun_share, glint_share);
                         shares += 1;
                         // Lent to the next vertex while it is shaded, and only then.
-                        let inside = crate::path::arriving(out.light_sampling, crate::path::sun_share);
+                        let inside = crate::path::arriving(crate::path::Arriving::after(out.light_sampling), crate::path::sun_share);
                         assert_eq!(inside, sun_share);
                         assert_eq!(crate::path::sun_share(), 1.);
                     },

@@ -66,9 +66,6 @@ thread_local! {
     /// approximation (`ScatteringApproximation::diffusion`), which stands for all its later
     /// scatterings' sunlight.
     static DIFFUSED: Cell<bool> = const { Cell::new(false) };
-    /// Whether vertices send no sun or glitter probes (`without_probes`): for the wavefront's
-    /// host, whose next vertex may be the kernels', which wouldn't take the probe's share.
-    static NO_PROBES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Start a new path: no volume scatterings yet, and densities as given.
@@ -137,16 +134,6 @@ pub fn path_state() -> (u32, f64) {
 /// (`ScatteringApproximation::diffusion`): for a path resumed after such a vertex.
 pub fn set_diffused(on: bool) {
     DIFFUSED.with(|d| d.set(on));
-}
-
-/// Run `f` with vertices in media sending no sun or glitter probes, which change a render's
-/// noise, not its mean: for a vertex whose next may be shaded by code that doesn't take a
-/// probe's share of its sunlight (the wavefront's kernels, after the host's vertex).
-pub fn without_probes<R>(f: impl FnOnce() -> R) -> R {
-    let was = NO_PROBES.with(|n| n.replace(true));
-    let r = f();
-    NO_PROBES.with(|n| n.set(was));
-    r
 }
 
 /// The path is at a vertex, about to scatter: its shadow rays and its continuation leave it.
@@ -1466,7 +1453,7 @@ impl MaterialModel for VolumeMaterial {
         // The next vertex's sunlight, by two techniques combined: along the continuation, and
         // by a probe towards the sun.
         let probe = s.sun.as_ref().map(|sun| sun.direction)
-            .filter(|_| self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && self.approximation.diffusion.is_none() && phase.base.mean_cosine() > 0.2);
+            .filter(|_| self.sun_probes && self.extinction.is_none() && self.approximation.diffusion.is_none() && phase.base.mean_cosine() > 0.2);
         let sun_share = probe.map(|sun| {
             let p = phase.pdf(incoming.dot(&rd));
             p / (p + phase.base.eval(sun.dot(&rd)))
@@ -1476,7 +1463,7 @@ impl MaterialModel for VolumeMaterial {
         }
         // And the sea's glitter of the sun, by the continuation and a probe towards it.
         let glitter = match (&s.sea, &s.sun) {
-            (Some(sea), Some(sun)) if self.sun_probes && !NO_PROBES.with(|n| n.get()) && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
+            (Some(sea), Some(sun)) if self.sun_probes && self.extinction.is_none() && sun.direction.dot(&sea_up(sea, &i.point)) > 0. => Some((*sea, sun.direction)),
             _ => None,
         };
         let glint_share = glitter.map(|(sea, sun)| {

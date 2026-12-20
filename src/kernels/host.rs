@@ -93,6 +93,7 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         lights_counted: came.lights_counted,
         directional: came.directional,
         prev_pdf: p.d.w as f64,
+        shares: shares(p),
         scattered: came.scattered,
         volume: came.volume(flat),
         diffused: came.diffused(flat),
@@ -203,6 +204,15 @@ pub fn shade(s: &Scene, flat: &FlatScene, origin: &Vector3<f64>, p: &PathState, 
         _ => went,
     };
     next.state.y = went.encode(deferring);
+    // Its probes' shares, for its next vertex: in `d.w`, which holds no density after a vertex
+    // that sampled the lights (`LightSampling::Probed`), as a kernel's (`carry_on`). (A vertex
+    // in a medium the host walks keeps no shadow rays, which would hold `hit` and `state.z`,
+    // where a kernel's probes wait: `find_all` finds none there.)
+    if v.shares != (1., 1.) {
+        debug_assert!(!deferring && v.lights_counted && next.state.z == 0);
+        next.d.w = pathtrace::pack_shares(v.shares.0 as f32, v.shares.1 as f32);
+        next.state.y |= pathtrace::PATH_SUN_SHARED | pathtrace::PATH_HOST_PROBED;
+    }
     next
 }
 
@@ -354,11 +364,26 @@ pub const FLAGS_THE_HOST_KEEPS: u32 = PATH_ACTIVE | PATH_SPECULAR | PATH_SCATTER
     | pathtrace::PATH_MEDIA | pathtrace::PATH_PROVEN | pathtrace::PATH_DEFERRED;
 
 /// The kernels' flags a host vertex clears: the path is no longer waiting for it
-/// (`PATH_HOST`); its light hasn't yet been added (`PATH_ADDED`); its next vertex takes no
-/// probe's share (`PATH_SUN_SHARED`: a host vertex is a surface's, or a medium's that sends no
-/// probes, `volume::without_probes`); and it isn't ending (`PATH_SHADOWS_ONLY`, but see
-/// `Flags::shadows_only`).
-pub const FLAGS_THE_HOST_CLEARS: u32 = PATH_HOST | pathtrace::PATH_ADDED | pathtrace::PATH_SUN_SHARED | pathtrace::PATH_SHADOWS_ONLY;
+/// (`PATH_HOST`); its light hasn't yet been added (`PATH_ADDED`); the probes' shares are the
+/// last vertex's, which this one reads (`shares`) and replaces with its own, if it sent probes
+/// (`PATH_SUN_SHARED`, `PATH_HOST_PROBED`: set by `shade`); and it isn't ending
+/// (`PATH_SHADOWS_ONLY`, but see `Flags::shadows_only`).
+pub const FLAGS_THE_HOST_CLEARS: u32 = PATH_HOST | pathtrace::PATH_ADDED | pathtrace::PATH_SUN_SHARED | pathtrace::PATH_HOST_PROBED
+    | pathtrace::PATH_SHADOWS_ONLY;
+
+/// The shares of its sunlight and of the sea's glitter that a host vertex takes, against the
+/// probes the vertex its ray left sent (`LightSampling::Probed`): those of a host vertex
+/// (`PATH_HOST_PROBED`), whose probes, traced by the scene's own code, find what the path's
+/// ray might; not a kernel's, whose probes count only what the kernels shade, so a vertex the
+/// host shades takes all of its light.
+pub fn shares(p: &PathState) -> (f64, f64) {
+    let both = pathtrace::PATH_SUN_SHARED | pathtrace::PATH_HOST_PROBED;
+    if p.state.y & both != both {
+        return (1., 1.);
+    }
+    let (sun, glint) = pathtrace::unpack_shares(p.d.w);
+    (sun as f64, glint as f64)
+}
 
 impl Flags {
     /// A path's flags as the kernels' record has them.
@@ -489,6 +514,7 @@ mod flags_tests {
             "ADDED" => pathtrace::PATH_ADDED, "HOST" => PATH_HOST, "LIGHTS_COUNTED" => PATH_LIGHTS_COUNTED,
             "DIRECTIONAL" => PATH_DIRECTIONAL, "SUN_SHARED" => pathtrace::PATH_SUN_SHARED, "MEDIA" => pathtrace::PATH_MEDIA,
             "PROVEN" => pathtrace::PATH_PROVEN, "DEFERRED" => pathtrace::PATH_DEFERRED, "SHADOWS_ONLY" => pathtrace::PATH_SHADOWS_ONLY,
+            "HOST_PROBED" => pathtrace::PATH_HOST_PROBED,
             other => panic!("PATH_{} is a flag the host doesn't classify: add it to FLAGS_THE_HOST_KEEPS or FLAGS_THE_HOST_CLEARS", other),
         };
         let mut all = 0;

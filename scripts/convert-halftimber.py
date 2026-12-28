@@ -25,6 +25,8 @@ from PIL import Image
 SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
 FEW = {'grass': 2, 'straw': 3, 'leaf': 3, 'flower': 4, 'meadowflower': 4}
 FOREST_TINTS = 10
+# Views mostly in shade, exposed for it (times --exposure).
+EXPOSURE = {'lane': 2.4, 'market': 1.4, 'church': 1.6}
 
 
 def read_glb(path):
@@ -287,7 +289,7 @@ def main():
     for name, c in cfg['cameras'].items():
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
-                     output=dict(exposure=a.exposure, tonemap='filmic', saturation=.85),
+                     output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),
                      # Blender's lens is for a sensor 36 mm wide; ours the image's height at unit distance.
                      camera=dict(location=yup(c['position']), lookat=yup(c['target']), up=[0, 1, 0],
                                  angle=round(math.atan(36 / c['lens'] / 1.5), 6), aperture=0),

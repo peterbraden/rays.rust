@@ -3650,6 +3650,10 @@ impl SceneFile {
             return Some(SceneFile::parse_transform(o, parts));
         }
 
+        if t == "instances" {
+            return Some(SceneFile::parse_instances(o, parts));
+        }
+
         if let Some(op) = match t {
             "union" => Some(Op::Union),
             "merge" => Some(Op::Merge),
@@ -3740,6 +3744,28 @@ impl SceneFile {
             },
             Some(v) => panic!("A transform's \"motion\" must be an object of its keys at the end, got {}", v),
         }
+    }
+
+    /// `{"type": "instances", "item": shape, "places": [[x, y, z, yaw, scale], ..]}`: copies of one
+    /// shape, each scaled, turned `yaw` degrees about the y axis (default 0) and moved to (x, y, z);
+    /// `scale` defaults to 1. One object however many the copies, whose shape is kept once (the
+    /// kernels' `flat::Prototype`), where a `transform` each would be an object each, its triangles
+    /// copied for the kernels.
+    pub fn parse_instances(o: &Value, parts: &mut Parts) -> Box<dyn Geometry + Sync + Send> {
+        let item = SceneFile::parse_shared_geometry_in(&o["item"], parts)
+            .unwrap_or_else(|| panic!("instances need a geometry \"item\", got {}", o["item"]));
+        let places = o["places"].as_array().unwrap_or_else(|| panic!("instances need a list of \"places\""));
+        let copies: Vec<Arc<Transform>> = places.iter().map(|p| {
+            let n: Vec<f64> = p.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+            assert!((3..=5).contains(&n.len()) && Some(n.len()) == p.as_array().map(|a| a.len()),
+                "an instance's place is [x, y, z, yaw, scale], the last two optional, got {}", p);
+            let (yaw, scale) = (n.get(3).copied().unwrap_or(0.), n.get(4).copied().unwrap_or(1.));
+            let m = Translation3::new(n[0], n[1], n[2]).to_homogeneous()
+                * Rotation3::from_axis_angle(&Vector3::y_axis(), yaw.to_radians()).to_homogeneous()
+                * Matrix4::new_nonuniform_scaling(&Vector3::repeat(scale));
+            Arc::new(Transform::new(item.clone(), Affine3::from_matrix_unchecked(m)))
+        }).collect();
+        Box::new(GeometrySet::new(&copies))
     }
 
     /// The affine map of a transform object's `"steps"`, or of its `"scale"`, `"rotate"` and
@@ -6414,4 +6440,22 @@ mod tests {
         assert!(4 * b < 3 * a, "{} boulders' worth under shrubs against {} alone", b, a);
         assert!(b > 0);
     }
+
+    /// Instances are where the same transforms would put them, as one object of shared shapes.
+    #[test]
+    fn test_instances_are_transforms() {
+        let lib = GeometryLibrary::empty();
+        let item = serde_json::json!({ "type": "box", "min": [0, 0, 0], "max": [1, 2, 3] });
+        let set = SceneFile::parse_geometry(&serde_json::json!({ "type": "instances", "item": item,
+            "places": [[5, 0, 0], [0, 1, 9, 30, 2]] }), &lib).unwrap();
+        assert_eq!(set.instances().unwrap().len(), 2);
+        let alone = SceneFile::parse_geometry(&serde_json::json!({ "type": "transform", "item": item,
+            "steps": [{ "scale": 2 }, { "axis_rotate": { "axis": [0, 1, 0], "angle": 30 } }, { "translate": [0, 1, 9] }] }), &lib).unwrap();
+        for k in 0 .. 50 {
+            let r = crate::ray::Ray { ro: Vector3::new(-20., 2., 5. + 0.2 * k as f64), rd: Vector3::new(1., 0.02, 0.1).normalize() };
+            let (a, b) = (set.intersects(&r).map(|i| i.dist), alone.intersects(&r).map(|i| i.dist));
+            if let Some(b) = b { assert!((a.unwrap() - b).abs() < 1e-9) }
+        }
+    }
+
 }

@@ -1366,7 +1366,7 @@ pub fn mesh(relief: &Relief, frame: &Frame, view: &Viewpoint, p: &SceneryParams,
         }
         triangles.retain(|t| !t.iter().all(|&k| patch.inside(&positions[k])));
     }
-    SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }])
+    SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![], pattern: vec![] }])
 }
 
 /// What covers the ground, where.

@@ -298,6 +298,9 @@ impl Geometry for Transform {
         let local = self.inverse.transform_point(&Point3::from(*p)).coords;
         Some(match self.item.pattern_frame(&local, face) {
             None => self.pattern_frame,
+            // Exactly the item's, where there is no scaling to leave out: `rigid` turns about the
+            // pattern's origin, which may be far off, swinging a slightly uneven frame there.
+            Some(f) if self.uniform_scale.is_some_and(|s| (s - 1.).abs() < 1e-9) => f * self.inverse,
             Some(f) => rigid(&(f * self.inverse)),
         })
     }

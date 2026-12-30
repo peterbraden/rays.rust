@@ -9,9 +9,11 @@ OUT/<camera>.json, sharing them.
 The GLB holds one mesh per material of each model, placed by its nodes. Each becomes an
 `instances` object, so 155 million triangles cost the 9 million distinct ones. The renderer has
 no vertex colours, so what varies by piece (a tile, a stone, a beam, a leaf) is told by splitting
-each mesh into a few by colour, each its own material. The Blender shaders the file names in its
-materials' `extras` are approximated by function graphs (stains, moss, grain, waves). Not
-carried over: the grain along each beam (`_LOC`), and the file's painted clouds and haze (the
+each mesh into a few by colour, each its own material: presets of the renderer's library
+(src/material/library.json: oak, plaster, stone, terracotta...) tinted to the colour, weathered by
+its overlays (grime, moss, lichen, rain streaks). The file's coordinates local to each beam and
+stone (`_LOC`) go with the meshes as pattern coordinates, so grain runs along every beam and no
+two stones are cut from the same rock. Not carried over: the file's painted clouds and haze (the
 sky here is a clear, hazy evening's).
 """
 import argparse, json, math, struct
@@ -26,7 +28,7 @@ SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
 FEW = {'grass': 2, 'straw': 3, 'leaf': 3, 'flower': 4, 'meadowflower': 4}
 FOREST_TINTS = 10
 # Views mostly in shade, exposed for it (times --exposure).
-EXPOSURE = {'lane': 2.4, 'market': 1.4, 'church': 1.6}
+EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6}
 
 
 def read_glb(path):
@@ -46,12 +48,12 @@ def accessor(doc, blob, i):
     return x / 65535. if a.get('normalized') else x
 
 
-def write_ply(path, P, F, N=None):
+def write_ply(path, P, F, N=None, L=None):
     used, F = np.unique(F, return_inverse=True)
     F = F.reshape(-1, 3)
-    V = P[used] if N is None else np.hstack([P[used], N[used]])
+    V = np.hstack([X[used] for X in (P, N, L) if X is not None])
     head = ['ply', 'format binary_little_endian 1.0', f'element vertex {len(V)}']
-    head += [f'property float {c}' for c in ['x', 'y', 'z'] + ([] if N is None else ['nx', 'ny', 'nz'])]
+    head += [f'property float {c}' for c in ['x', 'y', 'z'] + ([] if N is None else ['nx', 'ny', 'nz']) + ([] if L is None else ['px', 'py', 'pz'])]
     head += [f'element face {len(F)}', 'property list uchar uint vertex_indices', 'end_header\n']
     faces = np.empty(len(F), [('n', 'u1'), ('v', '<u4', 3)])
     faces['n'], faces['v'] = 3, F
@@ -98,34 +100,56 @@ def relief(*nodes):
     return dict(graph=dict(node='add', inputs=list(nodes)) if len(nodes) > 1 else nodes[0], amount=1)
 
 
-def material(p, colour, tint):
-    """What a material of the file is here: its parameters, a group's colour and its instance's tint."""
+# The mean colours of the library's presets, which a tint divides out: rendered 1.2 m across, lit
+# evenly.
+MEANS = {'weathered_oak': (.397, .378, .342), 'oak_bark': (.125, .096, .062), 'plaster': (.741, .726, .686),
+         'weathered_grey_rock': (.184, .149, .113), 'limestone': (.741, .698, .598),
+         'concrete': (.369, .364, .35), 'terracotta': (.543, .249, .131), 'slate': (.124, .132, .145)}
+
+
+def library(name, colour, **k):
+    """A preset, tinted so its mean is `colour`."""
+    return dict(type='library', name=name, tint=[round(float(c / m), 4) for c, m in zip(np.asarray(colour, float), MEANS[name])], **k)
+
+
+def over(name, base, **k):
+    return dict(type='library', name=name, over=base, **k)
+
+
+def material(name, p, colour, tint):
+    """What a material of the file is here: its name and parameters, a group's colour and its
+    instance's tint."""
     kind, c = p['shader'], np.asarray(colour, float)
     if kind == 'wood':
-        # The file's vertex colour is the mean of dark and light times 0.7 + 0.3 of the beam's
-        # random value; its shader's is that value's 0.7 + 0.3 likewise, over grain and cracks.
-        mean = (np.array(p['dark']) + p['light']) / 2
-        k = float((c / mean).mean())
-        dark, light = np.array(p['dark']) * k, mix(p['light'], (.2, .17, .14), .5 * p['grey']) * k
-        return dict(type='lambertian', albedo=patterned(fractal(.12, 11, .002), [(-.45, rgb(dark, .7)), (-.2, rgb(dark)), (.4, rgb(light))]),
-                    normal=relief(fractal(.03, 12, .002, amplitude=.0012)))
+        if name == 'bark':
+            return library('oak_bark', c)
+        # Weathered towards grey as the file's; its grain drawn as coarse as hewn oak's.
+        c = 1.2 * mix(c, np.array((.2, .17, .14)) * c.mean() / .17, p['grey'])
+        return library('weathered_oak', c, scale=3 if name == 'timber' else 1.5)
     if kind == 'plaster':
         t = np.asarray(tint if tint is not None else p['light'], float)
-        clean = patterned(fractal(1.8, 21, .03), [(-.25, rgb(t)), (.35, rgb(t * [.87, .82, .76]))])
-        streaked = patterned(fractal(.28, 22, .01, stretch=[1, 14, 1]), [(0, clean), (.5, rgb(mix(t, (.34, .27, .18), .5)))])
-        return dict(type='lambertian', albedo=patterned(fractal(.25, 23, .005), [(.08, streaked), (.6, rgb(mix(t, (.4, .33, .25), .45)))]),
-                    normal=relief(fractal(.3, 24, .02, amplitude=.012), fractal(.022, 25, .003, amplitude=.0008)))
+        streaked = over('rain_streaks', library('plaster', t, scale=2), amount=.3, color=rgb(mix(t, (.34, .27, .18), .8)), scale=3)
+        return over('grime', streaked, amount=.45, color=rgb(mix(t, (.2, .16, .11), .8)), reach=.25)
+    if kind == 'masonry' and name in ('stone', 'sand', 'cobble', 'mortar', 'brick'):
+        if name == 'mortar':
+            return library('concrete', c)
+        if name == 'brick':
+            return over('grime', library('terracotta', c), amount=.5, reach=.05)
+        if name == 'cobble':
+            return library('weathered_grey_rock', c, scale=.6)
+        if name == 'sand':
+            return over('grime', library('limestone', c, roughness=.6, scale=2), amount=.5)
+        return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.12, scale=1.5), amount=.45)
     if kind == 'masonry':
         s = 1 / p['scale']
-        base = patterned(fractal(s, 31, s / 64), [(-.45, rgb(c, .6)), (.45, rgb(c, 1.1))])
-        return dict(type='lambertian', albedo=patterned(fractal(.48, 32, .01), [(.12, base), (.55, rgb(mix(c, (.1, .105, .05), .5)))]),
-                    normal=relief(fractal(s, 31, s / 64, amplitude=p['bump'] * .4)))
+        return dict(type='lambertian', albedo=patterned(fractal(s, 31, s / 64), [(-.45, rgb(c, .6)), (.45, rgb(c, 1.1))]))
     if kind == 'tile':
         c = c * (tint if tint is not None else (1, 1, 1))
-        base = patterned(fractal(.07, 41, .003), [(-.4, rgb(c, .67)), (.4, rgb(c, 1.06))])
-        mossy = patterned(fractal(1.8, 42, .03), [(.05, base), (.5, rgb(mix(c, p['moss'], p['moss_amount'])))])
-        return dict(type='lambertian', albedo=patterned(fractal(.11, 43, .005), [(.3, mossy), (.42, rgb(mix(c, (.34, .33, .25), .5)))]),
-                    normal=relief(fractal(.017, 44, .002, amplitude=.0012)))
+        if name.startswith('slate'):
+            return over('lichen', library('slate', c), amount=.12)
+        # Fired unevenly, then grown over in patches metres across.
+        aged = over('lichen', library('terracotta', c), amount=.12, color=[.34, .33, .25], rim=[.42, .41, .33])
+        return over('moss', aged, amount=.35 * p['moss_amount'] / .8, scale=2)
     if kind == 'foliage':
         t = p['translucency']
         return dict(type='leaf', reflectance=rgb(c, 1 - t), transmittance=rgb(c, t), roughness=p['rough'])
@@ -189,7 +213,17 @@ def ground(out, P, N, C, F, size=4096, half=(100., 620.)):
                 f.write('f ' + ' '.join(f'{i}/{i}/{i}' for i in t) + '\n')
         noise = dict(node='add', inputs=[fractal(.25, 71, .004), fractal(6., 72, .2, amplitude=.6)])
         texture = patterned(noise, [(q, dict(texture=path, wrap='clamp')) for q, path in zip((-.7, .7), paths)])
-        made.append((str(obj), dict(type='lambertian', albedo=texture, normal=relief(fractal(.25, 71, .004, amplitude=.03)))))
+        definition = dict(type='lambertian', albedo=texture, normal=relief(fractal(.25, 71, .004, amplitude=.03)))
+        if name == 'village':
+            # The colours are grass turning to trodden earth, which is redder than it is green:
+            # turf (half the file's own tones, half blades) and a trail's dirt by that.
+            t = np.clip((image[..., 0] / image[..., 1] - .8) / .4, 0, 1)
+            share = out / 'ground-earth.png'
+            Image.fromarray((t * t * (3 - 2 * t) * 255 + .5).astype('u1')[::-1]).save(share)
+            turf = dict(type='mix', materials=[definition, dict(type='library', name='lawn')], amount=.5)
+            definition = dict(type='mix', materials=[turf, dict(type='library', name='trail_dirt', tint=[1.1, 1.15, 1.3])],
+                              amount=dict(texture=str(share), wrap='clamp', linear=True))
+        made.append((str(obj), definition))
     return made
 
 
@@ -238,7 +272,7 @@ def main():
     a.add_argument('glb')
     a.add_argument('scene')
     a.add_argument('-o', '--out', type=Path, required=True)
-    a.add_argument('--exposure', type=float, default=.95)
+    a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
@@ -263,6 +297,10 @@ def main():
         P, F = accessor(doc, blob, at['POSITION']), accessor(doc, blob, prim[m]['indices']).reshape(-1, 3)
         N = accessor(doc, blob, at['NORMAL']) if 'NORMAL' in at else None
         C = accessor(doc, blob, at['COLOR_0'])[:, :3]
+        # Coordinates local to each piece, along the grain first; the library's woods run up y.
+        L = accessor(doc, blob, at['_LOC']) if '_LOC' in at else None
+        if L is not None and shader == 'wood':
+            L = np.stack([-L[:, 1], L[:, 0], L[:, 2]], 1)
         if shader == 'ground':
             for src, definition in ground(a.out, P, N, C, F):
                 objects.append(dict(type='smoothmesh', src=src, material=named(definition, 'ground')))
@@ -273,12 +311,12 @@ def main():
         for g, colour in enumerate(means):
             if (label == g).any():
                 path = a.out / 'meshes' / f"{doc['meshes'][m]['name']}.{g}.ply"
-                write_ply(path, P, F[label == g], N)
+                write_ply(path, P, F[label == g], N, L)
                 parts[m].append((dict(type='mesh' if N is None else 'smoothmesh', src=str(path)), colour))
     for (m, tint), where in found.items():
         for item, colour in parts.get(m, []):
             objects.append(dict(type='instances', item=item, places=where,
-                                material=named(material(params[m]['extras'], colour, tint), params[m]['name'])))
+                                material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
@@ -293,9 +331,9 @@ def main():
                      # Blender's lens is for a sensor 36 mm wide; ours the image's height at unit distance.
                      camera=dict(location=yup(c['position']), lookat=yup(c['target']), up=[0, 1, 0],
                                  angle=round(math.atan(36 / c['lens'] / 1.5), 6), aperture=0),
-                     # The file's sky is brighter beside its sun than a clear evening's: the sun at half
-                     # strength (and warm) under the sky of the whole.
-                     sun=dict(intensity=14, color=[.55, .49, .42], angular_radius=cfg['sun']['angle'] / 2),
+                     # The file's sky is brighter beside its sun than a clear evening's: the sun at two
+                     # fifths of its strength (and warm) under the sky of the whole.
+                     sun=dict(intensity=14, color=[.42, .39, .36], angular_radius=cfg['sun']['angle'] / 2),
                      materials=materials, objects=objects)
         (a.out / f'{name}.json').write_text(json.dumps(scene))
     print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, "

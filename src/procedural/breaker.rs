@@ -661,7 +661,7 @@ impl Breaker {
             triangles.push([at(along, a), at(along, c), at(along, b)]);
         }
         positions.shrink_to_fit();
-        IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }
+        IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![], pattern: vec![] }
     }
 
     /// The breaker as a geometry.

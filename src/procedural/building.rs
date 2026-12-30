@@ -131,7 +131,7 @@ impl Parts {
 }
 
 fn empty() -> IndexedMesh {
-    IndexedMesh { positions: vec![], normals: vec![], triangles: vec![], texcoords: vec![] }
+    IndexedMesh { positions: vec![], normals: vec![], triangles: vec![], texcoords: vec![], pattern: vec![] }
 }
 
 /// Add the triangle (a, b, c) of `m`'s vertices, wound so that its normal faces `towards`.
@@ -337,7 +337,7 @@ fn rounded_block(centre: V, axes: [V; 3], half: V, p: f64, rough: f64, noise: &P
         world + outward * bump
     }).collect();
     let normals = vertex_normals(&positions, &triangles);
-    IndexedMesh { positions, normals, triangles, texcoords: vec![] }
+    IndexedMesh { positions, normals, triangles, texcoords: vec![], pattern: vec![] }
 }
 
 /// Stones laid in courses about the sides of the box from `lo` to `hi` (in the building's

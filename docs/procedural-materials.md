@@ -104,6 +104,20 @@ Presets have parameters: the variables a preset defines can be set by fields of 
 `color` (glazed_tiles, chipped_paint, the overlays), `tint` (quartz_crystal), `amount` (the
 overlays).
 
+`"tint": [r, g, b]` multiplies every colour in a preset, keeping its pattern, so
+`weathered_oak` can be tarred timber or green paint on old boards (an overlay's tint is its own
+colours', not those of what it lies over). `quartz_crystal` has a `tint` of its own.
+
+### Patterns that follow a mesh's pieces
+
+A preset's pattern is read in its object's own space: one block of wood or stone the object is
+cut from. A mesh of many pieces (a timber frame, a wall) can give each its own with *pattern
+coordinates*, the vertex properties `px`, `py`, `pz` of a PLY file: where each vertex is in the
+block its piece was cut from, in metres (`Geometry::pattern_frame`). The library's woods run up
+y, so a beam's vertices take their distance along it as `py`, and a random offset makes no two
+alike. The copies of an `"instances"` object each carry their pattern with them.
+`scripts/convert-halftimber.py` does this for a village's beams and stones.
+
 ### Weathering
 
 Overlays lie over another material, `"over"` (a name, or a definition), so anything can be

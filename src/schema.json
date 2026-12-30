@@ -10121,6 +10121,7 @@
         },
         {"name": "scale", "kind": "number", "default": 1, "doc": "Size of every pattern in the material, and of its relief."},
         {"name": "seed", "kind": "integer", "default": 0, "doc": "Moves every pattern to another part of its noise, so objects of one material differ."},
+        {"name": "tint", "kind": "color", "default": [1, 1, 1], "doc": "Multiplies every colour in the material (of an overlay, its own, not those of what it lies over)."},
         {"name": "over", "kind": "material", "default": null, "doc": "For an overlay (dust, grime, rain_streaks, moss, lichen, map_lichen, wet, mud_splash, worn_edges): the material it lies over, a name or a definition."}
       ],
       "example": {"type": "library", "name": "oak"}

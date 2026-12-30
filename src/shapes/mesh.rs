@@ -21,7 +21,7 @@ use std::path::Path;
 use tobj;
 use std::f64;
 use crate::shapes::geometry::Geometry;
-use crate::na::{Vector3};
+use crate::na::{Matrix3, Matrix4, Vector3};
 use crate::ray::Ray;
 use crate::intersection::RawIntersection;
 use crate::shapes::bbox::BBox;
@@ -51,6 +51,10 @@ pub struct IndexedMesh {
     pub triangles: Vec<[usize; 3]>,
     /// Texture coordinates per vertex, or empty.
     pub texcoords: Vec<crate::na::Vector2<f64>>,
+    /// Pattern coordinates per vertex, or empty: where each is in the space solid textures are
+    /// read in (`Geometry::pattern_frame`), in metres, so that pieces of one mesh can each have
+    /// their own (the grain of a timber frame running along every beam).
+    pub pattern: Vec<[f32; 3]>,
 }
 
 /// Load the models in an OBJ file as triangles, with positions and normals sharing one index.
@@ -82,7 +86,7 @@ fn load_obj(pth: &str) -> Vec<IndexedMesh> {
         if texcoords.len() != positions.len() {
             texcoords.clear();
         }
-        IndexedMesh { positions, normals, triangles, texcoords }
+        IndexedMesh { positions, normals, triangles, texcoords, pattern: vec![] }
     }).collect()
 }
 
@@ -103,9 +107,9 @@ fn to_vectors(v: &[f32]) -> Vec<Vector3<f64>> {
     v.chunks(3).map(|i| Vector3::new(i[0] as f64, i[1] as f64, i[2] as f64)).collect()
 }
 
-/// Vertex positions, triangles as three indices into them, and texture coordinates per vertex
-/// (or none).
-type MeshPart = (Vec<Vector3<f64>>, Vec<[usize; 3]>, Vec<crate::na::Vector2<f64>>);
+/// Vertex positions, triangles as three indices into them, and texture and pattern coordinates
+/// per vertex (or none).
+type MeshPart = (Vec<Vector3<f64>>, Vec<[usize; 3]>, Vec<crate::na::Vector2<f64>>, Vec<[f32; 3]>);
 
 /// Triangles as indices into a shared buffer of vertex positions. A vertex of a closed mesh is
 /// shared by about six triangles, so storing each position once and each triangle as three
@@ -121,14 +125,35 @@ struct IndexedTriangles {
     triangles: Vec<[u32; 3]>,
     /// Indexed as `positions`, or empty.
     texcoords: Vec<crate::na::Vector2<f64>>,
+    /// Pattern coordinates (`IndexedMesh::pattern`), indexed as `positions`, or empty.
+    pattern: Vec<[f32; 3]>,
 }
 
 impl IndexedTriangles {
-    fn new(positions: Vec<Vector3<f64>>, triangles: Vec<[u32; 3]>, texcoords: Vec<crate::na::Vector2<f64>>) -> IndexedTriangles {
+    fn new(positions: Vec<Vector3<f64>>, triangles: Vec<[u32; 3]>, texcoords: Vec<crate::na::Vector2<f64>>, pattern: Vec<[f32; 3]>) -> IndexedTriangles {
         let (bvh, triangles) = Bvh::build(triangles, |&[a, b, c]| {
             triangle_bounds(positions[a as usize], positions[b as usize], positions[c as usize])
         });
-        IndexedTriangles { bvh, positions, triangles, texcoords }
+        IndexedTriangles { bvh, positions, triangles, texcoords, pattern }
+    }
+
+    /// The map to pattern coordinates over triangle `i`: affine, its corners to theirs and its
+    /// unit normal to theirs. None without them, or where either triangle is degenerate.
+    fn pattern_frame(&self, i: usize) -> Option<Affine3<f64>> {
+        if self.pattern.is_empty() {
+            return None;
+        }
+        let corners = |[a, b, c]: [Vector3<f64>; 3]| {
+            let (u, v) = (b - a, c - a);
+            Some(Matrix3::from_columns(&[u, v, u.cross(&v).try_normalize(1e-300)?]))
+        };
+        let v = self.vertices(i);
+        let q = self.triangles[i].map(|k| Vector3::from(self.pattern[k as usize].map(f64::from)));
+        let linear = corners(q)? * corners(v)?.try_inverse()?;
+        let mut m = Matrix4::identity();
+        m.fixed_view_mut::<3, 3>(0, 0).copy_from(&linear);
+        m.fixed_view_mut::<3, 1>(0, 3).copy_from(&(q[0] - linear * v[0]));
+        m.iter().all(|x| x.is_finite()).then(|| Affine3::from_matrix_unchecked(m))
     }
 
     /// Texture coordinates at `p` on triangle `i` (`triangle::triangle_uv`).
@@ -141,19 +166,25 @@ impl IndexedTriangles {
     /// offsetting their indices.
     fn from_meshes(meshes: Vec<MeshPart>) -> IndexedTriangles {
         // Texture coordinates for all or none: parts without them get zeros, if others have them.
-        let any_uv = meshes.iter().any(|(_, _, uv)| !uv.is_empty());
+        let any_uv = meshes.iter().any(|(_, _, uv, _)| !uv.is_empty());
+        // Pattern coordinates likewise, parts without them read at their positions.
+        let any_pattern = meshes.iter().any(|(_, _, _, q)| !q.is_empty());
         let mut positions = Vec::new();
         let mut triangles = Vec::new();
         let mut texcoords = Vec::new();
-        for (p, t, uv) in meshes {
+        let mut pattern = Vec::new();
+        for (p, t, uv, q) in meshes {
             let offset = positions.len();
+            if any_pattern {
+                pattern.extend(if q.len() == p.len() { q } else { p.iter().map(|v| [v.x as f32, v.y as f32, v.z as f32]).collect() });
+            }
             if any_uv {
                 texcoords.extend(if uv.len() == p.len() { uv } else { vec![crate::na::Vector2::zeros(); p.len()] });
             }
             positions.extend(p);
             triangles.extend(t.iter().map(|tri| tri.map(|i| u32::try_from(i + offset).expect("mesh has over 2^32 vertices"))));
         }
-        IndexedTriangles::new(positions, triangles, texcoords)
+        IndexedTriangles::new(positions, triangles, texcoords, pattern)
     }
 
     fn vertices(&self, i: usize) -> [Vector3<f64>; 3] {
@@ -213,13 +244,13 @@ impl Mesh {
     /// Load an OBJ or PLY file, scaling it by `scale`.
     pub fn from_file(pth: String, scale: Vector3<f64>) -> Mesh {
         Mesh::from_triangles(IndexedTriangles::from_meshes(load(&pth).into_iter().map(|m| {
-            (m.positions.iter().map(|p| p.component_mul(&scale)).collect(), m.triangles, m.texcoords)
+            (m.positions.iter().map(|p| p.component_mul(&scale)).collect(), m.triangles, m.texcoords, m.pattern)
         }).collect()))
     }
 
     /// A mesh of `triangles`, each three indices into `positions`.
     pub fn new(positions: Vec<Vector3<f64>>, triangles: Vec<[usize; 3]>) -> Mesh {
-        Mesh::from_triangles(IndexedTriangles::from_meshes(vec![(positions, triangles, vec![])]))
+        Mesh::from_triangles(IndexedTriangles::from_meshes(vec![(positions, triangles, vec![], vec![])]))
     }
 
     fn from_triangles(triangles: IndexedTriangles) -> Mesh {
@@ -249,6 +280,10 @@ impl Geometry for Mesh {
 
     fn faces_are_primitives(&self) -> bool {
         true
+    }
+
+    fn pattern_frame(&self, _p: &Vector3<f64>, face: u32) -> Option<Affine3<f64>> {
+        ((face as usize) < self.triangles.triangles.len()).then(|| self.triangles.pattern_frame(face as usize))?
     }
 
     fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<crate::na::Vector2<f64>> {
@@ -356,7 +391,7 @@ impl SmoothMesh {
                 // Normals transform by the inverse of the scale.
                 m.normals.iter().map(|n| n.component_div(&scale).normalize()).collect()
             });
-            (positions, m.triangles, m.texcoords)
+            (positions, m.triangles, m.texcoords, m.pattern)
         }).collect();
         let triangles = IndexedTriangles::from_meshes(meshes);
         println!("# of triangles: {}", triangles.triangles.len());
@@ -373,7 +408,7 @@ impl SmoothMesh {
             } else {
                 m.normals.clone()
             });
-            (m.positions.clone(), m.triangles.clone(), m.texcoords.clone())
+            (m.positions.clone(), m.triangles.clone(), m.texcoords.clone(), m.pattern.clone())
         }).collect();
         SmoothMesh { triangles: IndexedTriangles::from_meshes(parts), normals }
     }
@@ -401,6 +436,10 @@ impl Geometry for SmoothMesh {
 
     fn faces_are_primitives(&self) -> bool {
         true
+    }
+
+    fn pattern_frame(&self, _p: &Vector3<f64>, face: u32) -> Option<Affine3<f64>> {
+        ((face as usize) < self.triangles.triangles.len()).then(|| self.triangles.pattern_frame(face as usize))?
     }
 
     fn uv(&self, p: &Vector3<f64>, face: u32) -> Option<crate::na::Vector2<f64>> {
@@ -492,6 +531,36 @@ mod tests {
             end_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n");
         assert_eq!(Mesh::from_file(p.clone(), ONE).primitives(), 2);
         assert_eq!(SmoothMesh::from_file(p, ONE).primitives(), 2);
+    }
+
+    #[test]
+    fn test_pattern_coordinates_make_each_pieces_frame() {
+        // A beam along x and a post along y, the grain of both along the pattern's y.
+        let p = write_obj("frame.ply", "ply\nformat ascii 1.0\nelement vertex 6\nproperty float x\n\
+            property float y\nproperty float z\nproperty float px\nproperty float py\nproperty float pz\n\
+            element face 2\nproperty list uchar int vertex_indices\nend_header\n\
+            0 0 0 7 20 1\n2 0 0 7 22 1\n0 1 0 6 20 1\n5 0 0 3 40 2\n6 0 0 4 40 2\n5 2 0 3 42 2\n3 0 1 2\n3 3 4 5\n");
+        for g in [Box::new(Mesh::from_file(p.clone(), ONE)) as Box<dyn Geometry>, Box::new(SmoothMesh::from_file(p, ONE))] {
+            for (at, want, along) in [([1., 0.25, 0.], [6.75, 21., 1.], [1., 0., 0.]), ([5.25, 0.5, 0.], [3.25, 40.5, 2.], [0., 1., 0.])] {
+                let at = Vector3::from(at);
+                let hit = g.intersects(&Ray { ro: at - Vector3::z(), rd: Vector3::z() }).unwrap();
+                let f = g.pattern_frame(&at, hit.face).unwrap();
+                assert!((f.transform_point(&crate::na::Point3::from(at)).coords - Vector3::from(want)).norm() < 1e-9);
+                assert!((f.transform_vector(&Vector3::from(along)) - Vector3::y()).norm() < 1e-9);
+                assert!((f.transform_vector(&Vector3::z()).norm() - 1.).abs() < 1e-9);
+            }
+        }
+        // A copy turned and moved takes its frames with it, exactly.
+        let quad = write_obj("one.ply", "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n\
+            property float y\nproperty float z\nproperty float px\nproperty float py\nproperty float pz\n\
+            element face 1\nproperty list uchar int vertex_indices\nend_header\n\
+            0 0 0 7 20 1\n2 0 0 7 22 1\n0 1 0 6 20 1\n3 0 1 2\n");
+        let m = crate::na::Translation3::new(3., 4., 5.) * crate::na::Rotation3::from_axis_angle(&Vector3::y_axis(), 0.7);
+        let m: Affine3<f64> = crate::na::convert(m);
+        let t = crate::shapes::transform::Transform::new(Box::new(Mesh::from_file(quad, ONE)) as Box<dyn Geometry + Sync + Send>, m);
+        let at = m.transform_point(&crate::na::Point3::new(1., 0.25, 0.)).coords;
+        let q = t.pattern_frame(&at, 0).unwrap().transform_point(&crate::na::Point3::from(at)).coords;
+        assert!((q - Vector3::new(6.75, 21., 1.)).norm() < 1e-9, "{}", q);
     }
 
     #[test]

@@ -52,7 +52,7 @@ fn f32_at(b: &[u8], i: usize) -> f64 {
 pub fn parse(bytes: &[u8]) -> Result<IndexedMesh, String> {
     let mut r = Reader { bytes, at: 0 };
     let vertices = r.count("vertex", VERTEX_BYTES)?;
-    let mut mesh = IndexedMesh { positions: Vec::with_capacity(vertices), normals: Vec::with_capacity(vertices), triangles: Vec::new(), texcoords: Vec::with_capacity(vertices) };
+    let mut mesh = IndexedMesh { positions: Vec::with_capacity(vertices), normals: Vec::with_capacity(vertices), triangles: Vec::new(), texcoords: Vec::with_capacity(vertices), pattern: vec![] };
     for _ in 0 .. vertices {
         let v = r.take(VERTEX_BYTES, "vertices")?;
         mesh.positions.push(Vector3::new(f32_at(v, 0), f32_at(v, 1), f32_at(v, 2)));

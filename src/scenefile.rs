@@ -3755,7 +3755,7 @@ impl SceneFile {
         let item = SceneFile::parse_shared_geometry_in(&o["item"], parts)
             .unwrap_or_else(|| panic!("instances need a geometry \"item\", got {}", o["item"]));
         let places = o["places"].as_array().unwrap_or_else(|| panic!("instances need a list of \"places\""));
-        let copies: Vec<Arc<Transform>> = places.iter().map(|p| {
+        let places: Vec<Affine3<f64>> = places.iter().map(|p| {
             let n: Vec<f64> = p.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
             assert!((3..=5).contains(&n.len()) && Some(n.len()) == p.as_array().map(|a| a.len()),
                 "an instance's place is [x, y, z, yaw, scale], the last two optional, got {}", p);
@@ -3763,9 +3763,9 @@ impl SceneFile {
             let m = Translation3::new(n[0], n[1], n[2]).to_homogeneous()
                 * Rotation3::from_axis_angle(&Vector3::y_axis(), yaw.to_radians()).to_homogeneous()
                 * Matrix4::new_nonuniform_scaling(&Vector3::repeat(scale));
-            Arc::new(Transform::new(item.clone(), Affine3::from_matrix_unchecked(m)))
+            Affine3::from_matrix_unchecked(m)
         }).collect();
-        Box::new(GeometrySet::new(&copies))
+        Box::new(crate::shapes::instances::Instances::new(item, &places))
     }
 
     /// The affine map of a transform object's `"steps"`, or of its `"scale"`, `"rotate"` and
@@ -6456,6 +6456,45 @@ mod tests {
             let (a, b) = (set.intersects(&r).map(|i| i.dist), alone.intersects(&r).map(|i| i.dist));
             if let Some(b) = b { assert!((a.unwrap() - b).abs() < 1e-9) }
         }
+    }
+
+    /// A graph is read in each copy's own space, and in its pieces' where the mesh gives pattern
+    /// coordinates: through the kernels' prototypes and instances as by the scene's own code.
+    #[test]
+    fn test_patterns_go_with_each_instance() {
+        let file = std::env::temp_dir().join(format!("rays-instances-{}.ply", std::process::id()));
+        // Two unit squares side by side facing -z, the pattern's y along x on the first and up
+        // y on the second.
+        std::fs::write(&file, "ply\nformat ascii 1.0\nelement vertex 8\nproperty float x\nproperty float y\nproperty float z\n\
+            property float px\nproperty float py\nproperty float pz\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n\
+            0 0 0 0 0 0\n1 0 0 0 1 0\n1 1 0 -1 1 0\n0 1 0 -1 0 0\n2 0 0 0 0 0\n3 0 0 1 0 0\n3 1 0 1 1 0\n2 1 0 0 1 0\n4 0 3 2 1\n4 4 7 6 5\n").unwrap();
+        let s = SceneFile::from_string(format!(r#"{{
+            "width": 4, "height": 4, "chunk_size": 2, "supersamples": 1, "samples_per_chunk": 1, "shadow_bias": 0.0001,
+            "background": [1, 1, 1], "max_depth": 2, "lights": [],
+            "camera": {{ "location": [0, 0, -9], "lookat": [0, 0, 0], "up": [0, 1, 0], "angle": 0.5 }},
+            "materials": {{ "M": {{ "type": "lambertian", "albedo": {{ "pattern": {{ "node": "gradient", "direction": [0, 1, 0] }}, "color_map": [[0, [0, 0, 0]], [1, [1, 1, 1]]] }} }} }},
+            "objects": [ {{ "type": "instances", "material": "M", "places": [[-3, -2, 0], [0, 1, 0], [4, 0, 4, 90]],
+                            "item": {{ "type": "mesh", "src": {:?} }} }} ]
+        }}"#, file));
+        let flat = crate::wavefront::flat::FlatScene::build(&s).unwrap();
+        std::fs::remove_file(&file).ok();
+        let object = &s.objects.items[0];
+        let read = |p: &Vector3<f64>, face: u32| object.geometry.pattern_frame(p, face).unwrap().transform_point(&crate::na::Point3::from(*p)).y;
+        let mut seen = std::collections::HashSet::new();
+        // Each place, a point on it as (along x, up y), the ray that meets it there.
+        for (at, turned) in [([-3., -2., 0.], false), ([0., 1., 0.], false), ([4., 0., 4.], true)] {
+            for (x, y, want) in [(0.3, 0.2, 0.3), (0.6, 0.9, 0.6), (2.3, 0.2, 0.2), (2.6, 0.9, 0.9)] {
+                let p = Vector3::from(at) + if turned { Vector3::new(0., y, -x) } else { Vector3::new(x, y, 0.) };
+                let rd = if turned { Vector3::x() } else { Vector3::z() };
+                let hit = object.geometry.intersects(&crate::ray::Ray { ro: p - rd, rd }).unwrap();
+                assert!((read(&hit.point, hit.face) - want).abs() < 1e-9, "at {} {}: {}", x, y, read(&hit.point, hit.face));
+                seen.insert(hit.face);
+            }
+        }
+        assert_eq!(seen.len(), 12, "every triangle of every copy has a face of its own");
+        assert_eq!((flat.prototypes.len(), flat.instances.len()), (1, 3));
+        let numbers: std::collections::HashSet<u32> = flat.instances.iter().map(|i| i.add).collect();
+        assert_eq!(numbers.len(), 3);
     }
 
 }

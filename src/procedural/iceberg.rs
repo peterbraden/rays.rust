@@ -417,7 +417,7 @@ impl Iceberg {
             use rayon::prelude::*;
             directions.par_iter().map(|d| { let s = shape(d); crate::na::Vector2::new(s.1, s.2) }).collect()
         };
-        let mut mesh = IndexedMesh { positions, normals: vec![], triangles, texcoords };
+        let mut mesh = IndexedMesh { positions, normals: vec![], triangles, texcoords, pattern: vec![] };
         // Floated at its waterline, ram and all.
         let h = Iceberg::waterline(&mesh.positions, &mesh.triangles, self.freeboard_fraction());
         let lift = Vector3::new(x, sea_level - h, z);
@@ -575,7 +575,7 @@ pub fn creased(mesh: &IndexedMesh, crease: f64) -> IndexedMesh {
         }
         triangles.push(out);
     }
-    IndexedMesh { positions, normals, triangles, texcoords }
+    IndexedMesh { positions, normals, triangles, texcoords, pattern: vec![] }
 }
 
 /// An iceberg's ice: snow on the top and on ledges, and beneath it ice that is whiter the
@@ -1141,7 +1141,7 @@ impl FloeField {
             }
         }
         println!("Brash: {} pieces, {} triangles", pieces, triangles.len());
-        creased(&IndexedMesh { positions, normals: vec![], triangles, texcoords }, 50f64.to_radians().cos())
+        creased(&IndexedMesh { positions, normals: vec![], triangles, texcoords, pattern: vec![] }, 50f64.to_radians().cos())
     }
 
     /// How the waves carry floe `f`: the surface's height at its centre, and the turn that
@@ -1219,7 +1219,7 @@ impl FloeField {
                 *p = ride * (*p - pivot) + pivot + Vector3::new(0., rise, 0.);
             }
         }
-        IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![] }
+        IndexedMesh { positions, normals: vec![], triangles, texcoords: vec![], pattern: vec![] }
     }
 }
 

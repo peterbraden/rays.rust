@@ -1279,7 +1279,7 @@ fn waterfalls(relief: &Relief, frame: &Frame, seed: u64) -> Vec<SceneObject> {
             // Normals across the sheet: facing out along the jet, as a flat sheet's would.
             let out_dir = frame.to_scene(&patch_dir(&l.domain, f.point(1., 0.)), f.top) - frame.to_scene(&d, f.top);
             let normals = vec![out_dir.normalize(); positions.len()];
-            let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+            let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![], pattern: vec![] }]);
             let material = crate::terrain::river_water::FallingWater {
                 frame: frame.clone(), top: f.top, breakup: f.jet.breakup, noise: crate::noise::PerlinNoise::shuffled(seed.wrapping_add(0xfa11)),
             };
@@ -1456,7 +1456,7 @@ fn river_water(relief: &Arc<Relief>, frame: &Frame, view: &Viewpoint, p: &Scener
     }
     if triangles.is_empty() { return None; }
     say(format!("Landscape: rivers' water in {} triangles", triangles.len()));
-    let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![] }]);
+    let mesh = SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![], pattern: vec![] }]);
     // Clear water, a little more absorbing than the sea's (its colour from suspended sediment
     // is for step 3).
     // Shaded by the flow under each point (`terrain::river_water`).

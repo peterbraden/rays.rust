@@ -26,7 +26,9 @@
 //! `{"type": "library", "name": "oak", "scale": 1, "seed": 0}` uses one. `scale` sizes every
 //! pattern in it (and the depth of its relief with them); `seed` moves every pattern to another
 //! part of its noise, so two objects of the same material differ; any other field is put in
-//! place of the preset's own (`"roughness": 0.3` to dull a polished stone).
+//! place of the preset's own (`"roughness": 0.3` to dull a polished stone). `"tint": [r, g, b]`
+//! multiplies every colour in it (`recolour`), so one preset serves for stone or wood of any
+//! colour, its pattern kept; an overlay's is its own colours', not those of what it lies over.
 //!
 //! A preset may define `variables` for itself, as a scene file does: a graph defined once and
 //! used by both its colours and its bump, so they line up. They are also its parameters: a
@@ -164,18 +166,56 @@ pub fn expand_in(props: &Value, scene: Option<&Map<String, Value>>) -> Result<Va
     if scale != 1. || seed != 0 {
         place(&mut material, scale, offset);
     }
+    // Coloured, unless the preset has a tint of its own.
+    let tinted = props.get("tint").filter(|_| !variables.contains_key("tint"));
+    if let Some(t) = tinted {
+        let t: Option<Vec<f64>> = t.as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|x| *x >= 0.).collect());
+        let t: [f64; 3] = t.and_then(|t| t.try_into().ok()).ok_or("a library material's tint must be three numbers, at least 0")?;
+        recolour(&mut material, t);
+    }
     // What an overlay lies over.
     let over = props.get("over");
     put_over(&mut material, over).map_err(|e| format!("library material {}: {}", name, e))?;
     // Other fields override the preset's.
     if let (Value::Object(m), Value::Object(p)) = (&mut material, props) {
         for (k, v) in p {
-            if !RESERVED.contains(&k.as_str()) && !variables.contains_key(k) {
+            if !RESERVED.contains(&k.as_str()) && !variables.contains_key(k) && !(k == "tint" && tinted.is_some()) {
                 m.insert(k.clone(), v.clone());
             }
         }
     }
     Ok(material)
+}
+
+/// Every colour in a material definition multiplied by `tint`: colour maps' and the materials'
+/// own, not what an overlay lies over (put in later); a preset it uses takes the tint with it.
+fn recolour(v: &mut Value, tint: [f64; 3]) {
+    fn colour(c: &mut Value, tint: [f64; 3]) {
+        if let Some(a) = c.as_array_mut().filter(|a| a.len() == 3 && a.iter().all(Value::is_number)) {
+            for (x, t) in a.iter_mut().zip(tint) {
+                *x = serde_json::json!((x.as_f64().unwrap_or(0.) * t).min(0.95));
+            }
+        }
+    }
+    match v {
+        Value::Object(m) if m.get("type").and_then(Value::as_str) == Some("library") => {
+            let mut inner = m.get("tint").cloned().unwrap_or(serde_json::json!([1, 1, 1]));
+            colour(&mut inner, tint);
+            m.insert("tint".into(), inner);
+        },
+        Value::Object(m) => for (k, f) in m.iter_mut() {
+            match k.as_str() {
+                "albedo" | "color" | "reflectance" => colour(f, tint),
+                "color_map" => for stop in f.as_array_mut().into_iter().flatten() {
+                    if let Some(c) = stop.get_mut(1) { colour(c, tint) }
+                },
+                _ => {},
+            }
+            recolour(f, tint);
+        },
+        Value::Array(a) => for f in a { recolour(f, tint) },
+        _ => {},
+    }
 }
 
 /// Fields of a library material that aren't the preset's own.
@@ -263,6 +303,29 @@ mod tests {
         assert!(text.contains("\"transform\""), "{}", text);
         assert!(expand(&serde_json::json!({"type": "library", "name": "unobtainium"})).unwrap_err().contains("no library material"));
         assert!(expand(&serde_json::json!({"type": "library", "name": names()[0], "scale": 0})).is_err());
+    }
+
+    #[test]
+    fn test_tint_colours_a_preset_not_its_pattern() {
+        let presets = load(&serde_json::json!({
+            "banded": { "material": { "type": "lambertian", "albedo": {"pattern": {"node": "gradient", "direction": [0, 0, 1]},
+                "color_map": [[0, [0.2, 0.4, 0.6]], [1, {"pattern": {"node": "gradient"}, "color_map": [[0, [0.5, 0.5, 0.5]], [1, [1, 1, 1]]]}]]} } },
+            "outer": { "material": { "type": "library", "name": "banded", "tint": [1, 0.5, 1] } },
+        })).unwrap();
+        let get = |v: Value| expand_in(&v, Some(&presets)).unwrap();
+        let m = get(serde_json::json!({"type": "library", "name": "banded", "tint": [0.5, 1, 0]}));
+        assert_eq!(m["albedo"]["pattern"]["direction"], serde_json::json!([0, 0, 1]));
+        assert_eq!(m["albedo"]["color_map"][0][1], serde_json::json!([0.1, 0.4, 0.]));
+        assert_eq!(m["albedo"]["color_map"][1][1]["color_map"][0][1], serde_json::json!([0.25, 0.5, 0.]));
+        assert!(m.get("tint").is_none());
+        // Presets of presets multiply, and an overlay leaves what is under it alone.
+        assert_eq!(get(serde_json::json!({"type": "library", "name": "outer", "tint": [0.5, 0.5, 0.5]}))["tint"], serde_json::json!([0.5, 0.25, 0.5]));
+        let base = serde_json::json!({"type": "lambertian", "albedo": [0.1, 0.2, 0.3]});
+        let m = expand(&serde_json::json!({"type": "library", "name": "dust", "tint": [0, 0, 0], "over": base.clone()})).unwrap();
+        assert_eq!(m["layers"][0]["material"], base);
+        // One with a tint of its own keeps it.
+        assert!(expand(&serde_json::json!({"type": "library", "name": "quartz_crystal", "tint": [0.3, 0.2, 0.1]})).unwrap().to_string().contains("0.3"));
+        assert!(expand(&serde_json::json!({"type": "library", "name": "oak", "tint": 2})).is_err());
     }
 
     #[test]

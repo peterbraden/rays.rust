@@ -919,10 +919,11 @@ fn transformed_box(b: &BBox, t: &crate::na::Affine3<f64>) -> BBox {
     })
 }
 
-fn prototypes_of(copies: &[crate::shapes::geometry::Instanced]) -> Option<Shared> {
-    // (A shape whose copies are of different parts, a scatter's species, a prototype for each:
-    // its triangles' materials are its part's.)
-    let part_bits = !((1u32 << crate::procedural::forest::PART_SHIFT) - 1);
+/// `by_part` where the copies' material has parts told by their faces (`Medium::face_parts`).
+fn prototypes_of(copies: &[crate::shapes::geometry::Instanced], by_part: bool) -> Option<Shared> {
+    // (Then a shape whose copies are of different parts, a scatter's species, is a prototype for
+    // each: its triangles' materials are its part's.)
+    let part_bits = if by_part { !((1u32 << crate::procedural::forest::PART_SHIFT) - 1) } else { 0 };
     let mut seen: std::collections::HashMap<(*const (), u32, u32), u32> = std::collections::HashMap::new();
     let mut prototypes = Vec::new();
     let mut parts = Vec::new();
@@ -1105,7 +1106,7 @@ impl FlatScene {
             // prototype, and each copy an instance of it, rather than every copy's triangles.
             if let Some(copies) = o.geometry.instances().filter(|_| o.medium.part(1).is_none())
                 && !o.medium.material_at(Vector3::zeros()).is_emitter()
-                && let Some(shared) = prototypes_of(&copies) {
+                && let Some(shared) = prototypes_of(&copies, o.medium.face_parts().is_some()) {
                 // (A card is shaded as one of its cluster's constituents, which the host
                 // chooses: `FlatScene::constituent`.)
                 let cards = shared.prototypes.iter().any(FlatCards::has_cards);

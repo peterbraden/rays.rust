@@ -92,6 +92,7 @@ pub mod shapes {
     pub mod ply;
     pub mod wo3;
     pub mod infinite;
+    pub mod instances;
     pub mod repeating_mesh;
     pub mod polynomial;
     pub mod cone;

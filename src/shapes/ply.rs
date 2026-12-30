@@ -29,7 +29,8 @@
 //! (`int8`, `uint8`, ..., `float32`, `float64`); we accept both.
 //!
 //! We read what a renderer needs and skip the rest: vertex positions (`x`, `y`, `z`), vertex
-//! normals if present (`nx`, `ny`, `nz`), and faces (`vertex_indices`, or `vertex_index` as the
+//! normals if present (`nx`, `ny`, `nz`), pattern coordinates if present (`px`, `py`, `pz`, our
+//! own: `IndexedMesh::pattern`), and faces (`vertex_indices`, or `vertex_index` as the
 //! spec's own example spells it). Faces with more than three vertices are split into a fan of
 //! triangles, which is correct for convex polygons; scanned meshes are triangles already. Other
 //! elements (edges, materials, range-grid data) and properties (colour, confidence) are read past.
@@ -165,13 +166,14 @@ pub fn parse(bytes: &[u8]) -> Result<IndexedMesh, String> {
         _ => Values::Binary { data: &bytes[start ..], at: 0, big: format == Format::Big },
     };
 
-    let mut mesh = IndexedMesh { positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(), texcoords: Vec::new() };
+    let mut mesh = IndexedMesh { positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(), texcoords: Vec::new(), pattern: vec![] };
     for e in &elements {
         let is_vertex = e.name == "vertex";
         let is_face = e.name == "face";
         let has_normals = e.properties.iter().any(|p| matches!(p, Property::Scalar(n, _) if n == "nx"));
+        let has_pattern = e.properties.iter().any(|p| matches!(p, Property::Scalar(n, _) if n == "px"));
         for _ in 0 .. e.count {
-            let (mut p, mut n) = (Vector3::zeros(), Vector3::zeros());
+            let (mut p, mut n, mut q) = (Vector3::zeros(), Vector3::zeros(), [0f32; 3]);
             for prop in &e.properties {
                 match prop {
                     Property::Scalar(name, t) => {
@@ -180,6 +182,7 @@ pub fn parse(bytes: &[u8]) -> Result<IndexedMesh, String> {
                             match name.as_str() {
                                 "x" => p.x = v, "y" => p.y = v, "z" => p.z = v,
                                 "nx" => n.x = v, "ny" => n.y = v, "nz" => n.z = v,
+                                "px" => q[0] = v as f32, "py" => q[1] = v as f32, "pz" => q[2] = v as f32,
                                 _ => {},
                             }
                         }
@@ -202,6 +205,9 @@ pub fn parse(bytes: &[u8]) -> Result<IndexedMesh, String> {
                 mesh.positions.push(p);
                 if has_normals {
                     mesh.normals.push(n);
+                }
+                if has_pattern {
+                    mesh.pattern.push(q);
                 }
             }
         }

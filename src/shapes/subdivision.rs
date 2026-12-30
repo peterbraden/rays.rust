@@ -129,7 +129,7 @@ pub fn subdivide(positions: Vec<Vector3<f64>>, triangles: Vec<[usize; 3]>, level
         t = nt;
     }
     let p = limit(&p, &t);
-    SmoothMesh::from_indexed(&[IndexedMesh { positions: p, normals: vec![], triangles: t, texcoords: vec![] }])
+    SmoothMesh::from_indexed(&[IndexedMesh { positions: p, normals: vec![], triangles: t, texcoords: vec![], pattern: vec![] }])
 }
 
 #[cfg(test)]

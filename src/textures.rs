@@ -172,6 +172,14 @@ impl Image {
             + self.texel(level, x0 + 1, y0 + 1, wrap) * (fx * fy)
     }
 
+    /// The mean of its channels at `x` across and `y` down (0 to 1 over the image, clamped
+    /// outside), averaged over about `texels` texels: from the level whose texels are as wide.
+    pub fn grey_over(&self, x: f64, y: f64, texels: f64) -> f64 {
+        let level = (texels.max(1.).log2().round() as usize).min(self.levels.len() - 1);
+        let c = self.bilinear(level, &Vector2::new(x, 1. - y), Wrap::Clamp);
+        (c.rgb.x + c.rgb.y + c.rgb.z) / 3.
+    }
+
     /// Elliptically weighted averaging (Paul S. Heckbert, "Fundamentals of Texture Mapping and
     /// Image Warping", MS thesis, UC Berkeley, 1989; PBR section 10.4.4, `MIPMap::EWA`): the
     /// footprint's two axes, ∂(s, t)/∂x and ∂(s, t)/∂y, define an ellipse in texture space, and the

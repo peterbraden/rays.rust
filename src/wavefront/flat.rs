@@ -136,6 +136,10 @@ pub struct Instance {
     pub add: u32,
 }
 
+/// The most levels of a prototype's tree (`BinaryBvh::build_within`): half the kernels' stack,
+/// which holds the tree above it too, and enough to halve billions of triangles.
+const PROTOTYPE_LEVELS: usize = 30;
+
 /// `FlatCards::cluster` of a primitive that is no card.
 pub const NOT_CARD: u32 = u32::MAX;
 
@@ -1134,7 +1138,7 @@ impl FlatScene {
                     clusters.extend(flat.clusters);
                     let tagged: Vec<(Prim, u32, u32)> = flat.prims.into_iter().zip(flat.cluster)
                         .map(|((p, face), c)| (p, face, if c == NOT_CARD { c } else { base + c })).collect();
-                    let (bvh, ordered) = BinaryBvh::build(tagged, |(p, _, _)| p.bounds());
+                    let (bvh, ordered) = BinaryBvh::build_within(tagged, |(p, _, _)| p.bounds(), PROTOTYPE_LEVELS);
                     let (mut prims, mut faces, mut cluster) = (Vec::new(), Vec::new(), Vec::new());
                     for (p, face, c) in ordered {
                         prims.push(p);
@@ -1291,7 +1295,11 @@ impl FlatScene {
         // count only what the kernels shade, which the host's vertices know, taking all their
         // light from a kernel's probing vertex: `kernels::host::shares`.)
         let began = web_time::Instant::now();
-        let (bvh, mut bounded) = BinaryBvh::build(bounded, |(p, _, _, _, _)| p.bounds());
+        // As deep as the kernels' stack holds: an entry for each level and the leaf's, and as
+        // many again with two more for the deepest prototype a ray can go on into.
+        let below = prototypes.iter().map(|p: &Prototype| p.bvh.levels() + 3).max().unwrap_or(0);
+        let levels = pathtrace::STACK - 1 - below;
+        let (bvh, mut bounded) = BinaryBvh::build_within(bounded, |(p, _, _, _, _)| p.bounds(), levels);
         crate::report::phase(format!("flatten: the tree over {} primitives", bounded.len()), began.elapsed().as_secs_f64());
         bake_seen(s, &bvh, &mut bounded, baking, &mut covers);
         let prim_face = if hosts.is_empty() { Vec::new() } else { bounded.iter().map(|b| b.2).collect() };

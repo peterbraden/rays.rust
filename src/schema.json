@@ -7765,7 +7765,7 @@
         {
           "name": "area",
           "kind": "object",
-          "required": true,
+          "default": null,
           "doc": "Rectangle of ground the forest covers.",
           "fields": [
             {"name": "min", "kind": "vec2", "required": true, "doc": "Corner [x, z]."},
@@ -8215,6 +8215,7 @@
           "default": 0,
           "doc": "0 for trees spread evenly, up to 1 for clumps with open ground between."
         },
+        {"name": "places", "kind": "json", "default": null, "doc": "Instead of an area: a list of [x, z, size, species], where each tree stands, its size times its species' (default 1) and its species' number in the list (default 0)."},
         {
           "name": "placement",
           "kind": "enum",

@@ -116,7 +116,7 @@ coordinates*, the vertex properties `px`, `py`, `pz` of a PLY file: where each v
 block its piece was cut from, in metres (`Geometry::pattern_frame`). The library's woods run up
 y, so a beam's vertices take their distance along it as `py`, and a random offset makes no two
 alike. The copies of an `"instances"` object each carry their pattern with them.
-`scripts/convert-halftimber.py` does this for a village's beams and stones.
+`scripts/make-halftimber-village.py` does this for a village's beams and stones.
 
 ### Weathering
 

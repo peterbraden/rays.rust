@@ -15,6 +15,8 @@ not at all. A rule can use:
 - `slope` and `altitude` (on a landscape, by the planet's up and height above it), `aspect`
   (which way the ground faces);
 - noise (`fractal`, `cells`), to break up edges and make patches;
+- a mask from a picture (`{"node": "image", "src", "min": [x, z], "max": [x, z]}`: its grey level,
+  0 to 1, laid over the ground), painted or worked out by a script;
 - on a landscape, its simulation's fields (`field`: sediment, wetness, flow, ice,
   `snowline`, `treeline`, temperature, precipitation) and its climate's biome (`biome`, eg.
   `{"node": "biome", "is": ["taiga", "temperate_forest"]}`).
@@ -30,6 +32,12 @@ stand on a geometry, or on the scene's landscape (`"surface": "landscape"`; gras
     { "node": "slope", "from": 35, "to": 25 },
     { "node": "biome", "is": ["taiga", "temperate_forest"] } ] }
 ```
+
+A forest can also be told where each tree stands: `"places"`, a list of [x, z, size, species],
+instead of an `area` and its rules. The trees are grown, instanced and seen at levels of detail
+as any forest's, each dropped onto the `surface`, `size` times its species' height.
+`scripts/make-halftimber-village.py` uses both: a village whose generator says where its trees
+stand and which ground is paved, built on or under water, planted with these species and grass.
 
 ## Ecosystems
 

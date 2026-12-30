@@ -1531,6 +1531,10 @@ impl SceneFile {
     /// `params` apply to every species, then each species' own. Given `autumn`, each distinct
     /// tree is that far through autumn, give or take `autumn_spread`. The surface itself isn't
     /// drawn: add it as an object too.
+    ///
+    /// `"places"`: [[x, z, size, species], ...] instead of an `area` stands a tree at each point
+    /// of the surface, `size` (1) times its species' height, of the species of that number (0) in
+    /// the list; the rules, spacing and clearings then place nothing.
     pub fn parse_forest(o: &Value, materials: &Map<String, Value>, media: &Map<String, Value>,
                         geometries: &GeometryLibrary, landscape: Option<&SceneObject>) -> Vec<Arc<SceneObject>> {
         SceneFile::forest_in(o, materials, media, geometries, landscape, None).0
@@ -1545,9 +1549,19 @@ impl SceneFile {
         let (surfaces, on) = Footing::surfaces(o, geometries, landscape, "forest");
         let footing = Footing::new(&surfaces, on);
         let rule = Footing::parse_rule(o, "forest");
+        // "places": where each tree stands, rather than an area to fill.
+        let given: Option<Vec<(f64, f64, f64, usize)>> = o["places"].as_array().map(|list| list.iter().map(|p| {
+            let n: Vec<f64> = p.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+            let k = n.get(3).copied().unwrap_or(0.);
+            assert!((2..=4).contains(&n.len()) && Some(n.len()) == p.as_array().map(|a| a.len())
+                && k >= 0. && (k as usize) < o["species"].as_array().map_or(0, |s| s.len()),
+                "a forest's place is [x, z, size, species], size and species (a number in its \"species\") optional, got {}", p);
+            (n[0], n[1], n.get(2).copied().unwrap_or(1.), k as usize)
+        }).collect());
+        let corner = |k: &str| if given.is_some() { crate::na::Vector2::zeros() } else { SceneFile::parse_vec2(&o["area"][k]) };
         let layout = ForestLayout {
-            min: SceneFile::parse_vec2(&o["area"]["min"]),
-            max: SceneFile::parse_vec2(&o["area"]["max"]),
+            min: corner("min"),
+            max: corner("max"),
             spacing: SceneFile::parse_number(&o["spacing"], 8.),
             clearings: SceneFile::parse_number(&o["clearings"], 0.15),
             patch_size: SceneFile::parse_number(&o["patch_size"], 40.),
@@ -1577,7 +1591,9 @@ impl SceneFile {
             (feature, SceneFile::parse_number(&f["strength"], 0.8).clamp(0., 1.))
         });
         // "where": a rule (a graph) for where trees grow and how thickly, read on the ground.
-        let place = || if feature.is_none() && rule.is_none() && room.is_none() {
+        let place = || if let Some(places) = &given {
+            forest::stand_at(places, layout.variants as usize, seed, &refs)
+        } else if feature.is_none() && rule.is_none() && room.is_none() {
             forest::place(&layout, &species, seed, &refs)
         } else {
             forest::place_favouring(&layout, &species, seed, &refs, &|x, z| {
@@ -6131,6 +6147,20 @@ mod tests {
             assert!(b.min.y > 1.5 && b.max.y < 6., "{:?}", b);
             assert!(b.min.x > -13. && b.max.x < 13., "{:?}", b);
         }
+    }
+
+    #[test]
+    fn test_forest_stands_trees_at_places() {
+        let ground: Vec<SharedGeometry> = vec![Arc::new(Plane { y: 3. })];
+        let refs: Vec<&dyn Geometry> = ground.iter().map(|g| &**g as &dyn Geometry).collect();
+        let stand = crate::procedural::forest::stand_at(&[(-40., 7., 0.5, 0), (40., -7., 2., 1)], 3, 1, &refs);
+        assert_eq!(stand.iter().map(|p| (p.position, p.scale, p.species)).collect::<Vec<_>>(),
+            vec![(Vector3::new(-40., 3., 7.), 0.5, 0), (Vector3::new(40., 3., -7.), 2., 1)]);
+        // And as a scene's forest, without an area.
+        let objects = SceneFile::parse_forest(&serde_json::json!({ "type": "forest", "places": [[-40, 7, 0.5], [40, -7, 1, 1]],
+            "species": [ { "species": "shrub" }, { "species": "shrub" } ] }), &Map::new(), &Map::new(), &GeometryLibrary::empty(), None);
+        let b = objects[0].geometry.bounds();
+        assert!(b.min.x < -39. && b.min.x > -43. && b.max.x > 40. && b.max.x < 44. && b.max.z < 11. && b.min.z > -11., "{:?}", b);
     }
 
     #[test]

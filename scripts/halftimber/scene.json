@@ -1,0 +1,117 @@
+{
+  "sun": {
+    "elevation": 29,
+    "azimuth": 232,
+    "strength": 5.3,
+    "color": [
+      1,
+      0.76,
+      0.5
+    ],
+    "angle": 1.0
+  },
+  "sky": {
+    "strength": 0.25,
+    "cloud_color": [
+      6.2,
+      5.5,
+      4.9
+    ],
+    "cloud_cover": [
+      0.47,
+      0.8
+    ]
+  },
+  "haze": {
+    "color": [
+      0.56,
+      0.61,
+      0.68
+    ],
+    "strength": 0.75,
+    "start": 170,
+    "end": 800,
+    "max": 0.6
+  },
+  "look": "AgX - Medium High Contrast",
+  "cameras": {
+    "panorama": {
+      "position": [
+        -34,
+        -108,
+        14
+      ],
+      "target": [
+        -3,
+        10,
+        9
+      ],
+      "lens": 33
+    },
+    "bridge": {
+      "position": [
+        -15,
+        -61.5,
+        1.5
+      ],
+      "target": [
+        4.5,
+        -41,
+        3.0
+      ],
+      "lens": 25
+    },
+    "market": {
+      "position": [
+        -9,
+        22.8,
+        7.05
+      ],
+      "target": [
+        9,
+        36.5,
+        9.4
+      ],
+      "lens": 21
+    },
+    "lane": {
+      "position": [
+        9.57,
+        87.68,
+        10.38
+      ],
+      "target": [
+        10.42,
+        51.01,
+        11.0
+      ],
+      "lens": 26
+    },
+    "aerial": {
+      "position": [
+        62,
+        -72,
+        62
+      ],
+      "target": [
+        -4,
+        18,
+        2
+      ],
+      "lens": 32
+    },
+    "church": {
+      "position": [
+        -10.33,
+        40.77,
+        7.18
+      ],
+      "target": [
+        -31,
+        58,
+        16.5
+      ],
+      "lens": 24
+    }
+  }
+}

@@ -415,6 +415,23 @@ pub fn place(layout: &ForestLayout, species: &[ForestSpecies], seed: u64, surfac
     place_favouring(layout, species, seed, surfaces, &|_, _| 1.)
 }
 
+/// Trees standing where they are told: each at (x, z), scaled by `size`, of species number
+/// `species`, its variant, heading and mirroring drawn from `seed`. Any off the surfaces is left
+/// out.
+pub fn stand_at(places: &[(f64, f64, f64, usize)], variants: usize, seed: u64, surfaces: &[&dyn Geometry]) -> Vec<Placement> {
+    let start = surfaces.iter().map(|s| { let y = s.bounds().max.y; if y.is_finite() && y < 1e5 { y + 1. } else { 1e5 } })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut rng = Pcg32::new(seed, 0x91ace);
+    places.iter().filter_map(|&(x, z, scale, species)| {
+        let (which, yaw, mirror) = (rng.next_f64(), rng.next_f64() * 360., rng.next_f64() < 0.5);
+        let down = Ray { ro: Vector3::new(x, start, z), rd: -Vector3::y() };
+        let hit = surfaces.iter().filter_map(|s| s.intersects(&down)).min_by(|a, b| a.dist.total_cmp(&b.dist))?;
+        let slope = hit.normal.normalize().y.abs().min(1.).acos().to_degrees();
+        Some(Placement { species, variant: ((which * variants as f64) as usize).min(variants - 1),
+            position: Vector3::new(x, hit.point.y, z), yaw, scale, mirror, slope })
+    }).collect()
+}
+
 /// As `place`, keeping a tree at (x, z) only with the chance `favour(x, z)` gives (0 to 1),
 /// as plants of a dry country crowd where water gathers.
 pub fn place_favouring(layout: &ForestLayout, species: &[ForestSpecies], seed: u64, surfaces: &[&dyn Geometry],

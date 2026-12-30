@@ -262,15 +262,34 @@ impl BinaryBvh {
     /// Build a tree over `items`, returning it with the items reordered into leaf order: the
     /// indices the tree passes to callers index the returned `Vec`.
     pub fn build<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync) -> (BinaryBvh, Vec<T>) {
+        BinaryBvh::build_within(items, bounds_of, usize::MAX)
+    }
+
+    /// As `build`, with at most `levels` levels of interior nodes on any path (more only if
+    /// `items` can't be told apart in fewer: log2 of an eighth of them), for a traversal whose
+    /// stack holds no more. The heuristic splits as ever until halving what's left would only
+    /// just fit, so a tree that fits anyway is all but the same.
+    pub fn build_within<T: Send + Sync>(items: Vec<T>, bounds_of: impl Fn(&T) -> BBox + Sync, levels: usize) -> (BinaryBvh, Vec<T>) {
         let bounds: Vec<BBox> = items.par_iter().map(&bounds_of).collect();
         let centroids: Vec<Vector3<f64>> = bounds.par_iter().map(|b| b.mid()).collect();
         let mut order: Vec<usize> = (0 .. items.len()).collect();
-        let mut nodes = if items.is_empty() { Vec::new() } else { BinaryBvh::build_parallel(&bounds, &centroids, &mut order) };
+        let mut nodes = if items.is_empty() { Vec::new() } else { BinaryBvh::build_parallel(&bounds, &centroids, &mut order, levels) };
         // Kept for the whole render, and grown by pushing: give back the slack.
         nodes.shrink_to_fit();
         drop((bounds, centroids));
 
         (BinaryBvh { nodes }, permuted(items, &order))
+    }
+
+    /// The most interior nodes on any path from the root to a leaf.
+    pub fn levels(&self) -> usize {
+        // Children follow their parents.
+        let mut depth = vec![0u32; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.count == 0) {
+            depth[i + 1] = depth[i] + 1;
+            depth[n.offset as usize] = depth[i] + 1;
+        }
+        depth.into_iter().max().unwrap_or(0) as usize
     }
 
     /// As `build`, with every subtree of at most `leaf` items made one leaf: for items so cheap
@@ -328,15 +347,16 @@ impl BinaryBvh {
     /// 2. Build the subtrees in parallel, each into a `Vec` of its own.
     /// 3. Lay out the top nodes depth first, splicing each subtree in where it belongs and
     ///    shifting its interior nodes' offsets.
-    fn build_parallel(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize]) -> Vec<Node> {
+    fn build_parallel(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], levels: usize) -> Vec<Node> {
         enum Top { Split(BBox, Box<Top>, Box<Top>), Subtree(usize) }
         // (first, len, depth) of each subtree's run of `order`, in order.
-        fn partition_top(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], first: usize, depth: usize, task_size: usize, runs: &mut Vec<(usize, usize, usize)>) -> Top {
+        #[allow(clippy::too_many_arguments)]
+        fn partition_top(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], first: usize, depth: usize, levels: usize, task_size: usize, runs: &mut Vec<(usize, usize, usize)>) -> Top {
             if order.len() >= task_size
-                && let (node_bounds, Some(mid)) = BinaryBvh::partition(bounds, centroids, order, depth) {
+                && let (node_bounds, Some(mid)) = BinaryBvh::partition(bounds, centroids, order, depth, levels) {
                 let (left, right) = order.split_at_mut(mid);
-                let l = partition_top(bounds, centroids, left, first, depth + 1, task_size, runs);
-                let r = partition_top(bounds, centroids, right, first + mid, depth + 1, task_size, runs);
+                let l = partition_top(bounds, centroids, left, first, depth + 1, levels, task_size, runs);
+                let r = partition_top(bounds, centroids, right, first + mid, depth + 1, levels, task_size, runs);
                 return Top::Split(node_bounds, Box::new(l), Box::new(r));
             }
             runs.push((first, order.len(), depth));
@@ -363,7 +383,7 @@ impl BinaryBvh {
 
         let task_size = (order.len() / 64).max(PARALLEL_BUILD);
         let mut runs = Vec::new();
-        let top = partition_top(bounds, centroids, order, 0, 0, task_size, &mut runs);
+        let top = partition_top(bounds, centroids, order, 0, 0, levels, task_size, &mut runs);
 
         // The runs tile `order`, so it splits into one disjoint slice per subtree.
         let mut slices = Vec::with_capacity(runs.len());
@@ -375,7 +395,7 @@ impl BinaryBvh {
         }
         let mut subtrees: Vec<Vec<Node>> = slices.into_par_iter().zip(runs.par_iter()).map(|(slice, &(first, _, depth))| {
             let mut sub = Vec::new();
-            BinaryBvh::build_node(&mut sub, bounds, centroids, slice, first, depth);
+            BinaryBvh::build_node(&mut sub, bounds, centroids, slice, first, depth, levels);
             sub.shrink_to_fit();
             sub
         }).collect();
@@ -387,23 +407,23 @@ impl BinaryBvh {
 
     /// Build the node for `order[..]` (which starts at `first` in the full order), and its
     /// subtree, appending them to `nodes`.
-    fn build_node(nodes: &mut Vec<Node>, bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], first: usize, depth: usize) {
-        let (node_bounds, mid) = BinaryBvh::partition(bounds, centroids, order, depth);
+    fn build_node(nodes: &mut Vec<Node>, bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], first: usize, depth: usize, levels: usize) {
+        let (node_bounds, mid) = BinaryBvh::partition(bounds, centroids, order, depth, levels);
         let index = nodes.len();
         nodes.push(Node { bounds: node_bounds, offset: first as u32, count: order.len() as u32 });
         let Some(mid) = mid else { return };
         let (left, right) = order.split_at_mut(mid);
-        BinaryBvh::build_node(nodes, bounds, centroids, left, first, depth + 1);
+        BinaryBvh::build_node(nodes, bounds, centroids, left, first, depth + 1, levels);
         let second = nodes.len();
-        BinaryBvh::build_node(nodes, bounds, centroids, right, first + mid, depth + 1);
+        BinaryBvh::build_node(nodes, bounds, centroids, right, first + mid, depth + 1, levels);
         nodes[index].offset = second as u32;
         nodes[index].count = 0;
     }
 
     /// The bounds of `order`'s items and, if they should be split, where: `order` is
     /// partitioned so the first `mid` items go to one child and the rest to the other. `depth` is
-    /// the node's depth in the tree.
-    fn partition(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], depth: usize) -> (BBox, Option<usize>) {
+    /// the node's depth in the tree, which may go `levels` deep (`build_within`).
+    fn partition(bounds: &[BBox], centroids: &[Vector3<f64>], order: &mut [usize], depth: usize, levels: usize) -> (BBox, Option<usize>) {
         // The top of a large tree is built before its subtrees are built in parallel: its nodes'
         // passes over their items are made in parallel too, where they can be. (The unions are
         // the same in any order.)
@@ -426,7 +446,9 @@ impl BinaryBvh {
             // Every centroid is in the same place: no split separates anything.
             return (node_bounds, None);
         }
-        if depth >= MAX_HEURISTIC_DEPTH {
+        // The halvings that would leave leaves of `MAX_LEAF`.
+        let halvings = order.len().div_ceil(MAX_LEAF).next_power_of_two().ilog2() as usize;
+        if depth >= MAX_HEURISTIC_DEPTH || depth + halvings >= levels {
             if order.len() > MAX_LEAF {
                 let mid = order.len() / 2;
                 order.select_nth_unstable_by(mid, |&a, &b| centroids[a][axis].total_cmp(&centroids[b][axis]));
@@ -1273,6 +1295,15 @@ mod tests {
         let (binary, items) = BinaryBvh::build(original.clone(), |s| s.bounds());
         assert!(depth(&binary, 0) <= MAX_HEURISTIC_DEPTH + 34, "{}", depth(&binary, 0));
         assert!(depth(&binary, 0) > MAX_HEURISTIC_DEPTH, "the case should reach the limit: {}", depth(&binary, 0));
+        assert_eq!(binary.levels() + 1, depth(&binary, 0));
+        // Kept to fewer levels, it holds them, and no fewer than halving needs.
+        for levels in [7, 12, 30] {
+            let (within, _) = BinaryBvh::build_within(original.clone(), |s| s.bounds(), levels);
+            assert_eq!(within.levels(), levels);
+        }
+        // One that fits anyway is the same.
+        let fits = |levels| BinaryBvh::build_within(spheres(3000, 12), |s| s.bounds(), levels).0.nodes.iter().map(|n| (n.offset, n.count)).collect::<Vec<_>>();
+        assert_eq!(fits(usize::MAX), fits(40));
         let bvh = Bvh::from_binary(&binary);
         // Rays along the row and across it, from both ends and from within.
         for (ro, rd) in [(-1., 1.), (1e140, -1.), (3e-50, 1.), (3e-50, -1.)] {
@@ -1329,9 +1360,9 @@ mod tests {
         let centroids: Vec<Vector3<f64>> = bounds.iter().map(|b| b.mid()).collect();
         let mut order_p: Vec<usize> = (0 .. items.len()).collect();
         let mut order_s = order_p.clone();
-        let parallel = BinaryBvh::build_parallel(&bounds, &centroids, &mut order_p);
+        let parallel = BinaryBvh::build_parallel(&bounds, &centroids, &mut order_p, usize::MAX);
         let mut sequential = Vec::new();
-        BinaryBvh::build_node(&mut sequential, &bounds, &centroids, &mut order_s, 0, 0);
+        BinaryBvh::build_node(&mut sequential, &bounds, &centroids, &mut order_s, 0, 0, usize::MAX);
         assert_eq!(order_p, order_s);
         assert_eq!(format!("{:?}", parallel), format!("{:?}", sequential));
         let many = Bvh::build(items.clone(), |s| s.bounds());

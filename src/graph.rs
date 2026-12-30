@@ -46,6 +46,9 @@
 //!   shade across it, each its own way, 0.5 off the sprites), each in [0, 1]; `seed`.
 //! - `checker` (`size`, `plan`) and `brick` (`size` [x, y, z], `mortar`, `style` `"mortar"` or
 //!   `"id"`, `seed`): POV-Ray's, in [0, 1], box filtered.
+//! - `image`: the grey level, 0 to 1, of an image file `src` laid over the plane x-z from `min`
+//!   to `max` ([x, z], its top row at `min`'s z), read as stored (not decoded from sRGB) and
+//!   clamped at its edges: a painted mask, or one a script worked out.
 //! - `talus`: fallen blocks and scree, angular and fractured, many small to few large, sorted
 //!   down the slope (`talus.rs`). Heights in metres; meant for a terrain's
 //!   `"vertical_displacement"`, so blocks stand upright on a slope and a material can find them.
@@ -418,6 +421,8 @@ enum Op {
     /// `input` turned into repeating bands, `frequency` per unit of it, box filtered.
     Wave { input: Box<Node>, shape: crate::patterns::Wave, frequency: f64, phase: f64, exponent: f64 },
     Checker { size: f64, plan: bool },
+    /// An image's grey level, laid over the plane x-z from `min` to `max`.
+    Image { image: std::sync::Arc<crate::textures::Image>, min: (f64, f64), max: (f64, f64) },
     Brick { size: Vector3<f64>, mortar: f64, style: crate::patterns::BrickStyle, seed: u64 },
     /// Sprites scattered over the plane x-z (`patterns::Bombing`), in [0, 1].
     Bombing(Box<crate::patterns::Bombing>, bool),
@@ -566,6 +571,8 @@ impl Node {
             },
             Op::Bombing(b, plan) => bombing(b, c, *plan),
             Op::Checker { size, plan } => crate::patterns::checker(c.p, *size, c.filter, *plan),
+            Op::Image { image, min, max } => image.grey_over((c.p.x - min.0) / (max.0 - min.0), (c.p.z - min.1) / (max.1 - min.1),
+                c.filter * image.size().0 as f64 / (max.0 - min.0).abs()).clamp(0., 1.),
             Op::Brick { size, mortar, style, seed } => crate::patterns::brick(c.p, *size, *mortar, c.filter, *style, *seed),
             Op::Transform { input, inverse, normals, translate, shrink } => {
                 let n = (normals * c.normal).try_normalize(1e-12).unwrap_or(c.normal);
@@ -698,7 +705,7 @@ impl Op {
             Op::Gradient { .. } => (f64::NEG_INFINITY, f64::INFINITY),
             Op::Rings { .. } | Op::Spherical { .. } => (0., f64::INFINITY),
             Op::Wave { exponent, .. } => if *exponent >= 0. { (0., 1.) } else { (0., f64::INFINITY) },
-            Op::Checker { .. } | Op::Brick { .. } | Op::Bombing(..) => (0., 1.),
+            Op::Checker { .. } | Op::Brick { .. } | Op::Bombing(..) | Op::Image { .. } => (0., 1.),
             Op::Occlusion { default, .. } => (default.min(0.), default.max(1.)),
             Op::Transform { input, .. } => input.range(),
             Op::Strata { amplitude, .. } => (-amplitude.abs(), amplitude.abs()),
@@ -768,6 +775,7 @@ impl Op {
             Op::Fractal { scale, .. } | Op::Cells { scale, .. } => return *scale,
             Op::Gabor { noise, .. } => return (1. / noise.frequency).max(1. / noise.bandwidth),
             Op::Checker { size, .. } => return *size,
+            Op::Image { min, max, .. } => return (max.0 - min.0).abs().max((max.1 - min.1).abs()),
             Op::Brick { size, .. } => return size.max(),
             Op::Bombing(b, _) => return b.cell.max(b.size.1),
             Op::Transform { input, shrink, .. } => return input.coarsest() / shrink.max(1e-12),
@@ -796,6 +804,7 @@ impl Op {
             Op::Gradient { .. } | Op::Rings { .. } | Op::Spherical { .. } => return f64::INFINITY,
             Op::Checker { size, .. } => return *size,
             Op::Occlusion { radius, .. } => return *radius,
+            Op::Image { image, min, max } => return (max.0 - min.0).abs() / image.size().0 as f64,
             Op::Brick { mortar, .. } => return *mortar,
             Op::Bombing(b, _) => return b.finest(),
             Op::Wave { input, frequency, .. } => {
@@ -1245,6 +1254,19 @@ fn parse_node(v: &Value) -> Result<Node, String> {
                 default: num(o, "default", 0.)? }
         },
         "checker" => Op::Checker { size: positive(o, "size", 1.)?, plan },
+        "image" => {
+            let path = o["src"].as_str().ok_or("an image node needs a \"src\", an image file")?;
+            let corner = |k: &str| match &o[k] {
+                Value::Array(a) if a.len() == 2 && a.iter().all(Value::is_number) => Ok((a[0].as_f64().unwrap(), a[1].as_f64().unwrap())),
+                v => Err(format!("an image node needs \"{}\": [x, z], got {}", k, v)),
+            };
+            let (min, max) = (corner("min")?, corner("max")?);
+            if min.0 == max.0 || min.1 == max.1 {
+                return Err("an image node's \"min\" and \"max\" must span an area".into());
+            }
+            // Its levels as they are stored: a mask's 0.5 is half.
+            Op::Image { image: crate::textures::Image::shared(path, Some(true)), min, max }
+        },
         "bombing" => {
             use crate::patterns::{Bombing, BombingOutput, SpriteShape};
             let shape = match o["shape"].as_str().unwrap_or("leaf") {
@@ -1363,6 +1385,25 @@ mod tests {
 
     fn graph(v: Value) -> Graph {
         Graph::parse(&v).unwrap()
+    }
+
+    #[test]
+    fn test_image_lies_over_the_ground() {
+        // Black but for its top right corner: at greatest x, and the least z, as `min` is.
+        let path = std::env::temp_dir().join("rays-graph-image-test.png");
+        image::GrayImage::from_fn(4, 4, |x, y| image::Luma([if x >= 2 && y < 2 { 255 } else { 0 }])).save(&path).unwrap();
+        let spec = json!({"node": "image", "src": path.to_str().unwrap(), "min": [-10, 20], "max": [10, 60]});
+        let g = graph(spec.clone());
+        assert_eq!(g.eval(&at(9., 3., 21.)), 1.);
+        assert_eq!(g.eval(&at(-9., 3., 21.)), 0.);
+        assert_eq!(g.eval(&at(9., 3., 59.)), 0.);
+        // Between texels, blended; past the edges, the edge's.
+        assert!((g.eval(&at(0., 0., 25.)) - 0.5).abs() < 1e-9);
+        assert_eq!(g.eval(&at(99., 0., -99.)), 1.);
+        // Read over all of it, its mean.
+        let all = Context::new(Vector3::new(9., 0., 21.), Vector3::y(), 20.);
+        assert!((g.eval(&all) - 0.25).abs() < 1e-9, "{}", g.eval(&all));
+        assert!(Graph::parse(&json!({"node": "image", "src": path.to_str().unwrap(), "min": [0, 0]})).is_err());
     }
 
     #[test]

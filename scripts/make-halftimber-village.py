@@ -1,42 +1,39 @@
 #!/usr/bin/env python3
-"""Convert a half-timbered village (the `halftimber` generator's GLB and its scene.json) to a scene.
+"""Build a half-timbered village and write it as a scene for each of its views.
 
-    uv run --with numpy --with pillow scripts/convert-halftimber.py village.glb scene.json -o OUT
+    uv run --with numpy --with pillow scripts/make-halftimber-village.py OUT [--views lane ...]
 
-writes OUT/meshes/*.ply, the ground's colours as textures, and a scene for each camera,
-OUT/<camera>.json, sharing them.
+`halftimber/` generates the buildings, paving, water, ground and village life (its
+`scene.json` has the sun and the cameras); this writes OUT/meshes/*.ply, the ground's colours and
+masks as images, and OUT/<view>.json. Everything written is built from the code here, so none of
+it is kept in the repository.
 
-The GLB holds one mesh per material of each model, placed by its nodes. Each becomes an
-`instances` object, so 155 million triangles cost the 9 million distinct ones. The renderer has
-no vertex colours, so what varies by piece (a tile, a stone, a beam, a leaf) is told by splitting
-each mesh into a few by colour, each its own material: presets of the renderer's library
-(src/material/library.json: oak, plaster, stone, terracotta...) tinted to the colour, weathered by
-its overlays (grime, moss, lichen, rain streaks). The file's coordinates local to each beam and
-stone (`_LOC`) go with the meshes as pattern coordinates, so grain runs along every beam and no
-two stones are cut from the same rock. Not carried over: the file's painted clouds and haze (the
-sky here is a clear, hazy evening's).
+The village is one mesh per material of each model, placed by its nodes. Each becomes an
+`instances` object. The renderer has no vertex colours, so what varies by piece (a tile, a stone,
+a beam) is told by splitting each mesh into a few by colour, each its own material: presets of
+the renderer's library (src/material/library.json: oak, plaster, stone, terracotta...) tinted to
+the colour, weathered by its overlays (grime, moss, lichen, rain streaks). Coordinates local to
+each beam and stone (`_LOC`) go with the meshes as pattern coordinates, so grain runs along every
+beam and no two stones are cut from the same rock.
+
+What grows is the renderer's own: the generator says only where trees stand and how tall
+(`Planner.plants`), which are `forest`s of its species at those `places`, and how thickly grass
+grows (`terrain.turf`), masks which its `grass` follows.
 """
-import argparse, json, math, struct
+import argparse, json, math
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-# How many colours to split each shader's meshes into; foliage is many overlapping instances,
-# each split another instance for a ray to test.
+from halftimber.terrain import turf
+from halftimber.village import build
+
+# How many colours to split each shader's meshes into.
 SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
-FEW = {'grass': 2, 'straw': 3, 'leaf': 3, 'flower': 4, 'meadowflower': 4}
-FOREST_TINTS = 10
+FEW = {'straw': 3, 'leaf': 3, 'flower': 4}
 # Views mostly in shade, exposed for it (times --exposure).
 EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6}
-
-
-def read_glb(path):
-    data = Path(path).read_bytes()
-    magic, version, _ = struct.unpack_from('<4sII', data)
-    assert magic == b'glTF' and version == 2, 'not a glTF 2.0 binary'
-    n = struct.unpack_from('<I', data, 12)[0]
-    return json.loads(data[20:20 + n]), memoryview(data)[20 + n + 8:]
 
 
 def accessor(doc, blob, i):
@@ -160,8 +157,6 @@ def material(name, p, colour, tint):
     if kind == 'water':
         return dict(type='plastic', albedo=rgb(p['color']), refractive_index=1.33, roughness=.02,
                     normal=relief(fractal(.9, 61, .06, stretch=[1, 1, .45], amplitude=.008), fractal(.14, 62, .03, amplitude=.0008)))
-    if kind == 'forest':
-        return dict(type='lambertian', albedo=rgb(mix(tint, p['haze_color'], .2)))
     assert kind == 'plain', kind
     if p['metal'] > .5:
         return dict(type='metal', reflective=rgb(p['color']), roughness=p['rough'])
@@ -254,35 +249,111 @@ def places(doc):
     return found
 
 
-def few_tints(found, shader_of):
-    """The forest's tints, one a tree, as FOREST_TINTS of them."""
-    keys = [k for k in found if k[1] and shader_of(k[0]) == 'forest']
-    if not keys:
-        return found
-    counts = np.repeat(np.arange(len(keys)), [len(found[k]) for k in keys])
-    label, means = split(np.array([k[1] for k in keys])[counts], FOREST_TINTS)
-    label = dict(zip(counts, label))
-    for i, k in enumerate(keys):
-        found.setdefault((k[0], tuple(means[label[i]])), []).extend(found.pop(k))
-    return found
+# ---------- what grows ----------
+def leaf(r, autumn=None, sun=None):
+    """A leaf reflecting `r`, letting a little less through, yellower; its autumn colours."""
+    through = lambda c: [round(.8 * c[0], 3), round(.85 * c[1], 3), round(.5 * c[2], 3)]
+    d = dict(type='leaf', reflectance=r, transmittance=through(r))
+    for k, c in (('autumn', autumn), ('autumn_sun', sun)):
+        if c:
+            d[k] = dict(reflectance=c, transmittance=through(c))
+    return d
+
+
+NEEDLE = lambda r: dict(type='leaf', reflectance=r, transmittance=[round(.4 * c, 3) for c in r], roughness=.2)
+BARK = lambda name, tint=(1, 1, 1): dict(type='library', name=name, tint=list(tint))
+LEAVES = {
+    'OAK': leaf([.07, .13, .03], [.36, .2, .05]), 'OAK_2': leaf([.09, .15, .035], [.42, .27, .06]),
+    'BEECH': leaf([.065, .14, .03], [.45, .22, .05]), 'BEECH_2': leaf([.085, .16, .035], [.5, .3, .06]),
+    'MAPLE': leaf([.075, .14, .035], [.5, .27, .04], [.48, .1, .04]),
+    'BIRCH': leaf([.1, .17, .04], [.5, .36, .05]), 'ALDER': leaf([.06, .12, .035], [.2, .19, .05]),
+    'WILLOW': leaf([.11, .16, .06], [.4, .36, .1]), 'FRUIT': leaf([.09, .15, .045], [.4, .26, .06]),
+    'HAZEL': leaf([.08, .15, .035], [.42, .33, .08]), 'HAWTHORN': leaf([.06, .125, .03], [.4, .16, .05]),
+    'SPRUCE': NEEDLE([.035, .075, .035]), 'SPRUCE_2': NEEDLE([.045, .09, .035]),
+    'PINE': NEEDLE([.065, .11, .05]), 'LARCH': dict(NEEDLE([.1, .15, .05]), autumn=dict(reflectance=[.45, .3, .06], transmittance=[.3, .2, .03])),
+}
+BARKS = {'OAK_BARK': BARK('oak_bark'), 'BEECH_BARK': BARK('beech_bark'), 'BIRCH_BARK': BARK('birch_bark'), 'PINE_BARK': BARK('pine_bark'),
+         # Beyond the village a trunk is a pixel or two: a plain colour.
+         'FAR_BARK': dict(type='lambertian', albedo=[.13, .1, .075]), 'FAR_PALE_BARK': dict(type='lambertian', albedo=[.3, .28, .25])}
+# What grows as each kind of tree: species, its height (m) full grown, share, bark, leaves.
+TREES = {
+    'village': [('english-oak', 20, 3, 'OAK_BARK', ['OAK', 'OAK_2']), ('european-beech', 28, 2, 'BEECH_BARK', ['BEECH', 'BEECH_2']), ('sugar-maple', 22, 2, 'OAK_BARK', ['MAPLE'])],
+    'waterside': [('grey-alder', 12, 3, 'BEECH_BARK', ['ALDER']), ('weeping-willow', 15, 2, 'OAK_BARK', ['WILLOW']), ('silver-birch', 18, 2, 'BIRCH_BARK', ['BIRCH'])],
+    'fruit': [('hawthorn', 5, 1, 'OAK_BARK', ['FRUIT'])],
+    'conifer': [('norway-spruce', 25, 6, 'FAR_BARK', ['SPRUCE', 'SPRUCE_2']), ('scots-pine', 20, 2, 'FAR_BARK', ['PINE']), ('european-larch', 28, 1, 'FAR_BARK', ['LARCH'])],
+    'wood': [('european-beech', 28, 4, 'FAR_BARK', ['BEECH', 'BEECH_2']), ('english-oak', 20, 2, 'FAR_BARK', ['OAK', 'OAK_2']), ('silver-birch', 18, 1, 'FAR_PALE_BARK', ['BIRCH'])],
+    'hedge': [('hawthorn', 5, 3, 'FAR_BARK', ['HAWTHORN']), ('hazel', 4.5, 3, 'FAR_BARK', ['HAZEL']), ('english-oak', 20, 1, 'FAR_BARK', ['OAK', 'OAK_2'])],
+}
+# How far through autumn: the village's trees barely, the hills' turning.
+AUTUMN = {'village': (.12, .1), 'waterside': (.12, .1), 'fruit': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
+GROUND = ['village-ground', 'hills-ground']
+
+
+def trees(plants, cache):
+    """A forest of each kind, a tree at each of its places."""
+    rng = np.random.default_rng(5)
+    made = []
+    for n, (kind, at) in enumerate(plants.items()):
+        mix = TREES[kind]
+        share = np.array([s[2] for s in mix], float)
+        of = rng.choice(len(mix), len(at), p=share / share.sum())
+        near = kind in ('village', 'waterside', 'fruit')
+        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=1 if near else 2), cache=str(cache), variants=3 if near else 2,
+                         autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
+                         places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
+                         species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3)) for s, height, _, bark, leaves in mix]))
+    return made
+
+
+def masks(out, boxes, half=125., size=1250):
+    """`terrain.turf` as images over the village: the node that reads each."""
+    at = (np.arange(size) + .5) / size * 2 * half - half
+    x, z = (q.ravel() for q in np.meshgrid(at, at))
+    y = -z
+    houses = np.full(len(x), 99.)
+    for b in boxes:
+        houses = np.minimum(houses, b.dist(x, y))
+    nodes = {}
+    for name, v in zip(('kept', 'meadow', 'bank'), turf(x, y, houses)):
+        path = out / f'grass-{name}.png'
+        Image.fromarray((np.clip(v, 0, 1).reshape(size, size) * 255 + .5).astype('u1')).save(path)
+        nodes[name] = dict(node='image', src=str(path), min=[-half, -half], max=[half, half])
+    return nodes
+
+
+def grass(mask):
+    """The grass about the camera: every blade near it, and past that fewer, broader ones."""
+    meadow = [dict(preset='meadow', weight=3), dict(preset='rough', weight=2, height=.3), dict(preset='bent', weight=1), dict(preset='fescue', weight=1),
+              dict(preset='timothy', weight=.3), dict(preset='clover', weight=.4), dict(preset='oxeye', weight=.25), dict(preset='buttercup', weight=.4), dict(preset='daisy', weight=.3)]
+    kept = [dict(preset='rough', weight=2, height=.16), dict(preset='fescue', weight=2, height=.14), dict(preset='meadow', weight=1, height=.18),
+            dict(preset='clover', weight=.5), dict(preset='daisy', weight=.4), dict(preset='dandelion', weight=.1)]
+    rushes = [dict(preset='sedge', weight=3), dict(preset='reed', weight=.6, height=.9), dict(preset='tall', weight=1)]
+    summer = dict(preset='summer', patchiness=.1, species_zones=5, dead_fraction=.06, wind=dict(direction=[1, .4], strength=.2, gustiness=.5, scale=6))
+    population = lambda name, reach, density, species, seed, **k: dict(grass=dict(
+        reach=reach, density=density, species=species, conditions=summer, seed=seed, where=mask[name], cell=.25 if reach < 50 else .5, **k))
+    # Past where blades can be told apart, a few as wide as many.
+    broad = lambda height, **k: [dict(preset='meadow', height=height, width=.018, segments=3, **k), dict(preset='rough', height=1.15 * height, width=.02, segments=3, weight=.6, **k)]
+    return dict(type='ecosystem', seed=9, surface=GROUND, populations=[
+        population('meadow', 34, 220, meadow, 1), population('kept', 34, 420, kept, 2), population('bank', 50, 120, rushes, 3),
+        population('meadow', 130, 60, broad(.32), 4), population('kept', 130, 100, broad(.17), 5), population('bank', 130, 60, broad(.5), 6)])
 
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument('glb')
-    a.add_argument('scene')
-    a.add_argument('-o', '--out', type=Path, required=True)
+    a.add_argument('out', type=Path)
+    a.add_argument('--views', nargs='*', help='of scene.json\'s cameras; all by default')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
-    doc, blob = read_glb(a.glb)
-    cfg = json.loads(Path(a.scene).read_text())
+    model, _, plan = build()
+    doc, blob = model.j, memoryview(b''.join(model.bin))
+    cfg = json.loads((Path(__file__).parent / 'halftimber' / 'scene.json').read_text())
     prim = [m['primitives'][0] for m in doc['meshes']]
     params = [doc['materials'][p['material']] for p in prim]
-    found = few_tints(places(doc), lambda m: params[m]['extras']['shader'])
+    found = places(doc)
 
-    parts, objects, materials, names = {}, [], {}, {}
+    parts, objects, materials, names, geometries = {}, [], {**LEAVES, **BARKS}, {}, {}
 
     def named(definition, base):
         key = json.dumps(definition, sort_keys=True)
@@ -302,7 +373,8 @@ def main():
         if L is not None and shader == 'wood':
             L = np.stack([-L[:, 1], L[:, 0], L[:, 2]], 1)
         if shader == 'ground':
-            for src, definition in ground(a.out, P, N, C, F):
+            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F)):
+                geometries[name] = dict(type='smoothmesh', src=src)
                 objects.append(dict(type='smoothmesh', src=src, material=named(definition, 'ground')))
             continue
         k = FEW.get(mat['name'], SPLITS.get(shader, 1))
@@ -318,13 +390,17 @@ def main():
             objects.append(dict(type='instances', item=item, places=where,
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
+    # The trees first, then the grass, which each view has about its own camera.
+    objects += trees(plan.plants, a.out / '.forest-cache') + [grass(masks(a.out, [q['box'] for q in plan.placed]))]
+
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
     # Haze in a shallow layer, a few times clear air's. Thicker, it pales the sky further, but its
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
     objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
     yup = lambda v: [v[0], v[2], -v[1]]
-    for name, c in cfg['cameras'].items():
+    views = {k: c for k, c in cfg['cameras'].items() if not a.views or k in a.views}
+    for name, c in views.items():
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
                      output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),
@@ -334,10 +410,10 @@ def main():
                      # The file's sky is brighter beside its sun than a clear evening's: the sun at two
                      # fifths of its strength (and warm) under the sky of the whole.
                      sun=dict(intensity=14, color=[.42, .39, .36], angular_radius=cfg['sun']['angle'] / 2),
-                     materials=materials, objects=objects)
+                     materials=materials, geometries=geometries, objects=objects)
         (a.out / f'{name}.json').write_text(json.dumps(scene))
     print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, "
-          f"{len(materials)} materials, {sum(len(p) for p in parts.values())} meshes; cameras: {', '.join(cfg['cameras'])}")
+          f"{len(materials)} materials, {sum(len(p) for p in parts.values())} meshes; views: {', '.join(views)}")
 
 
 if __name__ == '__main__':

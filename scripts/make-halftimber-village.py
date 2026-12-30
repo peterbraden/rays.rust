@@ -284,8 +284,10 @@ TREES = {
     'wood': [('european-beech', 28, 4, 'FAR_BARK', ['BEECH', 'BEECH_2']), ('english-oak', 20, 2, 'FAR_BARK', ['OAK', 'OAK_2']), ('silver-birch', 18, 1, 'FAR_PALE_BARK', ['BIRCH'])],
     'hedge': [('hawthorn', 5, 3, 'FAR_BARK', ['HAWTHORN']), ('hazel', 4.5, 3, 'FAR_BARK', ['HAZEL']), ('english-oak', 20, 1, 'FAR_BARK', ['OAK', 'OAK_2'])],
 }
-# How far through autumn: the village's trees barely, the hills' turning.
-AUTUMN = {'village': (.12, .1), 'waterside': (.12, .1), 'fruit': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
+# How far through autumn: the village's trees green, the hills' just turning.
+AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
+# Leaves a twig on the trees seen close to, in full summer crowns (each species' own is 30 to 45).
+FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birch': 50, 'grey-alder': 55}
 GROUND = ['village-ground', 'hills-ground']
 
 
@@ -301,7 +303,7 @@ def trees(plants, cache):
         made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=1 if near else 2), cache=str(cache), variants=3 if near else 2,
                          autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
                          places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
-                         species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3)) for s, height, _, bark, leaves in mix]))
+                         species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))
     return made
 
 

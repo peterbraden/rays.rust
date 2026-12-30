@@ -300,7 +300,7 @@ def trees(plants, cache):
         share = np.array([s[2] for s in mix], float)
         of = rng.choice(len(mix), len(at), p=share / share.sum())
         near = kind in ('village', 'waterside', 'fruit')
-        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=1 if near else 2), cache=str(cache), variants=3 if near else 2,
+        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=2 if near else 3), cache=str(cache), variants=3 if near else 2,
                          autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
                          places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
                          species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))

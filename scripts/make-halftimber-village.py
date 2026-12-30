@@ -291,8 +291,14 @@ FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birc
 GROUND = ['village-ground', 'hills-ground']
 
 
-def trees(plants, cache):
-    """A forest of each kind, a tree at each of its places."""
+# How wide the trees' leaf cards may look, in pixels, in the village and beyond it: at full size a view
+# that sees all the trees at many sizes has more triangles than the kernels count to (16.8 million).
+CARDS = {'panorama': (3, 5)}
+
+
+def trees(plants, cache, view):
+    """A forest of each kind, a tree at each of its places, as finely as `view` needs."""
+    fine, coarse = CARDS.get(view, (2, 3))
     rng = np.random.default_rng(5)
     made = []
     for n, (kind, at) in enumerate(plants.items()):
@@ -300,7 +306,7 @@ def trees(plants, cache):
         share = np.array([s[2] for s in mix], float)
         of = rng.choice(len(mix), len(at), p=share / share.sum())
         near = kind in ('village', 'waterside', 'fruit')
-        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=2 if near else 3), cache=str(cache), variants=3 if near else 2,
+        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
                          autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
                          places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
                          species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))
@@ -392,8 +398,8 @@ def main():
             objects.append(dict(type='instances', item=item, places=where,
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
-    # The trees first, then the grass, which each view has about its own camera.
-    objects += trees(plan.plants, a.out / '.forest-cache') + [grass(masks(a.out, [q['box'] for q in plan.placed]))]
+    # The grass, which each view has about its own camera; the trees are each view's.
+    lawn = grass(masks(a.out, [q['box'] for q in plan.placed]))
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
@@ -403,6 +409,7 @@ def main():
     yup = lambda v: [v[0], v[2], -v[1]]
     views = {k: c for k, c in cfg['cameras'].items() if not a.views or k in a.views}
     for name, c in views.items():
+        planted = trees(plan.plants, a.out / '.forest-cache', name) + [lawn]
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
                      output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),
@@ -412,9 +419,9 @@ def main():
                      # The file's sky is brighter beside its sun than a clear evening's: the sun at two
                      # fifths of its strength (and warm) under the sky of the whole.
                      sun=dict(intensity=14, color=[.42, .39, .36], angular_radius=cfg['sun']['angle'] / 2),
-                     materials=materials, geometries=geometries, objects=objects)
+                     materials=materials, geometries=geometries, objects=objects + planted)
         (a.out / f'{name}.json').write_text(json.dumps(scene))
-    print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, "
+    print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, {sum(map(len, plan.plants.values())):,} trees, "
           f"{len(materials)} materials, {sum(len(p) for p in parts.values())} meshes; views: {', '.join(views)}")
 
 

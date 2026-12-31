@@ -1,0 +1,311 @@
+"""A quarter of joined houses: rows of irregular cells along the lanes, chosen by wave function collapse.
+
+After Townscaper: each cell is a four-sided plot fitted to its street, and what stands on it is
+chosen so that it agrees with its neighbours. A tile says how many upper storeys, which way the
+roof runs, what the ground floor is of, the plaster's colour, the jetty, and which cell of its
+house this is; neighbours of one house agree in all of it and share walls, floors and a roof, and
+neighbours of different houses differ in colour and by a storey at most. The fronts' windows and
+braces are chosen the same way. Townscaper bends finished pieces to its cells; here each is built
+to its cell, so timbers and tiles keep their true sizes.
+"""
+import math
+from itertools import product
+import numpy as np
+from .buildings import arch_holes, dormer, masonry_wall, plank_door, voussoirs
+from .collapse import collapse
+from .layout import Box
+from .mesh import Kit, earclip, frame
+from .palette import PLASTERS, ROOFS
+from .rng import R, seed
+from .roofs import caps, tiles
+from .terrain import LANES
+from .walls import chimney, curve, gable, stones, storey
+
+BASE, GROUND, STOREY, PITCH, ARCH = .35, 2.85, 2.5, math.radians(54), 4.75  # heights (m); the roofs' pitch; the arch house's ground floor
+unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)
+right = lambda v: np.array([v[1], -v[0]])
+turns = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
+
+
+# ---------- cells ----------
+class Row:
+    """Cells between consecutive stations of a building line, the street on its right.
+
+    corners: stations where the line bends, so that one house must turn the corner.
+    host: the (row, cell) whose back an end stands against. ends: where a station's back is, if not square to the front."""
+    def __init__(s, name, stations, depth, corners=(), host=None, start='open', ends={}):
+        s.name, s.F, s.depth, s.corners, s.host, s.start = name, np.array(stations, float), depth, set(corners), host, start
+        t = [unit(b - a) for a, b in zip(s.F, s.F[1:])]; n = [right(q) for q in t]; s.t = t
+        s.m = [n[0]] + [(a + b) / (1 + a @ b) for a, b in zip(n, n[1:])] + [n[-1]]  # outwards, mitred
+        s.B = s.F - np.array(s.m) * depth
+        for i in range(1, len(t)):  # party walls a little askew
+            if i not in s.corners: s.B[i] += t[i] * R.uniform(-.35, .35)
+        for i, p in ends.items(): s.B[i] = p
+
+
+class Cell:
+    def __init__(s, row, i): s.row, s.i = row, i
+    def front(s, j=0.): return s.row.F[s.i] + s.row.m[s.i] * j, s.row.F[s.i + 1] + s.row.m[s.i + 1] * j
+    def back(s): return s.row.B[s.i], s.row.B[s.i + 1]
+    @property
+    def t(s): return s.row.t[s.i]
+    @property
+    def width(s): return float(np.linalg.norm(np.subtract(*s.front())))
+
+
+def rows():
+    """The quarter at the square's south-east: down the Bruecke, along the square, over the
+    Ostgasse to the town hall, and round into the Muehlgasse."""
+    def edge(lane, y=None, x=None, side=1, off=.5):
+        P = lane.P; i = int(np.argmin(abs(P[:, 1] - y) if x is None else abs(P[:, 0] - x))); return P[i] + lane.N[i] * side * (lane.w / 2 + off)
+    e = unit((5, 12)); corner = np.array((15.2, 17.7)); at = lambda d: corner + e * d
+    square = Row('Square', [at(14.0), at(7.5), at(3.3), corner, (10.1, 17.75), edge(LANES[0], 17.8, side=-1)], 6.8, corners=[3])
+    w = square.B[-1] - (0, .02); x = edge(LANES[0], w[1], side=-1)[0]
+    bruecke = Row('Bruecke', [(x, w[1]), *(edge(LANES[0], y, side=-1) for y in (5.0, -.4, -5.6))], 6.6, host=(0, -1), start='abuts', ends={0: (x + 6.6, w[1])})
+    b = square.B[1] + right(e) * .02
+    ost = Row('Ostgasse', [edge(LANES[5], 9.4), edge(LANES[5], 15.2), (30.2, 22.1), b + e * .9], 5.6, corners=[2], host=(0, 1), ends={-1: b - e * 5.1})
+    return [square, bruecke, ost]
+
+
+# ---------- what stands on them ----------
+FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES = (1, 2, 3), ('along', 'gable'), ('stone', 'plaster', 'timber'), range(8), (0., .3)
+PLACES = ((0, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 3))  # which cell of a house of how many
+TILES = [dict(floors=f, roof=r, ground=g, colour=c, jetty=j, place=p) for f, r, g, c, j, p in product(FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES, PLACES)]
+
+
+def choose(rs, rng):
+    """A tile for every cell."""
+    col = lambda k, vals: np.array([list(vals).index(t[k]) for t in TILES])
+    fl, rf, gr, cl, jt = (col(k, v) for k, v in (('floors', FLOORS), ('roof', ROOFWAYS), ('ground', GROUNDS), ('colour', COLOURS), ('jetty', JETTIES))); at, of = np.array([t['place'] for t in TILES]).T
+    same = lambda *a: np.logical_and.reduce([q[:, None] == q[None] for q in a]); first, last = at == 0, at == of - 1
+    joined = same(fl, rf, gr, cl, jt, of) & (at[:, None] + 1 == at[None])
+    parted = last[:, None] & first[None] & (cl[:, None] != cl[None]) & (abs(fl[:, None] - fl[None]) <= 1) & ~(same(fl) & (rf[:, None] == 0) & (rf[None] == 0))
+    cells = [Cell(r, i) for r in rs for i in range(len(r.t))]; index = {(rs.index(c.row), c.i): k for k, c in enumerate(cells)}
+    weights, links = [], []
+    for c in cells:
+        n, w = len(c.row.t), np.ones(len(TILES))
+        w *= np.array([1., 1.6, .3])[fl] * np.array([1.2, 1, 1.1])[gr] * np.array([.8, 1.4])[jt] * np.array([0, 1, .8, .25])[of] * np.array([1, 1.3])[rf] * np.array([.8, .5, 2, 2, 1.6, .5, 1, .5])[cl]
+        w[(rf == 1) & (of > 1)] = 0  # a gable to the street is one cell wide
+        if c.width > 7.4: w[rf == 1] = 0
+        if c.i == 0: w[~first] = 0
+        if c.i == n - 1: w[~last] = 0
+        if c.row.name == 'Square':
+            if c.i == 0: w[(fl != 0) | (rf != 0) | (of != 1) | (gr != 0)] = 0  # the house over the lane
+            if c.i == 1: w[fl != 1] = 0
+            if c.i == n - 1: w[rf == 0] *= .15
+        else: w[fl == 2] = 0
+        weights.append(w)
+        if c.i < n - 1: links.append((index[rs.index(c.row), c.i], index[rs.index(c.row), c.i + 1], joined if c.i + 1 in c.row.corners else joined | parted))
+    for r in rs:  # a row standing against another's back is no taller than it, and another colour
+        if r.host is None: continue
+        a = index[rs.index(r), 0 if r.start == 'abuts' else len(r.t) - 1]; h = rs[r.host[0]]; b = index[r.host[0], r.host[1] % len(h.t)]
+        links.append((a, b, (fl[:, None] <= fl[None]) & (cl[:, None] != cl[None])))
+    got = collapse(weights, links, rng); assert got, 'no quarter fits'
+    houses = []
+    for c, k in zip(cells, got):
+        c.tile = TILES[k]
+        if c.tile['place'][0] == 0: houses.append([])
+        houses[-1].append(c)
+    return cells, houses
+
+
+SIGNS = ['w', '.', 'x', '/', '\\', 'm']
+
+
+def facade(n, floors, rng, busy=1.):
+    """Bays of each upper storey, lowest first: windows stand over windows, no two braces touch, and
+    each storey mirrors itself."""
+    k = len(SIGNS); brace = np.array([q != 'w' for q in SIGNS]); mirror = np.zeros((k, k), bool)
+    for i, a in enumerate(SIGNS): mirror[i, SIGNS.index({'/': '\\', '\\': '/'}.get(a, a))] = True
+    side = ~(brace[:, None] & brace[None]); up = (brace[:, None] == brace[None]) & ~(np.eye(k, dtype=bool) & brace[None])
+    W, L = [], []; at = lambda f, i: f * n + i
+    for f in range(floors):
+        for i in range(n):
+            end = i in (0, n - 1); W.append([3 * busy, .5, .8, 1.5 * (i < n / 2 - .6), 1.5 * (i > n / 2 - .4), .3 if end else 1.2])
+            if n < 3: W[-1] = [3, .6, .8, 0, 0, 0]
+            if i: L.append((at(f, i - 1), at(f, i), side))
+            if f: L.append((at(f - 1, i), at(f, i), up))
+            if i < n - 1 - i: L.append((at(f, i), at(f, n - 1 - i), mirror))
+    got = collapse(W, L, rng) or [0] * (n * floors)
+    return [''.join(SIGNS[q] for q in got[f * n:(f + 1) * n]) for f in range(floors)]
+
+
+# ---------- building them ----------
+def wall(p, q, z):
+    """The frame of a wall from p to q, seen from outside left to right, and its width."""
+    u = unit(q - p); return frame((*p, z), (*u, 0), (*right(u), 0)), float(np.linalg.norm(q - p))
+
+
+def roof(K, ends, ze, rise, half, over=.5, verge=(0., 0.), caps_at=()):
+    """A gabled roof between two cross-sections, each a pair of points (the wall top on one side and
+    on the other) with the ridge between; they needn't be square to it, so that roofs meet in
+    mitres. verge: how far it runs past each end. over: past the walls, or for each side.
+    caps_at: hips to cap, as (end, side)."""
+    E = [[np.asarray(p, float) for p in e] for e in ends]; over = over if np.ndim(over) else (over, over); slope = rise / half; zr = ze + rise + .16 * math.hypot(1, slope); ph = R.random() * 6
+    mids = [(a + b) / 2 for a, b in E]; along = unit(mids[1] - mids[0]); O = mids[0]
+    for side in (0, 1):
+        xe = half + over[side] * math.cos(math.atan(slope)); xk = .72 * half; x = np.linspace(xe, 0, 60); z = zr - slope * x; z = np.where(x > xk, z + (x - xk) ** 2 * .32, z) if over[side] > .3 else z
+        c = np.concatenate([[0], np.cumsum(np.hypot(np.diff(x), np.diff(z)))]); S = c[-1]
+        sec = [lambda q, m=m, a=E[i][side]: m + (a - m) * (np.asarray(q)[..., None] / half) for i, m in enumerate(mids)]
+        def lines(q): L, Q = sec[0](q), sec[1](q); return L, Q, (L - O) @ along, (Q - O) @ along
+        def at(u, q, off=0.):
+            L, Q, a, b = lines(q); f = (u - a) / np.maximum(b - a, .05); xy = L + (Q - L) * f[..., None]
+            return np.concatenate([xy, (np.interp(q, x[::-1], z[::-1]) + off + .015 * np.sin(u * 1.7 + ph) - .05 * np.sin(np.pi * np.clip(f, 0, 1)))[..., None]], -1)
+        fn = lambda u, s: at(np.asarray(u, float) + 0. * s, np.interp(s + 0. * np.asarray(u, float), c, x))
+        def ur(s): _, _, a, b = lines(np.interp(s, c, x)); return float(a) - verge[0], float(b) + verge[1]
+        tiles(K, 'tile', fn, ur, S - .05); idx = [0, 14, 28, 40, 50, 59]; g = []
+        for off in (-.005, -.09):
+            for f in np.linspace(0, 1, 14):
+                for i in idx: a, b = ur(c[i]); a, b = (a + .02 * (verge[0] > 0), b - .02 * (verge[1] > 0)); g.append(at(np.float64(a + f * (b - a)), x[i], off * math.hypot(1, slope)))
+        K.slab('wood', g, 14, len(idx))
+        for e, v in enumerate(verge):  # barge boards, and tails of rafters under the eaves
+            if v > .05:
+                P = np.array([at(np.float64(ur(c[i])[e]), x[i]) for i in idx]); u = unit(P[0, :2] - P[-1, :2]); n = right(u); n = n if (n @ along > 0) == (e == 1) else -n
+                K.path('timber', frame((*P[-1, :2], 0), (*u, 0), (*n, 0)), [((p[:2] - P[-1, :2]) @ u, p[2] - .16) for p in P], .2, -.04, .02, wob=0)
+        if over[side] > .3:
+            a, b = ur(0.)
+            for q in np.arange(a + .4, b - .2, .8):
+                p, r = at(np.float64(q), half - .1), at(np.float64(q), xe - .06); u = r[:2] - p[:2]
+                if np.linalg.norm(u) > .1: K.path('timber', frame((*p[:2], 0), (*unit(u), 0), (*right(unit(u)), 0)), [(0, p[2] - .22), (float(np.linalg.norm(u)), r[2] - .17)], .12, -.05, .05, wob=0)
+        for e, sd in caps_at:
+            if sd == side:
+                P = [at(np.float64(ur(c[i])[e]), x[i], .03) for i in idx]
+                for a, b in zip(P, P[1:]): caps(K, 'cap', a, b, r=.12)
+    m0, m1 = (np.array([*(m + along * v), zr - .01]) for m, v in ((mids[0], -verge[0]), (mids[1], verge[1]))); caps(K, 'cap', m0, m1); return zr
+
+
+def solid(K, k, P, z0, z1):
+    K.prism(k, P, z0, z1, lambda a, b, d: np.array([a, b, d]))
+
+
+def jetty(K, F, w, j, bays, door=None):
+    """Joists, a beam and brackets under a storey standing out by j; F is the frame of its front."""
+    for x in np.linspace(.14, w - .14, max(2, int(w / .72))): K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -j - .3, .02, F)
+    K.prism('timber', [(0, -.34), (w, -.34), (w, -.19), (0, -.19)], -j - .1, -j + .06, F)
+    u = F(1, 0) - F(0, 0); n = F(0, 0, 1) - F(0, 0)
+    for i in range(bays + 1):
+        x = min(max(w * i / bays, .14), w - .14)
+        if door is None or abs(x - door) > 1.05: K.path('timber', frame(F(x, 0, -j), n, u), curve((-.02, -.85), (j - .04, -.2), -.14), .14, -.085, .085, wob=0)
+
+
+def openings(w, skip=None):
+    n = int(round(w / 2.3)); return [(c - .5, .95, c + .5, 2.15) for c in (w * (i + .5) / n for i in range(n)) if skip is None or abs(c - skip) > 1.45]
+
+
+def passage(K, c, z):
+    """The ground floor of a house that stands over a lane: an arch from its front to its back."""
+    (a, b), (p, q) = c.front(), c.back(); Fr, w = wall(a, b, z); Bk, wb = wall(q, p, z); lane = LANES[3].P; r, hs = 2.3, 1.95
+    def crossing(o, e):  # where the lane's middle meets a wall, along it
+        u = unit(e - o); s = (lane - o) @ right(u); i = int(np.flatnonzero(np.diff(np.sign(s)) != 0)[0]); f = s[i] / (s[i] - s[i + 1]); return float((lane[i] + f * (lane[i + 1] - lane[i]) - o) @ u)
+    cf, cb = (float(np.clip(crossing(o, e), r + .55, L - r - .55)) for o, e, L in ((a, b, w), (q, p, wb)))
+    ring = lambda F, m, L: [F(0, -1.6), F(m - r, -1.6)] + [F(m - r * math.cos(t), hs + r * math.sin(t)) for t in np.linspace(0, math.pi, 25)] + [F(m + r, -1.6), F(L, -1.6), F(L, ARCH), F(0, ARCH)]
+    flat = np.array([(0, -1.6), (cf - r, -1.6)] + [(cf - r * math.cos(t), hs + r * math.sin(t)) for t in np.linspace(0, math.pi, 25)] + [(cf + r, -1.6), (w, -1.6), (w, ARCH), (0, ARCH)])
+    G = lambda x, y: Bk(wb - x, y); cg = wb - cb; K.loft('mortar', [np.array(ring(G, cg, wb)), np.array(ring(Fr, cf, w))], earclip(flat))
+    for F, m, L in ((Fr, cf, w), (Bk, cb, wb)):
+        stones(K, F, L, ARCH, arch_holes(m, hs, r + .4), row=.34, ln=(.4, .85), b0=-1.2, d=.07); voussoirs(K, F, m, hs, r, 17)
+    for p_, q_ in ((b, q), (p, a)):
+        F, L = wall(p_, q_, z); stones(K, F, L, ARCH, row=.34, ln=(.4, .85), b0=-1.2, d=.07)
+    c.arch = (cf, cb)
+
+
+class House:
+    """One or more cells under one roof."""
+    def __init__(s, cells, T):
+        s.cells, s.tile, s.n = cells, cells[0].tile, len(cells); s.row = cells[0].row; s.arch = s.row.name == 'Square' and cells[0].i == 0
+        f = [np.mean(c.front(.3), 0) for c in cells]; s.z = float(max(T.base(*p) for p in f)); s.jut = s.tile['jetty'] * s.tile['floors'] if not s.arch else .3
+        s.top = (ARCH if s.arch else BASE + GROUND) + s.tile['floors'] * STOREY; s.eave = s.z + s.top; s.rise = math.tan(PITCH) * s.half
+        s.name = f'{s.row.name}{cells[0].i}'
+
+    @property
+    def along(s): return s.tile['roof'] == 'along'
+    @property
+    def half(s):
+        c = s.cells[0]; return (s.row.depth + s.jut) / 2 if s.along else (np.linalg.norm(np.subtract(*c.front())) + np.linalg.norm(np.subtract(*c.back()))) / 4
+    def boxes(s):
+        for c in s.cells:
+            P = np.array([*c.front(), *c.back()]); u = c.t; v = np.array([-u[1], u[0]]); a, b = P @ u, P @ v; o = u * (a.min() + a.max()) / 2 + v * (b.min() + b.max()) / 2; yield Box(o, u, float(np.ptp(a)) / 2, float(np.ptp(b)) / 2)
+
+
+def raise_house(h, beside, rng):
+    """The house's meshes, in the scene's own place. beside: for its left and right ends, the
+    neighbour there or None for an open side."""
+    K = Kit(); t = h.tile; z0 = h.z + BASE; opt = dict(lit=.16, box=.7, under=str(rng.choice(['x', 'v', 'n']))); shut = str(rng.choice(['shutgreen', 'shutred', ''])) or None; h.doors = []
+    fronts = [c.width for c in h.cells]; di = int(np.argmax(fronts)); ground_h = ARCH if h.arch else GROUND; zg = h.z if h.arch else z0
+    for i, c in enumerate(h.cells):
+        ends = [(0, beside[0] if i == 0 else 'house'), (1, beside[1] if i == h.n - 1 else 'house')]
+        (a, b), (p, q) = c.front(), c.back(); foot = [a, b, q, p]
+        if h.arch: passage(K, c, h.z)
+        else:
+            solid(K, 'mortar', foot, h.z - 1.4, z0)
+            solid(K, 'mortar' if t['ground'] == 'stone' else 'plaster', foot, z0, z0 + GROUND)
+            sides = [('front', a, b), ('back', q, p)] + [('end', *((p, a) if e == 0 else (b, q))) for e, o in ends if o is None]
+            for kind, u, v in sides:
+                F, w = wall(u, v, h.z - 1.4)
+                if w < .8: continue
+                stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9)); F, w = wall(u, v, z0); door = kind == 'front' and i == di; dx = None
+                if t['ground'] == 'timber':
+                    n = max(1, round(w / 1.2)); bays = list(facade(n, 1, rng)[0])
+                    if door: k = int(rng.integers(n // 3, n - n // 3)); bays[k] = '.'; dx = w * (k + .5) / n
+                    storey(K, F, w, GROUND, ''.join(bays), dict(opt, box=.4))
+                    if door: plank_door(K, F, dx, w / n)
+                elif w > 1.6:
+                    n = max(1, round(w / 2.3))
+                    if door: dx = w * (int(rng.integers(0, n)) + .5) / n
+                    masonry_wall(K, F, w, GROUND, t['ground'], openings(w, dx), dx, opt, box=kind != 'back', shut=shut)
+                if door: h.doors.append((F(dx, 0)[:2], right(unit(v - u)), dx, w))
+        nf = max(1, round(c.width / 1.15)); front_bays = facade(nf, t['floors'], rng); rear = max(1, round(float(np.linalg.norm(q - p)) / 1.25)); rear_bays = facade(rear, t['floors'], rng, .6)
+        for f in range(t['floors']):
+            step = h.jut / t['floors']; j = step * (f + 1); z = zg + ground_h + f * STOREY; (a, b) = c.front(j); solid(K, 'plaster', [a, b, q, p], z, z + STOREY)
+            F, w = wall(a, b, z)
+            if j: jetty(K, F, w, step, nf if w / nf > 1.5 else max(1, nf // 2), h.doors[0][2] if f == 0 and i == di and h.doors else None) if not h.arch else [K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -.7, .02, F) for x in np.linspace(.14, w - .14, int(w / .72))]
+            storey(K, F, w, STOREY, front_bays[f], opt); F, w = wall(q, p, z)
+            if w > .9: storey(K, F, w, STOREY, rear_bays[f], dict(opt, box=.2))
+            for e, o in ends:
+                if o == 'house': continue
+                F, w = wall(*((p, a) if e == 0 else (b, q)), z); n = max(3, round(w / 1.3) | 1)
+                if o is None: storey(K, F, w, STOREY, facade(n, 1, rng)[0], opt)
+                elif z + STOREY > o.eave + .3: storey(K, F, w, STOREY, '/' + '.' * (n - 2) + '\\', opt)
+        zt = zg + ground_h + t['floors'] * STOREY; a, b = c.front(h.jut); blind = dict(blind=True)
+        if h.along:
+            reach = [0., 0.]; bends = []
+            for e, o in ends:
+                if o == 'house':
+                    if c.i + e in c.row.corners: bends.append((e, 0 if turns(c.row.t[c.i + e - 1], c.row.t[c.i + e]) > 0 else 1))
+                    continue
+                F, w = wall(*((p, a) if e == 0 else (b, q)), zt); K.prism('plaster', [(0, 0), (w, 0), (w / 2, h.rise * w / 2 / h.half)], -.3, 0, F); gable(K, F, w, h.rise * w / 2 / h.half, opt if o is None else blind)
+                if o is None: reach[e] = .4
+                elif o.row is not c.row: reach[e] = max(0., (zt + h.rise - o.eave) / math.tan(PITCH)) if o.along else 0.
+                else: reach[e] = .22 if o.eave < zt - .5 else 0.
+            solid_roof = [(a, p), (b, q)]
+            zr = roof(K, solid_roof, zt, h.rise, h.half, (.5, .45), reach, bends)
+            if c.width > 3.4 or h.arch:
+                n = 2 if c.width > 6 else 1
+                for k in range(n):
+                    f = (k + .5) / n; o = a + (b - a) * f; g = p + (q - p) * f; m = (o + g) / 2; w = .74; at = m + (o - m) * w; d = right(c.t); dormer(K, *at, zt + h.rise * (1 - w) + .12, math.atan2(d[0], -d[1]))
+        else:
+            ov = [.45 if o is None else .3 if o != 'house' and o.eave < zt - 1.2 else .1 for _, o in ends]
+            roof(K, [(a, b), (p, q)], zt, h.rise, h.half, ov, (.42, .35)); w = float(np.linalg.norm(b - a)); F, w = wall(a, b, zt); wb = float(np.linalg.norm(q - p))
+            top = np.array([[*a, zt], [*b, zt], [*((a + b) / 2), zt + h.rise]]); rear = np.array([[*p, zt], [*q, zt], [*((p + q) / 2), zt + h.rise]]); K.loft('plaster', [rear, top], np.array([[0, 1, 2]]))
+            gable(K, F, w, h.rise, opt); gable(K, wall(q, p, zt)[0], wb, h.rise, dict(opt, box=0)); zr = zt + h.rise + .27
+        if i == di and not h.arch:
+            f = float(rng.uniform(.3, .7)); m = ((a + p) / 2) * (1 - f) + ((b + q) / 2) * f if h.along else ((a + b) / 2) * .4 + ((p + q) / 2) * .6
+            off = (right(c.t) if h.along else c.t) * -.9; at = m + off; th = math.atan2(c.t[1], c.t[0]); M = np.eye(4); M[:2, :2] = [[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]; M[:2, 3] = at; K.M = M
+            chimney(K, 0, 0, zr - .9 * math.tan(PITCH) - 1., zr + .75); K.M = np.eye(4)
+    return K
+
+
+def plan(T, sd=2):
+    """Choose the quarter: its houses, not yet built."""
+    seed(sd); rng = np.random.default_rng(sd); rs = rows(); cells, chosen = choose(rs, rng); houses = [House(c, T) for c in chosen]
+    of = {id(c): h for h in houses for c in h.cells}; get = lambda r, i: of[next(id(c) for c in cells if c.row is r and c.i == i % len(r.t))]
+    for h in houses:
+        r = h.row; i, j = h.cells[0].i, h.cells[-1].i; host = get(rs[r.host[0]], r.host[1]) if r.host else None
+        h.beside = [get(r, i - 1) if i else host if r.start == 'abuts' else None, get(r, j + 1) if j < len(r.t) - 1 else host if r.host and r.start != 'abuts' else None]
+    return houses
+
+
+def tints(houses):
+    """Each house's plaster, by its tile, and roof tiles unlike its neighbour's."""
+    last = None
+    for h in houses:
+        last = R.choice([c for c in ROOFS if c != last]); yield h, dict(plaster=PLASTERS[h.tile['colour']], tile=last, cap=last)

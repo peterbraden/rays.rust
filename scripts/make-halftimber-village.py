@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a half-timbered village and write it as a scene for each of its views.
 
-    uv run --with numpy --with pillow scripts/make-halftimber-village.py OUT [--views lane ...]
+    uv run --with numpy --with pillow scripts/make-halftimber-village.py OUT [--views lane ...] [--quarter [SEED]]
 
 `halftimber/` generates the buildings, paving, water, ground and village life (its
 `scene.json` has the sun and the cameras); this writes OUT/meshes/*.ply, the ground's colours and
@@ -19,6 +19,9 @@ beam and no two stones are cut from the same rock.
 What grows is the renderer's own: the generator says only where trees stand and how tall
 (`Planner.plants`), which are `forest`s of its species at those `places`, and how thickly grass
 grows (`terrain.turf`), masks which its `grass` follows.
+
+With --quarter, joined houses chosen by wave function collapse (`halftimber/quarter.py`) stand at the
+square's corner, and the views are of them.
 """
 import argparse, json, math
 from pathlib import Path
@@ -33,7 +36,7 @@ from halftimber.village import build
 SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
 FEW = {'straw': 3, 'leaf': 3, 'flower': 4}
 # Views mostly in shade, exposed for it (times --exposure).
-EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6}
+EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6, 'corner': 1.4, 'arch': 1.6}
 
 
 def accessor(doc, blob, i):
@@ -350,11 +353,12 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('out', type=Path)
     a.add_argument('--views', nargs='*', help='of scene.json\'s cameras; all by default')
+    a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
-    model, _, plan = build()
+    model, _, plan = build(quarter=a.quarter)
     doc, blob = model.j, memoryview(b''.join(model.bin))
     cfg = json.loads((Path(__file__).parent / 'halftimber' / 'scene.json').read_text())
     prim = [m['primitives'][0] for m in doc['meshes']]
@@ -399,7 +403,7 @@ def main():
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
     # The grass, which each view has about its own camera; the trees are each view's.
-    lawn = grass(masks(a.out, [q['box'] for q in plan.placed]))
+    lawn = grass(masks(a.out, [q['box'] for q in plan.placed] + plan.joined))
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
@@ -407,7 +411,7 @@ def main():
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
     objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
     yup = lambda v: [v[0], v[2], -v[1]]
-    views = {k: c for k, c in cfg['cameras'].items() if not a.views or k in a.views}
+    views = {k: c for k, c in cfg['cameras' if a.quarter is None else 'quarter'].items() if not a.views or k in a.views}
     for name, c in views.items():
         planted = trees(plan.plants, a.out / '.forest-cache', name) + [lawn]
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,

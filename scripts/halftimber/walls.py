@@ -93,7 +93,7 @@ def storey(K,F,w,h,bays,opt):
 
 
 def gable(K,F,w,H,opt,cut=None):
-    """Triangular gable framing; a in 0..w, b from 0."""
+    """Triangular gable framing; a in 0..w, b from 0. opt's `blind` leaves out the windows."""
     hw=lambda z:w/2*(1-z/H);c=w/2;T=lambda p,q,wd,o=0:K.path('timber',F,[p,q],wd,D0,D1+o);C=lambda p,q,b,wd=.14:K.path('timber',F,curve(p,q,b),wd,D0,D1-.016)
     T((0,.1),(w,.1),.22,.02);top=(c-hw(cut),cut) if cut else (c,H-.12);T((.1,.05),top,.2,.0);T((w-.1,.05),(w-top[0],top[1]),.2,.0);Ht=cut or H
     lv=[0];
@@ -112,7 +112,7 @@ def gable(K,F,w,H,opt,cut=None):
         for j in range(nb+1):T((x0+j*bw,z0),(x0+j*bw,z1),.17)
         C((x0-.05,z1-.12),(c-hw(z0+.1)+.25+.1,z0+.15),-.06);C((x0+nb*bw+.05,z1-.12),(c+hw(z0+.1)-.35,z0+.15),.06)
         for j in range(nb):
-            a,b=x0+j*bw,x0+(j+1)*bw;win=(nb<=2 or j%2==(nb//2)%2 or abs(j-nb//2)<=1)
+            a,b=x0+j*bw,x0+(j+1)*bw;win=not opt.get('blind') and (nb<=2 or j%2==(nb//2)%2 or abs(j-nb//2)<=1)
             s=z0+min(.72,hh*.33)
             if win and hh>1.4:
                 T((a,s),(b,s),.13,-.004);C((a+.05,z0+.12),(b-.05,s-.05),0,.09);C((b-.05,z0+.12),(a+.05,s-.05),0,.09)

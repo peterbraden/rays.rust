@@ -2,6 +2,7 @@
 import math
 import numpy as np
 from . import props as pr
+from . import quarter as qr
 from .buildings import barn, bridge, church, gate_tower, house, town_hall
 from .gltf import GLB
 from .layout import Box, Planner, plan
@@ -41,8 +42,9 @@ def ground_mesh(T, boxes):
     n = len(xs); i = (np.arange(len(ys) - 1)[:, None] * n + np.arange(n - 1)).reshape(-1, 1); B = Builder('ground'); B.add(np.stack([x, y, h], 1), np.concatenate([i + [0, 1, n + 1], i + [0, n + 1, n]])); return B, ground_colour(x, y, d)
 
 
-def build(log=lambda *a: None):
-    """Returns (GLB, kits by name, planner)."""
+def build(log=lambda *a: None, quarter=None):
+    """Returns (GLB, kits by name, planner). quarter: the seed of a quarter of joined houses (quarter.py)
+    to stand at the square's corner, in place of houses of their own there."""
     g, kits, T = GLB(), {}, Terrain(); town = g.node('Buildings'); env = g.node('Surroundings')
 
     def new(name, make, sd): seed(sd); kits[name] = K = make(); log(name); return K
@@ -53,9 +55,11 @@ def build(log=lambda *a: None):
     p = Planner(kits); g0 = LANES[0]; k = int(np.argmin(abs(g0.P[:, 1] + 33))); p.put('Gate', g0.P[k], -g0.T[k], force=True); p.put('Church', CHURCH, CHURCH_DIR, force=True)
     p.boxes.append(Box(KNOLL, CHURCH_DIR, 16.5, 13.5)); yard = p.boxes[-1]
     mx = 19.; p.put('Mill', (mx, float(stream_y(mx)) + 14.6), (0, 1), force=True); seed(77); a, b = SQUARE[3], SQUARE[4]; t = (b - a) / np.linalg.norm(b - a); n = np.array([-t[1], t[0]]); p.put('TownHall', a + t * 6.6 - n * .3, n, force=True)
+    joined = [] if quarter is None else qr.plan(T, quarter); p.joined = [b for h in joined for b in h.boxes()]; p.boxes += p.joined
     plan(kits, list(TOWN), list(COTTAGES), ['Barn', 'GreatBarn'])(p); log(len(p.placed), 'buildings')
     for q in p.placed:
         f = q['front'] + q['out'] * .3; q['z'] = float(T.base(*f)); T.pads.append((q['box'].c, q['box'].u, q['box'].hw + .3, q['box'].hl + .3, q['z']))
+    T.pads += [(b.c, b.u, b.hw + .3, b.hl + .3, h.z) for h in joined if not h.arch for b in h.boxes()]
     # a walled garden behind some houses on the lanes
     gardens = []
     for q in p.placed:
@@ -67,10 +71,12 @@ def build(log=lambda *a: None):
     for q in p.placed:
         m = q['model']; count[m] = i = count.get(m, 0) + 1; c = R.choice([c for c in PLASTERS if c != last]); last = c; c = PLASTERS[1] if m in ('Church', 'TownHall', 'Gate') else c; r = ROOFS[0] if m in ('TownHall', 'Gate') else R.choice(ROOFS)
         g.place(models[m], f'{m}{i}', town, (*q['loc'], q['z']), q['rot'], None, dict(plaster=c, tile=r, cap=r, slate=(1, 1, 1), slatecap=(1, 1, 1)))
+    for i, (h, colours) in enumerate(qr.tints(joined)):
+        seed(301 + i); K = kits[h.name] = qr.raise_house(h, h.beside, np.random.default_rng((quarter, i))); log(h.name); g.kit(h.name, K, town, tints=colours)
     g.place(models['Bridge'], 'Bridge', town, (*BRIDGE, 0))
 
     # ---- ground, paving, water ----
-    B, col = ground_mesh(T, [q['box'] for q in p.placed]); g.node('Ground', env, mesh=g.mesh('Ground', B, colour=col)); seed(3); kits['Paving'] = pr.paving(T.road); g.kit('Paving', kits['Paving'], env); g.kit('Stream', pr.stream(), env); log('ground')
+    B, col = ground_mesh(T, [q['box'] for q in p.placed] + p.joined); g.node('Ground', env, mesh=g.mesh('Ground', B, colour=col)); seed(3); kits['Paving'] = pr.paving(T.road); g.kit('Paving', kits['Paving'], env); g.kit('Stream', pr.stream(), env); log('ground')
     seed(41); kits['Fountain'] = pr.fountain(); g.kit('Fountain', kits['Fountain'], env, (*FOUNTAIN, float(T.h(*FOUNTAIN)) + .03))
     K = kits['MillWheel'] = Kit(); pr.mill_wheel(K); my = float(stream_y(mx)); g.kit('MillWheel', K, env, (mx, my + 4.0, WATER + 1.75))
     K = Kit(); seed(43)  # churchyard wall with an opening at the path
@@ -117,6 +123,11 @@ def build(log=lambda *a: None):
             elif k < .5: put('Tub', *at, R.random() * 6)
             elif k < .64: put('Bench', *(at - s * sg * .5), r)
             elif k < .72: put('Crate', *at, r)
+    for h in joined:
+        for at, out, dx, w in h.doors:
+            s = np.array([-out[1], out[0]])
+            for k, x in enumerate((-dx + .5, w - dx - .5)):
+                if abs(x) > 1.3: put(('Tub', 'Barrel', 'Bench')[(k + len(h.name) + int(dx * 10)) % 3], *(at + s * x + out * .45), facing(out))
     for q, b in gardens:
         cs = [b.c + b.u * i * b.hw + b.v * j * b.hl for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
         for a, e in zip(cs, cs[1:] + cs[:1]):

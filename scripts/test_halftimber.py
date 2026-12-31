@@ -5,7 +5,7 @@
 import subprocess, sys
 from pathlib import Path
 import numpy as np
-from halftimber import terrain, village
+from halftimber import collapse, quarter, terrain, village
 from halftimber.mesh import Kit, earclip, area2, frame, volume
 
 CACHE = {}
@@ -75,10 +75,53 @@ def test_trees_stand_clear():
         x, y, h = P.T; assert (h > 3).all() and (h < 16).all() and (terrain.lane_edge(x, y) > .8).all() and (np.abs(y - terrain.stream_y(x)) > 4).all(), k
         assert all((q['box'].dist(x, y) > .3).all() for q in p.placed), k
 
+def test_collapse_keeps_every_link_and_backs_out():
+    # colouring a ring of five with three colours needs choices undone; with two it cannot be done
+    ring = lambda k: collapse.collapse([np.ones(k)] * 5, [(i, (i + 1) % 5, ~np.eye(k, dtype=bool)) for i in range(5)], np.random.default_rng(i_))
+    for i_ in range(30): c = ring(3); assert all(c[i] != c[(i + 1) % 5] for i in range(5)); assert ring(2) is None
+
+def test_facades_line_up():
+    for sd in range(20):
+        for n in range(1, 8):
+            F = quarter.facade(n, 2, np.random.default_rng(sd)); swap = str.maketrans('/\\', '\\/')
+            for f in F: assert len(f) == n and all('w' in (a, b) for a, b in zip(f, f[1:])) and (n < 3 or f == f[::-1].translate(swap)), F
+            assert all((a == 'w') == (b == 'w') for a, b in zip(*F)), F
+
+def test_quarters_neighbours_agree():
+    T = terrain.Terrain(); seen = set()
+    for sd in range(12):
+        H = quarter.plan(T, sd); cells = [c for h in H for c in h.cells]; seen.add(tuple(str(c.tile) for c in cells))
+        for h in H: assert all(dict(c.tile, place=0) == dict(h.tile, place=0) for c in h.cells) and [c.tile['place'] for c in h.cells] == [(i, h.n) for i in range(h.n)]
+        for h in H:
+            for o in h.beside: assert o is None or o.tile['colour'] != h.tile['colour']
+            for c in h.cells: assert not any(k in c.row.corners for k in ({c.i} if c is h.cells[0] else set()) | ({c.i + 1} if c is h.cells[-1] else set())), 'a corner between two houses'
+    assert len(seen) == 12
+
+def test_quarter_leaves_the_ways_clear():
+    T = terrain.Terrain(); H = quarter.plan(T, 2); t = np.linspace(0, 1, 9)
+    for h in H:
+        for c in h.cells:
+            (a, b), (p, q) = c.front(), c.back(); P = np.array([(a * (1 - s) + b * s) * (1 - r) + (p * (1 - s) + q * s) * r for s in t for r in t]); x, y = P.T
+            assert not terrain.in_poly(x, y, terrain.SQUARE).any(), h.name
+            if not h.arch: assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.LANES), h.name; continue
+            # nothing of the arch house in the lane's middle 3.6 m, up to a loaded cart's height
+            K = quarter.raise_house(h, h.beside, np.random.default_rng(0)); V = np.concatenate([B.arrays()[0] for B in K.b.values() if B.n]); low = V[V[:, 2] < h.z + 2.6]; assert terrain.dist_path(low[:, 0], low[:, 1], terrain.LANES[3].P).min() > 1.8
+
+def test_quarters_solids_are_watertight():
+    T = terrain.Terrain(); n = 0
+    for sd in (2, 4):
+        for i, h in enumerate(quarter.plan(T, sd)):
+            for mat, b in quarter.raise_house(h, h.beside, np.random.default_rng(i)).b.items():
+                V, F, L, r = b.arrays(); assert np.isfinite(V).all() and F.max() < len(V)
+                for s, m in b.solids:
+                    f = F[s:s + m]; E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]); u, k = np.unique(E[:, 0] * len(V) + E[:, 1], return_counts=True); assert (k == 1).all() and np.array_equal(u, np.sort(E[:, 1] * len(V) + E[:, 0])), (h.name, mat); assert volume(V, f) > 0, (h.name, mat); n += 1
+    print(f'  {n:,} solids', end='')
+
 if __name__ == '__main__':
+    # name parts of tests to run only those
     bad = 0
     for k, f in list(globals().items()):
-        if k.startswith('test_'):
+        if k.startswith('test_') and (len(sys.argv) < 2 or any(a in k for a in sys.argv[1:])):
             print(k, end=' ', flush=True)
             try: f(); print(' ok')
             except AssertionError as e: bad += 1; print(' FAILED', e)

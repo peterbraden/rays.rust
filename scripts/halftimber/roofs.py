@@ -48,7 +48,7 @@ def slates(K, k, fn, ur, S, ex=(.2, .125), w=(.27, .17)):
 
 def pantiles(K, k, fn, ur, S, w=.23, ex=.3):
     """S-shaped interlocking tiles, all aligned up the slope."""
-    a0, b0 = ur(0.); n = max(2, int(round((b0 - a0) / w))); w = (b0 - a0) / n; m = 7; q = np.linspace(-.5, .5, m) * w * 1.04; prof = .026 * np.cos(2 * np.pi * np.linspace(-.5, .5, m) - .6); U, SS = [], []
+    a0, b0 = ur(0.); n = max(2, int(round((b0 - a0) / w))); w = (b0 - a0) / n; m = 7 if FINE[0] else 4; q = np.linspace(-.5, .5, m) * w * 1.04; prof = .026 * np.cos(2 * np.pi * np.linspace(-.5, .5, m) - .6); U, SS = [], []
     for r in range(int(S / ex) + 1):
         s = r * ex + .02; a, b = ur(min(s + ex * .6, S)); u = a0 + (np.arange(n) + .5) * w; u = u[(u > a) & (u < b)]; U.append(u); SS.append(np.full(len(u), s))
     U, SS = np.concatenate(U), np.concatenate(SS); c = len(U); e = .02; P = fn(U, SS); Tu = fn(U + e, SS) - fn(U - e, SS); Ts = fn(U, np.minimum(SS + e, S)) - fn(U, np.minimum(SS + e, S) - 2 * e)

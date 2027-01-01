@@ -2,7 +2,7 @@
 import math
 import numpy as np
 from .rng import N, R
-from .mesh import Z, frame
+from .mesh import FINE, Z, frame
 from .regions import ST
 
 D0, D1 = -.05, .05  # beam depth behind and in front of the plaster face
@@ -240,7 +240,8 @@ def bricks(K, F, w, h, clip=None):
         for lo, hi in iv: x = np.arange(math.floor(lo / L) * L - (r % 2) * L / 2, hi, L); a = np.maximum(x, lo) + g / 2; b = np.minimum(x + L, hi) - g / 2; k = b - a > .02; A.append(np.stack([a[k], b[k], np.full(k.sum(), z + g / 2), np.full(k.sum(), z + H - g / 2)], 1))
     A = np.concatenate(A); n = len(A); d = N.uniform(.002, .009, n); a, b, c, e = A.T; P = lambda x, z, y: O + x[:, None] * U + z[:, None] * Z + y[:, None] * Nn; o = np.full(n, -.006)
     V = np.stack([P(a, c, o), P(b, c, o), P(b, e, o), P(a, e, o), P(a, c, d), P(b, c, d), P(b, e, d), P(a, e, d)], 1).reshape(-1, 3); f = np.array([4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7])
-    K.add('brickwork', V, (f[None] + 8 * np.arange(n)[:, None]).ravel(), [4] * 5 * n, rnd=np.repeat(N.random(n), 8), loc=V + np.repeat(N.uniform(0, 30, (n, 3)), 8, 0))
+    f = f if FINE[0] else f[:4]  # from afar, their faces alone
+    K.add('brickwork', V, (f[None] + 8 * np.arange(n)[:, None]).ravel(), [4] * (len(f) // 4) * n, rnd=np.repeat(N.random(n), 8), loc=V + np.repeat(N.uniform(0, 30, (n, 3)), 8, 0))
 
 
 def storey(K, F, w, h, bays, opt):

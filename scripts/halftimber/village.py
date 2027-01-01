@@ -7,7 +7,7 @@ from . import streets
 from .buildings import barn, bridge, church, gate_tower, house, town_hall
 from .gltf import GLB
 from .layout import Box, Planner, plan
-from .mesh import Builder, Kit
+from .mesh import FINE, Builder, Kit
 from .palette import PLASTERS, ROOFS
 from .rng import N, R, seed
 from .terrain import (BRIDGE, CHURCH, CHURCH_DIR, FOUNTAIN, KNOLL, LANES, SQUARE, WATER, Terrain, forest_mask, ground_colour, in_poly, lane_edge, stream_y)
@@ -57,13 +57,16 @@ def build(log=lambda *a: None, quarter=None, joined=None):
     barns of their own beyond."""
     g, kits, T = GLB(), {}, Terrain(); town = g.node('Buildings'); env = g.node('Surroundings')
 
-    def new(name, make, sd): seed(sd); kits[name] = K = make(); log(name); return K
+    streeted, chosen = joined is not None, quarter if joined is None else joined
+
+    def new(name, make, sd):
+        for n, fine in ((name, True), (name + '~', False))[:1 + (streeted and name != 'Bridge')]: FINE[0] = fine; seed(sd); kits[n] = make()
+        FINE[0] = True; log(name)
     for i, (n, s) in enumerate({**TOWN, **COTTAGES}.items()): new(n, lambda: house(**s), 11 + 12 * i)
     new('Barn', barn, 201); new('GreatBarn', lambda: barn(10, 15, 4.0, 48), 203); new('TownHall', town_hall, 205); new('Gate', gate_tower, 207); new('Church', church, 5); new('Mill', mill, 209); new('Bridge', bridge, 211)
 
     # ---- where things stand ----
     p = Planner(kits); landmarks(p); seed(77)
-    streeted = joined is not None; chosen = joined if streeted else quarter
     joined = qr.plan(T, chosen, streets.rows(p.boxes, chosen) if streeted else None) if chosen is not None else []; p.joined = [b for h in joined for b in h.boxes()]; p.boxes += p.joined
     plan(kits, list(TOWN), list(COTTAGES), ['Barn', 'GreatBarn'])(p); log(len(p.placed), 'buildings')
     for q in p.placed:
@@ -85,8 +88,8 @@ def build(log=lambda *a: None, quarter=None, joined=None):
     seed(31); models = {n: g.model(n, K) for n, K in kits.items()}; last = None; count = {}
     for q in p.placed:
         m = q['model']; count[m] = i = count.get(m, 0) + 1; c = R.choice([c for c in PLASTERS if c != last]); last = c; c = PLASTERS[1] if m in ('Church', 'TownHall', 'Gate') else c; r = ROOFS[0] if m in ('TownHall', 'Gate') else R.choice(ROOFS)
-        g.place(models[m], f'{m}{i}', town, (*q['loc'], q['z']), q['rot'], None, dict(plaster=c, tile=r, cap=r, slate=(1, 1, 1), slatecap=(1, 1, 1)))
-    p.afar = {}  # houses also built plain, by name, and where they stand
+        for e in ('', '~')[:1 + streeted]: g.place(models[m + e], f'{m}{i}{e}', town, (*q['loc'], q['z']), q['rot'], None, dict(plaster=c, tile=r, cap=r, slate=(1, 1, 1), slatecap=(1, 1, 1)))
+    p.afar = {}  # where the joined houses, each built in its place, stand. In a joined village every building is also built plain, its name ending in ~
     for (h, colours), K in zip(qr.tints(joined), qr.raise_all(joined, chosen, streeted)):
         kits[h.name] = K[0]; log(h.name); g.kit(h.name, K[0], town, tints=colours)
         if streeted: n = h.name + '~'; kits[n] = K[1]; p.afar[h.name] = np.mean([b.c for b in h.boxes()], 0); g.kit(n, K[1], town, tints=colours)

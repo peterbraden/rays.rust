@@ -22,7 +22,7 @@ grows (`terrain.turf`), masks which its `grass` follows.
 
 With --quarter, joined houses chosen by wave function collapse (`halftimber/quarter.py`) stand at the
 square's corner, and the views are of them. With --joined the whole village is of such houses, in rows
-along the square and every lane (`halftimber/streets.py`); each is written twice, and a view takes the
+along the square and every lane (`halftimber/streets.py`); every building is written twice, and a view takes the
 plain one of those further than AFAR from its camera.
 """
 import argparse, json, math
@@ -37,7 +37,7 @@ from halftimber.village import build
 # How many colours to split each shader's meshes into.
 SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
 FEW = {'straw': 3, 'leaf': 3, 'flower': 4}
-AFAR = 38.  # metres at which a joined house is built plain
+AFAR = 38.  # metres at which a building is plain
 # Views mostly in shade, exposed for it (times --exposure).
 EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6, 'corner': 1.4, 'arch': 1.6, 'street': 1.9}
 
@@ -362,7 +362,7 @@ def main():
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
-    model, _, plan = build(quarter=a.quarter, joined=a.joined)
+    model, kits, plan = build(quarter=a.quarter, joined=a.joined)
     doc, blob = model.j, memoryview(b''.join(model.bin))
     cfg = json.loads((Path(__file__).parent / 'halftimber' / 'scene.json').read_text())
     prim = [m['primitives'][0] for m in doc['meshes']]
@@ -418,8 +418,13 @@ def main():
     cameras = cfg['quarter'] if a.quarter is not None else {**cfg['cameras'], **cfg['quarter'], **cfg['joined']} if a.joined is not None else cfg['cameras']
     views = {k: c for k, c in cameras.items() if not a.views or k in a.views}
     for name, c in views.items():
-        plain = {n for n, at in plan.afar.items() if math.dist(at, c['position'][:2]) > AFAR}
-        seen = [{k: v for k, v in o.items() if k != '_of'} for o in objects if not ('_of' in o and (o['_of'].rstrip('~') in plan.afar) and o['_of'].endswith('~') != (o['_of'].rstrip('~') in plain))]
+        seen = []
+        for o in objects:  # each building fine or plain, by how far off it stands
+            o = dict(o); of = o.pop('_of', ''); base = of.rstrip('~')
+            if base + '~' in kits:
+                far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > AFAR  # 8 m: about its eaves
+                o['places'] = [p for p in o['places'] if far(p) == (of != base)]
+            if o.get('places', True): seen.append(o)
         planted = trees(plan.plants, a.out / '.forest-cache', name) + [lawn]
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),

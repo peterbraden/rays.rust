@@ -136,7 +136,7 @@ def test_streets_stand_clear_and_join():
             z = T.base(*np.array([(c.front()[0] + c.front()[1]) / 2 for c in h.cells]).T); assert np.ptp(z) < 1.3, h.name
 
 def test_joined_villages_solids_and_trees():
-    _, kits, p = village.build(joined=1); n = 0; names = {k for k in p.afar} | {k + '~' for k in p.afar}; assert names < set(kits)
+    _, kits, p = village.build(joined=1); n = 0; names = {k for k in p.afar} | {k for k in kits if k.endswith('~')}; assert {k + '~' for k in [*p.afar, *(q['model'] for q in p.placed)]} <= names
     fine, plain = (sum(len(b.arrays()[1]) for k in p.afar for b in kits[k + e].b.values() if b.n) for e in ('', '~')); print(f'  {fine:,} triangles, plain {plain:,}', end=''); assert plain < .45 * fine
     for name in names:
         for mat, b in kits[name].b.items():

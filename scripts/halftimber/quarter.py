@@ -12,16 +12,18 @@ import math
 from itertools import product
 from multiprocessing import cpu_count, get_context
 import numpy as np
-from .buildings import arch_holes, dormer, masonry_wall, plank_door, voussoirs
+from .buildings import arch_holes, dormer, hanging_sign, masonry_wall, plank_door, voussoirs
 from .collapse import collapse
+from .fronts import arcade, shop, turret
 from .layout import Box
 from .mesh import FINE, Kit, earclip, frame
-from .palette import PLASTERS, ROOFS
+from .palette import ROOFS, STREET
 from .rng import R, seed
 from .roofs import caps, tiles
-from .terrain import LANES
+from .terrain import LANES, in_poly
 from .walls import chimney, curve, gable, stones, storey
 
+WALK = 2.3  # depth of an arcade (m)
 BASE, GROUND, STOREY, PITCH, ARCH = .35, 2.85, 2.5, math.radians(54), 4.75  # heights (m); the roofs' pitch; the arch house's ground floor
 unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)
 right = lambda v: np.array([v[1], -v[0]])
@@ -34,9 +36,10 @@ class Row:
 
     corners: stations where the line bends, so that one house must turn the corner.
     hosts: the (row, cell) whose back an end (0 or -1) stands against. ends: where a station's back is, if not square to the front.
-    arches: cells that stand over a lane. tall: may have three upper storeys. far: how far out it is, 0 to 1, for lower houses there."""
-    def __init__(s, name, stations, depth, corners=(), hosts={}, ends={}, arches={}, tall=False, far=0.):
-        s.name, s.F, s.depth, s.corners, s.hosts, s.arches, s.tall, s.far = name, np.array(stations, float), depth, set(corners), hosts, arches, tall, far
+    arches: cells that stand over a lane. tall: may have three upper storeys. far: how far out it is, 0 to 1, for lower houses there.
+    shops, arcade: how likely a cell is to be one, beside 1 or so for plainer ground floors. turrets: whether its open corners may have one."""
+    def __init__(s, name, stations, depth, corners=(), hosts={}, ends={}, arches={}, tall=False, far=0., shops=0., arcade=0., turrets=False):
+        s.name, s.F, s.depth, s.corners, s.hosts, s.arches, s.tall, s.far, s.shops, s.arcade, s.turrets = name, np.array(stations, float), depth, set(corners), hosts, arches, tall, far, shops, arcade, turrets
         t = [unit(b - a) for a, b in zip(s.F, s.F[1:])]; n = [right(q) for q in t]; s.t = t
         s.m = [n[0]] + [(a + b) / (1 + a @ b) for a, b in zip(n, n[1:])] + [n[-1]]  # outwards, mitred
         s.B = s.F - np.array(s.m) * depth
@@ -71,7 +74,7 @@ def rows():
 
 
 # ---------- what stands on them ----------
-FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES = (1, 2, 3), ('along', 'gable'), ('stone', 'plaster', 'timber'), range(8), (0., .3)
+FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES = (1, 2, 3), ('along', 'gable'), ('stone', 'plaster', 'timber', 'shop', 'arcade'), range(8), (0., .3)
 PLACES = ((0, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 3))  # which cell of a house of how many
 TILES = [dict(floors=f, roof=r, ground=g, colour=c, jetty=j, place=p) for f, r, g, c, j, p in product(FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES, PLACES)]
 
@@ -81,6 +84,7 @@ def choose(rs, rng, T):
     col = lambda k, vals: np.array([list(vals).index(t[k]) for t in TILES])
     fl, rf, gr, cl, jt = (col(k, v) for k, v in (('floors', FLOORS), ('roof', ROOFWAYS), ('ground', GROUNDS), ('colour', COLOURS), ('jetty', JETTIES))); at, of = np.array([t['place'] for t in TILES]).T
     same = lambda *a: np.logical_and.reduce([q[:, None] == q[None] for q in a]); first, last = at == 0, at == of - 1
+    covered = same(gr == 4)  # an arcade runs the length of its row, but for a house over a lane
     joined = same(fl, rf, gr, cl, jt, of) & (at[:, None] + 1 == at[None])
     parted = last[:, None] & first[None] & (cl[:, None] != cl[None]) & (abs(fl[:, None] - fl[None]) <= 1) & ~(same(fl) & (rf[:, None] == 0) & (rf[None] == 0))
     cells = [Cell(r, i) for r in rs for i in range(len(r.t))]; index = {(rs.index(c.row), c.i): k for k, c in enumerate(cells)}
@@ -88,7 +92,7 @@ def choose(rs, rng, T):
     weights, links = [], []
     for c in cells:
         n, w = len(c.row.t), np.ones(len(TILES))
-        w *= np.array([1., 1.6, .3])[fl] * np.array([1.2, 1, 1.1])[gr] * np.array([.8, 1.4])[jt] * np.array([0, 1, .8, .25])[of] * np.array([1, 1.3])[rf] * np.array([.8, .5, 2, 2, 1.6, .5, 1, .5])[cl]
+        w *= np.array([1., 1.6, .3])[fl] * np.array([1.2, 1, 1.1, c.row.shops, c.row.arcade])[gr] * np.array([.8, 1.4])[jt] * np.array([0, 1, .8, .25])[of] * np.array([1, 1.3])[rf] * np.array([.8, .5, 2, 2, 1.6, .5, 1, .5])[cl]
         w[(rf == 1) & (of > 1)] = 0  # a gable to the street is one cell wide
         if c.width > 7.4: w[rf == 1] = 0
         if c.i == 0: w[~first] = 0
@@ -100,6 +104,7 @@ def choose(rs, rng, T):
         if c.row.far: w *= np.array([1 + 2 * c.row.far, 1, 1])[fl]
         weights.append(w)
         if c.i < n - 1: links.append((index[rs.index(c.row), c.i], index[rs.index(c.row), c.i + 1], joined if c.i + 1 in c.row.corners else parted if steps(c, c.i + 1) else joined | parted))
+    links = [(a, b, ok if cells[a].i in cells[a].row.arches or cells[b].i in cells[b].row.arches else ok & covered) for a, b, ok in links]
     for r in rs:  # a row standing against another's back is no taller than it, and another colour
         for e, (k, i) in r.hosts.items(): links.append((index[rs.index(r), e % len(r.t)], index[k, i % len(rs[k].t)], (fl[:, None] <= fl[None]) & (cl[:, None] != cl[None])))
     got = collapse(weights, links, rng); assert got, 'no quarter fits'
@@ -185,12 +190,12 @@ def solid(K, k, P, z0, z1):
     K.prism(k, P, z0, z1, lambda a, b, d: np.array([a, b, d]))
 
 
-def jetty(K, F, w, j, bays, door=None):
+def jetty(K, F, w, j, bays, door=None, brackets=True):
     """Joists, a beam and brackets under a storey standing out by j; F is the frame of its front."""
     for x in np.linspace(.14, w - .14, max(2, int(w / .72))): K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -j - .3, .02, F)
     K.prism('timber', [(0, -.34), (w, -.34), (w, -.19), (0, -.19)], -j - .1, -j + .06, F)
     u = F(1, 0) - F(0, 0); n = F(0, 0, 1) - F(0, 0)
-    for i in range(bays + 1):
+    for i in range(bays + 1) if brackets else ():
         x = min(max(w * i / bays, .14), w - .14)
         if door is None or abs(x - door) > 1.05: K.path('timber', frame(F(x, 0, -j), n, u), curve((-.02, -.85), (j - .04, -.2), -.14), .14, -.085, .085, wob=0)
 
@@ -221,7 +226,7 @@ class House:
         s.cells, s.tile, s.n = cells, cells[0].tile, len(cells); s.row = cells[0].row; s.arch = cells[0].i in s.row.arches
         f = [np.mean(c.front(.3), 0) for c in cells]; s.z = float(max(T.base(*p) for p in f)); s.jut = s.tile['jetty'] * s.tile['floors'] if not s.arch else .3
         s.top = (ARCH if s.arch else BASE + GROUND) + s.tile['floors'] * STOREY; s.eave = s.z + s.top; s.rise = math.tan(PITCH) * s.half
-        s.name = f'{s.row.name}{cells[0].i}'
+        s.name = f'{s.row.name}{cells[0].i}'; s.turret = None  # or (cell of the house, its end)
 
     @property
     def along(s): return s.tile['roof'] == 'along'
@@ -236,7 +241,7 @@ class House:
 def raise_house(h, beside, rng):
     """The house's meshes, in the scene's own place. beside: for its left and right ends, the
     neighbour there or None for an open side."""
-    K = Kit(); t = h.tile; z0 = h.z + BASE; opt = dict(lit=.16, box=.7, under=str(rng.choice(['x', 'v', 'n']))); shut = str(rng.choice(['shutgreen', 'shutred', ''])) or None; h.doors = []
+    K = Kit(); t = h.tile; arc, selling = t['ground'] == 'arcade', t['ground'] == 'shop'; z0 = h.z + BASE; opt = dict(lit=.16, box=.7, under=str(rng.choice(['x', 'v', 'n']))); shut = str(rng.choice(['shutgreen', 'shutred', ''])) or None; h.doors = []
     fronts = [c.width for c in h.cells]; di = int(np.argmax(fronts)); ground_h = ARCH if h.arch else GROUND; zg = h.z if h.arch else z0
     for i, c in enumerate(h.cells):
         ends = [(0, beside[0] if i == 0 else 'house'), (1, beside[1] if i == h.n - 1 else 'house')]
@@ -244,13 +249,24 @@ def raise_house(h, beside, rng):
         if h.arch: passage(K, c, h.z)
         else:
             solid(K, 'mortar', foot, h.z - 1.4, z0)
-            solid(K, 'mortar' if t['ground'] == 'stone' else 'plaster', foot, z0, z0 + GROUND)
-            sides = [('front', a, b), ('back', q, p)] + [('end', *((p, a) if e == 0 else (b, q))) for e, o in ends if o is None]
+            ia, ib = c.front(-WALK) if arc else (a, b)  # an arcade's rooms are set back behind its walk
+            solid(K, 'mortar' if t['ground'] in ('stone', 'arcade') else 'plaster', [ia, ib, q, p], z0, z0 + GROUND)
+            sides = [('front', ia, ib), ('back', q, p)] + [('end', *((p, ia) if e == 0 else (ib, q))) for e, o in ends if o is None]
+            if arc:
+                solid(K, 'sand', [a, b, ib, ia], z0 - .02, z0 + .02); F, w = wall(a, b, z0); arcade(K, F, w, GROUND)
+                for e, o in ends:
+                    if o is None: F, w = wall(*((ia, a) if e == 0 else (b, ib)), z0); arcade(K, F, w, GROUND)
+                for f in np.linspace(.04, .96, max(3, int(c.width / .8))):
+                    o, g = a + (b - a) * f, ia + (ib - ia) * f; K.path('timber', frame((*g, z0 + GROUND), (*unit(o - g), 0), (*c.t, 0)), [(0, -.09), (float(np.linalg.norm(o - g)) - .3, -.09)], .17, -.07, .07, wob=0)
+                for kind, u, v in (('foot', a, b),) + tuple(('foot', *((ia, a) if e == 0 else (b, ib))) for e, o in ends if o is None): F, w = wall(u, v, h.z - 1.4); stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9))
             for kind, u, v in sides:
                 F, w = wall(u, v, h.z - 1.4)
                 if w < .8: continue
-                stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9)); F, w = wall(u, v, z0); door = kind == 'front' and i == di; dx = None
-                if t['ground'] == 'timber':
+                stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9)) if not (arc and kind == 'front') else None; F, w = wall(u, v, z0); door = kind == 'front' and i == di; dx = None
+                if selling and kind == 'front':
+                    dx = shop(K, F, w, GROUND, rng, door, plank_door)
+                    if door: x = .2 if rng.random() < .5 else w - .2; n = right(unit(v - u)); hanging_sign(K, frame(F(x, GROUND + 1.0, h.jut / t['floors']), (*n, 0), (*unit(v - u), 0)))
+                elif t['ground'] == 'timber':
                     n = max(1, round(w / 1.2)); bays = list(facade(n, 1, rng)[0])
                     if door: k = int(rng.integers(n // 3, n - n // 3)); bays[k] = '.'; dx = w * (k + .5) / n
                     storey(K, F, w, GROUND, ''.join(bays), dict(opt, box=.4))
@@ -258,21 +274,26 @@ def raise_house(h, beside, rng):
                 elif w > 1.6:
                     n = max(1, round(w / 2.3))
                     if door: dx = w * (int(rng.integers(0, n)) + .5) / n
-                    masonry_wall(K, F, w, GROUND, t['ground'], openings(w, dx), dx, opt, box=kind != 'back', shut=shut)
-                if door: h.doors.append((F(dx, 0)[:2], right(unit(v - u)), dx, w))
+                    masonry_wall(K, F, w, GROUND, 'stone' if arc else 'plaster' if selling else t['ground'], openings(w, dx), dx, opt, box=kind != 'back' and not arc, shut=shut)
+                if door and not arc: h.doors.append((F(dx, 0)[:2], right(unit(v - u)), dx, w))
         nf = max(1, round(c.width / 1.15)); front_bays = facade(nf, t['floors'], rng); rear = max(1, round(float(np.linalg.norm(q - p)) / 1.25)); rear_bays = facade(rear, t['floors'], rng, .6)
+        tower = [e for e, o in ends if (i, e) == h.turret]
+        if tower: front_bays = ['.' + s[1:] if tower[0] == 0 else s[:-1] + '.' for s in front_bays]  # no window behind it
         for f in range(t['floors']):
             step = h.jut / t['floors']; j = step * (f + 1); z = zg + ground_h + f * STOREY; (a, b) = c.front(j); solid(K, 'plaster', [a, b, q, p], z, z + STOREY)
             F, w = wall(a, b, z)
-            if j: jetty(K, F, w, step, nf if w / nf > 1.5 else max(1, nf // 2), h.doors[0][2] if f == 0 and i == di and h.doors else None) if not h.arch else [K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -.7, .02, F) for x in np.linspace(.14, w - .14, int(w / .72))]
+            if j: jetty(K, F, w, step, nf if w / nf > 1.5 else max(1, nf // 2), h.doors[0][2] if f == 0 and i == di and h.doors else None, f > 0 or not (arc or selling)) if not h.arch else [K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -.7, .02, F) for x in np.linspace(.14, w - .14, int(w / .72))]
             storey(K, F, w, STOREY, front_bays[f], opt); F, w = wall(q, p, z)
             if w > .9: storey(K, F, w, STOREY, rear_bays[f], dict(opt, box=.2))
             for e, o in ends:
                 if o == 'house': continue
                 F, w = wall(*((p, a) if e == 0 else (b, q)), z); n = max(3, round(w / 1.3) | 1)
-                if o is None: storey(K, F, w, STOREY, facade(n, 1, rng)[0], opt)
+                if o is None: s = facade(n, 1, rng)[0]; storey(K, F, w, STOREY, (s[:-1] + '.' if e == 0 else '.' + s[1:]) if e in tower else s, opt)
                 elif z + STOREY > o.eave + .3: storey(K, F, w, STOREY, '/' + '.' * (n - 2) + '\\', opt)
-        zt = zg + ground_h + t['floors'] * STOREY; a, b = c.front(h.jut); blind = dict(blind=True)
+        zt = zg + ground_h + t['floors'] * STOREY; a, b = c.front(h.jut)
+        for e in tower:
+            n = right(c.t); at = (a if e == 0 else b) - n * .3 + c.t * (.3 if e == 0 else -.3); own = np.array([a, b, q, p]); turret(K, at, lambda w: not in_poly(w[:1], w[1:], own)[0], zg + ground_h, t['floors'], STOREY, opt)
+        blind = dict(blind=True)
         if h.along:
             reach = [0., 0.]; bends = []
             for e, o in ends:
@@ -326,6 +347,11 @@ def plan(T, sd=2, rs=None):
     for h in houses:
         r = h.row; i, j = h.cells[0].i, h.cells[-1].i; host = lambda e: get(rs[r.hosts[e][0]], r.hosts[e][1]) if e in r.hosts else None
         h.beside = [get(r, i - 1) if i else host(0), get(r, j + 1) if j < len(r.t) - 1 else host(-1)]
+    stood = []; pick = np.random.default_rng((sd, 7))
+    for h in sorted(houses, key=lambda h: (-h.tile['floors'], h.row.far)):  # the tallest corners first, well apart
+        for e in (0, 1):
+            c = h.cells[-e]; at = c.front()[e]
+            if h.row.turrets and not h.arch and h.beside[e] is None and h.turret is None and all(np.linalg.norm(at - q) > 24 for q in stood) and pick.random() < .8: h.turret = ((h.n - 1) * e, e); stood.append(at)
     return houses
 
 
@@ -333,4 +359,4 @@ def tints(houses):
     """Each house's plaster, by its tile, and roof tiles unlike its neighbour's."""
     last = None
     for h in houses:
-        last = R.choice([c for c in ROOFS if c != last]); yield h, dict(plaster=PLASTERS[h.tile['colour']], tile=last, cap=last)
+        last = R.choice([c for c in ROOFS if c != last]); yield h, dict(plaster=STREET[h.tile['colour']], tile=last, cap=last)

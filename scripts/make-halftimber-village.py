@@ -151,7 +151,7 @@ def material(name, p, colour, tint):
         if name.startswith('slate'):
             return over('lichen', library('slate', c), amount=.12)
         # Fired unevenly, then grown over in patches metres across.
-        aged = over('lichen', library('terracotta', c), amount=.12, color=[.34, .33, .25], rim=[.42, .41, .33])
+        aged = over('lichen', library('terracotta', c), amount=.07, scale=3, color=[.25, .24, .17], rim=[.31, .3, .23])
         return over('moss', aged, amount=.35 * p['moss_amount'] / .8, scale=2)
     if kind == 'foliage':
         t = p['translucency']
@@ -357,7 +357,7 @@ def main():
     a.add_argument('out', type=Path)
     a.add_argument('--views', nargs='*', help='of scene.json\'s cameras; all by default')
     a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
-    a.add_argument('--joined', nargs='?', type=int, const=1, metavar='SEED', help='joined houses along every lane')
+    a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()

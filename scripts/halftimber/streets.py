@@ -115,6 +115,7 @@ class Streets:
         """A row of these stations, less any cell that doesn't fit, breaking it."""
         if len(pts) < 2: return
         row = Row(f'{line.name}{sum(r.name.startswith(line.name) for r in s.rows)}.', pts, line.depth, corners=corners, hosts=hosts, ends=ends); row.arches = arches; row.tall = line.name == 'Square'; row.far = float(np.linalg.norm(row.F.mean(0) - FOUNTAIN)) / 65
+        paved = line.lane is None or line.lane.paved; row.shops = max(0., 2.4 - 2. * row.far) * paved; row.arcade = 2. * row.tall; row.turrets = paved and row.far < .8
         n = len(pts) - 1
         for i, Q in enumerate(row.quads()):
             host = s.rows[hosts[0][0]] if i == 0 and 0 in hosts else s.rows[hosts[-1][0]] if i == n - 1 and -1 in hosts else None; w, v = np.linalg.norm(Q[1] - Q[0]), np.linalg.norm(Q[2] - Q[3])

@@ -66,6 +66,8 @@ MATERIALS = {
 }
 # Per-building colours, stored on each placed instance so that one mesh can serve several houses.
 PLASTERS = [(.78, .7, .56), (.82, .78, .68), (.72, .5, .25), (.66, .43, .32), (.55, .56, .42), (.8, .74, .6), (.7, .6, .42), (.82, .79, .72), (.62, .3, .2), (.74, .66, .5)]
+# Of joined houses, stronger: cream, white, ochre, red earth, sage, oxblood, straw, blue-grey.
+STREET = [(.74, .62, .42), (.8, .75, .64), (.6, .33, .1), (.5, .22, .13), (.33, .38, .23), (.36, .115, .08), (.7, .52, .25), (.33, .41, .47)]
 ROOFS = [(1, 1, 1), (.78, .84, .9), (1.2, 1.25, 1.2), (.85, .72, .66), (.6, .68, .76), (1.25, 1.05, .85), (.95, 1.12, 1.2)]
 
 

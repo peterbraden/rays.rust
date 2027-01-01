@@ -131,12 +131,15 @@ def test_streets_stand_clear_and_join():
             for b in B: assert streets.apart(Q, b.pts()[[0, 1, 3, 2]], .5), at
             for q, j, P in cells[k + 1:]:
                 if q is not r: assert streets.apart(Q, P, -.16 if r.hosts or q.hosts else .5), (at, q.name, j)
+        for r in rs:  # an arcade runs its row's length
+            assert len({c.tile['ground'] == 'arcade' for h in H if h.row is r and not h.arch for c in h.cells}) == 1, r.name
+        at = [h.cells[h.turret[0]].front()[h.turret[1]] for h in H if h.turret]; assert at and all(np.linalg.norm(a - b) > 24 for k, a in enumerate(at) for b in at[:k]) and all(h.beside[h.turret[1]] is None for h in H if h.turret), 'turrets'
         for h in H:
             for o in h.beside: assert o is None or o.tile['colour'] != h.tile['colour']
             z = T.base(*np.array([(c.front()[0] + c.front()[1]) / 2 for c in h.cells]).T); assert np.ptp(z) < 1.3, h.name
 
 def test_joined_villages_solids_and_trees():
-    _, kits, p = village.build(joined=1); n = 0; names = {k for k in p.afar} | {k for k in kits if k.endswith('~')}; assert {k + '~' for k in [*p.afar, *(q['model'] for q in p.placed)]} <= names
+    _, kits, p = village.build(joined=4); n = 0; names = {k for k in p.afar} | {k for k in kits if k.endswith('~')}; assert {k + '~' for k in [*p.afar, *(q['model'] for q in p.placed)]} <= names
     fine, plain = (sum(len(b.arrays()[1]) for k in p.afar for b in kits[k + e].b.values() if b.n) for e in ('', '~')); print(f'  {fine:,} triangles, plain {plain:,}', end=''); assert plain < .45 * fine
     for name in names:
         for mat, b in kits[name].b.items():

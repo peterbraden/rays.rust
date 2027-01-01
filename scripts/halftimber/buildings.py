@@ -39,6 +39,14 @@ def dormer(K,x,y,zb,th):
     gable_roof(K,dW,-.22,1.95,h1,q,over=.2,sag=0,kick=False);K.M=M0
 
 
+def hanging_sign(K,F):
+    """A wrought-iron bracket with a gilded star on a round board; F runs out from the wall."""
+    K.path('iron',F,[(0,.3),(1.25,.3)],.035,-.018,.018,wob=0);K.path('iron',F,curve((0,-.25),(1.0,.3),.18,10),.026,-.013,.013,wob=0)
+    t=np.linspace(0,2*math.pi,25);K.path('gold',F,[(.88+.3*math.cos(a),-.14+.3*math.sin(a)) for a in t],.045,-.025,.025,wob=0);K.prism('door',[(.88+.28*math.cos(a),-.14+.28*math.sin(a)) for a in t[:-1]],-.015,.015,F)
+    K.prism('gold',[(.88+q*math.sin(i*math.pi/6),-.14+q*math.cos(i*math.pi/6)) for i in range(12) for q in[.2 if i%2==0 else .09]],-.03,.03,F)
+    for x in(.7,1.06):K.path('iron',F,[(x,.1),(x,.3)],.014,-.007,.007,wob=0)
+
+
 def house(W,L,ground='stone',hg=2.9,floors=1,hu=2.6,jet=.35,pitch=54,front=None,gfront=None,sidebays=None,door=0,opt={},dorm=0,chim=(1.2,.6),ivy=None,sign=False,shut=None,base=.35,eaves=False,hip=0.,found=1.):
     """Gable faces -Y, centred on x=0, body runs to y=L.
 
@@ -99,10 +107,7 @@ def house(W,L,ground='stone',hg=2.9,floors=1,hu=2.6,jet=.35,pitch=54,front=None,
                 y=L*(i+.5)/dorm*.86+L*.05;dx_=W/2*.74;zb=z+math.tan(p)*(W/2-dx_)+.12
                 dormer(K,sg*dx_,y,zb,sg*math.pi/2)
     if sign:
-        F=frame((W/2-1.0,-.0,base+2.55),(0,-1,0),(1,0,0));K.path('iron',F,[(0,.3),(1.25,.3)],.035,-.018,.018,wob=0);K.path('iron',F,curve((0,-.25),(1.0,.3),.18,10),.026,-.013,.013,wob=0)
-        t=np.linspace(0,2*math.pi,25);K.path('gold',F,[(.88+.3*math.cos(a),-.14+.3*math.sin(a)) for a in t],.045,-.025,.025,wob=0);K.prism('door',[(.88+.28*math.cos(a),-.14+.28*math.sin(a)) for a in t[:-1]],-.015,.015,F)
-        K.prism('gold',[(.88+q*math.sin(i*math.pi/6),-.14+q*math.cos(i*math.pi/6)) for i in range(12) for q in[.2 if i%2==0 else .09]],-.03,.03,F)
-        for x in(.7,1.06):K.path('iron',F,[(x,.1),(x,.3)],.014,-.007,.007,wob=0)
+        hanging_sign(K,frame((W/2-1.0,-.0,base+2.55),(0,-1,0),(1,0,0)))
     K.zr=zr;K.size=(W,L);K.eaves=eaves;K.jut=.42 if eaves else jet*floors+.5
     return K
 

@@ -76,6 +76,10 @@ def volume(V, F):
     return float(np.einsum('ij,ij->', a, np.cross(b, d)) / 6)
 
 
+FINE = [True]  # off for things seen only from afar: no chamfers, straighter beams, tiles without undersides. The shapes' random numbers are the same.
+bevel = lambda k: MATERIALS[k].get('bevel', 0) if FINE[0] else 0
+
+
 class Builder:
     """Accumulates the pieces made of one material."""
 
@@ -149,7 +153,7 @@ class Kit:
         lo, hi = np.array(lo, float), np.array(hi, float); J = np.zeros((8, 3))
         if j: J = N.uniform(-j, j, (8, 3))
         P = np.array([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])])
-        w = min(MATERIALS[k].get('bevel', 0), .3 * float((hi - lo).min()))
+        w = min(bevel(k), .3 * float((hi - lo).min()))
         if w:
             q = [(lo[2], w), (lo[2] + A * w, A * w), (lo[2] + w, 0), (hi[2] - w, 0), (hi[2] - A * w, A * w), (hi[2], w)]
             rings = [np.column_stack([rounded(inset(P, t), max(w - t, .15 * w)), np.full(12, z)]) for z, t in q]
@@ -166,7 +170,7 @@ class Kit:
         """Extrude a polygon drawn on frame F from depth d0 to d1; the d1 face is chamfered."""
         P = np.array(poly, float); keep = np.linalg.norm(P - np.roll(P, 1, 0), axis=1) > 1e-6; P = P[keep]
         if area2(P) < 0: P = P[::-1]
-        w = min(MATERIALS[k].get('bevel', 0), .25 * float(np.linalg.norm(P - np.roll(P, 1, 0), axis=1).min()), .4 * abs(d1 - d0))
+        w = min(bevel(k), .25 * float(np.linalg.norm(P - np.roll(P, 1, 0), axis=1).min()), .4 * abs(d1 - d0))
         rd = (lambda Q, r: rounded(Q, r)) if w and len(P) <= 8 else (lambda Q, r: Q)
         q = [(d0, 0), (d1 - w, 0), (d1 - A * w, A * w), (d1, w)] if w else [(d0, 0), (d1, 0)]
         flat = [(rd(inset(P, t) if t else P, max(w - t, .15 * w)), d) for d, t in q]
@@ -175,11 +179,11 @@ class Kit:
     def path(s, k, F, pts, w, d0, d1, wob=.012, taper=0):
         """Beam of width w along a polyline drawn on frame F, slightly bowed and uneven, with chamfered edges."""
         P = np.array(pts, float); seg = np.linalg.norm(np.diff(P, axis=0), axis=1); c = np.concatenate([[0], np.cumsum(seg)])
-        n = max(len(P) * (1 if len(P) < 3 else 3), int(c[-1] / .5) + 2); t = np.linspace(0, c[-1], n)
+        n = max(len(P) * (1 if len(P) < 3 else 3), int(c[-1] / .5) + 2) if FINE[0] else len(P) + 1; t = np.linspace(0, c[-1], n)
         Q = np.stack([np.interp(t, c, P[:, i]) for i in (0, 1)], 1); T = np.gradient(Q, axis=0); T /= np.linalg.norm(T, axis=1)[:, None]
         q = np.stack([-T[:, 1], T[:, 0]], 1)
         ph = R.random() * 9; of = N.uniform(0, 60, 3); d1 = d1 + R.uniform(0, .012)
-        e = min(MATERIALS[k].get('bevel', 0), .3 * w * (1 - abs(taper) / 2 if abs(taper) < 1.9 else .1), .3 * abs(d1 - d0), .3 * (t[1] - t[0]))
+        e = min(bevel(k), .3 * w * (1 - abs(taper) / 2 if abs(taper) < 1.9 else .1), .3 * abs(d1 - d0), .3 * (t[1] - t[0]))
         st = [(i, 0., 0.) for i in range(n)]  # (station, shift along the beam, section inset)
         if e: st = [(0, 0, e), (0, A * e, A * e), (0, e, 0)] + st[1:-1] + [(n - 1, -e, 0), (n - 1, -A * e, A * e), (n - 1, 0, e)]
         rings, loc = [], []

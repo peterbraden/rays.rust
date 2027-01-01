@@ -5,7 +5,7 @@
 import subprocess, sys
 from pathlib import Path
 import numpy as np
-from halftimber import collapse, quarter, terrain, village
+from halftimber import collapse, quarter, streets, terrain, village
 from halftimber.mesh import Kit, earclip, area2, frame, volume
 
 CACHE = {}
@@ -116,6 +116,38 @@ def test_quarters_solids_are_watertight():
                 for s, m in b.solids:
                     f = F[s:s + m]; E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]); u, k = np.unique(E[:, 0] * len(V) + E[:, 1], return_counts=True); assert (k == 1).all() and np.array_equal(u, np.sort(E[:, 1] * len(V) + E[:, 0])), (h.name, mat); assert volume(V, f) > 0, (h.name, mat); n += 1
     print(f'  {n:,} solids', end='')
+
+def landmarks():
+    P = village.Planner({n: make() for n, make in dict(Gate=village.gate_tower, Church=village.church, TownHall=village.town_hall, Mill=village.mill).items()}); village.landmarks(P); return P.boxes
+
+def test_streets_stand_clear_and_join():
+    B = landmarks(); T = terrain.Terrain(); g = np.linspace(0, 1, 9); seen = set()
+    for sd in range(1, 7):
+        rs = streets.rows(B, sd); H = quarter.plan(T, sd, rs); cells = [(r, i, Q) for r in rs for i, Q in enumerate(r.quads())]; seen.add(len(cells)); assert len(H) > 40 and sum(len(r.hosts) for r in rs) >= 2 and sum(len(r.arches) for r in rs) == 1, sd
+        for k, (r, i, Q) in enumerate(cells):
+            x, y = np.array([(Q[0] * (1 - a) + Q[1] * a) * (1 - b) + (Q[3] * (1 - a) + Q[2] * a) * b for a in g for b in g]).T; at = (sd, r.name, i); lane = r.arches.get(i)
+            assert not terrain.in_poly(x, y, terrain.SQUARE).any() and (np.abs(y - terrain.stream_y(x)) > 10).all(), at
+            assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.LANES if l is not lane), at
+            for b in B: assert streets.apart(Q, b.pts()[[0, 1, 3, 2]], .5), at
+            for q, j, P in cells[k + 1:]:
+                if q is not r: assert streets.apart(Q, P, -.16 if r.hosts or q.hosts else .5), (at, q.name, j)
+        for h in H:
+            for o in h.beside: assert o is None or o.tile['colour'] != h.tile['colour']
+            z = T.base(*np.array([(c.front()[0] + c.front()[1]) / 2 for c in h.cells]).T); assert np.ptp(z) < 1.3, h.name
+
+def test_joined_villages_solids_and_trees():
+    _, kits, p = village.build(joined=1); n = 0; names = {k for k in p.afar} | {k + '~' for k in p.afar}; assert names < set(kits)
+    fine, plain = (sum(len(b.arrays()[1]) for k in p.afar for b in kits[k + e].b.values() if b.n) for e in ('', '~')); print(f'  {fine:,} triangles, plain {plain:,}', end=''); assert plain < .45 * fine
+    for name in names:
+        for mat, b in kits[name].b.items():
+            if not b.n: continue
+            V, F, _, _ = b.arrays(); assert np.isfinite(V).all() and F.max() < len(V)
+            for s, m in b.solids:
+                f = F[s:s + m]; E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]); u = np.sort(E[:, 0] * len(V) + E[:, 1]); assert (np.diff(u) > 0).all() and np.array_equal(u, np.sort(E[:, 1] * len(V) + E[:, 0])) and volume(V, f) > 0, (name, mat); n += 1
+    print(f', {n:,} solids', end='')
+    for q in p.placed:
+        for b in p.joined: assert not q['box'].hits(b, .3), q['model']
+    for k, P in p.plants.items(): x, y, _ = np.array(P).T; assert all((b.dist(x, y) > .3).all() for b in p.joined), k
 
 if __name__ == '__main__':
     # name parts of tests to run only those

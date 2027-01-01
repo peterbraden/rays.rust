@@ -2,7 +2,7 @@
 import math
 import numpy as np
 from .rng import N, R
-from .mesh import frame
+from .mesh import FINE, frame
 
 def tiles(K,k,fn,ur,S,w=.2,ex=.17,ln=.36,flat=False):
     """Lay individual plain tiles on surface fn(u,s); s runs up-slope."""
@@ -25,6 +25,7 @@ def tiles(K,k,fn,ur,S,w=.2,ex=.17,ln=.36,flat=False):
         A=a+rot*(b-ln);Bk=b+sh;H=lift+.012+(1-b/ln)*(.034 if not flat else .018)
         V[:,i]=P+Tu*A[:,None]+Ts*Bk[:,None]+Nn*(H+th)[:,None];V[:,i+7]=V[:,i]-Nn*th
     F=list(range(7))+sum([[i,i+7,(i+1)%7+7,(i+1)%7] for i in range(1,7)],[]);Sz=[7]+[4]*6
+    if not FINE[0]: F=F[:7]+[4,11,12,5,3,10,11,4];Sz=[7,4,4]  # the face and its lower edge
     # tiles whose head would pass the ridge are shortened
     L=(np.array(F)[None]+14*np.arange(m)[:,None]).ravel();top=P[:,2].max()+.09;V[:,:,2]=np.minimum(V[:,:,2],top)
     K.add(k,V.reshape(-1,3),L,np.tile(Sz,m),rnd=np.repeat(N.random(m),14))

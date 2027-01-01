@@ -3,6 +3,7 @@ import math
 import numpy as np
 from . import props as pr
 from . import quarter as qr
+from . import streets
 from .buildings import barn, bridge, church, gate_tower, house, town_hall
 from .gltf import GLB
 from .layout import Box, Planner, plan
@@ -42,20 +43,28 @@ def ground_mesh(T, boxes):
     n = len(xs); i = (np.arange(len(ys) - 1)[:, None] * n + np.arange(n - 1)).reshape(-1, 1); B = Builder('ground'); B.add(np.stack([x, y, h], 1), np.concatenate([i + [0, 1, n + 1], i + [0, n + 1, n]])); return B, ground_colour(x, y, d)
 
 
-def build(log=lambda *a: None, quarter=None):
+MILL = 19.  # where along the stream
+mill = lambda: house(W=8.2, L=11, ground='stone', hg=3.2, floors=1, hu=2.5, jet=0, pitch=53, front=['/w.wmmw.w\\'], opt=O, eaves=True, hip=2.0, dorm=2, chim=(-1, .3))
+
+def landmarks(p):
+    g = LANES[0]; k = int(np.argmin(abs(g.P[:, 1] + 33))); p.put('Gate', g.P[k], -g.T[k], force=True); p.put('Church', CHURCH, CHURCH_DIR, force=True); p.boxes.append(Box(KNOLL, CHURCH_DIR, 16.5, 13.5))
+    p.put('Mill', (MILL, float(stream_y(MILL)) + 14.6), (0, 1), force=True); a, b = SQUARE[3], SQUARE[4]; t = (b - a) / np.linalg.norm(b - a); n = np.array([-t[1], t[0]]); p.put('TownHall', a + t * 6.6 - n * .3, n, force=True)
+
+
+def build(log=lambda *a: None, quarter=None, joined=None):
     """Returns (GLB, kits by name, planner). quarter: the seed of a quarter of joined houses (quarter.py)
-    to stand at the square's corner, in place of houses of their own there."""
+    to stand at the square's corner, in place of houses of their own there. joined: the seed of a whole village of them, along every lane (streets.py), with cottages and
+    barns of their own beyond."""
     g, kits, T = GLB(), {}, Terrain(); town = g.node('Buildings'); env = g.node('Surroundings')
 
     def new(name, make, sd): seed(sd); kits[name] = K = make(); log(name); return K
     for i, (n, s) in enumerate({**TOWN, **COTTAGES}.items()): new(n, lambda: house(**s), 11 + 12 * i)
-    new('Barn', barn, 201); new('GreatBarn', lambda: barn(10, 15, 4.0, 48), 203); new('TownHall', town_hall, 205); new('Gate', gate_tower, 207); new('Church', church, 5); new('Mill', lambda: house(W=8.2, L=11, ground='stone', hg=3.2, floors=1, hu=2.5, jet=0, pitch=53, front=['/w.wmmw.w\\'], opt=O, eaves=True, hip=2.0, dorm=2, chim=(-1, .3)), 209); new('Bridge', bridge, 211)
+    new('Barn', barn, 201); new('GreatBarn', lambda: barn(10, 15, 4.0, 48), 203); new('TownHall', town_hall, 205); new('Gate', gate_tower, 207); new('Church', church, 5); new('Mill', mill, 209); new('Bridge', bridge, 211)
 
     # ---- where things stand ----
-    p = Planner(kits); g0 = LANES[0]; k = int(np.argmin(abs(g0.P[:, 1] + 33))); p.put('Gate', g0.P[k], -g0.T[k], force=True); p.put('Church', CHURCH, CHURCH_DIR, force=True)
-    p.boxes.append(Box(KNOLL, CHURCH_DIR, 16.5, 13.5)); yard = p.boxes[-1]
-    mx = 19.; p.put('Mill', (mx, float(stream_y(mx)) + 14.6), (0, 1), force=True); seed(77); a, b = SQUARE[3], SQUARE[4]; t = (b - a) / np.linalg.norm(b - a); n = np.array([-t[1], t[0]]); p.put('TownHall', a + t * 6.6 - n * .3, n, force=True)
-    joined = [] if quarter is None else qr.plan(T, quarter); p.joined = [b for h in joined for b in h.boxes()]; p.boxes += p.joined
+    p = Planner(kits); landmarks(p); seed(77)
+    streeted = joined is not None; chosen = joined if streeted else quarter
+    joined = qr.plan(T, chosen, streets.rows(p.boxes, chosen) if streeted else None) if chosen is not None else []; p.joined = [b for h in joined for b in h.boxes()]; p.boxes += p.joined
     plan(kits, list(TOWN), list(COTTAGES), ['Barn', 'GreatBarn'])(p); log(len(p.placed), 'buildings')
     for q in p.placed:
         f = q['front'] + q['out'] * .3; q['z'] = float(T.base(*f)); T.pads.append((q['box'].c, q['box'].u, q['box'].hw + .3, q['box'].hl + .3, q['z']))
@@ -66,19 +75,27 @@ def build(log=lambda *a: None, quarter=None):
         W, L = kits[q['model']].size; dp = W if kits[q['model']].eaves else L; w = R.uniform(7, 10); d = R.uniform(6, 9); c = q['front'] - q['out'] * (dp + .8 + d / 2); b = Box(c, (-q['out'][1], q['out'][0]), w / 2, d / 2)
         if q.get('street') and p.free(b, .5, .8): p.boxes.append(b); gardens.append((q, b))
 
+    if streeted:
+        for h in joined:
+            for c in h.cells:
+                (a, b), (e, f) = c.front(), c.back(); w, d = R.uniform(4.5, 6), R.uniform(5, 8); o = (e - a) / np.linalg.norm(e - a); m = (e + f) / 2 + o * (.9 + d / 2); b = Box(m, (-o[1], o[0]), w / 2, d / 2)
+                if R.random() < .5 and p.free(b, .4, .8): p.boxes.append(b); gardens.append((None, b))
+
     # ---- buildings ----
     seed(31); models = {n: g.model(n, K) for n, K in kits.items()}; last = None; count = {}
     for q in p.placed:
         m = q['model']; count[m] = i = count.get(m, 0) + 1; c = R.choice([c for c in PLASTERS if c != last]); last = c; c = PLASTERS[1] if m in ('Church', 'TownHall', 'Gate') else c; r = ROOFS[0] if m in ('TownHall', 'Gate') else R.choice(ROOFS)
         g.place(models[m], f'{m}{i}', town, (*q['loc'], q['z']), q['rot'], None, dict(plaster=c, tile=r, cap=r, slate=(1, 1, 1), slatecap=(1, 1, 1)))
-    for i, (h, colours) in enumerate(qr.tints(joined)):
-        seed(301 + i); K = kits[h.name] = qr.raise_house(h, h.beside, np.random.default_rng((quarter, i))); log(h.name); g.kit(h.name, K, town, tints=colours)
+    p.afar = {}  # houses also built plain, by name, and where they stand
+    for (h, colours), K in zip(qr.tints(joined), qr.raise_all(joined, chosen, streeted)):
+        kits[h.name] = K[0]; log(h.name); g.kit(h.name, K[0], town, tints=colours)
+        if streeted: n = h.name + '~'; kits[n] = K[1]; p.afar[h.name] = np.mean([b.c for b in h.boxes()], 0); g.kit(n, K[1], town, tints=colours)
     g.place(models['Bridge'], 'Bridge', town, (*BRIDGE, 0))
 
     # ---- ground, paving, water ----
     B, col = ground_mesh(T, [q['box'] for q in p.placed] + p.joined); g.node('Ground', env, mesh=g.mesh('Ground', B, colour=col)); seed(3); kits['Paving'] = pr.paving(T.road); g.kit('Paving', kits['Paving'], env); g.kit('Stream', pr.stream(), env); log('ground')
     seed(41); kits['Fountain'] = pr.fountain(); g.kit('Fountain', kits['Fountain'], env, (*FOUNTAIN, float(T.h(*FOUNTAIN)) + .03))
-    K = kits['MillWheel'] = Kit(); pr.mill_wheel(K); my = float(stream_y(mx)); g.kit('MillWheel', K, env, (mx, my + 4.0, WATER + 1.75))
+    K = kits['MillWheel'] = Kit(); pr.mill_wheel(K); my = float(stream_y(MILL)); g.kit('MillWheel', K, env, (MILL, my + 4.0, WATER + 1.75))
     K = Kit(); seed(43)  # churchyard wall with an opening at the path
     u = CHURCH_DIR; v = np.array([-u[1], u[0]]); P = [KNOLL + u * a * 16 + v * b * 13 for a, b in ((1, .25), (1, 1), (-1, 1), (-1, -1), (1, -1), (1, -.25))]; W = []
     for a, b in zip(P[:-1], P[1:]): n = max(1, int(np.linalg.norm(b - a) / 2.2)); W += [a + (b - a) * i / n for i in range(n)]

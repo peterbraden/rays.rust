@@ -10,11 +10,12 @@ to its cell, so timbers and tiles keep their true sizes.
 """
 import math
 from itertools import product
+from multiprocessing import cpu_count, get_context
 import numpy as np
 from .buildings import arch_holes, dormer, masonry_wall, plank_door, voussoirs
 from .collapse import collapse
 from .layout import Box
-from .mesh import Kit, earclip, frame
+from .mesh import FINE, Kit, earclip, frame
 from .palette import PLASTERS, ROOFS
 from .rng import R, seed
 from .roofs import caps, tiles
@@ -32,15 +33,17 @@ class Row:
     """Cells between consecutive stations of a building line, the street on its right.
 
     corners: stations where the line bends, so that one house must turn the corner.
-    host: the (row, cell) whose back an end stands against. ends: where a station's back is, if not square to the front."""
-    def __init__(s, name, stations, depth, corners=(), host=None, start='open', ends={}):
-        s.name, s.F, s.depth, s.corners, s.host, s.start = name, np.array(stations, float), depth, set(corners), host, start
+    hosts: the (row, cell) whose back an end (0 or -1) stands against. ends: where a station's back is, if not square to the front.
+    arches: cells that stand over a lane. tall: may have three upper storeys. far: how far out it is, 0 to 1, for lower houses there."""
+    def __init__(s, name, stations, depth, corners=(), hosts={}, ends={}, arches={}, tall=False, far=0.):
+        s.name, s.F, s.depth, s.corners, s.hosts, s.arches, s.tall, s.far = name, np.array(stations, float), depth, set(corners), hosts, arches, tall, far
         t = [unit(b - a) for a, b in zip(s.F, s.F[1:])]; n = [right(q) for q in t]; s.t = t
         s.m = [n[0]] + [(a + b) / (1 + a @ b) for a, b in zip(n, n[1:])] + [n[-1]]  # outwards, mitred
         s.B = s.F - np.array(s.m) * depth
         for i in range(1, len(t)):  # party walls a little askew
             if i not in s.corners: s.B[i] += t[i] * R.uniform(-.35, .35)
         for i, p in ends.items(): s.B[i] = p
+    def quads(s): return [np.array([s.F[i], s.F[i + 1], s.B[i + 1], s.B[i]]) for i in range(len(s.t))]
 
 
 class Cell:
@@ -59,11 +62,11 @@ def rows():
     def edge(lane, y=None, x=None, side=1, off=.5):
         P = lane.P; i = int(np.argmin(abs(P[:, 1] - y) if x is None else abs(P[:, 0] - x))); return P[i] + lane.N[i] * side * (lane.w / 2 + off)
     e = unit((5, 12)); corner = np.array((15.2, 17.7)); at = lambda d: corner + e * d
-    square = Row('Square', [at(14.0), at(7.5), at(3.3), corner, (10.1, 17.75), edge(LANES[0], 17.8, side=-1)], 6.8, corners=[3])
+    square = Row('Square', [at(14.0), at(7.5), at(3.3), corner, (10.1, 17.75), edge(LANES[0], 17.8, side=-1)], 6.8, corners=[3], arches={0: LANES[3]}, tall=True)
     w = square.B[-1] - (0, .02); x = edge(LANES[0], w[1], side=-1)[0]
-    bruecke = Row('Bruecke', [(x, w[1]), *(edge(LANES[0], y, side=-1) for y in (5.0, -.4, -5.6))], 6.6, host=(0, -1), start='abuts', ends={0: (x + 6.6, w[1])})
+    bruecke = Row('Bruecke', [(x, w[1]), *(edge(LANES[0], y, side=-1) for y in (5.0, -.4, -5.6))], 6.6, hosts={0: (0, -1)}, ends={0: (x + 6.6, w[1])})
     b = square.B[1] + right(e) * .02
-    ost = Row('Ostgasse', [edge(LANES[5], 9.4), edge(LANES[5], 15.2), (30.2, 22.1), b + e * .9], 5.6, corners=[2], host=(0, 1), ends={-1: b - e * 5.1})
+    ost = Row('Ostgasse', [edge(LANES[5], 9.4), edge(LANES[5], 15.2), (30.2, 22.1), b + e * .9], 5.6, corners=[2], hosts={-1: (0, 1)}, ends={-1: b - e * 5.1})
     return [square, bruecke, ost]
 
 
@@ -73,14 +76,15 @@ PLACES = ((0, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 3))  # which cell of a hou
 TILES = [dict(floors=f, roof=r, ground=g, colour=c, jetty=j, place=p) for f, r, g, c, j, p in product(FLOORS, ROOFWAYS, GROUNDS, COLOURS, JETTIES, PLACES)]
 
 
-def choose(rs, rng):
-    """A tile for every cell."""
+def choose(rs, rng, T):
+    """A tile for every cell. One house doesn't stand on two whose ground differs much: they step down a slope."""
     col = lambda k, vals: np.array([list(vals).index(t[k]) for t in TILES])
     fl, rf, gr, cl, jt = (col(k, v) for k, v in (('floors', FLOORS), ('roof', ROOFWAYS), ('ground', GROUNDS), ('colour', COLOURS), ('jetty', JETTIES))); at, of = np.array([t['place'] for t in TILES]).T
     same = lambda *a: np.logical_and.reduce([q[:, None] == q[None] for q in a]); first, last = at == 0, at == of - 1
     joined = same(fl, rf, gr, cl, jt, of) & (at[:, None] + 1 == at[None])
     parted = last[:, None] & first[None] & (cl[:, None] != cl[None]) & (abs(fl[:, None] - fl[None]) <= 1) & ~(same(fl) & (rf[:, None] == 0) & (rf[None] == 0))
     cells = [Cell(r, i) for r in rs for i in range(len(r.t))]; index = {(rs.index(c.row), c.i): k for k, c in enumerate(cells)}
+    ground = lambda c, i: float(T.base(*np.mean(Cell(c.row, i).front(), 0))); steps = lambda c, i: abs(ground(c, i) - ground(c, c.i)) > .65
     weights, links = [], []
     for c in cells:
         n, w = len(c.row.t), np.ones(len(TILES))
@@ -89,17 +93,15 @@ def choose(rs, rng):
         if c.width > 7.4: w[rf == 1] = 0
         if c.i == 0: w[~first] = 0
         if c.i == n - 1: w[~last] = 0
-        if c.row.name == 'Square':
-            if c.i == 0: w[(fl != 0) | (rf != 0) | (of != 1) | (gr != 0)] = 0  # the house over the lane
-            if c.i == 1: w[fl != 1] = 0
-            if c.i == n - 1: w[rf == 0] *= .15
-        else: w[fl == 2] = 0
+        if c.i in c.row.arches: w[(fl != 0) | (rf != 0) | (of != 1) | (gr != 0)] = 0  # the house over the lane
+        if {c.i - 1, c.i + 1} & set(c.row.arches): w[fl != 1] = 0
+        if not c.row.tall: w[fl == 2] = 0
+        elif c.i == n - 1: w[rf == 0] *= .15
+        if c.row.far: w *= np.array([1 + 2 * c.row.far, 1, 1])[fl]
         weights.append(w)
-        if c.i < n - 1: links.append((index[rs.index(c.row), c.i], index[rs.index(c.row), c.i + 1], joined if c.i + 1 in c.row.corners else joined | parted))
+        if c.i < n - 1: links.append((index[rs.index(c.row), c.i], index[rs.index(c.row), c.i + 1], joined if c.i + 1 in c.row.corners else parted if steps(c, c.i + 1) else joined | parted))
     for r in rs:  # a row standing against another's back is no taller than it, and another colour
-        if r.host is None: continue
-        a = index[rs.index(r), 0 if r.start == 'abuts' else len(r.t) - 1]; h = rs[r.host[0]]; b = index[r.host[0], r.host[1] % len(h.t)]
-        links.append((a, b, (fl[:, None] <= fl[None]) & (cl[:, None] != cl[None])))
+        for e, (k, i) in r.hosts.items(): links.append((index[rs.index(r), e % len(r.t)], index[k, i % len(rs[k].t)], (fl[:, None] <= fl[None]) & (cl[:, None] != cl[None])))
     got = collapse(weights, links, rng); assert got, 'no quarter fits'
     houses = []
     for c, k in zip(cells, got):
@@ -158,6 +160,11 @@ def roof(K, ends, ze, rise, half, over=.5, verge=(0., 0.), caps_at=()):
             for f in np.linspace(0, 1, 14):
                 for i in idx: a, b = ur(c[i]); a, b = (a + .02 * (verge[0] > 0), b - .02 * (verge[1] > 0)); g.append(at(np.float64(a + f * (b - a)), x[i], off * math.hypot(1, slope)))
         K.slab('wood', g, 14, len(idx))
+        g = []; lo = ze - .03
+        for q in (half - .02, half - .14):  # a plate on the wall's head, closing it to the roof's underside
+            _, _, a, b = lines(np.float64(q))
+            for f in np.linspace(0, 1, 14): p = at(np.float64(a + .01 + f * (b - a - .02)), q, -.05 * math.hypot(1, slope)); g += [(p[0], p[1], lo), p]
+        K.slab('timber', g if side else [g[i ^ 1] for i in range(len(g))], 14, 2)
         for e, v in enumerate(verge):  # barge boards, and tails of rafters under the eaves
             if v > .05:
                 P = np.array([at(np.float64(ur(c[i])[e]), x[i]) for i in idx]); u = unit(P[0, :2] - P[-1, :2]); n = right(u); n = n if (n @ along > 0) == (e == 1) else -n
@@ -194,7 +201,7 @@ def openings(w, skip=None):
 
 def passage(K, c, z):
     """The ground floor of a house that stands over a lane: an arch from its front to its back."""
-    (a, b), (p, q) = c.front(), c.back(); Fr, w = wall(a, b, z); Bk, wb = wall(q, p, z); lane = LANES[3].P; r, hs = 2.3, 1.95
+    (a, b), (p, q) = c.front(), c.back(); Fr, w = wall(a, b, z); Bk, wb = wall(q, p, z); lane = c.row.arches[c.i].P; r, hs = 2.3, 1.95
     def crossing(o, e):  # where the lane's middle meets a wall, along it
         u = unit(e - o); s = (lane - o) @ right(u); i = int(np.flatnonzero(np.diff(np.sign(s)) != 0)[0]); f = s[i] / (s[i] - s[i + 1]); return float((lane[i] + f * (lane[i + 1] - lane[i]) - o) @ u)
     cf, cb = (float(np.clip(crossing(o, e), r + .55, L - r - .55)) for o, e, L in ((a, b, w), (q, p, wb)))
@@ -211,7 +218,7 @@ def passage(K, c, z):
 class House:
     """One or more cells under one roof."""
     def __init__(s, cells, T):
-        s.cells, s.tile, s.n = cells, cells[0].tile, len(cells); s.row = cells[0].row; s.arch = s.row.name == 'Square' and cells[0].i == 0
+        s.cells, s.tile, s.n = cells, cells[0].tile, len(cells); s.row = cells[0].row; s.arch = cells[0].i in s.row.arches
         f = [np.mean(c.front(.3), 0) for c in cells]; s.z = float(max(T.base(*p) for p in f)); s.jut = s.tile['jetty'] * s.tile['floors'] if not s.arch else .3
         s.top = (ARCH if s.arch else BASE + GROUND) + s.tile['floors'] * STOREY; s.eave = s.z + s.top; s.rise = math.tan(PITCH) * s.half
         s.name = f'{s.row.name}{cells[0].i}'
@@ -294,13 +301,31 @@ def raise_house(h, beside, rng):
     return K
 
 
-def plan(T, sd=2):
-    """Choose the quarter: its houses, not yet built."""
-    seed(sd); rng = np.random.default_rng(sd); rs = rows(); cells, chosen = choose(rs, rng); houses = [House(c, T) for c in chosen]
+def raised(job):
+    """A house built fine and then plain for afar, from the same random numbers, and its doors."""
+    i, h, sd, levels = job; out = []
+    for fine in levels:
+        FINE[0] = fine; seed(301 + i); out.append(raise_house(h, h.beside, np.random.default_rng((sd, i))).b)
+    FINE[0] = True; return out, h.doors
+
+
+def raise_all(houses, sd, afar=False):
+    """Each house's Kits, fine and, with afar, plain, several built at once."""
+    jobs = [(i, h, sd, (True, False) if afar else (True,)) for i, h in enumerate(houses)]
+    with get_context('fork').Pool(min(4, cpu_count())) as pool:
+        for h, (b, doors) in zip(houses, pool.imap(raised, jobs)):
+            h.doors = doors; kits = []
+            for q in b: K = Kit(); K.b = q; kits.append(K)
+            yield kits
+
+
+def plan(T, sd=2, rs=None):
+    """Choose the houses, not yet built, of these rows; by default the quarter's."""
+    seed(sd); rng = np.random.default_rng(sd); rs = rs or rows(); cells, chosen = choose(rs, rng, T); houses = [House(c, T) for c in chosen]
     of = {id(c): h for h in houses for c in h.cells}; get = lambda r, i: of[next(id(c) for c in cells if c.row is r and c.i == i % len(r.t))]
     for h in houses:
-        r = h.row; i, j = h.cells[0].i, h.cells[-1].i; host = get(rs[r.host[0]], r.host[1]) if r.host else None
-        h.beside = [get(r, i - 1) if i else host if r.start == 'abuts' else None, get(r, j + 1) if j < len(r.t) - 1 else host if r.host and r.start != 'abuts' else None]
+        r = h.row; i, j = h.cells[0].i, h.cells[-1].i; host = lambda e: get(rs[r.hosts[e][0]], r.hosts[e][1]) if e in r.hosts else None
+        h.beside = [get(r, i - 1) if i else host(0), get(r, j + 1) if j < len(r.t) - 1 else host(-1)]
     return houses
 
 

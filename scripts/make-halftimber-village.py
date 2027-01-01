@@ -23,7 +23,7 @@ grows (`terrain.turf`), masks which its `grass` follows.
 With --quarter, joined houses chosen by wave function collapse (`halftimber/quarter.py`) stand at the
 square's corner, and the views are of them. With --joined the whole village is of such houses, in rows
 along the square and every lane (`halftimber/streets.py`); every building is written twice, and a view takes the
-plain one of those further than AFAR from its camera.
+plain one of those further than --afar from its camera.
 """
 import argparse, json, math
 from pathlib import Path
@@ -358,6 +358,7 @@ def main():
     a.add_argument('--views', nargs='*', help='of scene.json\'s cameras; all by default')
     a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
     a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane')
+    a.add_argument('--afar', type=float, default=AFAR, help='metres from the camera at which a joined village\'s buildings are plain; less takes less memory')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()
@@ -422,7 +423,7 @@ def main():
         for o in objects:  # each building fine or plain, by how far off it stands
             o = dict(o); of = o.pop('_of', ''); base = of.rstrip('~')
             if base + '~' in kits:
-                far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > AFAR  # 8 m: about its eaves
+                far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > a.afar  # 8 m: about its eaves
                 o['places'] = [p for p in o['places'] if far(p) == (of != base)]
             if o.get('places', True): seen.append(o)
         planted = trees(plan.plants, a.out / '.forest-cache', name) + [lawn]

@@ -8,7 +8,7 @@ Those of the meshes, the plan and the other regions are in halftimber/tests, run
 """
 import sys
 import numpy as np
-from halftimber import collapse, hillside, lakeside, planting, quarter, streets, terrain, village
+from halftimber import collapse, grammar, hillside, lakeside, planting, quarter, streets, terrain, village
 from halftimber.mesh import Kit, frame, volume
 from halftimber.regions import use
 from halftimber.walls import rect, window
@@ -41,12 +41,28 @@ def test_collapse_keeps_every_link_and_backs_out():
     ring = lambda k: collapse.collapse([np.ones(k)] * 5, [(i, (i + 1) % 5, ~np.eye(k, dtype=bool)) for i in range(5)], np.random.default_rng(i_))
     for i_ in range(30): c = ring(3); assert all(c[i] != c[(i + 1) % 5] for i in range(5)); assert ring(2) is None
 
-def test_facades_line_up():
-    for sd in range(20):
-        for n in range(1, 8):
-            F = quarter.facade(n, 2, np.random.default_rng(sd)); swap = str.maketrans('/\\', '\\/')
-            for f in F: assert len(f) == n and all('w' in (a, b) for a, b in zip(f, f[1:])) and (n < 3 or f == f[::-1].translate(swap)), F
-            assert all((a == 'w') == (b == 'w') for a, b in zip(*F)), F
+TOWNS = ('franken', 'schwaben', 'hessen', 'niedersachsen', 'mittelrhein')
+
+def test_facades_are_in_their_regions_hand():
+    for region in TOWNS:
+        use(region); g = grammar.grammar(); at = g.panels.index; seen = set()
+        for sd in range(12):
+            rng = np.random.default_rng(sd)
+            for n in range(1, 9): assert grammar.facade(n, 2, rng), (region, n)
+            for w in (2., 3.4, 4.6, 5.9, 7.3, 10.):
+                F = grammar.fitted(w, 3, rng); seen.update(F); assert len(F) == 3
+                for f in F:
+                    assert f == grammar.mirrored(f) and any(t in 'wb' for t in f), (region, f)
+                    if len(f) > 2: assert all(g.follow[at(a), at(b)] for a, b in zip(f, f[1:])) and g.first[at(f[0])], (region, f); assert .7 < w / grammar.weight(f) / g.unit < 1.6, (region, w, f)
+                for a, b in zip(F, F[1:]): assert all((p in 'wb') == (q in 'wb') for p, q in zip(a, b)), F
+        assert len(seen) > 8, (region, seen)
+    use('franken')
+
+def test_joined_windows_are_openings():
+    for region in TOWNS[1:]:
+        use(region); h = quarter.plan(terrain.Terrain(), 2)[1]; b = quarter.raise_house(h, h.beside, np.random.default_rng(1)).b
+        assert 'leaded' not in b and 'glass' in b and ('brickwork' in b) == (region == 'niedersachsen'), (region, sorted(b))
+    use('franken')
 
 def test_quarters_neighbours_agree():
     T = terrain.Terrain(); seen = set()

@@ -45,15 +45,16 @@ def arcade(K, F, w, h, thick=.5):
     stones(K, F, w, h, holes, row=.3, d=.06)
 
 
-def turret(K, c, outside, z, floors, hs, opt, r=1.15):
+def turret(K, c, outside, z, floors, hs, opt, shell, r=1.15):
     """An eight-sided turret about c, on a stone corbel, its storeys level with the house's, under a
-    spire. outside(p): whether a face there is clear of the house."""
+    spire. outside(p): whether a face there is clear of the house. shell builds a storey's walls."""
     c = np.asarray(c, float); ang = (np.arange(8) + .5) * math.pi / 4; ring = lambda q: c + q * np.stack([np.cos(ang), np.sin(ang)], 1); at = lambda q, h: np.column_stack([ring(q), np.full(8, h)]); cap = earclip(ring(1.))
-    K.loft('sand', [at(q * r, z + h) for q, h in ((.12, -1.45), (.3, -1.38), (.42, -1.0), (.68, -.62), (.74, -.55), (.97, -.16), (1.06, -.1), (1.06, 0))], cap); top = z + floors * hs + .55; K.loft('plaster', [at(r, z), at(r, top)], cap); P = ring(r)
+    K.loft('sand', [at(q * r, z + h) for q, h in ((.12, -1.45), (.3, -1.38), (.42, -1.0), (.68, -.62), (.74, -.55), (.97, -.16), (1.06, -.1), (1.06, 0))], cap); top = z + floors * hs + .55; K.loft('plaster', [at(r, top - .55), at(r, top)], cap); P = ring(r)
+    free = [outside((a + b) / 2 + np.array([b[1] - a[1], a[0] - b[0]]) / np.linalg.norm(b - a) * .1) for a, b in zip(P, np.roll(P, -1, 0))]; walls = [shell(K, 'plaster', P, [.14 * q for q in free], z + f * hs, z + (f + 1) * hs) for f in range(floors)]
     for i in range(8):
         a, b = P[i], P[(i + 1) % 8]; u = (b - a) / np.linalg.norm(b - a); n = np.array([u[1], -u[0]]); w = float(np.linalg.norm(b - a))
-        if not outside((a + b) / 2 + n * .1): continue
-        for f in range(floors): storey(K, frame((*a, z + f * hs), (*u, 0), (*n, 0)), w, hs, 'w' if (i + f) % 2 == 0 or floors == 1 else 'x', dict(opt, box=0))
+        if not free[i]: continue
+        for f in range(floors): storey(K, walls[f][i][0], w, hs, 'w' if (i + f) % 2 == 0 or floors == 1 else 'x', dict(opt, box=0))
         K.path('timber', frame((*a, top), (*u, 0), (*n, 0)), [(0, -.12), (w, -.12)], .2, -.05, .07, wob=0)
     R0, H = r + .32, 3.3; K.loft('wood', [at(q * R0 - .04, top + h) for q, h in ((1, -.12), (.62, .95), (.02, H - .06))], cap); E = ring(R0); bell = lambda s: np.interp(s, [0, .32, 1], [1, .62, 0])  # a little concave, as shingled spires are
     for i in range(8):

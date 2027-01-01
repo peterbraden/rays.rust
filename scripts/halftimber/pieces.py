@@ -23,7 +23,7 @@ def masonry_wall(K, F, w, hg, ground, wins, dx, opt, box=True, shut=None, dw=1.2
         for x in (0, w):
             y = 0; q = 0
             while y < hg - .05: t = min(.36, hg - y); e = .55 if q % 2 else .34; a, b = (0, e) if x == 0 else (w - e, w); K.prism('sand', [(a, y + .006), (b, y + .006), (b, y + t - .006), (a, y + t - .006)], -.05, .035, F); y += t; q += 1
-    for r in wins: stone_frame(K, F, *r); window(K, F, *r, lit=R.random() < opt.get('lit', .12) * 1.5, box=opt.get('box') and box and R.random() < opt['box'], shut=shut, d=.02)
+    for r in wins: stone_frame(K, F, *r); window(K, F, *r, lit=R.random() < opt.get('lit', .12) * 1.5, box=opt.get('box') and box and R.random() < opt['box'], shut=shut, d=.02, deep=True)
     if dx is not None: arch_door(K, F, dx, dw, dh)
 
 

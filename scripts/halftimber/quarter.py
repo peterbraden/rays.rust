@@ -285,7 +285,7 @@ def raise_house(h, beside, rng):
                 elif w > 1.6:
                     n = max(1, round(w / 2.3))
                     if door: dx = w * (int(rng.integers(0, n)) + .5) / n
-                    masonry_wall(K, F, w, GROUND, 'stone' if arc else 'plaster' if selling else t['ground'], openings(w, dx), dx, opt, box=kind != 'back' and not arc, shut=shut)
+                    masonry_wall(K, F, w, GROUND, 'stone' if arc or selling and ST.brick else 'plaster' if selling else t['ground'], openings(w, dx), dx, opt, box=kind != 'back' and not arc, shut=shut)
                 if door and not arc: h.doors.append((F(dx, 0)[:2], right(unit(v - u)), dx, w))
         front_bays = fitted(c.width, t['floors'], rng); rear_bays = fitted(float(np.linalg.norm(q - p)), t['floors'], rng, .6)
         tower = [e for e, o in ends if (i, e) == h.turret]

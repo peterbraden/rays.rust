@@ -158,7 +158,7 @@ def material(name, p, colour, tint):
         return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.12, scale=1.5), amount=.45 if name == 'stone' else .2)
     if kind == 'tile':
         if name.startswith('slate'):
-            return over('lichen', library('slate', c), amount=.12)
+            return over('lichen', library('slate', c), amount=.07, scale=2, color=[.13, .135, .11], rim=[.16, .165, .14])
         if name == 'piode':
             return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.25, scale=2), amount=.2, scale=2)
         # Fired unevenly, then grown over in patches metres across.

@@ -12,21 +12,25 @@ import math
 from itertools import product
 from multiprocessing import cpu_count, get_context
 import numpy as np
-from .buildings import arch_holes, dormer, hanging_sign, masonry_wall, plank_door, voussoirs
+from .buildings import arch_holes, voussoirs
 from .collapse import collapse
 from .fronts import arcade, shop, turret
 from .layout import Box
 from .mesh import FINE, Kit, earclip, frame
-from .palette import ROOFS, STREET
+from .palette import STREET
+from .pieces import dormer, hanging_sign, masonry_wall, plank_door
+from .planting import grow
+from .regions import ST
 from .rng import R, seed
-from .roofs import caps, tiles
-from .terrain import LANES, in_poly
+from .roofs import caps, cover
+from .terrain import AT, in_poly
 from .walls import chimney, curve, gable, stones, storey
 
 WALK = 2.3  # depth of an arcade (m)
 BASE, GROUND, STOREY, PITCH, ARCH = .35, 2.85, 2.5, math.radians(54), 4.75  # heights (m); the roofs' pitch; the arch house's ground floor
 unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)
 right = lambda v: np.array([v[1], -v[0]])
+CAP = lambda: 'slatecap' if ST.roof == 'slate' else 'cap'
 turns = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
 
 
@@ -65,11 +69,11 @@ def rows():
     def edge(lane, y=None, x=None, side=1, off=.5):
         P = lane.P; i = int(np.argmin(abs(P[:, 1] - y) if x is None else abs(P[:, 0] - x))); return P[i] + lane.N[i] * side * (lane.w / 2 + off)
     e = unit((5, 12)); corner = np.array((15.2, 17.7)); at = lambda d: corner + e * d
-    square = Row('Square', [at(14.0), at(7.5), at(3.3), corner, (10.1, 17.75), edge(LANES[0], 17.8, side=-1)], 6.8, corners=[3], arches={0: LANES[3]}, tall=True)
-    w = square.B[-1] - (0, .02); x = edge(LANES[0], w[1], side=-1)[0]
-    bruecke = Row('Bruecke', [(x, w[1]), *(edge(LANES[0], y, side=-1) for y in (5.0, -.4, -5.6))], 6.6, hosts={0: (0, -1)}, ends={0: (x + 6.6, w[1])})
+    square = Row('Square', [at(14.0), at(7.5), at(3.3), corner, (10.1, 17.75), edge(AT.lanes[0], 17.8, side=-1)], 6.8, corners=[3], arches={0: AT.lanes[3]}, tall=True)
+    w = square.B[-1] - (0, .02); x = edge(AT.lanes[0], w[1], side=-1)[0]
+    bruecke = Row('Bruecke', [(x, w[1]), *(edge(AT.lanes[0], y, side=-1) for y in (5.0, -.4, -5.6))], 6.6, hosts={0: (0, -1)}, ends={0: (x + 6.6, w[1])})
     b = square.B[1] + right(e) * .02
-    ost = Row('Ostgasse', [edge(LANES[5], 9.4), edge(LANES[5], 15.2), (30.2, 22.1), b + e * .9], 5.6, corners=[2], hosts={-1: (0, 1)}, ends={-1: b - e * 5.1})
+    ost = Row('Ostgasse', [edge(AT.lanes[5], 9.4), edge(AT.lanes[5], 15.2), (30.2, 22.1), b + e * .9], 5.6, corners=[2], hosts={-1: (0, 1)}, ends={-1: b - e * 5.1})
     return [square, bruecke, ost]
 
 
@@ -160,7 +164,7 @@ def roof(K, ends, ze, rise, half, over=.5, verge=(0., 0.), caps_at=()):
             return np.concatenate([xy, (np.interp(q, x[::-1], z[::-1]) + off + .015 * np.sin(u * 1.7 + ph) - .05 * np.sin(np.pi * np.clip(f, 0, 1)))[..., None]], -1)
         fn = lambda u, s: at(np.asarray(u, float) + 0. * s, np.interp(s + 0. * np.asarray(u, float), c, x))
         def ur(s): _, _, a, b = lines(np.interp(s, c, x)); return float(a) - verge[0], float(b) + verge[1]
-        tiles(K, 'tile', fn, ur, S - .05); idx = [0, 14, 28, 40, 50, 59]; g = []
+        cover(K, ST.roof, fn, ur, S - .05); idx = [0, 14, 28, 40, 50, 59]; g = []
         for off in (-.005, -.09):
             for f in np.linspace(0, 1, 14):
                 for i in idx: a, b = ur(c[i]); a, b = (a + .02 * (verge[0] > 0), b - .02 * (verge[1] > 0)); g.append(at(np.float64(a + f * (b - a)), x[i], off * math.hypot(1, slope)))
@@ -182,8 +186,8 @@ def roof(K, ends, ze, rise, half, over=.5, verge=(0., 0.), caps_at=()):
         for e, sd in caps_at:
             if sd == side:
                 P = [at(np.float64(ur(c[i])[e]), x[i], .03) for i in idx]
-                for a, b in zip(P, P[1:]): caps(K, 'cap', a, b, r=.12)
-    m0, m1 = (np.array([*(m + along * v), zr - .01]) for m, v in ((mids[0], -verge[0]), (mids[1], verge[1]))); caps(K, 'cap', m0, m1); return zr
+                for a, b in zip(P, P[1:]): caps(K, CAP(), a, b, r=.12)
+    m0, m1 = (np.array([*(m + along * v), zr - .01]) for m, v in ((mids[0], -verge[0]), (mids[1], verge[1]))); caps(K, CAP(), m0, m1); return zr
 
 
 def solid(K, k, P, z0, z1):
@@ -241,7 +245,7 @@ class House:
 def raise_house(h, beside, rng):
     """The house's meshes, in the scene's own place. beside: for its left and right ends, the
     neighbour there or None for an open side."""
-    K = Kit(); t = h.tile; arc, selling = t['ground'] == 'arcade', t['ground'] == 'shop'; z0 = h.z + BASE; opt = dict(lit=.16, box=.7, under=str(rng.choice(['x', 'v', 'n']))); shut = str(rng.choice(['shutgreen', 'shutred', ''])) or None; h.doors = []
+    K = Kit(ST.alias()); t = h.tile; arc, selling = t['ground'] == 'arcade', t['ground'] == 'shop'; z0 = h.z + BASE; opt = dict(lit=.16, box=.7, under=str(rng.choice(['x', 'v', 'n']))); shut = str(rng.choice(['shutgreen', 'shutred', ''])) or None; h.doors = []
     fronts = [c.width for c in h.cells]; di = int(np.argmax(fronts)); ground_h = ARCH if h.arch else GROUND; zg = h.z if h.arch else z0
     for i, c in enumerate(h.cells):
         ends = [(0, beside[0] if i == 0 else 'house'), (1, beside[1] if i == h.n - 1 else 'house')]
@@ -319,7 +323,7 @@ def raise_house(h, beside, rng):
             f = float(rng.uniform(.3, .7)); m = ((a + p) / 2) * (1 - f) + ((b + q) / 2) * f if h.along else ((a + b) / 2) * .4 + ((p + q) / 2) * .6
             off = (right(c.t) if h.along else c.t) * -.9; at = m + off; th = math.atan2(c.t[1], c.t[0]); M = np.eye(4); M[:2, :2] = [[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]; M[:2, 3] = at; K.M = M
             chimney(K, 0, 0, zr - .9 * math.tan(PITCH) - 1., zr + .75); K.M = np.eye(4)
-    return K
+    K.finish(); return grow(K)
 
 
 def raised(job):
@@ -359,4 +363,4 @@ def tints(houses):
     """Each house's plaster, by its tile, and roof tiles unlike its neighbour's."""
     last = None
     for h in houses:
-        last = R.choice([c for c in ROOFS if c != last]); yield h, dict(plaster=STREET[h.tile['colour']], tile=last, cap=last)
+        last = R.choice([c for c in ST.roofs if c != last]); yield h, dict(plaster=STREET[h.tile['colour']], **dict.fromkeys(('tile', 'cap', 'pantile', 'slate', 'slatecap'), last))

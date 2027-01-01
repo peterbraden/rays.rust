@@ -10,7 +10,7 @@ import math
 import numpy as np
 from .quarter import Row, right, turns, unit
 from .rng import R, seed
-from .terrain import FOUNTAIN, LANES, SQUARE, dist_path, in_poly, stream_y
+from .terrain import AT, dist_path, in_poly, stream_y
 
 WIDEST, NARROWEST, ALONE = 7.6, 4.3, 3.3  # plots (m); ALONE: the least beside a corner, as its house has two
 
@@ -36,11 +36,11 @@ class Line:
 
 def lines():
     """The square's sides, clockwise from the Bruecke's mouth, then both sides of each lane."""
-    S = SQUARE[::-1]; out = []
+    S = AT.square[::-1]; out = []
     t = [unit(b - a) for a, b in zip(S, np.roll(S, -1, 0))]; n = [right(q) for q in t]; S = np.array([p - (n[i - 1] + n[i]) / (1 + n[i - 1] @ n[i]) * .3 for i, p in enumerate(S)])
     k = int(np.argmin(np.linalg.norm(S - (-3, 18.5), axis=1))); S = np.roll(S, -k, 0); mouth = S[-1] + (S[0] - S[-1]) * .72; out.append(Line('Square', [mouth, *S, mouth], 6.8, 99))
     for i in (0, 1, 2, 3, 5, 4):
-        l = LANES[i]; off = l.w / 2 + .5
+        l = AT.lanes[i]; off = l.w / 2 + .5
         for sd in (1, -1): out.append(Line(l.name + ('L' if sd > 0 else 'R'), (l.P + l.N * sd * off)[::sd], 6.6 if l.paved else 5.8, 68 if l.paved else 50, l))
     return out
 
@@ -52,13 +52,13 @@ class Streets:
     def clear(s, Q, over=None, against=None, gap=1.):
         """Whether a cell may stand on Q. over: a lane it may span; against: a row it may touch."""
         g = np.linspace(0, 1, 7); x, y = np.array([(Q[0] * (1 - a) + Q[1] * a) * (1 - b) + (Q[3] * (1 - a) + Q[2] * a) * b for a in g for b in g]).T
-        if in_poly(x, y, SQUARE).any() or (abs(y - stream_y(x)) < 11).any(): return False
-        if any(l is not over and dist_path(x, y, l.P).min() < l.w / 2 + .2 for l in LANES): return False
+        if in_poly(x, y, AT.square).any() or (abs(y - stream_y(x)) < 11).any(): return False
+        if any(l is not over and dist_path(x, y, l.P).min() < l.w / 2 + .2 for l in AT.lanes): return False
         return all(apart(Q, b, gap) for b in s.blocks) and all(apart(Q, c, -.15 if r is against else gap) for r in s.rows for c in r.quads())
 
     def runs(s, line):
         """Stretches of the line where a row's depth is clear."""
-        out, a = [], None; near = lambda d: math.hypot(*(line.at(d) - FOUNTAIN)) < line.reach
+        out, a = [], None; near = lambda d: math.hypot(*(line.at(d) - AT.fountain)) < line.reach
         for d in np.arange(.5, line.L - .5, .25):
             ok = near(d) and s.clear(line.strip(d - .5, d + .5))
             if ok and a is None: a = d - .5
@@ -85,7 +85,7 @@ class Streets:
 
     def arch(s, line):
         """Where a house on an arch can carry the line over a narrow lane."""
-        for l in LANES:
+        for l in AT.lanes:
             if l is line.lane or l.w > 4.5: continue
             e = (l.P[:, None] - np.array([line.at(d) for d in np.arange(0, line.L, .25)])[None]); d = float(np.argmin((e ** 2).sum(-1).min(0))) * .25
             if (e ** 2).sum(-1).min() > .2 or abs(l.T[np.argmin((e ** 2).sum(-1).min(1))] @ right(line.way(d))) < .85: continue
@@ -107,14 +107,14 @@ class Streets:
         """Break a stretch into rows."""
         out = []
         while True:
-            k = float(np.interp(math.hypot(*(line.at(a) - FOUNTAIN)), [22, 65], [1, .3])); e = a + R.uniform(24, 46) * k; g = R.uniform(1.4, 2.6) + R.uniform(0, 7) * (1 - k)
+            k = float(np.interp(math.hypot(*(line.at(a) - AT.fountain)), [22, 65], [1, .3])); e = a + R.uniform(24, 46) * k; g = R.uniform(1.4, 2.6) + R.uniform(0, 7) * (1 - k)
             if b - e < 9 + g: return out + [(a, b)]
             out.append((a, e)); a = e + g
 
     def add(s, line, pts, corners, hosts, ends, arches):
         """A row of these stations, less any cell that doesn't fit, breaking it."""
         if len(pts) < 2: return
-        row = Row(f'{line.name}{sum(r.name.startswith(line.name) for r in s.rows)}.', pts, line.depth, corners=corners, hosts=hosts, ends=ends); row.arches = arches; row.tall = line.name == 'Square'; row.far = float(np.linalg.norm(row.F.mean(0) - FOUNTAIN)) / 65
+        row = Row(f'{line.name}{sum(r.name.startswith(line.name) for r in s.rows)}.', pts, line.depth, corners=corners, hosts=hosts, ends=ends); row.arches = arches; row.tall = line.name == 'Square'; row.far = float(np.linalg.norm(row.F.mean(0) - AT.fountain)) / 65
         paved = line.lane is None or line.lane.paved; row.shops = max(0., 2.4 - 2. * row.far) * paved; row.arcade = 2. * row.tall; row.turrets = paved and row.far < .8
         n = len(pts) - 1
         for i, Q in enumerate(row.quads()):

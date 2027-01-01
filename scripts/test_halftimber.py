@@ -1,72 +1,22 @@
-"""Checks of the half-timbered village's meshes (scripts/halftimber):
+"""Checks of what is ours in the half-timbered village (scripts/halftimber): joined houses, collapse and planting.
 
-    uv run --with numpy scripts/test_halftimber.py
+    uv run --with numpy scripts/test_halftimber.py [PART OF A TEST'S NAME ...]
+
+Those of the meshes, the plan and the other regions are in halftimber/tests, run from scripts/:
+
+    python -m halftimber.tests.test_mesh (REGION=zuerich ... for others than franken), .test_settle, .test_lakes, .test_hillside
 """
-import subprocess, sys
-from pathlib import Path
+import sys
 import numpy as np
-from halftimber import collapse, quarter, streets, terrain, village
-from halftimber.mesh import Kit, earclip, area2, frame, volume
+from halftimber import collapse, hillside, lakeside, planting, quarter, streets, terrain, village
+from halftimber.mesh import Kit, frame, volume
+from halftimber.regions import use
+from halftimber.walls import rect, window
 
 CACHE = {}
 def built():
     if not CACHE: CACHE['g'], CACHE['k'], CACHE['p'] = village.build()
     return CACHE['g'], CACHE['k']
-
-def solids():
-    for name, K in built()[1].items():
-        for mat, b in K.b.items():
-            if b.n:
-                V, F, _, _ = b.arrays()
-                for i, (s, n) in enumerate(b.solids): yield f'{name}.{mat}#{i}', V, F[s:s + n]
-
-def test_solids_are_watertight_and_face_outwards():
-    n = 0
-    for name, V, F in solids():
-        E = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]); m = int(V.shape[0]); f = np.sort(E[:, 0] * m + E[:, 1]); r = np.sort(E[:, 1] * m + E[:, 0])
-        assert len(np.unique(f)) == len(f) and np.array_equal(f, r), f'{name}: open or badly wound'
-        assert volume(V, F) > 0, f'{name}: inside out'; n += 1
-    print(f'  {n:,} solids', end=''); assert n > 1000
-
-def test_arrays_are_valid():
-    for name, K in built()[1].items():
-        for mat, b in K.b.items():
-            if b.n:
-                V, F, L, r = b.arrays(); assert np.isfinite(V).all() and np.isfinite(L).all(); assert F.min() >= 0 and F.max() < len(V) and len(L) == len(r) == len(V), (name, mat)
-
-def test_chamfer_removes_only_edges():
-    K = Kit(); K.box('stone', (0, 0, 0), (1, .5, .3)); V, F, _, _ = K.b['stone'].arrays(); v = volume(V, F); assert .97 * .15 < v < .15
-    assert np.allclose(V.min(0), 0) and np.allclose(V.max(0), (1, .5, .3))
-
-def test_earclip_covers_concave_polygon():
-    P = np.array([(0, 0), (4, 0), (4, 3), (2, 1), (0, 3)], float); T = earclip(P); assert np.isclose(sum(area2(P[t]) for t in T), area2(P)) and all(area2(P[t]) > 0 for t in T)
-
-def test_deterministic():
-    # a fresh interpreter each time, as the landscape has its own stream
-    c = 'from halftimber.village import build;import hashlib;print(hashlib.sha256(b"".join(build()[0].bin)).hexdigest())'; runs = [subprocess.Popen([sys.executable, '-c', c], cwd=Path(__file__).parent, stdout=subprocess.PIPE) for _ in range(2)]; a, b = (r.communicate()[0] for r in runs); assert a and a == b
-
-def test_buildings_do_not_overlap():
-    built(); P = CACHE['p'].placed
-    for i, a in enumerate(P):
-        for b in P[i + 1:]: assert not a['box'].hits(b['box'], .3), (a['model'], b['model'], a['loc'], b['loc'])
-    print(f'  {len(P)} buildings', end=''); assert len(P) >= 50
-
-def test_lanes_square_and_stream_are_clear():
-    built()
-    for q in CACHE['p'].placed:
-        if q['model'] == 'Gate': continue
-        x, y = q['box'].pts(n=9).T; assert not terrain.in_poly(x, y, terrain.SQUARE).any(), q['model']; assert (np.abs(y - terrain.stream_y(x)) > 3.5).all(), q['model']
-        if q['model'] != 'Church': assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.LANES), (q['model'], q['loc'])
-
-def test_houses_sit_on_the_ground():
-    built(); T = CACHE['p'].terrain
-    for q in CACHE['p'].placed:
-        x, y = q['box'].pts(n=5).T; d = T.h(x, y) - q['z']; assert d.min() > -1. and d.max() < .9, (q['model'], d.min(), d.max())
-
-def test_door_faces_a_way():
-    built()
-    for q in CACHE['p'].placed:
-        if q.get('street'): f = q['front'] + q['out'] * 1.6; assert terrain.lane_edge(f[:1], f[1:])[0] < 1.2, (q['model'], q['loc'])
 
 def test_trees_stand_clear():
     built(); p = CACHE['p']; T = {k: np.array(v) for k, v in p.plants.items()}; assert set(T) == {'village', 'waterside', 'fruit', 'wood', 'conifer', 'hedge'}
@@ -74,6 +24,17 @@ def test_trees_stand_clear():
     for k, P in T.items():
         x, y, h = P.T; assert (h > 3).all() and (h < 16).all() and (terrain.lane_edge(x, y) > .8).all() and (np.abs(y - terrain.stream_y(x)) > 4).all(), k
         assert all((q['box'].dist(x, y) > .3).all() for q in p.placed), k
+
+def test_trees_elsewhere_stand_clear():
+    for build in (lakeside.build, hillside.build):
+        _, _, p = build(setting=False); assert {'olive', 'cypress', 'village', 'wood'} <= set(p.plants)
+        for k, P in p.plants.items(): x, y, h = np.array(P).T; assert (h > 3).all() and (h < 17).all() and all((q['box'].dist(x, y) > 2).all() for q in p.placed), k
+    use('zuerich'); g = np.random.default_rng(1).uniform(-180, 180, (2, 4000)); k, m, b = terrain.turf(*g, np.full(4000, 99.)); assert all((q >= 0).all() and (q <= 1).all() for q in (k, m, b)); use('franken')
+
+def test_window_boxes_are_planted():
+    for M in (np.eye(4), np.array([[0, -1, 0, 5], [1, 0, 0, 3], [0, 0, 1, 2], [0, 0, 0, 1.]])):  # in front of the wall, whichever way it faces
+        K = Kit(); K.M = M; F = frame((0, 0, 0), (1, 0, 0), (0, -1, 0)); K.wall('plaster', F, rect(0, 0, 3, 3), .3); window(K, F, 1, 1, 2, 2, box=True); K.finish(); planting.grow(K); V = np.concatenate([K.b[k].arrays()[0] for k in ('leaf', 'flower')]); V = (V - M[:3, 3]) @ M[:3, :3]
+        assert len(V) > 600 and (V[:, 1] < .15).all() and V[:, 1].mean() < -.15 and abs(V[:, 0].mean() - 1.5) < .1 and V[:, 2].min() > .3 and V[:, 2].max() < 1.7, V.mean(0)
 
 def test_collapse_keeps_every_link_and_backs_out():
     # colouring a ring of five with three colours needs choices undone; with two it cannot be done
@@ -102,10 +63,10 @@ def test_quarter_leaves_the_ways_clear():
     for h in H:
         for c in h.cells:
             (a, b), (p, q) = c.front(), c.back(); P = np.array([(a * (1 - s) + b * s) * (1 - r) + (p * (1 - s) + q * s) * r for s in t for r in t]); x, y = P.T
-            assert not terrain.in_poly(x, y, terrain.SQUARE).any(), h.name
-            if not h.arch: assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.LANES), h.name; continue
+            assert not terrain.in_poly(x, y, terrain.AT.square).any(), h.name
+            if not h.arch: assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.AT.lanes), h.name; continue
             # nothing of the arch house in the lane's middle 3.6 m, up to a loaded cart's height
-            K = quarter.raise_house(h, h.beside, np.random.default_rng(0)); V = np.concatenate([B.arrays()[0] for B in K.b.values() if B.n]); low = V[V[:, 2] < h.z + 2.6]; assert terrain.dist_path(low[:, 0], low[:, 1], terrain.LANES[3].P).min() > 1.8
+            K = quarter.raise_house(h, h.beside, np.random.default_rng(0)); V = np.concatenate([B.arrays()[0] for B in K.b.values() if B.n]); low = V[V[:, 2] < h.z + 2.6]; assert terrain.dist_path(low[:, 0], low[:, 1], terrain.AT.lanes[3].P).min() > 1.8
 
 def test_quarters_solids_are_watertight():
     T = terrain.Terrain(); n = 0
@@ -118,6 +79,7 @@ def test_quarters_solids_are_watertight():
     print(f'  {n:,} solids', end='')
 
 def landmarks():
+    use('franken')
     P = village.Planner({n: make() for n, make in dict(Gate=village.gate_tower, Church=village.church, TownHall=village.town_hall, Mill=village.mill).items()}); village.landmarks(P); return P.boxes
 
 def test_streets_stand_clear_and_join():
@@ -126,8 +88,8 @@ def test_streets_stand_clear_and_join():
         rs = streets.rows(B, sd); H = quarter.plan(T, sd, rs); cells = [(r, i, Q) for r in rs for i, Q in enumerate(r.quads())]; seen.add(len(cells)); assert len(H) > 40 and sum(len(r.hosts) for r in rs) >= 2 and sum(len(r.arches) for r in rs) == 1, sd
         for k, (r, i, Q) in enumerate(cells):
             x, y = np.array([(Q[0] * (1 - a) + Q[1] * a) * (1 - b) + (Q[3] * (1 - a) + Q[2] * a) * b for a in g for b in g]).T; at = (sd, r.name, i); lane = r.arches.get(i)
-            assert not terrain.in_poly(x, y, terrain.SQUARE).any() and (np.abs(y - terrain.stream_y(x)) > 10).all(), at
-            assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.LANES if l is not lane), at
+            assert not terrain.in_poly(x, y, terrain.AT.square).any() and (np.abs(y - terrain.stream_y(x)) > 10).all(), at
+            assert all(terrain.dist_path(x, y, l.P).min() > l.w / 2 for l in terrain.AT.lanes if l is not lane), at
             for b in B: assert streets.apart(Q, b.pts()[[0, 1, 3, 2]], .5), at
             for q, j, P in cells[k + 1:]:
                 if q is not r: assert streets.apart(Q, P, -.16 if r.hosts or q.hosts else .5), (at, q.name, j)

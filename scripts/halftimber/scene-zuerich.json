@@ -1,0 +1,133 @@
+{
+ "sun": {
+  "elevation": 31,
+  "azimuth": 138,
+  "strength": 5.3,
+  "color": [
+   1,
+   0.76,
+   0.5
+  ],
+  "angle": 1.0
+ },
+ "sky": {
+  "strength": 0.25,
+  "cloud_color": [
+   6.2,
+   5.5,
+   4.9
+  ],
+  "cloud_cover": [
+   0.47,
+   0.8
+  ]
+ },
+ "haze": {
+  "color": [
+   0.56,
+   0.61,
+   0.68
+  ],
+  "strength": 0.75,
+  "start": 170,
+  "end": 800,
+  "max": 0.6
+ },
+ "look": "AgX - Medium High Contrast",
+ "cameras": {
+  "panorama": {
+   "position": [
+    -50,
+    -104,
+    16
+   ],
+   "target": [
+    -12,
+    30,
+    11.5
+   ],
+   "lens": 34
+  },
+  "square": {
+   "position": [
+    13.6,
+    13.2,
+    5.5
+   ],
+   "target": [
+    -5.5,
+    20,
+    8.8
+   ],
+   "lens": 21,
+   "far": 75
+  },
+  "church": {
+   "position": [
+    1.5,
+    54.5,
+    10.25
+   ],
+   "target": [
+    -28,
+    49,
+    19.3
+   ],
+   "lens": 24
+  },
+  "sennegasse": {
+   "position": [
+    -67.65,
+    9.24,
+    4.92
+   ],
+   "target": [
+    -33.76,
+    5.76,
+    5.88
+   ],
+   "lens": 25,
+   "far": 70
+  },
+  "hinterdorf": {
+   "position": [
+    56.04,
+    35.34,
+    7.12
+   ],
+   "target": [
+    27.02,
+    33.76,
+    8.84
+   ],
+   "lens": 25
+  },
+  "gable": {
+   "position": [
+    8.5,
+    16.5,
+    8.0
+   ],
+   "target": [
+    7.2,
+    29,
+    11.5
+   ],
+   "lens": 45,
+   "far": 70
+  },
+  "hall": {
+   "position": [
+    -3.2,
+    14.9,
+    6.2
+   ],
+   "target": [
+    -9.6,
+    17.6,
+    8.4
+   ],
+   "lens": 35
+  }
+ }
+}

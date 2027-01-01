@@ -1,0 +1,143 @@
+{
+ "sun": {
+  "elevation": 36,
+  "azimuth": 215,
+  "strength": 4.6,
+  "color": [
+   1,
+   0.86,
+   0.68
+  ],
+  "angle": 1.0
+ },
+ "sky": {
+  "strength": 0.25,
+  "cloud_color": [
+   6.2,
+   5.5,
+   4.9
+  ],
+  "cloud_cover": [
+   0.47,
+   0.8
+  ]
+ },
+ "haze": {
+  "color": [
+   0.56,
+   0.61,
+   0.68
+  ],
+  "strength": 0.75,
+  "start": 60,
+  "end": 1300,
+  "max": 0.72
+ },
+ "look": "AgX - Medium High Contrast",
+ "cameras": {
+  "lakefront": {
+   "position": [
+    -16,
+    -58,
+    4.5
+   ],
+   "target": [
+    -3,
+    6,
+    10
+   ],
+   "lens": 29
+  },
+  "quay": {
+   "position": [
+    -34,
+    -7.2,
+    1.75
+   ],
+   "target": [
+    -12,
+    0.5,
+    5.2
+   ],
+   "lens": 21
+  },
+  "palazzo": {
+   "position": [
+    -3,
+    -21,
+    3.2
+   ],
+   "target": [
+    -1.5,
+    0,
+    8.6
+   ],
+   "lens": 23
+  },
+  "villa": {
+   "position": [
+    39,
+    -19,
+    2.6
+   ],
+   "target": [
+    54.5,
+    9,
+    8.6
+   ],
+   "lens": 25
+  },
+  "church": {
+   "position": [
+    -41,
+    11.5,
+    11.2
+   ],
+   "target": [
+    -24.5,
+    34,
+    17.5
+   ],
+   "lens": 22
+  },
+  "ballatoio": {
+   "position": [
+    -11,
+    17,
+    10.8
+   ],
+   "target": [
+    -3.3,
+    29,
+    13.1
+   ],
+   "lens": 25
+  },
+  "portico": {
+   "position": [
+    -28.6,
+    0.9,
+    1.7
+   ],
+   "target": [
+    -8,
+    2.4,
+    2.2
+   ],
+   "lens": 20
+  },
+  "balcony": {
+   "position": [
+    -18.2,
+    -7.5,
+    1.9
+   ],
+   "target": [
+    -24,
+    1,
+    6.5
+   ],
+   "lens": 34
+  }
+ }
+}

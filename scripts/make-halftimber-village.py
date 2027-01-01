@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Build a half-timbered village and write it as a scene for each of its views.
 
-    uv run --with numpy --with pillow scripts/make-halftimber-village.py OUT [--views lane ...] [--quarter [SEED] | --joined [SEED]]
+    uv run --with numpy --with pillow scripts/make-halftimber-village.py OUT [--region franken] [--views lane ...] [--quarter [SEED] | --joined [SEED]]
 
-`halftimber/` generates the buildings, paving, water, ground and village life (its
-`scene.json` has the sun and the cameras); this writes OUT/meshes/*.ply, the ground's colours and
+`halftimber/` generates the buildings, paving, water, ground and village life, in the manner of a
+--region: half-timbered towns of `franken`, `schwaben`, `hessen`, `niedersachsen` and `mittelrhein`,
+the vineyard village of `zuerich`, and two by the southern lakes, `ticino` on its quay and `collina`
+on climbing lanes (`scene-<region>.json`, or `scene.json`, has the sun and the cameras). This writes OUT/meshes/*.ply, the ground's colours and
 masks as images, and OUT/<view>.json. Everything written is built from the code here, so none of
 it is kept in the repository.
 
@@ -16,9 +18,9 @@ the colour, weathered by its overlays (grime, moss, lichen, rain streaks). Coord
 each beam and stone (`_LOC`) go with the meshes as pattern coordinates, so grain runs along every
 beam and no two stones are cut from the same rock.
 
-What grows is the renderer's own: the generator says only where trees stand and how tall
-(`Planner.plants`), which are `forest`s of its species at those `places`, and how thickly grass
-grows (`terrain.turf`), masks which its `grass` follows.
+What grows is the renderer's own (but for the flowers in window boxes and garden beds): `planting.py`
+says only where trees stand and how tall, which are `forest`s of its species at those `places`, and
+how thickly grass grows, masks which its `grass` follows.
 
 With --quarter, joined houses chosen by wave function collapse (`halftimber/quarter.py`) stand at the
 square's corner, and the views are of them. With --joined the whole village is of such houses, in rows
@@ -31,12 +33,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from halftimber.terrain import turf
-from halftimber.village import build
+from halftimber import hillside, lakeside, planting, settle, village, walls
+from halftimber.regions import REGIONS
 
+BUILD = {**dict.fromkeys(REGIONS, village.build), 'ticino': lakeside.build, 'collina': hillside.build}
 # How many colours to split each shader's meshes into.
-SPLITS = {'wood': 4, 'masonry': 6, 'tile': 6, 'foliage': 3}
-FEW = {'straw': 3, 'leaf': 3, 'flower': 4}
+SPLITS = {'wood': 4, 'paint': 2, 'masonry': 6, 'tile': 6, 'foliage': 3}
+FEW = {'flower': 4, 'persiana': 3}
 AFAR = 38.  # metres at which a building is plain
 # Views mostly in shade, exposed for it (times --exposure).
 EXPOSURE = {'lane': 2., 'market': 1.4, 'church': 1.6, 'corner': 1.4, 'arch': 1.6, 'street': 1.9}
@@ -122,64 +125,81 @@ def over(name, base, **k):
 def material(name, p, colour, tint):
     """What a material of the file is here: its name and parameters, a group's colour and its
     instance's tint."""
-    kind, c = p['shader'], np.asarray(colour, float)
+    kind, c = p['shader'], np.asarray(colour, float) * (tint if tint is not None else (1, 1, 1))
     if kind == 'wood':
         if name == 'bark':
             return library('oak_bark', c)
-        # Weathered towards grey as the file's; its grain drawn as coarse as hewn oak's.
-        c = 1.2 * mix(c, np.array((.2, .17, .14)) * c.mean() / .17, p['grey'])
-        return library('weathered_oak', c, scale=3 if name == 'timber' else 1.5)
+        # The grain drawn as coarse as hewn oak's.
+        return library('weathered_oak', c, scale=3 if name.startswith('timber') else 1.5)
+    if kind == 'paint':  # brushed along the grain, which shows through
+        grain = fractal(.03, 41, .001, stretch=[1, 14, 1])
+        return dict(type='plastic', albedo=patterned(grain, [(-.6, rgb(c, .84)), (.3, rgb(c, 1.06))]), roughness=.35,
+                    normal=relief(fractal(.03, 41, .001, stretch=[1, 14, 1], amplitude=.0005)))
     if kind == 'plaster':
-        t = np.asarray(tint if tint is not None else p['light'], float)
-        streaked = over('rain_streaks', library('plaster', t, scale=2), amount=.3, color=rgb(mix(t, (.34, .27, .18), .8)), scale=3)
-        return over('grime', streaked, amount=.45, color=rgb(mix(t, (.2, .16, .11), .8)), reach=.25)
-    if kind == 'masonry' and name in ('stone', 'sand', 'cobble', 'mortar', 'brick'):
+        if name == 'lime':
+            return library('plaster', c, scale=2)
+        moulded = name == 'stucco'
+        streaked = over('rain_streaks', library('plaster', c, scale=2), amount=.15 if moulded else .3, color=rgb(mix(c, (.34, .27, .18), .8)), scale=3)
+        return over('grime', streaked, amount=.45, color=rgb(mix(c, (.2, .16, .11), .8)), reach=.12 if moulded else .25)
+    if kind == 'masonry':
         if name == 'mortar':
             return library('concrete', c)
-        if name == 'brick':
+        if name in ('brick', 'brickwork'):
             return over('grime', library('terracotta', c), amount=.5, reach=.05)
-        if name == 'cobble':
+        if name in ('cobble', 'paving'):
             return library('weathered_grey_rock', c, scale=.6)
-        if name == 'sand':
+        if name in ('sand', 'granite', 'carvedstone', 'turned'):
             return over('grime', library('limestone', c, roughness=.6, scale=2), amount=.5)
-        return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.12, scale=1.5), amount=.45)
-    if kind == 'masonry':
-        s = 1 / p['scale']
-        return dict(type='lambertian', albedo=patterned(fractal(s, 31, s / 64), [(-.45, rgb(c, .6)), (.45, rgb(c, 1.1))]))
+        if name == 'majolica':
+            return dict(type='plastic', albedo=rgb(c), roughness=.12)
+        if name == 'schist':
+            return over('lichen', library('weathered_grey_rock', c), amount=.1, scale=1.5)
+        assert name in ('stone', 'gneiss'), name
+        return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.12, scale=1.5), amount=.45 if name == 'stone' else .2)
     if kind == 'tile':
-        c = c * (tint if tint is not None else (1, 1, 1))
         if name.startswith('slate'):
             return over('lichen', library('slate', c), amount=.12)
+        if name == 'piode':
+            return over('moss', over('lichen', library('weathered_grey_rock', c), amount=.25, scale=2), amount=.2, scale=2)
         # Fired unevenly, then grown over in patches metres across.
         aged = over('lichen', library('terracotta', c), amount=.07, scale=3, color=[.25, .24, .17], rim=[.31, .3, .23])
-        return over('moss', aged, amount=.35 * p['moss_amount'] / .8, scale=2)
+        return over('moss', aged, amount=.35 * p['moss'] / .8, scale=2)
     if kind == 'foliage':
-        t = p['translucency']
+        t = p.get('translucency', .1)
         return dict(type='leaf', reflectance=rgb(c, 1 - t), transmittance=rgb(c, t), roughness=p['rough'])
-    if kind == 'glass':
-        if 'emission' in p:
-            return {'type': 'diffuse-light', 'color': list(p['emission']), 'intensity': p['emission_strength'], 'two_sided': True}
-        return dict(type='plastic', albedo=[.025, .028, .028], roughness=p['rough'], normal=relief(fractal(.2, 51, .05, amplitude=.0008)))
+    if kind == 'glow':
+        return {'type': 'diffuse-light', 'color': list(p['emission']), 'intensity': 2.2, 'two_sided': True}
+    if kind == 'glass':  # of a window with a room behind it
+        return dict(type='thin_dielectric', refractive_index=1.5)
     if kind == 'water':
-        return dict(type='plastic', albedo=rgb(p['color']), refractive_index=1.33, roughness=.02,
-                    normal=relief(fractal(.9, 61, .06, stretch=[1, 1, .45], amplitude=.008), fractal(.14, 62, .03, amplitude=.0008)))
+        lake = name == 'lake'  # whose waves are in its mesh
+        return dict(type='plastic', albedo=rgb(c), refractive_index=1.33, roughness=.02,
+                    normal=relief(*[] if lake else [fractal(.9, 61, .06, stretch=[1, 1, .45], amplitude=.008)], fractal(.3 if lake else .14, 62, .03, amplitude=.0015 if lake else .0008)))
     assert kind == 'plain', kind
+    if name == 'leaded':  # a window with nothing behind it, its panes uneven
+        return dict(type='plastic', albedo=rgb(c), roughness=p['rough'], normal=relief(fractal(.2, 51, .05, amplitude=.0008)))
     if p['metal'] > .5:
-        return dict(type='metal', reflective=rgb(p['color']), roughness=p['rough'])
-    return dict(type='lambertian', albedo=rgb(p['color'])) if p['rough'] > .6 else dict(type='plastic', albedo=rgb(p['color']), roughness=p['rough'])
+        return dict(type='metal', reflective=rgb(c), roughness=p['rough'])
+    return dict(type='lambertian', albedo=rgb(c)) if p['rough'] > .6 else dict(type='plastic', albedo=rgb(c), roughness=p['rough'])
 
 
 # ---------- the ground ----------
-def ground(out, P, N, C, F, size=4096, half=(100., 620.)):
+def ground(out, P, N, C, F, colour=None, size=4096, near=100.):
     """The ground as a mesh with texture coordinates, its vertex colours as images: one of all of
-    it, and one finer of the village. The vertices are a grid, so the colours are resampled on it."""
-    xs, zs = np.unique(P[:, 0]), np.unique(P[:, 2])
-    assert len(xs) * len(zs) == len(P), 'the ground is not a grid'
-    grid = np.zeros((len(zs), len(xs), 3))
-    grid[np.searchsorted(zs, P[:, 2]), np.searchsorted(xs, P[:, 0])] = C
+    it, and one finer of the village. They are `colour` of x and y if given; else the vertices are a
+    grid, and the colours are resampled on it."""
+    half = near, float(np.abs(P[:, [0, 2]]).max())
     at = (np.arange(size) + .5) / size * 2 - 1
+    if colour is None:
+        xs, zs = np.unique(P[:, 0]), np.unique(P[:, 2])
+        assert len(xs) * len(zs) == len(P), 'the ground is not a grid'
+        grid = np.zeros((len(zs), len(xs), 3))
+        grid[np.searchsorted(zs, P[:, 2]), np.searchsorted(xs, P[:, 0])] = C
 
     def resample(h):
+        if colour is not None:
+            return colour(*np.meshgrid(at * h, -at * h))
+
         def weights(axis):
             q = at * h
             i = np.clip(np.searchsorted(axis, q) - 1, 0, len(axis) - 2)
@@ -275,7 +295,8 @@ LEAVES = {
     'BIRCH': leaf([.1, .17, .04], [.5, .36, .05]), 'ALDER': leaf([.06, .12, .035], [.2, .19, .05]),
     'WILLOW': leaf([.11, .16, .06], [.4, .36, .1]), 'FRUIT': leaf([.09, .15, .045], [.4, .26, .06]),
     'HAZEL': leaf([.08, .15, .035], [.42, .33, .08]), 'HAWTHORN': leaf([.06, .125, .03], [.4, .16, .05]),
-    'SPRUCE': NEEDLE([.035, .075, .035]), 'SPRUCE_2': NEEDLE([.045, .09, .035]),
+    'OLIVE': leaf([.13, .15, .09]), 'VINE': leaf([.09, .16, .035], [.45, .3, .06]),
+    'CYPRESS': NEEDLE([.04, .075, .035]), 'SPRUCE': NEEDLE([.035, .075, .035]), 'SPRUCE_2': NEEDLE([.045, .09, .035]),
     'PINE': NEEDLE([.065, .11, .05]), 'LARCH': dict(NEEDLE([.1, .15, .05]), autumn=dict(reflectance=[.45, .3, .06], transmittance=[.3, .2, .03])),
 }
 BARKS = {'OAK_BARK': BARK('oak_bark'), 'BEECH_BARK': BARK('beech_bark'), 'BIRCH_BARK': BARK('birch_bark'), 'PINE_BARK': BARK('pine_bark'),
@@ -286,12 +307,15 @@ TREES = {
     'village': [('english-oak', 20, 3, 'OAK_BARK', ['OAK', 'OAK_2']), ('european-beech', 28, 2, 'BEECH_BARK', ['BEECH', 'BEECH_2']), ('sugar-maple', 22, 2, 'OAK_BARK', ['MAPLE'])],
     'waterside': [('grey-alder', 12, 3, 'BEECH_BARK', ['ALDER']), ('weeping-willow', 15, 2, 'OAK_BARK', ['WILLOW']), ('silver-birch', 18, 2, 'BIRCH_BARK', ['BIRCH'])],
     'fruit': [('hawthorn', 5, 1, 'OAK_BARK', ['FRUIT'])],
+    'olive': [('olive', 7, 1, 'OAK_BARK', ['OLIVE'])],
+    'cypress': [('italian-cypress', 15, 1, 'OAK_BARK', ['CYPRESS'])],
+    'vine': [('hazel', 4.5, 1, 'FAR_BARK', ['VINE'])],
     'conifer': [('norway-spruce', 25, 6, 'FAR_BARK', ['SPRUCE', 'SPRUCE_2']), ('scots-pine', 20, 2, 'FAR_BARK', ['PINE']), ('european-larch', 28, 1, 'FAR_BARK', ['LARCH'])],
     'wood': [('european-beech', 28, 4, 'FAR_BARK', ['BEECH', 'BEECH_2']), ('english-oak', 20, 2, 'FAR_BARK', ['OAK', 'OAK_2']), ('silver-birch', 18, 1, 'FAR_PALE_BARK', ['BIRCH'])],
     'hedge': [('hawthorn', 5, 3, 'FAR_BARK', ['HAWTHORN']), ('hazel', 4.5, 3, 'FAR_BARK', ['HAZEL']), ('english-oak', 20, 1, 'FAR_BARK', ['OAK', 'OAK_2'])],
 }
 # How far through autumn: the village's trees green, the hills' just turning.
-AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
+AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'olive': (0, 0), 'cypress': (0, 0), 'vine': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
 # Leaves a twig on the trees seen close to, in full summer crowns (each species' own is 30 to 45).
 FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birch': 50, 'grey-alder': 55}
 GROUND = ['village-ground', 'hills-ground']
@@ -311,7 +335,7 @@ def trees(plants, cache, view):
         mix = TREES[kind]
         share = np.array([s[2] for s in mix], float)
         of = rng.choice(len(mix), len(at), p=share / share.sum())
-        near = kind in ('village', 'waterside', 'fruit')
+        near = kind in ('village', 'waterside', 'fruit', 'olive', 'cypress')
         made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
                          autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
                          places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
@@ -319,16 +343,16 @@ def trees(plants, cache, view):
     return made
 
 
-def masks(out, boxes, half=125., size=1250):
-    """`terrain.turf` as images over the village: the node that reads each."""
+def masks(out, region, plan, half=125., size=1250):
+    """`planting.turf` as images over the village: the node that reads each."""
     at = (np.arange(size) + .5) / size * 2 * half - half
     x, z = (q.ravel() for q in np.meshgrid(at, at))
     y = -z
     houses = np.full(len(x), 99.)
-    for b in boxes:
+    for b in [q['box'] for q in plan.placed] + getattr(plan, 'joined', []):
         houses = np.minimum(houses, b.dist(x, y))
     nodes = {}
-    for name, v in zip(('kept', 'meadow', 'bank'), turf(x, y, houses)):
+    for name, v in zip(('kept', 'meadow', 'bank'), planting.turf(region, plan, x, y, houses)):
         path = out / f'grass-{name}.png'
         Image.fromarray((np.clip(v, 0, 1).reshape(size, size) * 255 + .5).astype('u1')).save(path)
         nodes[name] = dict(node='image', src=str(path), min=[-half, -half], max=[half, half])
@@ -355,7 +379,10 @@ def grass(mask):
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('out', type=Path)
-    a.add_argument('--views', nargs='*', help='of scene.json\'s cameras; all by default')
+    a.add_argument('--region', choices=BUILD, default='franken')
+    a.add_argument('--views', nargs='*', help='of the region\'s cameras; all by default')
+    a.add_argument('--age', type=float, default=1., help='how far the old houses have settled and leant; 0 for upright ones')
+    a.add_argument('--lit', type=float, default=0., help='how many of the windows are lit, 0 to 1')
     a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
     a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane')
     a.add_argument('--afar', type=float, default=AFAR, help='metres from the camera at which a joined village\'s buildings are plain; less takes less memory')
@@ -363,9 +390,13 @@ def main():
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
-    model, kits, plan = build(quarter=a.quarter, joined=a.joined)
+    settle.AGE[0], walls.LIT[0] = a.age, a.lit
+    if a.region in ('ticino', 'collina') and not a.quarter is a.joined is None:
+        raise SystemExit(f'no joined houses in {a.region}')
+    model, kits, plan = BUILD[a.region](a.region, **{k: v for k, v in dict(quarter=a.quarter, joined=a.joined).items() if v is not None})
     doc, blob = model.j, memoryview(b''.join(model.bin))
-    cfg = json.loads((Path(__file__).parent / 'halftimber' / 'scene.json').read_text())
+    here = Path(__file__).parent / 'halftimber'
+    joining, cfg = (json.loads(f.read_text()) for f in (here / 'scene.json', here / f'scene-{a.region}.json' if (here / f'scene-{a.region}.json').exists() else here / 'scene.json'))
     prim = [m['primitives'][0] for m in doc['meshes']]
     params = [doc['materials'][p['material']] for p in prim]
     found = places(doc)
@@ -387,10 +418,10 @@ def main():
         C = accessor(doc, blob, at['COLOR_0'])[:, :3]
         # Coordinates local to each piece, along the grain first; the library's woods run up y.
         L = accessor(doc, blob, at['_LOC']) if '_LOC' in at else None
-        if L is not None and shader == 'wood':
+        if L is not None and shader in ('wood', 'paint'):
             L = np.stack([-L[:, 1], L[:, 0], L[:, 2]], 1)
         if shader == 'ground':
-            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F)):
+            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F, getattr(plan, 'colour', None))):
                 geometries[name] = dict(type='smoothmesh', src=src)
                 objects.append(dict(type='smoothmesh', src=src, material=named(definition, 'ground')))
             continue
@@ -408,7 +439,7 @@ def main():
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
     # The grass, which each view has about its own camera; the trees are each view's.
-    lawn = grass(masks(a.out, [q['box'] for q in plan.placed] + plan.joined))
+    lawn = grass(masks(a.out, a.region, plan))
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
@@ -416,12 +447,13 @@ def main():
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
     objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
     yup = lambda v: [v[0], v[2], -v[1]]
-    cameras = cfg['quarter'] if a.quarter is not None else {**cfg['cameras'], **cfg['quarter'], **cfg['joined']} if a.joined is not None else cfg['cameras']
+    cameras = joining['quarter'] if a.quarter is not None else {**cfg['cameras'], **joining['quarter'], **joining['joined']} if a.joined is not None else cfg['cameras']
     views = {k: c for k, c in cameras.items() if not a.views or k in a.views}
     for name, c in views.items():
         seen = []
         for o in objects:  # each building fine or plain, by how far off it stands
             o = dict(o); of = o.pop('_of', ''); base = of.rstrip('~')
+            if of.startswith(tuple(c.get('hide', ()))): continue  # what its author leaves out of the view
             if base + '~' in kits:
                 far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > a.afar  # 8 m: about its eaves
                 o['places'] = [p for p in o['places'] if far(p) == (of != base)]

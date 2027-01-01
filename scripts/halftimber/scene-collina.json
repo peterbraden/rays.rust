@@ -1,0 +1,226 @@
+{
+ "sun": {
+  "elevation": 38,
+  "azimuth": 222,
+  "strength": 4.6,
+  "color": [
+   1,
+   0.86,
+   0.68
+  ],
+  "angle": 1.0
+ },
+ "sky": {
+  "strength": 0.36,
+  "cloud_color": [
+   6.2,
+   5.5,
+   4.9
+  ],
+  "cloud_cover": [
+   0.47,
+   0.8
+  ]
+ },
+ "haze": {
+  "color": [
+   0.56,
+   0.61,
+   0.68
+  ],
+  "strength": 0.75,
+  "start": 150,
+  "end": 1500,
+  "max": 0.72
+ },
+ "look": "AgX - Medium High Contrast",
+ "cameras": {
+  "hotel": {
+   "position": [
+    33.02,
+    -34.09,
+    5.0
+   ],
+   "target": [
+    67.52,
+    -8.5,
+    13.5
+   ],
+   "lens": 25,
+   "hide": [
+    "Colle",
+    "Passage",
+    "Scalinata",
+    "Romanica"
+   ]
+  },
+  "liberty": {
+   "position": [
+    83.67,
+    -52.51,
+    3.0
+   ],
+   "target": [
+    98.36,
+    -38.93,
+    8.2
+   ],
+   "lens": 24,
+   "hide": [
+    "Colle",
+    "Passage",
+    "Scalinata",
+    "Romanica"
+   ]
+  },
+  "village": {
+   "position": [
+    -22.0,
+    -78.0,
+    15.0
+   ],
+   "target": [
+    -13.0,
+    20.0,
+    14.5
+   ],
+   "lens": 27,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ]
+  },
+  "above": {
+   "position": [
+    -74.0,
+    -30.0,
+    44.0
+   ],
+   "target": [
+    -6.0,
+    22.0,
+    10.0
+   ],
+   "lens": 27,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ]
+  },
+  "plan": {
+   "position": [
+    -14.0,
+    -50.0,
+    130.0
+   ],
+   "target": [
+    -11.0,
+    24.0,
+    8.0
+   ],
+   "lens": 38,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ]
+  },
+  "lane1": {
+   "position": [
+    -11.72,
+    10.37,
+    7.43
+   ],
+   "target": [
+    -33.38,
+    8.74,
+    9.39
+   ],
+   "lens": 21,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ],
+   "far": 38
+  },
+  "lane2": {
+   "position": [
+    19.83,
+    24.02,
+    11.93
+   ],
+   "target": [
+    -5.96,
+    25.17,
+    13.58
+   ],
+   "lens": 21,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ],
+   "far": 38
+  },
+  "lane3": {
+   "position": [
+    -17.66,
+    34.58,
+    19.11
+   ],
+   "target": [
+    -43.28,
+    31.84,
+    20.84
+   ],
+   "lens": 21,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ],
+   "far": 38
+  },
+  "scalinata": {
+   "position": [
+    -21.61,
+    33.75,
+    19.16
+   ],
+   "target": [
+    -16.44,
+    45.04,
+    22.46
+   ],
+   "lens": 17,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ],
+   "far": 60
+  },
+  "stair": {
+   "position": [
+    13.63,
+    24.51,
+    11.95
+   ],
+   "target": [
+    15.43,
+    34.38,
+    15.75
+   ],
+   "lens": 19,
+   "hide": [
+    "GrandHotel",
+    "CasaBovindo",
+    "VillaLiberty"
+   ],
+   "far": 45
+  }
+ }
+}

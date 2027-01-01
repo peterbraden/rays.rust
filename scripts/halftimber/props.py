@@ -4,7 +4,7 @@ import numpy as np
 from .buildings import ball
 from .mesh import Kit, Z, frame
 from .rng import N, R
-from .terrain import BRIDGE, FOUNTAIN, LANES, SQUARE, WATER, in_poly, stream_y
+from .terrain import AT, WATER, in_poly, stream_y
 from .walls import leaves, stones
 
 
@@ -26,15 +26,15 @@ def setts(K, C, T, hw, hl, z):
 def paving(z, w=.215, l=.19):
     """Rows across the paved lanes; rings around the fountain on the square."""
     K = Kit(); done = []
-    for lane in [q for q in LANES if q.paved]:
+    for lane in [q for q in AT.lanes if q.paved]:
         d = np.arange(0, lane.L, l); d = d[(lane.at(d)[0][:, 1] > -100) & (lane.at(d)[0][:, 1] < 130)]; P, T, Q = lane.at(d); n = int(lane.w / w); C, D = [], []
         for i in range(n + 1): t = -lane.w / 2 + (i + .5 * (np.arange(len(d)) % 2)) * w; C.append(P + Q * t[:, None]); D.append(T)
-        C, D = np.concatenate(C), np.concatenate(D); ok = ~in_poly(*C.T, SQUARE) & ~((np.abs(C[:, 1] - BRIDGE[1]) < 10.2) & (np.abs(C[:, 0] - BRIDGE[0]) > 2.28))
+        C, D = np.concatenate(C), np.concatenate(D); ok = ~in_poly(*C.T, AT.square) & ~((np.abs(C[:, 1] - AT.bridge[1]) < 10.2) & (np.abs(C[:, 0] - AT.bridge[0]) > 2.28))
         for o in done: ok &= np.sqrt(np.min([((C - q) ** 2).sum(1) for q in o.P[::2]], 0)) > o.w / 2
         C, D = C[ok], D[ok]; m = len(C); setts(K, C + N.normal(0, .011, C.shape), D, N.uniform(.42, .5, m) * w, N.uniform(.42, .5, m) * l, z); done.append(lane)
     C, D = [], []
-    for r in np.arange(1.9, 30, l): n = int(2 * np.pi * r / w); a = (np.arange(n) + R.random()) * 2 * np.pi / n; C.append(np.stack([FOUNTAIN[0] + r * np.cos(a), FOUNTAIN[1] + r * np.sin(a)], 1)); D.append(np.stack([np.cos(a), np.sin(a)], 1))
-    C, D = np.concatenate(C), np.concatenate(D); ok = in_poly(*C.T, SQUARE); C, D = C[ok], D[ok]; m = len(C); setts(K, C + N.normal(0, .011, C.shape), D, N.uniform(.42, .5, m) * w, N.uniform(.42, .5, m) * l, z); return K
+    for r in np.arange(1.9, 30, l): n = int(2 * np.pi * r / w); a = (np.arange(n) + R.random()) * 2 * np.pi / n; C.append(np.stack([AT.fountain[0] + r * np.cos(a), AT.fountain[1] + r * np.sin(a)], 1)); D.append(np.stack([np.cos(a), np.sin(a)], 1))
+    C, D = np.concatenate(C), np.concatenate(D); ok = in_poly(*C.T, AT.square); C, D = C[ok], D[ok]; m = len(C); setts(K, C + N.normal(0, .011, C.shape), D, N.uniform(.42, .5, m) * w, N.uniform(.42, .5, m) * l, z); return K
 
 
 def stream():
@@ -75,7 +75,7 @@ def barrel(K, x=0, y=0, r=.32, h=.86):
 
 
 def flower_tub(K, x=0, y=0):
-    G = lambda a, b, d: np.array([x + a, y + b, d]); K.prism('wood', [(.3 * math.cos(a), .3 * math.sin(a)) for a in np.linspace(0, 6.283, 14, endpoint=False)], -.1, .42, G); n = 320; P = N.normal(0, 1, (n, 3)) * [.17, .17, .1] + [x, y, .55]; f = N.random(n) < .4; leaves(K, 'leaf', P[~f], .055); leaves(K, 'flower', P[f] + [0, 0, .06], .045)
+    G = lambda a, b, d: np.array([x + a, y + b, d]); K.prism('wood', [(.3 * math.cos(a), .3 * math.sin(a)) for a in np.linspace(0, 6.283, 14, endpoint=False)], -.1, .42, G); K.prism('soil', [(.26 * math.cos(a), .26 * math.sin(a)) for a in np.linspace(0, 6.283, 14, endpoint=False)], .3, .425, G); K.anchors.append(dict(kind='tub', at=[x, y, .42], radius=.26))
 
 
 def bench(K):
@@ -119,8 +119,7 @@ def crate(K, x=0, y=0, w=.55, fill=True):
         for sy in (-1, 1): K.path('wood', frame((x - w / 2, y + sy * .19, 0), (1, 0, 0), (0, sy, 0)), [(0, z), (w, z)], .1, 0, .018, wob=0)
         for sx in (-1, 1): K.path('wood', frame((x + sx * w / 2, y - .19, 0), (0, 1, 0), (sx, 0, 0)), [(0, z), (.38, z)], .1, -.018, 0, wob=0)
     if fill:
-        m = R.choice(('apple', 'cabbage')); r = .045 if m == 'apple' else .085
-        for _ in range(38 if m == 'apple' else 11): ball(K, m, (x + R.uniform(-w / 2 + r, w / 2 - r), y + R.uniform(-.18 + r, .18 - r), .27 + R.uniform(0, .08)), r, .88, 7, 6)
+        K.box('straw', (x - w / 2 + .03, y - .17, .1), (x + w / 2 - .03, y + .17, .3))
 
 
 def stall(K, cloth):
@@ -145,12 +144,6 @@ def fence_panel(K, w=2.):
     K.box('wood', (-.05, -.03, -.4), (.05, .07, 1.02), .004)
 
 
-def garden_bed(K, w=3.2, l=1.1):
-    for i in range(int(w / .32)):
-        x = -w / 2 + .16 + i * .32
-        for y in np.linspace(-l / 2 + .15, l / 2 - .15, 3): P = N.normal(0, 1, (26, 3)) * [.07, .07, .05] + [x, y, .1]; leaves(K, 'cabbage' if R.random() < .5 else 'leaf', P, .07)
-
-
 def gravestone(K):
     w = R.uniform(.45, .65); h = R.uniform(.8, 1.15); t = np.linspace(0, math.pi, 9); K.prism('stone', [(-w / 2, -.4), (w / 2, -.4)] + [(w / 2 * math.cos(a), h - w / 2 + w / 2 * math.sin(a)) for a in t], -.08, .08, frame((0, 0, 0), (1, 0, 0), (0, -1, 0)))
 
@@ -165,10 +158,41 @@ def mill_wheel(K, r=2.35, w=1.1):
     K.prism('timber', [(.17 * math.cos(t), .17 * math.sin(t)) for t in np.linspace(0, 6.283, 12, endpoint=False)], -1.5, 1.0, frame((0, 0, 0), (1, 0, 0), (0, -1, 0)))
 
 
-def dry_wall(K, P, z, h=1.15, t=.5):
-    """Low field-stone wall along points P, stepping with the ground."""
+def dry_wall(K, P, z, h=1.15, t=.5, top=None):
+    """Field-stone wall along points P, stepping with the ground. top sets a level crown, for a terrace."""
     for a, b in zip(P[:-1], P[1:]):
-        a, b = np.array(a, float), np.array(b, float); L = np.linalg.norm(b - a); u = (b - a) / L; n = np.array([u[1], -u[0]]); za, zb = float(z(*a)), float(z(*b)); z0 = min(za, zb) - .4; H = max(za, zb) + h - z0
+        a, b = np.array(a, float), np.array(b, float); L = np.linalg.norm(b - a); u = (b - a) / L; n = np.array([u[1], -u[0]]); g = [float(z(*(q + n * o))) for q in (a, b) for o in (-1.6, 0, 1.6)] if top else [float(z(*a)), float(z(*b))]; z0 = min(g) - .4; H = (max(top, max(g) + .45) if top else max(g) + h) - z0
         c = lambda q, s: (*(a + n * s * t / 2 + u * q), z0)
         K.prism('mortar', [(0, 0), (L, 0), (L, H), (0, H)], -t, 0, frame(c(0, 1), (*u, 0), (*n, 0))); stones(K, frame(c(0, 1), (*u, 0), (*n, 0)), L, H, row=.24, ln=(.25, .6), d=.05); stones(K, frame(c(L, -1), (*-u, 0), (*-n, 0)), L, H, row=.24, ln=(.25, .6), d=.05)
         K.prism('sand', [(0, H), (L, H), (L, H + .1), (0, H + .1)], -t - .07, .07, frame(c(0, 1), (*u, 0), (*n, 0)))
+
+
+# ---------- Weinland ----------
+def trough(K, w=2.9, l=1.5, h=.72):
+    """Fountain: a large stone trough with a square pillar and iron spout."""
+    a, b, t = w / 2, l / 2, .16; K.box('sand', (-a - .25, -b - .25, -.6), (a + .25, b + .55, .06), .006)
+    for lo, hi in (((-a, -b, .05), (a, -b + t, h)), ((-a, b - t, .05), (a, b, h)), ((-a, -b + t, .05), (-a + t, b - t, h)), ((a - t, -b + t, .05), (a, b - t, h))): K.box('sand', lo, hi, .004)
+    K.box('water', (-a + t, -b + t, .1), (a - t, b - t, h - .09)); K.box('sand', (-.24, b + .02, -.4), (.24, b + .5, 1.95), .006); K.box('sand', (-.31, b - .05, 1.95), (.31, b + .57, 2.1), .006); K.prism('sand', [(.31, 2.1), (-.31, 2.1), (0, 2.42)], -.31, .31, frame((0, b + .26, 0), (1, 0, 0), (0, -1, 0)))
+    F = frame((0, b, 0), (0, -1, 0), (1, 0, 0)); K.path('iron', F, [(-.05, 1.5), (.5, 1.47), (.58, 1.38)], .05, -.025, .025, wob=0); K.path('water', F, [(.58 + .1 * q, 1.36 - .74 * q * q) for q in np.linspace(0, 1, 7)], .03, -.014, .014, wob=.003)
+    for x in (-.5, .5): K.path('iron', frame((x, 0, 0), (0, 1, 0), (1, 0, 0)), [(-b, h + .01), (b, h + .01)], .03, -.02, .02, wob=0)
+
+
+def dung_heap(K, w=2.6, l=2.2):
+    """Miststock: a neat square stack inside a low plank border."""
+    for x, y, s, t in ((0, -l / 2, w, .05), (0, l / 2, w, .05), (-w / 2, 0, .05, l), (w / 2, 0, .05, l)): K.box('wood', (x - s / 2, y - t / 2, -.2), (x + s / 2, y + t / 2, .3), .006)
+    K.box('dung', (-w / 2 + .1, -l / 2 + .1, 0), (w / 2 - .1, l / 2 - .1, .85), .05); n = 5200; f = N.integers(0, 5, n); P = N.uniform(-.5, .5, (n, 3)) * [w - .16, l - .16, .9] + [0, 0, .45]
+    P[f == 0, 2] = .87; P[f == 1, 0] = w / 2 - .08; P[f == 2, 0] = -w / 2 + .08; P[f == 3, 1] = l / 2 - .08; P[f == 4, 1] = -l / 2 + .08; leaves(K, 'dung', P + N.normal(0, .025, (n, 3)), .06)
+
+
+def tree_bench(K, r=1.25):
+    """Round bench about a tree trunk."""
+    n = 10
+    for i in range(n):
+        a, b = 2 * math.pi * i / n, 2 * math.pi * (i + 1) / n
+        for q in (r - .3, r - .1, r + .1): K.prism('wood', [(e * math.cos(t), e * math.sin(t)) for e, t in ((q, a + .01), (q + .18, a + .01), (q + .18, b - .01), (q, b - .01))], .42, .47, lambda x, y, d: np.array([x, y, d]))
+        K.box('wood', (r * math.cos(a) - .05, r * math.sin(a) - .05, -.3), (r * math.cos(a) + .05, r * math.sin(a) + .05, .42), .004)
+
+
+def steps(K, w=1.8, n=3):
+    """Free-standing stone steps against a front door, rising towards +Y."""
+    for i in range(n): K.box('sand', (-w / 2 - .16 * (n - 1 - i), -.32 * (n - i), -.6), (w / 2 + .16 * (n - 1 - i), 0, .16 * i - .1), .006)

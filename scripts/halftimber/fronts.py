@@ -3,7 +3,8 @@ import math
 import numpy as np
 from .buildings import arch_holes, voussoirs
 from .mesh import earclip, frame
-from .roofs import caps, tiles
+from .regions import ST
+from .roofs import caps, cover
 from .walls import storey, stones, window
 
 CLOTHS = ('clothred', 'clothgreen', 'clothblue')
@@ -58,7 +59,7 @@ def turret(K, c, outside, z, floors, hs, opt, r=1.15):
     for i in range(8):
         a, b = E[i], E[(i + 1) % 8]; m = (a + b) / 2; u = (b - a) / np.linalg.norm(b - a); half = np.linalg.norm(b - a) / 2; S = math.hypot(np.linalg.norm(m - c), H)
         def fn(x, s, m=m, u=u): q = bell(np.clip(s / S, 0, 1)); hgt = np.interp(s / S, [0, .32, 1], [-.08, 1.0, H]); xy = c + (m - c) * np.asarray(q)[..., None] + u * np.asarray(x + 0. * s)[..., None]; return np.concatenate([xy, np.broadcast_to(np.asarray(top + hgt + 0. * x)[..., None], xy.shape[:-1] + (1,))], -1)
-        tiles(K, 'tile', fn, lambda s: (-half * float(bell(s / S)), half * float(bell(s / S))), S - .12, w=.17)
+        cover(K, ST.roof, fn, lambda s: (-half * float(bell(s / S)), half * float(bell(s / S))), S - .12, .17)
         K_ = [np.array([*(c + (a - c) * q), top + h + .03]) for q, h in ((1, -.08), (.62, 1.0), (.03, H - .03))]
-        for p, q in zip(K_, K_[1:]): caps(K, 'cap', p, q, r=.065)
+        for p, q in zip(K_, K_[1:]): caps(K, 'slatecap' if ST.roof == 'slate' else 'cap', p, q, r=.065)
     K.loft('gold', [at(q, top + H + h) for q, h in ((.03, -.15), (.04, .1), (.13, .2), (.15, .29), (.1, .4), (.02, .46), (.012, .95))], cap)

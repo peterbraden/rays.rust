@@ -53,6 +53,40 @@ def earclip(P):
     return np.array(out + [tuple(ix)])
 
 
+def bridge_holes(P, holes):
+    """Join polygon holes to the outline by slits. Returns the points and one index loop, counter-clockwise."""
+    pts = [tuple(p) for p in P]; loop = list(range(len(pts))); rings = []
+    for h in holes:
+        h = np.asarray(h, float); h = h[::-1] if area2(h) > 0 else h; rings.append(list(range(len(pts), len(pts) + len(h)))); pts += [tuple(p) for p in h]
+    X = np.array(pts); cr = lambda a, b, c: (b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0]); todo = sorted(rings, key=lambda r: -X[r, 0].max())
+    while todo:
+        ring = todo.pop(0); E = [(a, b) for r in [loop, ring, *todo] for a, b in zip(r, r[1:] + r[:1])]; A, B = X[[e[0] for e in E]], X[[e[1] for e in E]]
+        for d, i, j in sorted((float(np.sum((X[a] - X[b]) ** 2)), i, j) for i, a in enumerate(loop) for j, b in enumerate(ring)):
+            p, q = X[loop[i]], X[ring[j]]; s = (cr(p, q, A) * cr(p, q, B) < -1e-14) & (cr(A, B, p) * cr(A, B, q) < -1e-14); on = lambda c: (np.abs(cr(p, q, c)) < 1e-9) & (((c - p) * (q - p)).sum(-1) > 1e-9) & (((c - q) * (p - q)).sum(-1) > 1e-9)
+            u, v = X[loop[i - 1]], X[loop[(i + 1) % len(loop)]]; l1, l2 = cr(u, p, q), cr(p, v, q)  # q must lie inside the corner at this visit of p
+            if not s.any() and not on(A).any() and ((l1 > 1e-12 and l2 > 1e-12) if cr(u, p, v) > 0 else (l1 > 1e-12 or l2 > 1e-12)): break
+        else: raise ValueError('no bridge to an opening')
+        loop = loop[:i + 1] + ring[j:] + ring[:j + 1] + loop[i:]
+    return X, loop
+
+
+def clip_loop(X, loop):
+    """Ear clipping for a loop that may visit a point twice."""
+    ix, out = list(loop), []; cr = lambda a, b, c: (b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0])
+    while len(ix) > 3:
+        Q = X[ix]; best = None
+        for k in range(len(ix)):
+            a, b, c = Q[k - 1], Q[k], Q[(k + 1) % len(ix)]; s = cr(a, b, c)
+            if s <= 1e-12: continue
+            other = (np.abs(Q - a).sum(1) > 1e-9) & (np.abs(Q - b).sum(1) > 1e-9) & (np.abs(Q - c).sum(1) > 1e-9)
+            if (other & (cr(a, b, Q) >= -1e-12) & (cr(b, c, Q) >= -1e-12) & (cr(c, a, Q) >= -1e-12)).any(): continue
+            f = s / max(((a - b) ** 2).sum(), ((b - c) ** 2).sum(), ((c - a) ** 2).sum())
+            if best is None or f > best[0]: best = (f, k)
+        assert best, 'cannot triangulate wall'
+        k = best[1]; out.append((ix[k - 1], ix[k], ix[(k + 1) % len(ix)])); ix.pop(k)
+    return np.array(out + [tuple(ix)])
+
+
 def inset(P, t):
     """Move every edge of a counter-clockwise polygon inwards by t."""
     d = np.roll(P, -1, 0) - P
@@ -84,7 +118,7 @@ class Builder:
     """Accumulates the pieces made of one material."""
 
     def __init__(s, material):
-        s.material = material
+        s.material, s.move = material, None  # move: see settle.py
         s.V, s.F, s.loc, s.rnd, s.n, s.solids = [], [], [], [], 0, []
 
     def add(s, V, tris, loc=None, rnd=None, M=None, closed=False):
@@ -103,8 +137,11 @@ class Builder:
         s.V.append(V); s.F.append(tris + s.n); s.loc.append(np.asarray(loc, float).reshape(-1, 3))
         s.rnd.append(np.broadcast_to(np.asarray(rnd, float), (len(V),))); s.n += len(V)
 
-    def arrays(s):
-        return tuple(np.concatenate(a) for a in (s.V, s.F, s.loc, s.rnd))
+    def arrays(s, bent=False):
+        """Points, triangles, local coordinates, random values. bent: as written to the file, long pieces divided and moved."""
+        a = tuple(np.concatenate(a) for a in (s.V, s.F, s.loc, s.rnd))
+        if bent and s.move: from .settle import divide; V, *r = divide(*a, s.move); return (s.move(V), *r)
+        return a
 
 
 def smooth_normals(V, F):
@@ -127,11 +164,37 @@ def skin(m, k):
 class Kit:
     """One object (house, church, prop): builders by material, plus a current transform."""
 
-    def __init__(s):
-        s.b, s.M = {}, np.eye(4)
+    def __init__(s, alias=None):
+        s.b, s.M, s.alias = {}, np.eye(4), alias or {}  # alias: region-specific material for a generic name
+        s.walls, s.later, s.anchors = {}, [], []  # walls awaiting their openings; work to do after that; places for flowers
+
+    def wall(s, k, F, poly, t):
+        """Wall of thickness t behind frame F. Openings are added with open(); finish() builds the mesh."""
+        s.walls[id(F)] = dict(k=k, F=F, poly=np.array(poly, float), t=t, M=s.M.copy(), holes=[])
+
+    def open(s, F, poly):
+        """Cut an opening. Returns False if there is no wall here or the opening does not fit inside it."""
+        w = s.walls.get(id(F)); poly = np.array(poly, float)
+        if w is None: return False
+        P = w['poly']; Q = np.roll(P, -1, 0); e = Q - P; r = poly[:, None] - P[None]; t = np.clip((r * e).sum(-1) / (e * e).sum(-1), 0, 1); near = np.linalg.norm(r - t[..., None] * e, axis=-1).min()
+        y = poly[:, 1:2]; dy = np.where(Q[:, 1] == P[:, 1], 1, Q[:, 1] - P[:, 1]); inside = (((P[None, :, 1] > y) != (Q[None, :, 1] > y)) & (poly[:, :1] < e[:, 0] * (y - P[:, 1]) / dy + P[:, 0])).sum(1) % 2 == 1
+        if near < .02 or not inside.all(): return False
+        if any((poly.min(0) < h.max(0) + .01).all() and (poly.max(0) > h.min(0) - .01).all() for h in w['holes']): return False
+        w['holes'].append(poly); return True
+
+    def finish(s):
+        M0 = s.M
+        for w in s.walls.values():
+            P = w['poly']; P = P if area2(P) > 0 else P[::-1]; X, loop = bridge_holes(P, w['holes']); T = clip_loop(X, loop) if len(loop) > 3 else np.array([loop]); n = len(X); V = [w['F'](a, b, d) for d in (-w['t'], 0) for a, b in X]; side = []; i = 0
+            for m in [len(P)] + [len(h) for h in w['holes']]:
+                for j in range(m): a, b = i + j, i + (j + 1) % m; side += [(a, b, b + n), (a, b + n, a + n)]
+                i += m
+            s.M = w['M']; s[w['k']].add(V, np.concatenate([T[:, ::-1], T + n, side]), M=s.M, closed=True)
+        for M, f in s.later: s.M = M; f()
+        s.M = M0; s.later = []
 
     def __getitem__(s, k):
-        return s.b.setdefault(k, Builder(k))
+        return s.b.setdefault(k, Builder(s.alias.get(k, k)))
 
     def add(s, k, V, loops, sizes, closed=False, **a):
         s[k].add(V, fan(loops, sizes), M=s.M, closed=closed, **a)

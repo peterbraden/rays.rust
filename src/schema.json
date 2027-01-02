@@ -2932,7 +2932,7 @@
           "name": "survey",
           "kind": "json",
           "default": null,
-          "doc": "Full scale: {\"center\": [x, z], \"size\", \"spacing\" (1 m), \"file\"}: also write a square of the ground as drawn to a NumPy file: each point's height, the level of the water over it (NaN where dry) and its colour."
+          "doc": "Full scale: {\"center\": [x, z], \"size\", \"spacing\" (1 m), \"file\"}: also write a square of the ground as drawn to a NumPy file: each point's height, the level of the water over it (NaN where dry) and its colour. \"rivers\", a file's name, also counts lakes far from the camera and writes the rivers' courses there as JSON."
         },
         {
           "name": "clearing",

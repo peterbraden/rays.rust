@@ -663,6 +663,11 @@ impl Carve {
         Carve { courses, segments, grid, cell, falls }
     }
 
+    /// Each course's nodes, with the water's level there and whether it is in a lake.
+    pub fn lines(&self) -> Vec<Vec<(Node, f64, bool)>> {
+        self.courses.iter().map(|c| c.iter().map(|v| (v.node, v.level, v.kind == Kind::Lake)).collect()).collect()
+    }
+
     /// The river segments that may reach `q` (not lakes').
     fn near(&self, q: Point) -> impl Iterator<Item = &Segment> {
         self.near_any(q).filter(|s| s.river())

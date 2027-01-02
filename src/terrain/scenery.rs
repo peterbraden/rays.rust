@@ -1090,6 +1090,36 @@ impl Relief {
         }
     }
 
+    /// The level of the lake over direction `d`, metres, where the drawn ground holds one
+    /// (`terrain::basins`), whether or not it has been given a surface.
+    pub fn lake_at(&self, d: &Vector3<f64>) -> Option<f64> {
+        let l = self.layers.iter().find(|l| l.contains(d))?;
+        let (x, z) = l.tangent(d)?;
+        l.rivers.as_ref()?.basins.get()?.lake([x, z])
+    }
+
+    /// The rivers' courses, each patch's where it is the finest: runs of nodes, each its
+    /// direction, the flow there, the water's level (metres) and whether it is in a lake.
+    pub fn courses(&self) -> Vec<Vec<(Vector3<f64>, crate::terrain::rivers::Node, f64, bool)>> {
+        let mut out = vec![];
+        for (k, l) in self.layers.iter().enumerate() {
+            let Layout::Patch { up, east, north, .. } = &l.domain.layout else { continue };
+            let Some(carve) = l.rivers.as_ref().and_then(|r| r.carve.get()) else { continue };
+            for line in carve.lines() {
+                let mut run = vec![];
+                for (node, level, lake) in line {
+                    let d = (up * l.domain.radius + east * node.p[0] + north * node.p[1]).normalize();
+                    if self.layers[..k].iter().any(|f| f.contains(&d)) {
+                        if run.len() > 1 { out.push(std::mem::take(&mut run)); }
+                        run.clear();
+                    } else { run.push((d, node, level, lake)); }
+                }
+                if run.len() > 1 { out.push(run); }
+            }
+        }
+        out
+    }
+
     /// The height before rivers cut their channels.
     pub fn uncarved(&self, d: &Vector3<f64>, slope: &Slope, local: f64) -> f64 {
         let (sand, wind) = self.sand(d);

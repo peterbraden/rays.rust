@@ -1666,12 +1666,16 @@ fn square(o: &Value, what: &str) -> scenery::Clearing {
 /// Survey a square of the ground as it is drawn (`"survey"`: a `square`'s fields, `spacing` and
 /// `file`), for what is to stand on it: at each point of a grid, north to south and west to
 /// east, its height in the scene, the level of the water over it (NaN where dry) and its
-/// cover's albedo (linear), as a NumPy array of f32, rows x columns x 5.
+/// cover's albedo (linear), as a NumPy array of f32, rows x columns x 5. Rivers and lakes have
+/// surfaces only near the camera: with `rivers`, a file's name, lakes further off count too, and
+/// the rivers' courses through the square are written there as JSON, each a line of [x, z, level,
+/// width, depth, discharge (m³/s), 1 in a lake].
 fn write_survey(s: &Value, ground: &Ground, relief: &Relief, frame: &Frame, water: Option<&SceneObject>) {
     use rayon::prelude::*;
     let (at, path) = (square(s, "survey"), s["file"].as_str().unwrap_or("survey.npy"));
     let spacing = number(s, "spacing", 1.).max(0.01);
     let n = (2. * at.half / spacing).round() as usize + 1;
+    let courses = s["rivers"].as_str();
     let rows: Vec<[f32; 5]> = (0..n * n).into_par_iter().map(|k| {
         let (x, z) = (at.centre[0] - at.half + (k % n) as f64 * spacing, at.centre[1] - at.half + (k / n) as f64 * spacing);
         // The direction whose ground is over (x, z) in the scene, not on the tangent plane: the
@@ -1683,7 +1687,8 @@ fn write_survey(s: &Value, ground: &Ground, relief: &Relief, frame: &Frame, wate
         const ABOVE: f64 = 1000.;
         let down = Ray { ro: p + Vector3::new(0., ABOVE, 0.), rd: Vector3::new(0., -1., 0.) };
         let river = water.and_then(|w| w.geometry.intersects(&down)).map(|i| p.y + ABOVE - i.dist).filter(|&y| y > p.y);
-        let level = river.or_else(|| (p.y < 0. && relief.layers.iter().find(|l| l.contains(&d)).is_some_and(|l| l.by_the_sea(&d))).then_some(0.));
+        let lake = || courses.and_then(|_| relief.lake_at(&d)).map(|h| frame.to_scene(&d, h).y).filter(|&y| y > p.y);
+        let level = river.or_else(lake).or_else(|| (p.y < 0. && relief.layers.iter().find(|l| l.contains(&d)).is_some_and(|l| l.by_the_sea(&d))).then_some(0.));
         let c = ground.albedo(&p, &normal);
         [p.y as f32, level.map_or(f32::NAN, |y| y as f32), c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32]
     }).collect();
@@ -1695,6 +1700,23 @@ fn write_survey(s: &Value, ground: &Ground, relief: &Relief, frame: &Frame, wate
     bytes.extend(header.as_bytes());
     bytes.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("can't write the survey {}: {}", path, e));
+    if let Some(path) = courses {
+        let round = |v: f64| (v * 100.).round() / 100.;
+        let inside = |p: &Vector3<f64>| (p.x - at.centre[0]).abs().max((p.z - at.centre[1]).abs()) < at.half;
+        let lines: Vec<Vec<[f64; 7]>> = relief.courses().iter().map(|c| c.iter().map(|(d, node, level, lake)| (frame.to_scene(d, *level), node, *lake)))
+            .flat_map(|c| {
+                let (mut runs, mut run) = (vec![], vec![]);
+                for (p, node, lake) in c {
+                    if inside(&p) {
+                        run.push([p.x, p.z, p.y, 2. * node.half, node.depth, node.discharge, if lake { 1. } else { 0. }].map(round));
+                    } else if !run.is_empty() { runs.push(std::mem::take(&mut run)); }
+                }
+                runs.push(run);
+                runs
+            }).filter(|run| run.len() > 1).collect();
+        std::fs::write(path, serde_json::to_string(&lines).unwrap()).unwrap_or_else(|e| panic!("can't write the survey's rivers {}: {}", path, e));
+        say(format!("Landscape: {} river courses in the survey, into {}", lines.len(), path));
+    }
     say(format!("Landscape: surveyed {} x {} points {} m apart about [{}, {}] into {}", n, n, spacing, at.centre[0], at.centre[1], path));
 }
 

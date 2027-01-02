@@ -45,16 +45,20 @@ def sheet(g, name, mat, x, y, zf, colour):
     X, Y = np.meshgrid(x, y); V = np.stack([X, Y, zf(X, Y)], -1).reshape(-1, 3); w = len(x); i = (np.arange(len(y) - 1)[:, None] * w + np.arange(w - 1)).reshape(-1, 1); b = Builder(mat); b.add(V, np.concatenate([i + [0, 1, w + 1], i + [0, w + 1, w]])); c = colour(V) if callable(colour) else np.tile(colour, (len(V), 1)); g.node(name, None, mesh=g.mesh(name, b, colour=c))
 
 
-def build(region='ticino', log=lambda *a: None, setting=True):
+def build(region='ticino', log=lambda *a: None, setting=True, joined=None):
+    """joined: a seed for other houses in the row, chosen by wave function collapse (quay.py)."""
+    houses, row = HOUSES, ROW
+    if joined is not None:
+        from . import quay as fronts; new = fronts.houses(62.2, joined); houses = {**new, **{n: d for n, d in HOUSES.items() if n not in ROW}}; row = tuple(new)
     kits, P = {}, SimpleNamespace(placed=[], gardens=[]); g = GLB(); town = g.node('Buildings'); tints = {}
-    for n, (sd, make, wall, trim, shut) in HOUSES.items():
-        seed(sd); kits[n] = planting.grow(make()); age(kits[n], sd, *AGES.get(n, ('masonry', 1.)), free=(n not in ROW or n == ROW[0], n not in ROW or n == ROW[-1]), along_x=n != 'Romanica'); log(n); w = wall or WHITE; tints[n] = dict(plaster=w, stucco=trim or WHITE, bugnato=tuple(.93 * c for c in w), persiana=shut or BROWN)
+    for n, (sd, make, wall, trim, shut) in houses.items():
+        seed(sd); kits[n] = planting.grow(make()); age(kits[n], sd, *AGES.get(n, ('masonry', 1.)), free=(n not in row or n == row[0], n not in row or n == row[-1]), along_x=n != 'Romanica'); log(n); w = wall or WHITE; tints[n] = dict(plaster=w, stucco=trim or WHITE, bugnato=tuple(.93 * c for c in w), persiana=shut or BROWN)
         tints[n] = {k: v for k, v in tints[n].items() if k in kits[n].b}
     def put(n, x, y, z=0., rot=0.):
         K = kits[n]; u = np.array([math.cos(rot), math.sin(rot)]); v = np.array([-u[1], u[0]]); W, D = K.size
         P.placed.append(dict(name=n, model=n, loc=(x, y), z=z, rot=rot, tints=tints[n], box=Box(np.array([x, y]) + v * D / 2, u, W / 2, D / 2))); g.kit(n, K, town, (x, y, z), rot, tints[n])
-    total = sum(kits[n].size[0] + .02 for n in ROW); x = -total / 2
-    for n in ROW: w = kits[n].size[0] + .02; put(n, x + w / 2, 0); x += w
+    total = sum(kits[n].size[0] + .02 for n in row); x = -total / 2
+    for n in row: w = kits[n].size[0] + .02; put(n, x + w / 2, 0); x += w
     e = total / 2; put('Romanica', -27, 27, TERRACE); put('Ballatoio', -3, 29, TERRACE, .12); put('Villa', e + 24, 8, .0)
     if setting:
         env = g.node('Setting'); seed(3); log('setting'); g.kit('Quay', quay(-e - 14, e + 44, 9.5), env)

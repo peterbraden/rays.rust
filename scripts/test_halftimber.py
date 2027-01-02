@@ -8,9 +8,10 @@ Those of the meshes, the plan and the other regions are in halftimber/tests, run
 """
 import sys
 import numpy as np
-from halftimber import collapse, grammar, hillside, lakeside, planting, quarter, streets, terrain, village
+from halftimber import collapse, grammar, hillside, lakeside, planting, quarter, quay, streets, terrain, village
 from halftimber.mesh import Kit, frame, volume
 from halftimber.regions import use
+from halftimber.tests import test_hillside as hill
 from halftimber.walls import rect, window
 
 CACHE = {}
@@ -129,6 +130,38 @@ def test_joined_villages_solids_and_trees():
     for q in p.placed:
         for b in p.joined: assert not q['box'].hits(b, .3), q['model']
     for k, P in p.plants.items(): x, y, _ = np.array(P).T; assert all((b.dist(x, y) > .3).all() for b in p.joined), k
+
+def test_quays_neighbours_agree():
+    follow, _ = quay.learn(); seen = set()
+    for sd in range(60):
+        R = quay.row(62.2, sd); D = [d for _, d, _ in R]; seen.add(str([(d['arches'], [(f['kind'], f['n'], f['balcony']) for f in d['floors']], c) for _, d, c in R]))
+        assert abs(sum(w for w, *_ in R) - 62.2) < 1e-6 and sum(d['altana'] for d in D) <= 1 and any(f['kind'] == 'loggia' for d in D for f in d['floors']), sd
+        for w, d, c in R:
+            k = [None] + [(f['kind'], f['balcony']) for f in d['floors']] + [None]; assert all(follow[p] for p in zip(k, k[1:])), (sd, k)
+            assert all(1.8 <= w / f['n'] <= 3.8 for f in d['floors']) and not (d['decor'] is not None and d['floors'][d['decor'] + 1]['balcony'])
+        for (_, a, c), (_, b, e) in zip(R, R[1:]):
+            first = [tuple(d['floors'][0][k] for k in ('kind', 'balcony', 'hood')) for d in (a, b)]; assert c[0] != e[0] and first[0] != first[1], sd
+            top = [sum(f['h'] for f in d['floors']) for d in (a, b)]; assert abs(top[0] - top[1]) > .35, sd
+            assert not any(f['kind'] == g['kind'] == 'loggia' for f, g in zip(a['floors'], b['floors'])), sd
+    assert len(seen) == 60
+    for sd in range(40):  # the hill village's shore backs onto a lane, whose people pass under the eaves
+        for h, (d, _) in zip(hillside.SITE.houses, hillside.shore(sd)): over = 3.9 + sum(f['h'] for f in d['floors']) - h.rise; assert over > 2.6, (sd, h.name, over)
+
+def test_quays_solids_are_watertight():
+    n = 0
+    for build, sd in ((lakeside.build, 1), (lakeside.build, 2), (hillside.build, 1)):
+        _, kits, p = build(joined=sd, setting=False); new = [k for k in kits if k.startswith('Casa' if build is lakeside.build else 'Riva')]; assert len(new) > 5
+        for name in new:
+            assert 'leaded' not in kits[name].b, name  # every window is an opening
+            for mat, b in kits[name].b.items():
+                if not b.n: continue
+                V, F, _, _ = b.arrays(); assert np.isfinite(V).all() and F.max() < len(V)
+                for s, m in b.solids:
+                    f = F[s:s + m]; E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]); u = np.sort(E[:, 0] * len(V) + E[:, 1]); assert (np.diff(u) > 0).all() and np.array_equal(u, np.sort(E[:, 1] * len(V) + E[:, 0])) and volume(V, f) > 0, (name, mat); n += 1
+        if build is hillside.build: hill.t.CACHE.update(k=kits, p=p, g=None); hill.test_front_and_back_doors_meet_their_lanes(); hill.test_eaves_clear_the_upper_lane()
+        else:
+            for i, q in enumerate(p.placed): assert all(not q['box'].hits(o['box'], 0.) for o in p.placed[:i]), q['name']
+    print(f'  {n:,} solids', end='')
 
 if __name__ == '__main__':
     # name parts of tests to run only those

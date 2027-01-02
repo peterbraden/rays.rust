@@ -25,7 +25,8 @@ how thickly grass grows, masks which its `grass` follows.
 With --quarter, joined houses chosen by wave function collapse (`halftimber/quarter.py`) stand at the
 square's corner, and the views are of them. With --joined the whole village is of such houses, in rows
 along the square and every lane (`halftimber/streets.py`); every building is written twice, and a view takes the
-plain one of those further than --afar from its camera.
+plain one of those further than --afar from its camera. By the lakes --joined SEED chooses the fronts
+along the water instead (`halftimber/quay.py`): porticoes, loggias, balconies and colours.
 """
 import argparse, json, math
 from pathlib import Path
@@ -384,15 +385,16 @@ def main():
     a.add_argument('--age', type=float, default=1., help='how far the old houses have settled and leant; 0 for upright ones')
     a.add_argument('--lit', type=float, default=0., help='how many of the windows are lit, 0 to 1')
     a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
-    a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane')
+    a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane; by a lake, other fronts on the water')
     a.add_argument('--afar', type=float, default=AFAR, help='metres from the camera at which a joined village\'s buildings are plain; less takes less memory')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
     a.out = a.out.resolve()
     (a.out / 'meshes').mkdir(parents=True, exist_ok=True)
     settle.AGE[0], walls.LIT[0] = a.age, a.lit
-    if a.region in ('ticino', 'collina') and not a.quarter is a.joined is None:
-        raise SystemExit(f'no joined houses in {a.region}')
+    lake = a.region in ('ticino', 'collina')
+    if lake and a.quarter is not None:
+        raise SystemExit(f'no quarter in {a.region}: --joined chooses its fronts on the water')
     model, kits, plan = BUILD[a.region](a.region, **{k: v for k, v in dict(quarter=a.quarter, joined=a.joined).items() if v is not None})
     doc, blob = model.j, memoryview(b''.join(model.bin))
     here = Path(__file__).parent / 'halftimber'
@@ -447,7 +449,7 @@ def main():
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
     objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
     yup = lambda v: [v[0], v[2], -v[1]]
-    cameras = joining['quarter'] if a.quarter is not None else {**cfg['cameras'], **joining['quarter'], **joining['joined']} if a.joined is not None else cfg['cameras']
+    cameras = joining['quarter'] if a.quarter is not None else {**cfg['cameras'], **joining['quarter'], **joining['joined']} if a.joined is not None and not lake else cfg['cameras']
     views = {k: c for k, c in cameras.items() if not a.views or k in a.views}
     for name, c in views.items():
         seen = []

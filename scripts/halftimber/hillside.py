@@ -99,18 +99,30 @@ def ground():
     return K
 
 
-def build(region='collina', log=lambda *a: None, setting=True):
+def shore(sd):
+    """Other fronts for the first row: for each house what townhouse() needs, and its colours."""
+    from . import quay; H = [h for h in SITE.houses if h.row == 0]
+    return quay.design([h.W for h in H], [not h.side[1] for h in H[:-1]], np.random.default_rng(sd), [first(h) for h in H])
+
+
+def first(h): return h.rise - 3.9 if 2.9 <= h.rise - 3.9 <= 4.3 else None  # the height of the first floor if the lane behind is over it
+
+
+def build(region='collina', log=lambda *a: None, setting=True, joined=None):
+    """joined: a seed for other fronts along the shore, chosen by wave function collapse (quay.py)."""
     S = SITE; kits, P = {}, SimpleNamespace(placed=[], gardens=[], links=[], houses=[]); g = GLB(); town, ways = g.node('Buildings'), g.node('Stairs')
     at = lambda r, t: C + r * np.array([math.sin(t), math.cos(t)])
     def put(n, K, c, th, z, colours, parent=town, row=None, model=None):
         """c: middle of the front; th: angle of the outward direction, clockwise from north."""
         kits[n] = K; u, v = np.array([math.cos(th), -math.sin(th)]), np.array([math.sin(th), math.cos(th)]); W, d = K.size; wall, trim, shut = colours; w = wall or WHITE; tint = {k: v for k, v in dict(plaster=w, stucco=trim or WHITE, bugnato=tuple(.93 * c for c in w), persiana=shut or BROWN).items() if k in K.b}
         q = dict(name=n, model=n, loc=(float(c[0]), float(c[1])), z=z, rot=-th, tints=tint, box=Box(np.array(c) + v * d / 2, u, W / 2, d / 2), stair=getattr(K, 'flight', None), row=row); P.placed.append(q); g.kit(n, K, parent, (*c, z), -th, tint); return q
-    count, last = {}, None
+    count, last = {}, None; fronts = shore(joined) if joined is not None else None
     for k, h in enumerate(S.houses):
         n = h.name; count[n] = count.get(n, 0) + 1; nm = n if count[n] == 1 else f'{n}{count[n]}'; seed(100 + k)
         if h.row == 0:
-            w, wall, trim, shut, spec = RIVA[n]; f = h.rise - 3.9; K = lakes.townhouse(W=w, D=h.D, rise=h.rise, side=h.side, **({'hp': h.rise} if abs(f) < .3 else {}), **spec(f if 2.9 <= f <= 4.3 else None))
+            w, wall, trim, shut, spec = RIVA[n]; f = h.rise - 3.9; spec = spec(first(h))
+            if fronts: spec, (wall, trim, shut) = fronts[k]
+            K = lakes.townhouse(W=w, D=h.D, rise=h.rise, side=h.side, **({'hp': h.rise} if abs(f) < .3 else {}), **spec)
         else:
             w, door, shut, spec = COLLE[n]; H = h.rise / 2; trim = CREAM if k % 5 == 0 else WHITE; c = [v for v in WALLS if v != last]; wall = c[(7 * k + 3 * h.row) % len(c)]; K = lakes.townhouse(**{**dict(W=w, D=h.D, arches=0, hp=H, rise=h.rise, side=h.side, hood='plain', door=door, chim=(.7,), pitch=20 + k % 4), **spec(H)})
         planting.grow(K); age(K, 100 + k, 'masonry', 1. if h.row else .7, h.side, True); last = wall; q = put(nm, K, h.p + h.u * h.W / 2, h.th, h.z, (wall, trim, shut), row=h.row); q['site'] = h; P.houses.append(q); log(nm)

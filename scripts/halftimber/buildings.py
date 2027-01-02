@@ -280,8 +280,8 @@ def ball(K, mat, c, r, squash=1., n=14, m=9):
     K.add(mat, V, F, [4] * n * (m - 1))
 
 
-def mill():
-    return house(W=8.2, L=11, ground='stone', hg=3.2, floors=1, hu=2.5, jet=0, pitch=52, front=[side_bays(11)], opt=dict(lit=.15, box=.6), eaves=True, hip=0. if ST.flying else 2., dorm=2, chim=(-1, .3))
+def mill(found=1.):
+    return house(found=found, W=8.2, L=11, ground='stone', hg=3.2, floors=1, hu=2.5, jet=0, pitch=52, front=[side_bays(11)], opt=dict(lit=.15, box=.6), eaves=True, hip=0. if ST.flying else 2., dorm=2, chim=(-1, .3))
 
 
 def town_hall():

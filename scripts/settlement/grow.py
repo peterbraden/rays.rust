@@ -10,6 +10,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from .land import noise
 from .lanes import Ways, along, ease, resample
+from . import mill
 
 ROAD, LANE, PATH = 'road', 'lane', 'path'
 WIDTH = {ROAD: 6., LANE: 4., PATH: 2.4}
@@ -44,7 +45,8 @@ class Plan:
     ways: list = field(default_factory=list)
     square: np.ndarray = None
     church: tuple = None  # middle, axis
-    places: dict = field(default_factory=dict)  # mill, landing
+    places: dict = field(default_factory=dict)  # landing, mill
+    mill: tuple = None  # middle, way to the water
     plots: list = field(default_factory=list)
     gardens: np.ndarray = None  # on the fine grid: the plot each patch belongs to, or -1
 
@@ -109,12 +111,21 @@ def grow(land, seed, houses=90):
     w = near(off, 85, 35) * np.exp(-flat / .09 + land.prominence / 7) * dry * (clear > 24) * (flat < .32)
     if w.sum() > 0:
         i, j = pick(w ** 2, rng); p = G[i, j]; plan.church = (p, rng.uniform(-.12, .12)); reach_out(plan, foot, p, LANE, short=20, name='church'); foot = Ways(land, False, rough + 15. * (np.hypot(*(G - p).transpose(2, 0, 1)) < 23))  # no way through its yard
-    if land.water.any():
-        wide = land.out.max() > 30
-        w = near(land.shore, 7 if wide else 12, 5) * np.exp(-off / (70 if wide else 130)) * (land.slope < .4) * (ways_off(plan) > (0 if wide else 16)) * (off < 340)
+    run = mill.running(land); lake = land.out.max() > 30
+    for name, wanted in (('landing', lake), ('mill', run.any())):
+        if not wanted: continue
+        shore = land.shore if name == 'landing' else ndimage.distance_transform_edt(~run) * land.cell; best, far, clear = (7, 70, 0) if name == 'landing' else (11, 130, 16)
+        w = near(shore, best, 5) * np.exp(-off / far) * (land.slope < .4) * (ways_off(plan) > clear) * (off < 340)
+        if name == 'mill': w = w * (off > 45) * (np.abs(G - c).max(-1) < 270) * keep_off(plan, G)
         at, d = plan.points(); w = w * np.exp(-np.minimum(foot.reach(at[d < 1.5 * plan.size], limit=900)[0], 1e4) / 90)  # on the village's own bank
-        if w.sum() > 1e-9:
-            i, j = pick(w ** 2, rng); plan.places['landing' if wide else 'mill'] = G[i, j]; reach_out(plan, foot, G[i, j], LANE, name='landing' if wide else 'mill')
+        if w.sum() < 1e-9: continue
+        i, j = pick(w ** 2, rng); p = G[i, j]
+        if name == 'mill':
+            plan.mill = mill.site(land, run, p)
+            if plan.mill is None: continue
+            p = mill.front(*plan.mill)
+        plan.places[name] = p; reach_out(plan, foot, p, LANE, name=name)
+        if name == 'mill': foot = Ways(land, False, rough + 15. * (np.hypot(*(G - plan.mill[0]).transpose(2, 0, 1)) < 9) + (15. * (np.hypot(*(G - plan.church[0]).transpose(2, 0, 1)) < 23) if plan.church else 0))  # nor through the mill
 
     # Lanes from what is there to good ground near it, until there are fronts enough; and every few,
     # a short cut between ends that are near but far apart by the ways.
@@ -250,6 +261,7 @@ class Taken:
         self.used = land.shore < 5
         self.used |= land.above < 1.1
         if plan.church: self.used |= np.hypot(self.x - plan.church[0][0], self.y - plan.church[0][1]) < 19
+        if plan.mill: self.used |= np.hypot(self.x - plan.mill[0][0], self.y - plan.mill[0][1]) < 13
         self.owner = np.full((land.n, land.n), -1)
         P = [resample(w.P, .5) for w in plan.ways]; self.line = np.concatenate(P); self.half = np.concatenate([np.full(len(q), WIDTH[w.kind] / 2) for q, w in zip(P, plan.ways)])
 

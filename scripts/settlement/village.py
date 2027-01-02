@@ -17,7 +17,7 @@ from halftimber.rng import N, R, seed
 from halftimber.settle import age
 from halftimber.terrain import smooth
 from halftimber.walls import stones
-from . import grow as plans
+from . import grow as plans, mill
 from .ground import Ground
 from .land import surveyed
 from .lanes import along
@@ -126,7 +126,7 @@ def ground_mesh(G):
 
 def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None):
     use(region); A = np.load(survey); land = surveyed(A, spacing); A = A[::-1].astype(float); plan = plans.grow(land, sd, houses); edge = HALF + 2.
-    plan.centre = np.round(np.clip(plan.centre, edge, land.size - edge)); G = Ground(plan, HALF, A[..., 0], spacing); c = plan.centre; log(len(plan.plots), 'plots'); g, kits = GLB(), {}; town, env, life = (g.node(n) for n in ('Buildings', 'Surroundings', 'Life')); p = SimpleNamespace(placed=[], boxes=[], yards=[], afar={})
+    plan.centre = np.round(np.clip(plan.centre, edge, land.size - edge)); G = Ground(plan, HALF, A[..., 0], spacing); c = plan.centre; log(len(plan.plots), 'plots'); stands = plan.mill and mill.stand(*plan.mill, A[..., 1], A[..., 0], spacing); g, kits = GLB(), {}; town, env, life = (g.node(n) for n in ('Buildings', 'Surroundings', 'Life')); p = SimpleNamespace(placed=[], boxes=[], yards=[], afar={})
 
     joined = qr.plan(G, sd, rows(plan))
     for h in joined: h.row.corners = set() if all(abs(qr.turns(a, b)) < .03 for a, b in zip(h.row.t, h.row.t[1:])) else h.row.corners  # two cells of a straight house have no hip between them
@@ -144,6 +144,13 @@ def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None
         for i in range(-3, 4):
             for side in (-9.4, -7, 7, 9.4):
                 if R.random() < .75: q = at + u * (i * 2.4) + v * side; g.place(stone[R.choice(('Grave1', 'Grave2'))], f'Grave.{i}.{side}', life, (*q, float(G.base(*q))), a + math.pi / 2 + R.uniform(-.08, .08))
+    milled = None
+    if stands:
+        C, r, level = stands; C = C - c; milled = (C, r, level); z = mill.prepare(G, C, r, level)
+
+        def put_mill(name, loc, rot, house): g.kit(name, kits[name], town if house else env, loc, rot, tints=dict(plaster=(.83, .78, .68)) if house else {})
+        mill.build(C, r, level, z, kits, put_mill); p.afar['Mill'] = C; p.boxes.append(mill.box(C, r)); log('a mill')
+    elif plan.mill: log('no place for the mill')
     pier = None; decks = []; K = kits['Bridges'] = Kit(); seed(211)
     for way, P, Z, wet, far in G.ways:
         k = 0
@@ -210,7 +217,7 @@ def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None
 
     # ---- what covers the ground ----
     rgb = [ndimage.gaussian_filter(A[..., k], 1.) for k in (2, 3, 4)]; house = np.full((G.n, G.n), 99.)
-    for b in p.joined + [b for b in p.boxes[len(p.joined):len(p.joined) + 1] if plan.church]:
+    for b in p.joined + p.boxes[len(p.joined):len(p.joined) + bool(plan.church) + bool(stands)]:
         x0, y0 = b.c; r = b.hw + b.hl + 12; i0, i1, j0, j1 = (int(np.clip((q + HALF) / G.cell, 0, G.n)) for q in (y0 - r, y0 + r, x0 - r, x0 + r)); s = np.s_[i0:i1, j0:j1]; house[s] = np.minimum(house[s], b.dist(G.x[s], G.y[s]))
 
     silt = ndimage.gaussian_filter(G.wet.astype(float), 1.5)  # the bed of a lake, and its margin
@@ -226,7 +233,7 @@ def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None
     def turf(x, y):
         room, near_, bed = (G.at(f, x, y) for f in (G.room, house, gardens)); i = [(np.asarray(y) + c[1]), (np.asarray(x) + c[0])]; plot = ndimage.map_coordinates(near, i, order=1, mode='nearest'); on = smooth((room - .2) / .8) * smooth((near_ - .3) / .8) * (1 - bed) * ~(G.at(G.wet.astype(float), x, y) > .2); kept = 1 - smooth((plot - 3) / 8); bank = ndimage.map_coordinates(land.shore, [q / land.cell for q in i], order=1, mode='nearest'); rush = (1 - smooth((bank - 3) / 5)) * on
         return on * kept * (1 - rush), on * (1 - kept) * (1 - rush), rush
-    p.grown = SimpleNamespace(plan=plan, ground=G, colour=colour, earth=earth, turf=turf, houses=joined, half=HALF, decks=decks, pier=pier and (pier[0] - c, *pier[1:])); p.terrain = G; return g, kits, p
+    p.grown = SimpleNamespace(plan=plan, ground=G, colour=colour, earth=earth, turf=turf, houses=joined, half=HALF, mill=milled, decks=decks, pier=pier and (pier[0] - c, *pier[1:])); p.terrain = G; return g, kits, p
 
 
 def place(p, survey):
@@ -252,6 +259,8 @@ def views(p):
         Q = plan.square - c; o = Q.mean(0); k = max(Q, key=lambda q: (q - o) @ sun + .4 * np.hypot(*(q - o))); eye = o + (k - o) * .93; t = o - (k - o) * .8; made['square'] = dict(position=[*map(float, eye), H(eye) + 1.75], target=[*map(float, t), H(t) + 4.], lens=21, ground=H(o))
     if p.grown.pier:  # from a boat off the landing
         (q, u, top), v = p.grown.pier, mid - p.grown.pier[0]; eye = q + u * 24 + np.array([-u[1], u[0]]) * (14 if u[0] * v[1] - u[1] * v[0] > 0 else -14); made['water'] = dict(position=[*map(float, eye), top + 1.6], target=[*map(float, q + (mid - q) * .7), top + 7.], lens=27, ground=top)
+    if p.grown.mill:  # from over the water, upstream or down, whichever has the sun: early in the afternoon, as an evening's leaves its valley in the shade
+        C, r, level = p.grown.mill; high = float(np.clip(math.degrees(math.atan2(r[0], r[1])) % 360, 140, 235)); sun = np.array([math.sin(math.radians(high)), math.cos(math.radians(high))]); v = np.array([-r[1], r[0]]); v = v if v @ sun > 0 else -v; eye = C + r * 17 + v * 15; made['mill'] = dict(position=[*map(float, eye), max(H(eye), level) + 2.], target=[*map(float, C + r * 2), level + 4.2], lens=27, ground=level, sun=dict(elevation=50, azimuth=high))
     best = sorted(G.ways, key=lambda w: -float((np.hypot(*(w[1][:, None] - houses[None]).transpose(2, 0, 1)).min(1) < 9).mean() * min(len(w[1]), 90) * (1 + 3 * min(float(np.ptp(w[2][:90])) / 12, 1)) * (w[0].kind == plans.LANE and w[0].name != 'square')))
     for name, w in zip(('lane', 'lane2'), best): up = w[2][-1] > w[2][0]; n = len(w[1]); walk(name, w, 6 if up else n - 7, 32 if up else -32)
     roads = [w for w in G.ways if w[0].kind == plans.ROAD]; w = roads[0]; i = int(np.flatnonzero(w[4] < 1.1 * plan.size)[-1]); walk('road', w, i, -45, 28); return made

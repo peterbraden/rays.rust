@@ -336,8 +336,8 @@ GROUND = ['village-ground', 'hills-ground']  # a grown village has only the firs
 CARDS = {'panorama': (3, 5)}
 
 
-def trees(plants, cache, view, lake=False, shift=(0., 0.), surface=GROUND):
-    """A forest of each kind, a tree at each of its places, as finely as `view` needs; by a `lake` in summer leaf."""
+def trees(plants, cache, view, lake=False, shift=(0., 0.), surface=GROUND, summer=False):
+    """A forest of each kind, a tree at each of its places, as finely as `view` needs; by a `lake`, or in `summer`, in summer leaf."""
     fine, coarse = CARDS.get(view, (2, 3))
     rng = np.random.default_rng(5)
     made = []
@@ -347,7 +347,7 @@ def trees(plants, cache, view, lake=False, shift=(0., 0.), surface=GROUND):
         of = rng.choice(len(mix), len(at), p=share / share.sum())
         near = kind in ('village', 'waterside', 'fruit', 'olive', 'cypress')
         made.append(dict(type='forest', seed=80 + n, surface=surface, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
-                         autumn=0 if lake else AUTUMN[kind][0], autumn_spread=0 if lake else AUTUMN[kind][1],
+                         autumn=0 if lake or summer else AUTUMN[kind][0], autumn_spread=0 if lake or summer else AUTUMN[kind][1],
                          places=[[round(x + shift[0], 3), round(shift[1] - y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
                          species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))
     return made
@@ -468,18 +468,19 @@ def main():
     # The grass, which each view has about its own camera; the trees are each view's.
     lawn = grass(masks(a.out, a.region, plan, shift=shift), dry=lake, surface=list(geometries))
 
-    el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
-    sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
+    def sky(at):
+        el, az = math.radians(at['elevation']), math.radians(at['azimuth'])
+        return dict(type='skysphere', sun_direction=[round(v, 5) for v in (math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el))],
+                    mie_coefficient=6e-5, mie_thickness=600)
     # Haze in a shallow layer, a few times clear air's. Thicker, it pales the sky further, but its
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
-    objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
     placed = lambda v: [v[0] + shift[0], v[2], shift[1] - v[1]]
     cameras = joining['quarter'] if a.quarter is not None else {**cfg['cameras'], **joining['quarter'], **joining['joined']} if a.joined is not None and not lake else cfg['cameras']
     if a.grown:
         cameras = plan.grown.cameras
     views = {k: c for k, c in cameras.items() if not a.views or k in a.views}
     for name, c in views.items():
-        seen = []
+        seen = [sky(c.get('sun', cfg['sun']))]  # some views are of another hour
         for o in objects:  # each building fine or plain, by how far off it stands
             o = dict(o); of = o.pop('_of', ''); base = of.rstrip('~')
             if of.startswith(tuple(c.get('hide', ()))): continue  # what its author leaves out of the view
@@ -487,7 +488,7 @@ def main():
                 far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8 + c.get('ground', 0)), c['position']) > a.afar  # 8 m: about its eaves
                 o['places'] = [p for p in o['places'] if far(p) == (of != base)]
             if o.get('places', True): seen.append(o)
-        planted = trees(plan.plants, a.out / '.forest-cache', name, lake, shift, list(geometries)) + [lawn]
+        planted = trees(plan.plants, a.out / '.forest-cache', name, lake, shift, list(geometries), summer=bool(a.grown)) + [lawn]  # as green as the landscape's woods
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
                      output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),
@@ -501,7 +502,7 @@ def main():
         if around:
             grown.settle(scene, around, plan)
         (a.out / f'{name}.json').write_text(json.dumps(scene))
-    print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, {sum(map(len, plan.plants.values())):,} trees, "
+    print(f"{len(objects) + 1} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, {sum(map(len, plan.plants.values())):,} trees, "
           f"{len(materials)} materials, {sum(len(p) for p in parts.values())} meshes; views: {', '.join(views)}")
 
 

@@ -4179,18 +4179,24 @@ the planet; the renderer reads that and decides nothing about it.
    crossing between regions at gates both work out alike. The module's documentation has the
    method. Tested on a made-up island: the same bits whatever was asked first; water runs down
    to the sea from everywhere, at every level; each cell's water leaves its region at the same
-   height, in the same amount, to the same neighbour; slopes across coarse borders as within them
-   (median 0.25 against 0.21; 98th percentile 1.2 against 0.84); rivers' directions don't
-   favour the grid. `write_tile_maps` (ignored) draws it from a simulated patch.
+   height, in the same amount, to the same neighbour; no cliffs along coarse borders (98% of
+   slopes there under 1.5); rivers' directions don't favour the grid; lakes are level, the same at
+   finer levels, with one way out and (but for 2% of their shores) banks. `write_tile_maps`
+   (ignored) draws it from a simulated patch; `World::of` takes a `Terrain` with its lakes and
+   closed basins.
+
+   Valley floors, hillsides and lakes were measured against the simulation's own finer patches
+   (the module's documentation has the slopes). Before, coarse levels were half as steep as they
+   should be, fine ones twice, and there were no floors; the big basin was already as flat.
 
    Learnt: on a square grid regions touch only across their sides, so rivers ran four ways and
    turned at right angles, whatever else was jittered; offset rows give six. And pits filled
    level left plates on hilltops and steps at divides; cutting through them doesn't.
 
-   Left: lakes (the coarse land is filled until it drains); the simulation's rock, sediment and
-   ice, so that plains, floodplains and glacial valleys keep their shapes (now every level's
-   slopes follow one law, and lowlands come out too rough); meanders and widths; tiles kept on
-   disk; the planet, whose whole simulation should be the coarse land in place of a patch.
+   Left: 73 m cells are still steeper than they should be (median 0.36, the simulation's 0.26 at
+   150 m), most at river banks; the simulation's rock and sediment; glacial valleys' shapes;
+   meanders and widths; tiles kept on disk; the planet, whose whole simulation should be the
+   coarse land in place of a patch.
 
 ### References
 

@@ -513,7 +513,7 @@ impl Terrain {
         };
     }
 
-    fn route(&self) -> Flow {
+    pub(crate) fn route(&self) -> Flow {
         let rain = self.rain_factor();
         let mut flow = route(&self.domain, &self.surface(), &self.outlets(), &rain);
         let persisted = self.persist(&mut flow);

@@ -45,9 +45,28 @@
 //! The grid would show in rivers that run along its rows and turn at right angles: regions'
 //! borders wander (`Grid::warped`), and the whole plane is bent (`Grid::point`).
 //!
-//! What this leaves out so far: lakes (the coarse land is filled to drain), the rock, sediment
-//! and ice of the simulation, floodplains and meanders. And the coarse land is a flat square
-//! grid, not yet the planet's.
+//! ## Floors, hillsides and lakes
+//!
+//! A river's floor is as level as its water out to a width that grows with what it drains and
+//! shrinks with its fall (`FLOOR`, a judgement, not a fit), where the country beside it is as low
+//! (`World::region`'s `floor`); what is laid down there isn't cut into valleys again (`LAID`).
+//! Cells too small to hold a channel are hillsides, the plane through the water about them
+//! (`plane`). And where a region keeps its water above a lower one's that it doesn't drain to, the
+//! lower climbs to it (`STAND`), or the whole difference would stand as a cliff on their border,
+//! steeper at each level.
+//!
+//! Lakes are part of the network. Those of the simulation are the coarse land's, spilling at one
+//! place or, in closed basins, keeping what reaches them (`World::of`); smaller ones are dammed on
+//! regions' rivers at each level by chance, more where ice has been (`World::flood`). A lake's
+//! cells are one level, lie in it at every finer level, and drain through it to its one way out.
+//! Their shores are regions' borders, so refined as coasts are.
+//!
+//! Slopes measured against the simulation's at its own patches' spacings, over the same country:
+//! medians 0.05 at 4.7 km (the simulation's 0.06 at 3.75), 0.17 at 1.2 km (0.21 at 750 m), 0.27 at
+//! 290 m and 0.36 at 73 m (0.26 at 150 m).
+//!
+//! What this leaves out so far: the rock and sediment of the simulation, meanders and rivers'
+//! widths. And the coarse land is a flat square grid, not yet the planet's.
 
 use crate::sobol::hash;
 use std::collections::{BinaryHeap, BTreeMap};
@@ -82,12 +101,36 @@ const BENDS: u64 = 5;
 const CONCAVITY: f64 = 0.45;
 /// The area a channel needs, m²; less is hillslope.
 const HEADWATER: f64 = 1e5;
-const STEEPEST: f64 = 0.5;
+const STEEPEST: f64 = 0.33;
+/// How far out of its way a river goes to keep to low ground: metres for each metre higher, where
+/// it leaves a cell, and the cost of ground that stands as high above the river as a cell is wide.
+const LOW: (f64, f64) = (2., 20.);
+/// How steeply land climbs, at most, to a higher valley beside it.
+const STAND: f64 = 0.45;
+/// How much more steeply than Flint's law valley sides are drawn, so that the slopes they leave
+/// between them are the simulation's.
+const SIDES: f64 = 1.6;
+/// Half the width of a river's floor, metres, where it drains a square kilometre and falls one in
+/// a hundred; as the root of the area, and wider as it falls more gently.
+const FLOOR: f64 = 30.;
+/// How steeply a floor rises from its river.
+const FLOOR_RISE: f64 = 0.002;
+/// How much of a floor's channels' steepness is left: it is laid down, not cut.
+const LAID: f64 = 0.15;
+/// The chance of a lake on a region's river, where ice has never been and where it has.
+const LAKES: (f64, f64) = (0.025, 0.3);
+/// How far a lake's banks stand above it, metres.
+const BANK: f64 = 0.5;
+/// How deep a lake is, of the distance from its shore.
+const SHELVING: f64 = 0.06;
+/// How deep water must stand on the coarse land to be a lake, metres; and what is left on the
+/// floor of a basin that has dried.
+const SHALLOW: (f64, f64) = (0.5, 0.1);
 /// How much more steeply than the mean slope between them a valley's side rises to a higher
 /// neighbour's.
 const OVER: f64 = 2.2;
 /// The least and most a channel's steepness is taken to be, m^0.9.
-const STEEPNESS: (f64, f64) = (1.5, 90.);
+const STEEPNESS: (f64, f64) = (1.5, 150.);
 /// What water falls at least, a metre.
 const LEAST_FALL: f64 = 1e-5;
 
@@ -106,8 +149,39 @@ pub struct Node {
     /// The area draining through it, m².
     pub area: f64,
     pub sea: bool,
+    /// In a lake, whose surface is `z`.
+    pub lake: bool,
+    /// How deep the lake is there, metres.
+    pub depth: f64,
     /// Channels' steepness about it (k of Flint's law).
     pub steepness: f64,
+    /// How far ice has shaped it, 0 to 1.
+    pub glaciated: f64,
+}
+
+/// The coarse land to refine, a square grid, rows of columns.
+#[derive(Default)]
+pub struct Land<'a> {
+    /// Metres; the sea's bed below 0.
+    pub heights: &'a [f64],
+    pub sea: &'a [bool],
+    /// How far ice has shaped each, 0 to 1 (none, if not given): where lakes are common.
+    pub glaciated: Option<&'a [f64]>,
+    /// How deep a lake stands on each, metres (none, if not given).
+    pub water: Option<&'a [f64]>,
+    /// Cells of basins whose lakes never spill, evaporating all that reaches them.
+    pub closed: Option<&'a [bool]>,
+}
+
+/// A cell of a trunk: its index in the region, the water's height and where it goes.
+#[derive(Clone, Copy)]
+struct Water {
+    k: usize,
+    z: f64,
+    to: Option<Cell>,
+    lake: bool,
+    /// Half its floor's width.
+    floor: f64,
 }
 
 /// The coarse land the world is refined from: a square grid of n × n cells.
@@ -124,8 +198,8 @@ struct Trunk {
     points: Vec<[f64; 2]>,
     /// Each cell's neighbours in the region.
     links: Vec<Vec<usize>>,
-    /// The trunk's: index, height, receiver (the gate out's is in the next region).
-    water: Vec<(usize, f64, Option<Cell>)>,
+    /// The trunk's, and a lake's (the gate out's receiver is in the next region).
+    water: Vec<Water>,
     /// What comes in by each gate: index and area.
     inflow: Vec<(usize, f64)>,
     sea: bool,
@@ -146,6 +220,24 @@ pub struct World {
 }
 
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+/// The height at the origin of the plane that fits weighted heights about it best, its slope held
+/// back a little so that few or aligned ones don't tip it.
+fn plane(points: impl Iterator<Item = ([f64; 2], f64, f64)>) -> f64 {
+    let (mut m, mut v) = ([0.; 6], [0.; 3]);
+    for ([x, y], h, w) in points {
+        for (a, b) in m.iter_mut().zip([1., x, y, x * x, x * y, y * y]) { *a += w * b; }
+        for (a, b) in v.iter_mut().zip([1., x, y]) { *a += w * b * h; }
+    }
+    if m[0] <= 0. { return 0. }
+    // The slope about the points' middle, then the height there carried to the origin.
+    let (cx, cy, mean) = (m[1] / m[0], m[2] / m[0], v[0] / m[0]);
+    let hold = 0.02 * m[0];
+    let (xx, xy, yy) = (m[3] - m[0] * cx * cx + hold, m[4] - m[0] * cx * cy, m[5] - m[0] * cy * cy + hold);
+    let (xh, yh) = (v[1] - m[0] * cx * mean, v[2] - m[0] * cy * mean);
+    let det = xx * yy - xy * xy;
+    mean - (cx * (xh * yy - yh * xy) + cy * (yh * xx - xh * xy)) / det
+}
 
 fn unit(h: u64) -> f64 { (h >> 11) as f64 / (1u64 << 53) as f64 }
 
@@ -342,10 +434,9 @@ impl Grid {
 }
 
 impl World {
-    /// A world refined from a coarse land of n × n cells, rows of columns: the height of each
-    /// (metres; the sea's bed below 0), which are sea, and how steep channels are in each (k of
-    /// Flint's law; None to take it from the heights).
-    pub fn new(seed: u64, n: usize, spacing: f64, heights: &[f64], sea: &[bool], steepness: Option<&[f64]>) -> World {
+    /// A world refined from a coarse land of n × n cells, `spacing` metres apart.
+    pub fn new(seed: u64, n: usize, spacing: f64, land: &Land) -> World {
+        let (heights, sea) = (land.heights, land.sea);
         assert!(heights.len() == n * n && sea.len() == n * n);
         let grid = Rc::new(Grid::new(seed, spacing));
         let n = n as i64;
@@ -354,43 +445,101 @@ impl World {
         let p: Vec<[f64; 2]> = (0..heights.len()).map(|k| grid.point(0, cell(k))).collect();
         let members: Vec<Rc<Vec<Cell>>> = (0..heights.len()).map(|k| grid.members(0, cell(k))).collect();
         let links: Vec<Vec<usize>> = (0..heights.len()).map(|k| about(cell(k)).filter_map(index).filter(|&l| grid.adjoin(&members[k], &members[l])).collect()).collect();
-        // Filled, so that all of it drains to the sea or the world's edge.
         let edge = |k: usize| { let c = cell(k); c.0 == 0 || c.1 == 0 || c.0 == n - 1 || c.1 == n - 1 };
         // The land given, where each cell's point is: among the four of its cells about that.
-        let (sea, mut z): (Vec<bool>, Vec<f64>) = p.iter().map(|q| {
+        let among = |q: [f64; 2]| {
             let (x, y) = ((q[0] / spacing - 0.5).clamp(0., n as f64 - 1.), (q[1] / spacing - 0.5).clamp(0., n as f64 - 1.));
             let (i, j) = ((x as i64).min(n - 2), (y as i64).min(n - 2));
             let (u, v) = (x - i as f64, y - j as f64);
-            let four = [((i, j), (1. - u) * (1. - v)), ((i + 1, j), u * (1. - v)), ((i, j + 1), (1. - u) * v), ((i + 1, j + 1), u * v)];
-            let mut part = [(0., 0.); 2];
-            for (c, w) in four { let k = index(c).unwrap(); let t = &mut part[sea[k] as usize]; *t = (t.0 + w, t.1 + w * heights[k]); }
-            let wet = part[1].0 > part[0].0;
-            let mean = part[wet as usize].1 / part[wet as usize].0;
-            (wet, if wet { mean.min(-1.) } else { mean.max(0.1) })
-        }).unzip();
-        let mut heap: BinaryHeap<Reverse<Entry>> = (0..z.len()).filter(|&k| sea[k] || edge(k)).map(|k| Reverse(Entry(z[k], k))).collect();
-        let mut closed: Vec<bool> = (0..z.len()).map(|k| sea[k] || edge(k)).collect();
-        let mut order = vec![];
-        while let Some(Reverse(Entry(h, k))) = heap.pop() {
-            order.push(k);
+            [((i, j), (1. - u) * (1. - v)), ((i + 1, j), u * (1. - v)), ((i, j + 1), (1. - u) * v), ((i + 1, j + 1), u * v)].map(|(c, w)| (index(c).unwrap(), w))
+        };
+        let share = |q: [f64; 2], of: &dyn Fn(usize) -> bool| among(q).iter().filter(|t| of(t.0)).map(|t| t.1).sum::<f64>();
+        let mean = |q: [f64; 2], of: &dyn Fn(usize) -> bool, v: &dyn Fn(usize) -> f64| among(q).iter().filter(|t| of(t.0)).map(|t| t.1 * v(t.0)).sum::<f64>() / share(q, of);
+        let iced: Vec<f64> = p.iter().map(|&q| land.glaciated.map_or(0., |g| mean(q, &|_| true, &|k| g[k]))).collect();
+        let wet: Vec<bool> = p.iter().map(|&q| share(q, &|k| sea[k]) > 0.5).collect();
+        let shut: Vec<bool> = p.iter().map(|&q| land.closed.is_some_and(|c| share(q, &|k| c[k]) > 0.5)).collect();
+        let mut depth = vec![0.; p.len()];
+        let mut z: Vec<f64> = (0..p.len()).map(|k| {
+            let standing = |l: usize| land.water.map_or(0., |w| w[l]);
+            let full = |l: usize| !sea[l] && standing(l) > SHALLOW.0;
+            if wet[k] { return mean(p[k], &|l| sea[l], &|l| heights[l]).min(-1.); }
+            if share(p[k], &full) > 0.5 * share(p[k], &|l| !sea[l]) {
+                depth[k] = mean(p[k], &full, &standing);
+                return mean(p[k], &full, &|l| heights[l] + standing(l)).max(0.1);
+            }
+            mean(p[k], &|l| !sea[l], &|l| heights[l]).max(0.1)
+        }).collect();
+        let sea = wet;
+        // Each lake's cells level with the lowest of them, and a dried basin's lowest cell.
+        let together = |of: &dyn Fn(usize) -> bool| {
+            let (mut seen, mut all) = (vec![false; p.len()], vec![]);
+            for first in 0..p.len() {
+                if seen[first] || !of(first) { continue; }
+                seen[first] = true;
+                let (mut group, mut i) = (vec![first], 0);
+                while i < group.len() {
+                    for &l in &links[group[i]] { if !seen[l] && of(l) { seen[l] = true; group.push(l); } }
+                    i += 1;
+                }
+                all.push(group);
+            }
+            all
+        };
+        for basin in together(&|k| shut[k] && !sea[k]) {
+            if basin.iter().all(|&k| depth[k] == 0.) { depth[basin.into_iter().min_by(|&a, &b| z[a].total_cmp(&z[b]).then(a.cmp(&b))).unwrap()] = SHALLOW.1; }
+        }
+        let lake: Vec<bool> = depth.iter().zip(&sea).map(|(&d, &s)| d > 0. && !s).collect();
+        for group in together(&|k| lake[k]) {
+            let level = group.iter().map(|&k| z[k]).fold(f64::INFINITY, f64::min);
+            for k in group { z[k] = level; }
+        }
+        // All of it joined to the sea, the world's edge or a lake that doesn't spill, by the
+        // lowest ways, cut through what stands in them (`join`).
+        let end = |k: usize| sea[k] || edge(k) || (lake[k] && shut[k]);
+        let mut closed: Vec<bool> = (0..z.len()).map(end).collect();
+        let (mut by, mut rank) = (vec![usize::MAX; z.len()], vec![0; z.len()]);
+        let mut heap: BinaryHeap<Reverse<Entry>> = (0..z.len()).filter(|&k| closed[k]).map(|k| Reverse(Entry(z[k], k))).collect();
+        while let Some(Reverse(Entry(spill, k))) = heap.pop() {
             for &l in &links[k] {
                 if closed[l] { continue; }
-                closed[l] = true;
-                z[l] = z[l].max(h + LEAST_FALL * dist(p[k], p[l]));
-                heap.push(Reverse(Entry(z[l], l)));
+                (closed[l], by[l]) = (true, k);
+                let high = z[l].max(spill);
+                join(l, &mut z, &by, &p, &|a| lake[a] || end(a), LEAST_FALL);
+                heap.push(Reverse(Entry(high, l)));
+                if !lake[l] { continue; }
+                // All the lake by the one way out.
+                let (mut all, mut i) = (vec![l], 0);
+                while i < all.len() {
+                    let a = all[i];
+                    for &b in &links[a] {
+                        if lake[b] && !closed[b] { (closed[b], by[b], z[b], rank[b]) = (true, a, z[l], rank[a] + 1); heap.push(Reverse(Entry(high, b))); all.push(b); }
+                    }
+                    i += 1;
+                }
             }
         }
-        let to: Vec<Option<usize>> = (0..z.len()).map(|k| if sea[k] || edge(k) { None } else { steepest(k, &z, &p, &links[k]) }).collect();
+        let to: Vec<Option<usize>> = (0..z.len()).map(|k| if end(k) { None } else if lake[k] { Some(by[k]) } else { steepest(k, &z, &p, &links[k]) }).collect();
         let mut area: Vec<f64> = sea.iter().map(|&s| if s { 0. } else { spacing * spacing }).collect();
         let mut down: Vec<usize> = (0..z.len()).filter(|&k| !sea[k]).collect();
-        down.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
+        down.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(rank[b].cmp(&rank[a])).then(a.cmp(&b)));
         for k in down { if let Some(l) = to[k] && !sea[l] { area[l] += area[k]; } }
         let nodes = (0..z.len()).map(|k| {
             let fall = to[k].map_or(0., |l| (z[k] - z[l].max(0.)) / dist(p[k], p[l]));
-            let steep = steepness.map_or(fall * area[k].powf(CONCAVITY), |s| s[k]);
-            Node { p: p[k], z: z[k], to: to[k].map(cell), area: area[k], sea: sea[k], steepness: steep.clamp(STEEPNESS.0, STEEPNESS.1) }
+            let steep = (fall * area[k].powf(CONCAVITY)).clamp(STEEPNESS.0, STEEPNESS.1);
+            Node { p: p[k], z: z[k], to: to[k].map(cell), area: area[k], sea: sea[k], lake: lake[k], depth: if lake[k] { depth[k] } else { 0. }, steepness: steep, glaciated: iced[k] }
         }).collect();
         World { grid, root: Root { n, spacing, nodes }, trunks: HashMap::default(), regions: HashMap::default(), parents: HashMap::default(), work: Work::default() }
+    }
+
+    /// A world refined from a simulated landscape (a patch): its ground, its lakes, those that
+    /// spill and those that dry first, and where its ice has been.
+    pub fn of(seed: u64, terrain: &crate::terrain::simulation::Terrain) -> World {
+        let crate::terrain::domain::Layout::Patch { n, spacing, .. } = terrain.domain.layout else { panic!("a patch: the whole planet isn't refined yet") };
+        let (flow, basins) = (terrain.route(), terrain.basins());
+        let water: Vec<f64> = (0..n * n).map(|k| if basins.closed[k] { basins.water[k] } else { flow.filled[k] - terrain.bed[k] - terrain.ice[k] }).collect();
+        // Ice now, or enough till to have been left by it.
+        let glaciated: Vec<f64> = (0..n * n).map(|k| ((terrain.ice[k] + terrain.till[k]) / 10.).clamp(0., 1.)).collect();
+        World::new(seed, n, spacing, &Land { heights: &terrain.bed, sea: &terrain.sea, glaciated: Some(&glaciated), water: Some(&water), closed: Some(&basins.closed) })
     }
 
     pub fn spacing(&self, level: u32) -> f64 { self.grid.spacing(level) }
@@ -436,6 +585,18 @@ impl World {
         self.grid.adjoin(&self.grid.members(level, a), &self.grid.members(level, b))
     }
 
+    /// How high the country stands at points about a cell: the heights of the cells about it,
+    /// smoothly.
+    fn country(&mut self, level: u32, c: Cell, points: &[[f64; 2]]) -> Vec<f64> {
+        let s = self.grid.spacing(level);
+        let near: Vec<([f64; 2], f64)> = (-2..=2).flat_map(|j| (-2..=2).map(move |i| (c.0 + i, c.1 + j))).filter_map(|d| self.node(level, d)).map(|o| (o.p, o.z.max(0.))).collect();
+        points.iter().map(|&p| {
+            let (mut sum, mut total) = (0., 1e-12);
+            for &(q, z) in &near { let w = (1. - (dist(p, q) / (1.6 * s)).powi(2)).max(0.).powi(2); sum += w * z; total += w; }
+            sum / total
+        }).collect()
+    }
+
     /// Where the water of cell `a` runs into `b`, which it drains to: the last of `a`'s region
     /// and the first of `b`'s.
     fn gate(&mut self, level: u32, a: Cell, b: Cell) -> (Cell, Cell) {
@@ -443,12 +604,16 @@ impl World {
         let (p, q) = (g.point(level, a), g.point(level, b));
         let mid = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
         let fine = g.spacing(level + 1);
+        let members = g.members(level, a);
+        let points: Vec<[f64; 2]> = members.iter().map(|&f| g.point(level + 1, f)).collect();
+        // Through low ground rather than high.
+        let high = self.country(level, a, &points);
         let mut best: Option<(f64, Cell, Cell)> = None;
-        for &c in g.members(level, a).iter() {
+        for (&c, high) in members.iter().zip(high) {
             for d in about(c) {
                 if self.parent(level + 1, d) != b || !self.adjoin(level + 1, c, d) { continue; }
                 let (u, v) = (g.point(level + 1, c), g.point(level + 1, d));
-                let off = dist([(u[0] + v[0]) / 2., (u[1] + v[1]) / 2.], mid) + 1.5 * fine * unit(hash(g.draw(2, level, c), g.draw(2, level, d)));
+                let off = dist([(u[0] + v[0]) / 2., (u[1] + v[1]) / 2.], mid) + 1.5 * fine * unit(hash(g.draw(2, level, c), g.draw(2, level, d))) + LOW.0 * high;
                 if best.is_none_or(|t| (off, c, d) < t) { best = Some((off, c, d)); }
             }
         }
@@ -483,9 +648,10 @@ impl World {
             // from it (a few cells in many thousands) joined where they are nearest.
             // Not along the region's border, where a lower valley may be close by.
             let border: Vec<f64> = cells.iter().map(|&f| if sides(f).iter().any(|d| !at.contains_key(d)) { 2. } else { 1. }).collect();
+            let high: Vec<f64> = self.country(level, c, &points).into_iter().map(|h| LOW.1 * (h - node.z).max(0.) / g.spacing(level)).collect();
             let cost = |a: usize, b: usize| {
                 let (x, y) = (g.draw(3, level + 1, cells[a]), g.draw(3, level + 1, cells[b]));
-                dist(points[a], points[b]) * (0.4 + 1.6 * unit(hash(x.min(y), x.max(y)))) * (border[a] + border[b])
+                dist(points[a], points[b]) * (0.4 + 1.6 * unit(hash(x.min(y), x.max(y)))) * (border[a] + border[b] + high[a] + high[b])
             };
             let (far, down) = loop {
                 let (mut far, mut down) = (vec![f64::INFINITY; cells.len()], vec![usize::MAX; cells.len()]);
@@ -524,17 +690,67 @@ impl World {
                     k = down[k];
                 }
             }
-            water = fall.iter().map(|(&k, &f)| if k == out { (k, node.z, next) } else { (k, node.z + f * length(k), Some(cells[down[k]])) }).collect();
+            // What runs through each of the trunk's cells, and how steeply it goes on.
+            let mut through: BTreeMap<usize, f64> = fall.keys().map(|&k| (k, 0.)).collect();
+            for &(b, a) in &inflow { let mut k = b; loop { *through.get_mut(&k).unwrap() += a; if k == out { break; } k = down[k]; } }
+            let on = node.to.and_then(|d| self.node(level, d)).map_or(0.01, |n| (node.z - n.z.max(0.)) / dist(node.p, n.p));
+            let to = |k: usize| if k == out { next } else { Some(cells[down[k]]) };
+            if node.lake {
+                water = (0..cells.len()).map(|k| Water { k, z: node.z, to: to(k), lake: true, floor: 0. }).collect();
+            } else {
+                water = fall.iter().map(|(&k, &f)| {
+                    let (z, f) = if k == out { (node.z, on) } else { (node.z + f * length(k), f) };
+                    let wide = FLOOR * (through[&k] / 1e6).sqrt() * (0.01 / f.max(1e-6)).sqrt().clamp(0.3, 4.);
+                    Water { k, z, to: to(k), lake: false, floor: wide.min(0.5 * g.spacing(level)) }
+                }).collect();
+                self.flood(level, c, &node, &cells, &points, &links, &mut water);
+            }
         }
         let t = Rc::new(Trunk { cells, points, links, water, inflow, sea: node.sea });
         self.trunks.insert((level, c), t.clone());
         t
     }
 
+    /// Perhaps a lake on a region's trunk, held at the height of the river where it leaves: the
+    /// cells about there, and its outlet the only way out.
+    #[allow(clippy::too_many_arguments)]
+    fn flood(&mut self, level: u32, c: Cell, node: &Node, cells: &[Cell], points: &[[f64; 2]], links: &[Vec<usize>], water: &mut Vec<Water>) {
+        let h = self.grid.draw(6, level, c);
+        if unit(h) >= LAKES.0 + (LAKES.1 - LAKES.0) * node.glaciated { return; }
+        let outlet = water[(unit(hash(h, 1)) * water.len() as f64) as usize];
+        let index = |f: Cell| cells.iter().position(|&e| e == f);
+        // What of the trunk runs into the outlet, and which way each of it goes.
+        let next: BTreeMap<usize, usize> = water.iter().filter_map(|w| Some((w.k, index(w.to?)?))).collect();
+        let way = |mut k: usize| { let mut v = vec![k]; while k != outlet.k { k = *next.get(&k)?; v.push(k); } Some(v) };
+        let reach = self.grid.spacing(level) * (0.3 + 0.4 * unit(hash(h, 2)));
+        let near = |k: usize| dist(points[k], points[outlet.k]) < reach;
+        let trunk: BTreeMap<usize, bool> = water.iter().map(|w| (w.k, near(w.k) && way(w.k).is_some())).collect();
+        let mut flooded: Vec<(usize, Option<Cell>)> = vec![(outlet.k, outlet.to)];
+        for k in trunk.iter().filter(|t| *t.1).flat_map(|t| way(*t.0).unwrap()) {
+            if flooded.iter().all(|f| f.0 != k) { flooded.push((k, Some(cells[next[&k]]))); }
+        }
+        // Not beside a region that comes lower than it.
+        let low: Vec<Cell> = about(c).filter(|&d| self.node(level, d).is_some_and(|n| n.z < outlet.z)).collect();
+        // Nor beside the river lower down.
+        let on: Vec<bool> = (0..cells.len()).map(|k| links[k].iter().all(|l| *l == outlet.k || water.iter().all(|w| w.k != *l || w.z >= outlet.z))).collect();
+        let sound: Vec<bool> = cells.iter().zip(on).map(|(&f, on)| on && sides(f).iter().all(|&d| index(d).is_some() || !low.contains(&self.parent(level + 1, d)))).collect();
+        let mut i = 0;
+        while i < flooded.len() {
+            let k = flooded[i].0;
+            for &l in &links[k] {
+                if near(l) && sound[l] && !trunk.contains_key(&l) && flooded.iter().all(|f| f.0 != l) { flooded.push((l, Some(cells[k]))); }
+            }
+            i += 1;
+        }
+        if flooded.len() < 2 { return; }
+        water.retain(|w| flooded.iter().all(|f| f.0 != w.k));
+        water.extend(flooded.into_iter().map(|(k, to)| Water { k, z: outlet.z, to, lake: true, floor: 0. }));
+    }
+
     /// How steeply a cell's valley sides rise at the next level, as the channels there do by
     /// Flint's law.
     fn rise(&self, level: u32, node: &Node) -> f64 {
-        (node.steepness * self.spacing(level + 1).powi(2).max(HEADWATER).powf(-CONCAVITY)).min(STEEPEST)
+        (SIDES * node.steepness * self.spacing(level + 1).powi(2).max(HEADWATER).powf(-CONCAVITY)).min(STEEPEST)
     }
 
     /// The land of a cell's region at the next level.
@@ -557,7 +773,7 @@ impl World {
         };
         let n = t.cells.len();
         let out: BTreeMap<Cell, Node> = if node.sea {
-            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: blend(t.points[k], &|q| near[q].1.sea.then_some(near[q].1.z)).min(-0.5), to: None, area: 0., sea: true, steepness: node.steepness })).collect()
+            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: blend(t.points[k], &|q| near[q].1.sea.then_some(near[q].1.z)).min(-0.5), to: None, area: 0., sea: true, lake: false, depth: 0., steepness: node.steepness, glaciated: node.glaciated })).collect()
         } else {
             let rises: Vec<f64> = near.iter().map(|(_, o)| self.rise(level, o)).collect();
             // And between a high valley and a low one beside it, steeply enough to come up to
@@ -570,62 +786,111 @@ impl World {
                     walls.push(([(o.p[0] + q.p[0]) / 2., (o.p[1] + q.p[1]) / 2.], OVER * (o.z.max(0.) - q.z.max(0.)).abs() / apart));
                 }
             }
-            let mut springs: Vec<([f64; 2], f64)> = vec![];
+            let mut springs: Vec<([f64; 2], f64, f64)> = vec![];
             for &(d, _) in &near {
                 let u = self.trunk(level, d);
-                if u.sea { springs.extend(u.points.iter().map(|&p| (p, 0.))); } else { springs.extend(u.water.iter().map(|&(k, z, _)| (u.points[k], z))); }
+                if u.sea { springs.extend(u.points.iter().map(|&p| (p, 0., 0.))); } else { springs.extend(u.water.iter().map(|w| (u.points[w.k], w.z, w.floor))); }
             }
-            let steepness: Vec<f64> = t.points.iter().map(|&p| blend(p, &|q| Some(near[q].1.steepness))).collect();
-            let mut z: Vec<f64> = t.points.iter().map(|&p| {
+            // A river's floor reaches less far where the country beside it stands higher.
+            let country: Vec<f64> = t.points.iter().map(|&p| blend(p, &|q| Some(near[q].1.z.max(0.)))).collect();
+            let floor = |k: usize, h: f64, floor: f64| floor * (1. - (country[k] - h) / (0.1 * s)).clamp(0., 1.);
+            let steepness: Vec<f64> = t.points.iter().enumerate().map(|(k, &p)| {
+                let laid = springs.iter().map(|&(q, h, f)| { let f = floor(k, h, f); if f > 0. { (1.5 - dist(p, q) / f).clamp(0., 1.) } else { 0. } }).fold(0., f64::max);
+                blend(p, &|q| Some(near[q].1.steepness)) * (1. - laid * (1. - LAID))
+            }).collect();
+            // Where the cells are too small for channels of their own, hillsides: evenly between
+            // the water about them rather than up from it.
+            let hill = (1.5 - (s * s / HEADWATER).log10()).clamp(0., 1.);
+            let mut z: Vec<f64> = t.points.iter().enumerate().map(|(k, &p)| {
                 let rise = blend(p, &|q| (!near[q].1.sea).then_some(rises[q])) * (0.6 + 0.8 * g.noise(4, p, 0.7 * s));
                 let rise = walls.iter().map(|&(m, w)| w * (1. - (dist(p, m) / s).powi(2)).max(0.)).fold(rise, f64::max);
-                springs.iter().map(|&(q, h)| h + rise * dist(p, q)).fold(f64::INFINITY, f64::min)
+                let up = springs.iter().map(|&(q, h, f)| { let (d, floor) = (dist(p, q), floor(k, h, f)); h + FLOOR_RISE * d.min(floor) + rise * (d - floor).max(0.) }).fold(f64::INFINITY, f64::min);
+                if hill == 0. { return up; }
+                let near = springs.iter().map(|&(q, h, _)| {
+                    let (x, y) = ((q[0] - p[0]) / s, (q[1] - p[1]) / s);
+                    let d = x * x + y * y;
+                    ([x, y], h - country[k], (1. - d / 2.56).max(0.).powi(2) / (d + 0.02))
+                });
+                up + hill * (country[k] + plane(near) - up)
             }).collect();
+            // A region beside this keeps its water above its own way out, however low this is: so
+            // the land climbs towards what stands there, rather than end below a cliff.
+            // And a lake, in this region or beside it, has banks.
+            let fine = g.spacing(level + 1);
+            let shores: Vec<([f64; 2], f64)> = about(c).chain([c]).filter(|&d| self.node(level, d).is_some()).collect::<Vec<_>>().into_iter()
+                .flat_map(|d| { let u = self.trunk(level, d); u.water.iter().filter(|w| w.lake).map(|w| (u.points[w.k], w.z)).collect::<Vec<_>>() }).collect();
+            let beside: Vec<(f64, Rc<Trunk>)> = about(c).filter_map(|d| {
+                let o = self.node(level, d).filter(|o| !o.sea && o.z > node.z)?;
+                Some((o.z, self.trunk(level, d)))
+            }).collect();
+            for (v, &p) in z.iter_mut().zip(&t.points) {
+                for (h, u) in &beside {
+                    let d = u.points.iter().map(|&q| dist(q, p)).fold(f64::INFINITY, f64::min);
+                    *v = v.max(h - STAND * d);
+                }
+                for &(q, h) in &shores { *v = v.max(h + BANK - STAND * (dist(q, p) - 1.7 * fine).max(0.)); }
+            }
             let mut to: Vec<Option<Cell>> = vec![None; n];
             // Every cell joined to the trunk by the lowest way (Priority-Flood); and where that
             // climbs, cut through rather than filled, which would leave flats and steps, as
             // Lindsay (2016) breaches them. Only what lies below the trunk itself is raised.
-            let (mut closed, mut down, mut least) = (vec![false; n], vec![usize::MAX; n], vec![0.; n]);
+            let (mut closed, mut down) = (vec![false; n], vec![usize::MAX; n]);
+            let least = 0.3 * self.rise(level, &node);
             let mut heap = BinaryHeap::new();
-            for &(k, h, next) in &t.water {
-                (z[k], to[k], closed[k]) = (h, next, true);
-                least[k] = 0.3 * self.rise(level, &node);
+            for w in &t.water {
+                let (k, h) = (w.k, w.z);
+                (z[k], to[k], closed[k]) = (h, w.to, true);
                 heap.push(Reverse(Entry(h, k)));
             }
             while let Some(Reverse(Entry(spill, k))) = heap.pop() {
                 for &l in &t.links[k] {
                     if closed[l] { continue; }
-                    (closed[l], down[l], least[l]) = (true, k, least[k]);
+                    (closed[l], down[l]) = (true, k);
                     heap.push(Reverse(Entry(z[l].max(spill), l)));
-                    let (mut way, mut a) = (vec![(l, 0.)], l);
-                    loop {
-                        let far = way.last().unwrap().1 + dist(t.points[a], t.points[down[a]]);
-                        a = down[a];
-                        way.push((a, far));
-                        if down[a] == usize::MAX || z[a] + LEAST_FALL * far < z[l] { break; }
-                    }
-                    let far = way.last().unwrap().1;
-                    if z[a] + LEAST_FALL * far >= z[l] { z[l] = z[a] + least[l] * far; }
-                    let (low, high) = (z[a], z[l]);
-                    for &(b, d) in &way[1..way.len() - 1] { z[b] = z[b].min(high + (low - high) * d / far); }
+                    join(l, &mut z, &down, &t.points, &|a| down[a] == usize::MAX, least);
                 }
             }
-            let trunk: Vec<bool> = { let mut v = vec![false; n]; for w in &t.water { v[w.0] = true; } v };
+            let (mut trunk, mut lake) = (vec![false; n], vec![false; n]);
+            for w in &t.water { trunk[w.k] = true; lake[w.k] = w.lake; }
             for k in 0..n { if !trunk[k] { to[k] = steepest(k, &z, &t.points, &t.links[k]).map(|l| t.cells[l]); } }
             let own = (node.area - t.inflow.iter().map(|i| i.1).sum::<f64>()) / n as f64;
             let mut area = vec![own; n];
             for &(k, a) in &t.inflow { area[k] += a; }
+            let on: Vec<Option<usize>> = to.iter().map(|d| t.cells.iter().position(|&e| Some(e) == *d)).collect();
+            // Upstream first: on a lake, by how many cells there are to go.
+            let left: Vec<usize> = (0..n).map(|k| { let (mut a, mut steps) = (k, 0); while let Some(b) = on[a] { a = b; steps += 1; } steps }).collect();
             let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
-            for k in order {
-                if let Some(l) = to[k].and_then(|d| t.cells.iter().position(|&e| e == d)) { area[l] += area[k]; }
-            }
-            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: z[k], to: to[k], area: area[k], sea: false, steepness: steepness[k] })).collect()
+            order.sort_by(|&a, &b| left[b].cmp(&left[a]).then(a.cmp(&b)));
+            for k in order { if let Some(l) = on[k] { area[l] += area[k]; } }
+            // A lake deepens from its shore; within one, as the cells about it are deep.
+            let depth = |k: usize| {
+                if !lake[k] { return 0.; }
+                let shelf = (0..n).filter(|&l| !lake[l]).map(|l| dist(t.points[k], t.points[l])).fold(0.5 * s, f64::min) * SHELVING;
+                if node.lake { blend(t.points[k], &|q| Some(near[q].1.depth)).max(0.5) } else { shelf }
+            };
+            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: z[k], to: to[k], area: area[k], sea: false, lake: lake[k], depth: depth(k), steepness: steepness[k], glaciated: node.glaciated })).collect()
         };
         let r = Rc::new(out);
         self.regions.insert((level, c), r.clone());
         r
     }
+}
+
+/// Let a cell drain the way given (each cell's next): cut down what stands higher on it, as far
+/// as a cell lower than it, or one that is `fixed`; if that isn't lower, raise the cell to fall to
+/// it, `least` steeply.
+fn join(l: usize, z: &mut [f64], way: &[usize], p: &[[f64; 2]], fixed: &dyn Fn(usize) -> bool, least: f64) {
+    let (mut passed, mut a) = (vec![(l, 0.)], l);
+    loop {
+        let far = passed.last().unwrap().1 + dist(p[a], p[way[a]]);
+        a = way[a];
+        passed.push((a, far));
+        if fixed(a) || z[a] + LEAST_FALL * far < z[l] { break; }
+    }
+    let far = passed.last().unwrap().1;
+    if z[a] + LEAST_FALL * far >= z[l] { z[l] = z[a] + least.max(2. * LEAST_FALL) * far; }
+    let (low, high) = (z[a], z[l]);
+    for &(b, d) in &passed[1..passed.len() - 1] { z[b] = z[b].min(high + (low - high) * d / far); }
 }
 
 /// Of a cell's neighbours, the one the land falls to most steeply.
@@ -651,7 +916,7 @@ mod tests {
             h.push(v);
             sea.push(v < 0.);
         }
-        World::new(seed, n, 16000., &h, &sea, None)
+        World::new(seed, n, 16000., &Land { heights: &h, sea: &sea, ..Land::default() })
     }
 
     fn window(w: &mut World, level: u32, a: Cell, size: i64) -> Vec<Option<Node>> {
@@ -689,14 +954,15 @@ mod tests {
             for k in 0..size * size {
                 let mut c = (at.0 + k % size, at.1 + k / size);
                 let Some(mut n) = w.node(level, c) else { continue };
-                if k % 7 != 0 && level > 1 { if let Some(d) = n.to { assert!(w.node(level, d).unwrap().z < n.z); } continue; }
+                if k % 7 != 0 && level > 1 { if let Some(d) = n.to { let m = w.node(level, d).unwrap(); assert!(m.z < n.z || (n.lake && m.lake && m.z == n.z)); } continue; }
                 let mut steps = 0;
                 while let Some(to) = n.to {
                     let m = w.node(level, to).expect("drains within the world");
-                    assert!(m.z < n.z, "level {}: {:?} at {} runs up to {:?} at {}", level, c, n.z, to, m.z);
+                    assert!(m.z < n.z || (n.lake && m.lake && m.z == n.z), "level {}: {:?} at {} runs up to {:?} at {}", level, c, n.z, to, m.z);
                     assert!(m.sea || m.area > n.area, "level {}: {:?} loses water to {:?}: {} {}", level, c, to, n.area, m.area);
                     (c, n) = (to, m);
                     steps += 1;
+                    assert!(steps < 100_000, "round and round");
                 }
                 longest = longest.max(steps);
                 let up = (0..level).rev().fold(c, |q, l| w.parent(l + 1, q));
@@ -727,7 +993,8 @@ mod tests {
 
     #[test]
     fn test_no_coarse_cell_shows_in_the_finer_land() {
-        // Steps between neighbours across two coarse cells' border are as those within one.
+        // No cliffs along coarse cells' borders. (Not as against the slopes within them: land
+        // rough throughout passes that.)
         let mut w = island(4, 16);
         let (mut within, mut across) = (vec![], vec![]);
         let (at, size, level) = ((2000, 1960), 110, 4);
@@ -744,7 +1011,46 @@ mod tests {
         let at = |v: &mut Vec<f64>, q: f64| { v.sort_by(f64::total_cmp); v[(q * (v.len() - 1) as f64) as usize] };
         let (w5, a5, w9, a9) = (at(&mut within, 0.5), at(&mut across, 0.5), at(&mut within, 0.98), at(&mut across, 0.98));
         println!("slopes: median {:.3} within, {:.3} across; 98th percentile {:.3}, {:.3}", w5, a5, w9, a9);
-        assert!(a5 < 1.6 * w5 && a9 < 1.6 * w9);
+        assert!(a5 < 0.4 && a9 < 1.5 && w5 < 0.3);
+    }
+
+    #[test]
+    fn test_lakes_are_level_keep_their_shores_and_have_one_way_out() {
+        let (mut lakes, mut wet, mut land, mut beside, mut below) = (0, 0, 0, 0, 0);
+        for seed in 1..4 {
+            let mut w = island(seed, 16);
+            let (at, size, level) = ((420, 420), 160, 3);
+            let mut seen = std::collections::BTreeSet::new();
+            for k in 0..size * size {
+                let c = (at.0 + k % size, at.1 + k / size);
+                let Some(n) = w.node(level, c).filter(|n| !n.sea) else { continue };
+                land += 1;
+                if !n.lake { continue; }
+                wet += 1;
+                assert!(n.depth > 0.);
+                // Still a lake, and as high, a level down.
+                if k % 11 == 0 { assert!(w.region(level, c).values().all(|m| m.lake && m.z == n.z)); }
+                if !seen.insert(c) { continue; }
+                let (mut all, mut i, mut out) = (vec![c], 0, 0);
+                while i < all.len() {
+                    let a = all[i];
+                    let na = w.node(level, a).unwrap();
+                    if na.to.is_none_or(|d| { let m = w.node(level, d).unwrap(); !m.lake || m.z != na.z }) { out += 1; }
+                    for d in about(a) {
+                        if !w.adjoin(level, a, d) { continue; }
+                        let Some(m) = w.node(level, d) else { continue };
+                        if m.lake && m.z == n.z { if seen.insert(d) { all.push(d); } } else { beside += 1; if Some(d) != na.to && m.z < n.z { below += 1; } }
+                    }
+                    i += 1;
+                }
+                assert_eq!(out, 1, "a lake of {} cells with {} ways out, {:?}", all.len(), out, n);
+                lakes += 1;
+            }
+        }
+        let (share, leaks) = (wet as f64 / land as f64, below as f64 / beside as f64);
+        println!("{} lakes, {:.4} of the land; {:.4} of their shores lower than they are", lakes, share, leaks);
+        assert!(lakes > 20 && share > 0.002 && share < 0.05);
+        assert!(leaks < 0.05, "{}", leaks);
     }
 
     #[test]
@@ -785,6 +1091,32 @@ mod tests {
         assert!(least > 0.);
     }
 
+    #[test]
+    fn test_the_simulations_lakes_spill_or_dry_as_they_do_there() {
+        // The bowl of `simulation`'s own test, in ground sloping away: cold, its lake spills;
+        // hot, it is a closed basin whose floor keeps what reaches it.
+        let n = 24;
+        let params = crate::terrain::simulation::TerrainParams::default();
+        let mut t = crate::terrain::simulation::Terrain::new(crate::terrain::domain::Domain::patch(0., 0., n, 1000., 6371e3), params);
+        for k in 0..n * n {
+            let r = ((k % n) as f64 - 11.5).hypot((k / n) as f64 - 11.5);
+            t.bed[k] = if r <= 4. { 300. + 30. * r } else { 420. - 10. * (r - 4.) };
+        }
+        t.ice = vec![0.; n * n];
+        t.sea = vec![false; n * n];
+        t.precipitation = vec![600.; n * n];
+        let mut lakes = |heat: f64| {
+            t.temperature = Some(vec![heat; n * n]);
+            let w = World::of(1, &t);
+            let inside = |v: &&Node| (v.p[0] - 12000.).hypot(v.p[1] - 12000.) < 6000.;
+            w.root.nodes.iter().filter(inside).filter(|v| v.lake).copied().collect::<Vec<_>>()
+        };
+        let (cold, hot) = (lakes(-10.), lakes(30.));
+        assert!(cold.len() > 20 && cold.iter().all(|v| v.to.is_some() && v.z == cold[0].z && v.depth > 0.), "{:?}", cold.len());
+        assert!((cold[0].z - 415.).abs() < 20., "{}", cold[0].z);
+        assert!(!hot.is_empty() && hot.len() < cold.len() / 3 && hot.iter().all(|v| v.to.is_none() && v.z < 340.), "{:?}", hot);
+    }
+
     /// Maps of the refined world (`RAYS_TILES_OUT`, a directory), from a simulated patch's state
     /// (`RAYS_TILES_ROOT`, a world's `patch-*.json`; `RAYS_TILES_SPACING`, metres) or the island:
     /// each level about one place, `RAYS_TILES_AT` (x,y in metres).
@@ -801,7 +1133,7 @@ mod tests {
                 let bed: Vec<f64> = s["bed"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
                 let sea: Vec<bool> = s["sea"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
                 let n = (bed.len() as f64).sqrt() as usize;
-                World::new(1, n, var("RAYS_TILES_SPACING").unwrap().parse().unwrap(), &bed, &sea, None)
+                World::new(1, n, var("RAYS_TILES_SPACING").unwrap().parse().unwrap(), &Land { heights: &bed, sea: &sea, ..Land::default() })
             }
         };
         let whole = w.root.n as f64 * w.root.spacing;
@@ -820,7 +1152,7 @@ mod tests {
             for j in 0..wide { for i in 0..wide {
                 let p = place(i, j);
                 let c = w.cell_at(level, p);
-                land.push(w.node(level, c).map(|n| (n.sea, if n.sea { 0. } else { w.height(level, p).unwrap_or(n.z).max(0.) })));
+                land.push(w.node(level, c).map(|n| (n.sea || n.lake, if n.sea { 0. } else { w.height(level, p).unwrap_or(n.z).max(0.) })));
             } }
             let took = start.elapsed().as_secs_f64();
             let low = land.iter().flatten().map(|n| n.1).fold(f64::INFINITY, f64::min);

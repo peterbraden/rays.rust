@@ -4132,8 +4132,9 @@ renderer as media or surfaces.
 
 ## 30. The world as data: tiles, settlements and roads the renderer reads (January 2027)
 
-Status: step 1 begun (`src/terrain/tiles.rs`): a river network refined tile by tile, the same
-from wherever it is asked for. Nothing renders from it yet. Goal: generating the world writes
+Status: steps 1 (`src/terrain/tiles.rs`: a river network refined tile by tile, the same from
+wherever it is asked for) and 2 (`src/terrain/settlements.rs`: places and roads on it) begun, as
+maps and tests. Nothing renders from them yet. Goal: generating the world writes
 geospatial data, heights, soil, rivers, lakes, later settlements and roads, on a grid fixed to
 the planet; the renderer reads that and decides nothing about it.
 
@@ -4165,10 +4166,7 @@ the planet; the renderer reads that and decides nothing about it.
 1. **Fixed tiles with consistent rivers**, as maps, with tests (begun, below).
 2. **Settlements and roads on those tiles**: good sites (confluences, fords, river mouths, level
    ground near water) spaced by rank, and roads between them by cheapest paths that mind the
-   climb, after Galin et al. 2010. `scripts/settlement/country.py` is a draft against a survey of
-   the present landscape; its tests don't pass yet, and its highways take gigabytes (a 15 km box
-   at 25 m with 16 headings; they want a coarse search refined, which the levels here offer).
-   It then drops the survey's `"rivers"`.
+   climb, after Galin et al. 2010 (begun, below).
 3. **The renderer reading them**: ground from height tiles, water from the river lines, edits for
    roads and villages.
 
@@ -4197,6 +4195,26 @@ the planet; the renderer reads that and decides nothing about it.
    150 m), most at river banks; the simulation's rock and sediment; glacial valleys' shapes;
    meanders and widths; tiles kept on disk; the planet, whose whole simulation should be the
    coarse land in place of a patch.
+
+2. `terrain::settlements::Country`: towns, villages and hamlets, highways, roads and lanes in any
+   box (`Country::view`), each a function of the seed and the tiles within a bounded way of it.
+   The module's documentation has the method. Tested: the same country, to the bit, seen alone,
+   come to from elsewhere or a quarter at a time; places apart, on dry ground, nearer water
+   than land is (150 m against 420); every road outside lakes, over rivers only by bridges; village roads climb
+   half what a straight line does, for 5 to 23% more length. `write_settlement_map` (ignored)
+   draws it.
+
+   Learnt: what makes a lazy country dear is what each answer waits for. Roads that share an end
+   need not know each other unless they keep company beyond it, a far road is finished only if its
+   coarse way comes near, and a site is pinned down only once it is settled (towns within
+   30 km went from 25 s to 5). Searching coarse first brought highways from gigabytes to some 150,000
+   states. An 8 km box still takes from a quarter of a minute (hills) to over a minute (a plain
+   full of hamlets) from nothing, two thirds of it refining tiles, which are not kept on disk yet.
+
+   Left: no rule yet for climate, soil or history (height alone thins people out); hamlets only
+   where a 300 m cell is level, so none on steep valley sides; sea ports count as any water;
+   ferries, tolls, tunnels; the survey's `"rivers"`, which only the draft read, to be taken out; places' sizes, and `scripts/settlement/`'s villages grown at them with
+   the roads that arrive; a town's exact spot can be some 300 m nearer another than `Kind::apart`.
 
 ### References
 

@@ -259,6 +259,7 @@ def views(p):
 
 def settle(scene, base, p):
     """Put a scene of the village into the landscape it was grown on: the land of `base`, less the
-    clearing where the village's own ground is, and its sky and weather."""
+    clearing where the village's own ground is, and its sky and weather. Its mesh needn't be finest
+    under the camera, which stands in the clearing."""
     land = next(o for o in base['objects'] if o['type'] == 'landscape'); x, z = place(p, land['survey']); land = {k: v for k, v in land.items() if k != 'survey'}
-    land.update(clearing=dict(center=[x, z], size=2 * HALF), displacement=False); scene['objects'] = [land] + [o for o in base['objects'] if o['type'] not in ('landscape', 'skysphere')] + scene['objects']
+    land.update(clearing=dict(center=[x, z], size=2 * HALF), displacement=False, min_spacing=1.5, resolution=256); scene['objects'] = [land] + [o for o in base['objects'] if o['type'] not in ('landscape', 'skysphere')] + scene['objects']

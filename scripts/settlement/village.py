@@ -193,13 +193,19 @@ def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None
     near = ndimage.distance_transform_edt(np.array(plan.gardens < 0)) if plan.gardens is not None else None
     if plan.church:
         for s1, s2, h in ((1, 1, 12), (-1, 1, 9), (1, -1, 13)): q = plan.church[0] - c + u * s1 * 9.5 + v * s2 * 9.5; P.plant('village', *q, h, 2.5)
-    for _ in range(5200):
-        x, y = R.uniform(-1, 1) * (HALF - 6), R.uniform(-1, 1) * (HALF - 6); i, j = np.round(np.array([y + c[1], x + c[0]])).astype(int).clip(0, near.shape[0] - 1); off = near[i, j]; bank = float(land.at(land.shore, x + c[0], y + c[1]))
-        orchard = off < 30 and off > 0
-        if off == 0 and R.random() < .25 and P.clear(x, y, 2.): P.plant('fruit' if R.random() < .8 else 'village', x, y, R.uniform(4, 5.5), 2)
-        elif bank < 14 and R.random() < .5 and P.clear(x, y, 3.): P.plant('waterside', x, y, R.uniform(8, 13), 2.4)
-        elif orchard and R.random() < .3 and planting.rough(x, y, 31) > .5 and P.clear(x, y, 2.5): P.plant('fruit', x, y, 4.8, 2.2)
-        elif off > 40 and planting.rough(x / 3, y / 3, 33) > .56 and P.clear(x, y, 3.): P.plant('wood' if R.random() < .6 else 'conifer', x, y, R.uniform(10, 17), 1.8)
+    spot = lambda far=1.: (R.uniform(-1, 1) * (HALF - 3) * far, R.uniform(-1, 1) * (HALF - 3) * far); where = lambda x, y: tuple(np.round(np.array([y + c[1], x + c[0]])).astype(int).clip(0, near.shape[0] - 1)); shore = lambda x, y: float(land.at(land.shore, x + c[0], y + c[1]))
+    for _ in range(3600):
+        x, y = spot(); off = near[where(x, y)]
+        if off == 0 and R.random() < .35 and P.clear(x, y, 2.): P.plant('fruit' if R.random() < .8 else 'village', x, y, R.uniform(4, 5.5), 2)
+        elif shore(x, y) < 14 and R.random() < .55 and P.clear(x, y, 3.): P.plant('waterside', x, y, R.uniform(8, 13), 2.4)
+        elif 0 < off < 30 and R.random() < .4 and planting.rough(x, y, 31) > .5 and P.clear(x, y, 2.5): P.plant('fruit', x, y, 4.8, 2.2)
+    # The woods stand where nobody has cleared them: about the village's fields, closing in towards
+    # the edge, where the landscape's own begin; on steep ground nearer.
+    for _ in range(15000):
+        x, y = spot(); off = near[where(x, y)]
+        if off <= 26: continue
+        edge = HALF - max(abs(x), abs(y)); steep = float(land.at(land.slope, x + c[0], y + c[1])); wild = off / 130. + max(0., 1 - edge / 90.) * .8 + min(steep, .6) * .7 + 1.1 * (float(planting.rough(x / 3, y / 3, 33)) - .5)
+        if wild > .95 and shore(x, y) > 9 and P.clear(x, y, 2.2): P.plant('wood' if R.random() < .7 else 'conifer', x, y, R.uniform(10, 18), 1.9)
     p.plants = P
 
     # ---- what covers the ground ----
@@ -207,10 +213,12 @@ def build(region, survey, spacing, sd, houses=90, afar=True, log=lambda *a: None
     for b in p.joined + [b for b in p.boxes[len(p.joined):len(p.joined) + 1] if plan.church]:
         x0, y0 = b.c; r = b.hw + b.hl + 12; i0, i1, j0, j1 = (int(np.clip((q + HALF) / G.cell, 0, G.n)) for q in (y0 - r, y0 + r, x0 - r, x0 + r)); s = np.s_[i0:i1, j0:j1]; house[s] = np.minimum(house[s], b.dist(G.x[s], G.y[s]))
 
+    silt = ndimage.gaussian_filter(G.wet.astype(float), 1.5)  # the bed of a lake, and its margin
+
     def colour(x, y):
         """The landscape's own colours at the edge, greener where the village grazes and mows."""
         q = [(np.asarray(y) + c[1]) / spacing, (np.asarray(x) + c[0]) / spacing]; C = np.stack([ndimage.map_coordinates(k, q, order=1, mode='nearest') for k in rgb], -1);
-        mown = smooth((HALF - np.maximum(np.abs(x), np.abs(y))) / 60.) * .6; n = planting.rough(x, y, 11); green = np.array([.062, .092, .024]) * (1 - n[..., None]) + np.array([.11, .135, .038]) * n[..., None]; return C * (1 - mown[..., None]) + green * mown[..., None]
+        mown = smooth((HALF - np.maximum(np.abs(x), np.abs(y))) / 60.) * .6; n = planting.rough(x, y, 11); green = np.array([.062, .092, .024]) * (1 - n[..., None]) + np.array([.11, .135, .038]) * n[..., None]; C = C * (1 - mown[..., None]) + green * mown[..., None]; bed = smooth(G.at(silt, x, y))[..., None]; return C * (1 - bed) + np.array([.17, .15, .105]) * (.8 + .4 * n[..., None]) * bed
 
     def earth(x, y):
         room, near_, bed = (G.at(f, x, y) for f in (G.room, house, gardens)); ragged = .5 * (planting.patches(x, y, 1.7, 16) - .5); return np.maximum(np.maximum(1 - smooth((room + ragged) / .9), .8 * (1 - smooth((near_ + ragged) / 1.2))), .7 * bed)

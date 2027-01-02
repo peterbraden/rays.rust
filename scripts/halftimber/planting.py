@@ -42,9 +42,10 @@ def garden_bed(K, w=3.2, l=1.1):
 
 class Plants(dict):
     """Kind of tree -> where each stands and how tall: [(x, y, height)]."""
-    def __init__(s, boxes, ways): s.boxes, s.ways, s.taken = boxes, ways, []  # ways(x, y, m): whether clear of roads and water by m
-    def clear(s, x, y, m): return s.ways(x, y, m) and all(float(b.dist(x, y)) > m for b in s.boxes) and all(math.hypot(x - a, y - b) > c + m for a, b, c in s.taken)
-    def plant(s, kind, x, y, height, r=3.5): s.taken.append((x, y, r)); s.setdefault(kind, []).append((float(x), float(y), height * R.uniform(.88, 1.12)))
+    def __init__(s, boxes, ways): s.boxes, s.ways, s.taken, s.far = boxes, ways, {}, 0.  # ways(x, y, m): whether clear of roads and water by m; taken: by 8 m squares
+    def near(s, x, y, r): i, j, k = int(x // 8), int(y // 8), int(r // 8) + 1; return (q for a in range(i - k, i + k + 1) for b in range(j - k, j + k + 1) for q in s.taken.get((a, b), ()))
+    def clear(s, x, y, m): return all(math.hypot(x - a, y - b) > c + m for a, b, c in s.near(x, y, m + s.far)) and s.ways(x, y, m) and all(math.hypot(*(b.c - (x, y))) > b.hw + b.hl + m or float(b.dist(x, y)) > m for b in s.boxes)
+    def plant(s, kind, x, y, height, r=3.5): s.taken.setdefault((int(x // 8), int(y // 8)), []).append((x, y, r)); s.far = max(s.far, r); s.setdefault(kind, []).append((float(x), float(y), height * R.uniform(.88, 1.12)))
 
 
 def village(p, gardens):

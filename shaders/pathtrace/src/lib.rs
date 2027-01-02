@@ -3692,6 +3692,13 @@ pub const PATH_LIGHTS_COUNTED: u32 = 32;
 /// `LightSampling::Directional`, as the sea's glitter): an area light the ray finds counts in
 /// full.
 pub const PATH_DIRECTIONAL: u32 = 64;
+
+/// Whether a path arrives at its next vertex sharply: from the camera, off or through what is
+/// specular, or by water, which samples its glitter of the sun (`PATH_DIRECTIONAL`) but
+/// reflects and refracts as sharply as glass. What such a path meets is seen in detail.
+pub fn sharp(flags: u32) -> bool {
+    flags & (PATH_SPECULAR | PATH_DIRECTIONAL) != 0
+}
 /// The sunlight at the path's next vertex in a medium is shared with a sun probe
 /// (`send_probe`), and the sun's glitter on a sea it meets with a glitter probe
 /// (`send_glitter_probe`): that vertex takes the shares in the ray's `d.w` (`pack_shares`;
@@ -4720,7 +4727,7 @@ fn shade_vertex<M: Media, C: Class>(s: &Scene, p: &PathState, pixel: u32, shadow
         let prim = whole_prim(s, hit.prim);
         let m = resolve_material(s, prim.info.y, point);
         mat = at(s.materials, m);
-        if C::ROCK && mat.kind == MAT_GROUND && specular && prim.v0.w.to_bits() & COVER_COARSE != 0 {
+        if C::ROCK && mat.kind == MAT_GROUND && sharp(flags_p) && prim.v0.w.to_bits() & COVER_COARSE != 0 {
             // A coarse bake is for blurred paths only: a sharp one is shaded at its hit.
             mat.kind = MAT_HOST;
         } else if C::ROCK && mat.kind == MAT_GROUND {

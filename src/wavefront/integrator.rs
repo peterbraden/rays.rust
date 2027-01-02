@@ -899,7 +899,7 @@ pub fn host_vertex(s: &Scene, flat: &FlatScene, v: &mut HostVertex, hit: &Hit, s
     // `kernels::host::shade`.)
     // (And it chooses lights as they do: `scene::without_light_bvh`; unless every vertex is
     // the host's, which counts the lights it hits by the scene's own choice.)
-    let mut bounce = || host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point, v.specular)).flatten().as_ref(), v.defer);
+    let mut bounce = || host_bounce_deferring(&mut p, s, o, hit, covered.then(|| flat.covered_at(hit.prim, &hit.point, v.specular || v.directional)).flatten().as_ref(), v.defer);
     let mut deferred = if flat.all_host { bounce() } else { crate::scene::without_light_bvh(bounce) };
     if p.done && !v.defer {
         // No next round to trace them: here, taking back what is blocked. (Deferring, the
@@ -958,6 +958,16 @@ pub mod tests {
     /// ones carry on, each taking its own next samples; the picture is the one from sampling
     /// every pixel in full; and a render stopped part-way and resumed from its film ends
     /// where an uninterrupted one does, pixel for pixel.
+    /// The bed under water is seen in detail, so by no coarse bake (`flat::bake_seen`), which
+    /// showed it in squares: water samples the sun's glitter, and isn't marked specular.
+    #[test]
+    fn test_a_path_through_water_is_sharp() {
+        use pathtrace::{sharp, PATH_ACTIVE, PATH_DIRECTIONAL, PATH_LIGHTS_COUNTED, PATH_SCATTERED, PATH_SPECULAR};
+        assert!(sharp(PATH_ACTIVE | PATH_SPECULAR));
+        assert!(sharp(PATH_ACTIVE | PATH_SCATTERED | PATH_LIGHTS_COUNTED | PATH_DIRECTIONAL));
+        assert!(!sharp(PATH_ACTIVE | PATH_SCATTERED) && !sharp(PATH_ACTIVE | PATH_SCATTERED | PATH_LIGHTS_COUNTED));
+    }
+
     #[test]
     fn test_samples_adaptively() {
         let mut s = SceneFile::from_string(r#"{

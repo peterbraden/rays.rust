@@ -1020,6 +1020,7 @@ fn scenery_params(o: &Value) -> SceneryParams {
     p.ground_materials = o["ground_materials"].as_bool().unwrap_or(p.ground_materials);
     p.hydraulics.flow = number(o, "river_flow", p.hydraulics.flow).max(0.);
     p.sea = o.get("ocean").and_then(crate::ocean::shore_waves);
+    p.clearing = o.get("clearing").map(|c| square(c, "clearing"));
     if let Some(w) = o["wind"].as_array() {
         p.wind = [w.first().and_then(|v| v.as_f64()).unwrap_or(0.), w.get(1).and_then(|v| v.as_f64()).unwrap_or(0.)];
     }
@@ -1050,6 +1051,8 @@ fn scenery_params(o: &Value) -> SceneryParams {
 /// - The mesh: `resolution` (vertices along a clipmap ring), `min_spacing` (m), `globe` (cells
 ///   per face edge beyond the rings), `roughness` of the detail below the finest cells.
 /// - Ground cover: `snowline` and `treeline` (m; by default from the climate, by latitude),
+///   `survey` writes a square of the drawn ground to a file (`write_survey`), and `clearing`
+///   leaves one out for the scene to draw (`scenery::Clearing`; give `"displacement": false`);
 ///   `min_river_width` (m), `river_flow` (the rivers' discharge as a multiple of their mean
 ///   annual flow: `terrain::hydraulics`; near the camera rivers get channels and transparent
 ///   surfaces of their own, `terrain::rivers`); or `"material"`, a material for the ground but rivers and lakes,
@@ -1131,6 +1134,7 @@ fn full_scale_landscape(o: &Value, params: TerrainParams, material: Option<Box<d
     say(format!("Landscape: {} triangles in {:.1?}", geometry.primitives(), start.elapsed()));
     let _ = ground_for_water.clipmap.set(Clipmap::new(&relief, &frame, &view, &p));
     let water = river_water(&relief, &frame, &view, &p, params.planet.seed);
+    if o["survey"].is_object() { write_survey(&o["survey"], &ground, &relief, &frame, water.as_ref()); }
     // The viewpoints it found (`river_water`) are on the patches as nested now: to keep them so
     // when the camera moves there, the landscape keeps its focus.
     if o.get("focus").is_none() {
@@ -1650,6 +1654,48 @@ pub fn flora(o: &Value, landscape: &SceneObject) -> Option<(Vec<Value>, serde_js
         populations.iter().map(|p| p["forest"]["species"][0]["species"].as_str().map(String::from)
             .unwrap_or_else(|| format!("{} ground", p["grass"]["species"].as_array().map_or(0, |a| a.len())))).collect::<Vec<_>>().join(", ")));
     Some((populations, materials))
+}
+
+/// A square of the ground: `{"center": [x, z], "size": metres}`.
+fn square(o: &Value, what: &str) -> scenery::Clearing {
+    let c = o["center"].as_array().map_or([0., 0.], |c| [0, 1].map(|i| c.get(i).and_then(Value::as_f64).unwrap_or(0.)));
+    let size = o["size"].as_f64().unwrap_or_else(|| panic!("a landscape's \"{}\" needs a \"size\", metres", what));
+    scenery::Clearing { centre: c, half: size / 2. }
+}
+
+/// Survey a square of the ground as it is drawn (`"survey"`: a `square`'s fields, `spacing` and
+/// `file`), for what is to stand on it: at each point of a grid, north to south and west to
+/// east, its height in the scene, the level of the water over it (NaN where dry) and its
+/// cover's albedo (linear), as a NumPy array of f32, rows x columns x 5.
+fn write_survey(s: &Value, ground: &Ground, relief: &Relief, frame: &Frame, water: Option<&SceneObject>) {
+    use rayon::prelude::*;
+    let (at, path) = (square(s, "survey"), s["file"].as_str().unwrap_or("survey.npy"));
+    let spacing = number(s, "spacing", 1.).max(0.01);
+    let n = (2. * at.half / spacing).round() as usize + 1;
+    let rows: Vec<[f32; 5]> = (0..n * n).into_par_iter().map(|k| {
+        let (x, z) = (at.centre[0] - at.half + (k % n) as f64 * spacing, at.centre[1] - at.half + (k / n) as f64 * spacing);
+        // The direction whose ground is over (x, z) in the scene, not on the tangent plane: the
+        // planet falls away from it.
+        let d = frame.on_planet(&Vector3::new(x, 0., z)).0;
+        let slope = relief.slope(&d);
+        let p = frame.to_scene(&d, relief.height(&d, &slope, spacing));
+        let normal = (frame.to_scene(&relief.normal(&d, &slope, spacing), 0.) - frame.centre()).normalize();
+        const ABOVE: f64 = 1000.;
+        let down = Ray { ro: p + Vector3::new(0., ABOVE, 0.), rd: Vector3::new(0., -1., 0.) };
+        let river = water.and_then(|w| w.geometry.intersects(&down)).map(|i| p.y + ABOVE - i.dist).filter(|&y| y > p.y);
+        let level = river.or_else(|| (p.y < 0. && relief.layers.iter().find(|l| l.contains(&d)).is_some_and(|l| l.by_the_sea(&d))).then_some(0.));
+        let c = ground.albedo(&p, &normal);
+        [p.y as f32, level.map_or(f32::NAN, |y| y as f32), c.rgb.x as f32, c.rgb.y as f32, c.rgb.z as f32]
+    }).collect();
+    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, {}, 5), }}", n, n);
+    while (10 + header.len() + 1) % 64 != 0 { header.push(' '); }
+    header.push('\n');
+    let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+    bytes.extend((header.len() as u16).to_le_bytes());
+    bytes.extend(header.as_bytes());
+    bytes.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
+    std::fs::write(path, bytes).unwrap_or_else(|e| panic!("can't write the survey {}: {}", path, e));
+    say(format!("Landscape: surveyed {} x {} points {} m apart about [{}, {}] into {}", n, n, spacing, at.centre[0], at.centre[1], path));
 }
 
 /// Write the ground cover's albedo (`Ground::albedo`), seen from straight above, over `half`

@@ -2929,6 +2929,18 @@
           "doc": "Full scale: also write a map of the climate here."
         },
         {
+          "name": "survey",
+          "kind": "json",
+          "default": null,
+          "doc": "Full scale: {\"center\": [x, z], \"size\", \"spacing\" (1 m), \"file\"}: also write a square of the ground as drawn to a NumPy file: each point's height, the level of the water over it (NaN where dry) and its colour."
+        },
+        {
+          "name": "clearing",
+          "kind": "json",
+          "default": null,
+          "doc": "Full scale: {\"center\": [x, z], \"size\"}: a square of the ground left out, for the scene to draw its own there. Needs \"displacement\": false."
+        },
+        {
           "name": "camera",
           "kind": "json",
           "default": null,

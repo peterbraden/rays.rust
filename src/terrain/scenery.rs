@@ -167,6 +167,8 @@ pub struct SceneryParams {
     /// The waves washing the shores: significant height out at sea (m) and period (s), from
     /// the scene's ocean (`ocean::shore_waves`).
     pub sea: Option<(f64, f64)>,
+    /// Left to the scene to draw.
+    pub clearing: Option<Clearing>,
     /// Shade bare rock, scree, sand and gravel with the library's natural materials
     /// (`material::library`), each rock its own; else with plain colours.
     pub ground_materials: bool,
@@ -179,6 +181,7 @@ impl Default for SceneryParams {
             snowline: None, treeline: None, min_river_width: 0., hydraulics: Default::default(), globe: 192, ground_materials: true,
             wind: [4., 0.],
             sea: None,
+            clearing: None,
         }
     }
 }
@@ -448,7 +451,7 @@ impl Layer {
     }
 
     /// Whether `d` is by the sea: in a cell of sea floor or beside one.
-    fn by_the_sea(&self, d: &Vector3<f64>) -> bool {
+    pub fn by_the_sea(&self, d: &Vector3<f64>) -> bool {
         let Some((x, z)) = self.tangent(d) else { return false };
         let i = point_cell(&self.domain, [x, z]);
         self.class[i] == SEA_FLOOR || self.domain.links(i).iter().any(|l| self.class[l.to] == SEA_FLOOR)
@@ -1226,6 +1229,30 @@ impl Hole {
     }
 }
 
+/// A square of the ground left out of the landscape's mesh, for a scene to draw its own there
+/// (a village's, its lanes cut into it, from a `survey` of the landscape): about scene x and z
+/// `centre`, `half` metres each way.
+#[derive(Clone, Copy, Debug)]
+pub struct Clearing { pub centre: [f64; 2], pub half: f64 }
+
+/// How far the mesh's vertices inside a clearing are let down, metres: the triangles across its
+/// edge are kept, and would otherwise lie in the scene's own ground.
+const CLEARING_SUNK: f64 = 0.4;
+
+impl Clearing {
+    pub fn inside(&self, p: &Vector3<f64>) -> bool {
+        (p.x - self.centre[0]).abs() < self.half && (p.z - self.centre[1]).abs() < self.half
+    }
+
+    /// Leave the clearing out of a mesh about the site, whose up there is the scene's.
+    fn cut(&self, positions: &mut [Vector3<f64>], triangles: &mut Vec<[usize; 3]>) {
+        // (The far side of the planet is under every square too.)
+        let inside: Vec<bool> = positions.iter().map(|p| p.y > -1e5 && self.inside(p)).collect();
+        triangles.retain(|t| !t.iter().all(|&k| inside[k]));
+        for (p, _) in positions.iter_mut().zip(&inside).filter(|(_, i)| **i) { p.y -= CLEARING_SUNK; }
+    }
+}
+
 /// The landscape's surface as a heightfield over a `Local` frame's x and z: the relief drawn
 /// to the spacing of the clipmap ring each point lies in, or `cell` where that is finer, so
 /// that where it meets the rings it agrees with them.
@@ -1366,6 +1393,7 @@ pub fn mesh(relief: &Relief, frame: &Frame, view: &Viewpoint, p: &SceneryParams,
         }
         triangles.retain(|t| !t.iter().all(|&k| patch.inside(&positions[k])));
     }
+    if let Some(c) = &p.clearing { c.cut(&mut positions, &mut triangles); }
     SmoothMesh::from_indexed(&[IndexedMesh { positions, normals, triangles, texcoords: vec![], pattern: vec![] }])
 }
 
@@ -2964,6 +2992,29 @@ impl LandscapeMedium {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_clearing_leaves_out_what_is_in_it_and_nothing_else() {
+        // A flat grid 10 m apart, and a clearing 40 m wide that starts between its lines.
+        let n = 21;
+        let mut at: Vec<Vector3<f64>> = (0..n * n).map(|k| Vector3::new((k % n) as f64 * 10. - 100., 0., (k / n) as f64 * 10. - 100.)).collect();
+        let before = at.clone();
+        let all: Vec<[usize; 3]> = (0..(n - 1) * (n - 1)).flat_map(|q| {
+            let k = q / (n - 1) * n + q % (n - 1);
+            [[k, k + 1, k + n + 1], [k, k + n + 1, k + n]]
+        }).collect();
+        let mut kept = all.clone();
+        let clearing = Clearing { centre: [15., -35.], half: 20. };
+        clearing.cut(&mut at, &mut kept);
+        for t in &all {
+            assert_eq!(kept.contains(t), !t.iter().all(|&k| clearing.inside(&before[k])));
+        }
+        // 4 by 4 of its points are within: 3 by 3 squares gone, and those points let down.
+        assert_eq!(all.len() - kept.len(), 18);
+        for (a, b) in at.iter().zip(&before) {
+            assert_eq!(a.y < b.y, clearing.inside(b));
+        }
+    }
 
     #[test]
     fn test_the_sea_is_what_joins_the_sea_around() {

@@ -27,9 +27,11 @@ def test_trees_stand_clear():
         assert all((q['box'].dist(x, y) > .3).all() for q in p.placed), k
 
 def test_trees_elsewhere_stand_clear():
-    for build in (lakeside.build, hillside.build):
-        _, _, p = build(setting=False); assert {'olive', 'cypress', 'village', 'wood'} <= set(p.plants)
-        for k, P in p.plants.items(): x, y, h = np.array(P).T; assert (h > 3).all() and (h < 17).all() and all((q['box'].dist(x, y) > 2).all() for q in p.placed), k
+    for region, build in (('ticino', lakeside.build), ('collina', hillside.build)):
+        _, _, p = build(setting=False); assert {'olive', 'cypress', 'village', 'wood', 'scrub'} <= set(p.plants)
+        for k, P in p.plants.items(): x, y, h = np.array(P).T; bush = k == 'scrub'; assert (h > (.6 if bush else 3)).all() and (h < (2.8 if bush else 17)).all() and all((q['box'].dist(x, y) > (.9 if bush else 2)).all() for q in p.placed), k
+        x, y, _ = np.array(p.plants['scrub']).T; assert len(x) > 200 and (planting.open_ground(region, x, y)[0] > 1).all(), region
+        colour, earth = planting.sward(region); c = colour(np.array([0., 900.]), np.array([450., 900.])); assert (c[:, 1] > c[:, 2]).all() and c[1, 1] > 1.3 * c[1, 0] and earth(np.array([0.]), np.array([-4.]))[0] > .99  # mould, far woods, the quay
     use('zuerich'); g = np.random.default_rng(1).uniform(-180, 180, (2, 4000)); k, m, b = terrain.turf(*g, np.full(4000, 99.)); assert all((q >= 0).all() and (q <= 1).all() for q in (k, m, b)); use('franken')
 
 def test_window_boxes_are_planted():

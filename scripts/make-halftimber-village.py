@@ -185,10 +185,11 @@ def material(name, p, colour, tint):
 
 
 # ---------- the ground ----------
-def ground(out, P, N, C, F, colour=None, size=4096, near=100.):
+def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
     """The ground as a mesh with texture coordinates, its vertex colours as images: one of all of
     it, and one finer of the village. They are `colour` of x and y if given; else the vertices are a
-    grid, and the colours are resampled on it."""
+    grid, and the colours are resampled on it. `earth` is how much of it is trodden, likewise; else
+    it is told by the colours."""
     half = near, float(np.abs(P[:, [0, 2]]).max())
     at = (np.arange(size) + .5) / size * 2 - 1
     if colour is None:
@@ -236,13 +237,16 @@ def ground(out, P, N, C, F, colour=None, size=4096, near=100.):
         noise = dict(node='add', inputs=[fractal(.25, 71, .004), fractal(6., 72, .2, amplitude=.6)])
         texture = patterned(noise, [(q, dict(texture=path, wrap='clamp')) for q, path in zip((-.7, .7), paths)])
         definition = dict(type='lambertian', albedo=texture, normal=relief(fractal(.25, 71, .004, amplitude=.03)))
+        if earth is not None and name == 'village':  # burnt grass lying in it
+            definition = dict(type='mix', materials=[definition, dict(type='library', name='dry_grass_mat', tint=[.55, .66, .5])], amount=.25)
         if name == 'village':
             # The colours are grass turning to trodden earth, which is redder than it is green:
             # turf (half the file's own tones, half blades) and a trail's dirt by that.
             t = np.clip((image[..., 0] / image[..., 1] - .8) / .4, 0, 1)
+            t = t * t * (3 - 2 * t) if earth is None else earth(*np.meshgrid(at * h, -at * h))
             share = out / 'ground-earth.png'
-            Image.fromarray((t * t * (3 - 2 * t) * 255 + .5).astype('u1')[::-1]).save(share)
-            turf = dict(type='mix', materials=[definition, dict(type='library', name='lawn')], amount=.5)
+            Image.fromarray((t * 255 + .5).astype('u1')[::-1]).save(share)
+            turf = dict(type='mix', materials=[definition, dict(type='library', name='lawn')], amount=.5) if earth is None else definition
             definition = dict(type='mix', materials=[turf, dict(type='library', name='trail_dirt', tint=[1.1, 1.15, 1.3])],
                               amount=dict(texture=str(share), wrap='clamp', linear=True))
         made.append((str(obj), definition))
@@ -293,7 +297,7 @@ LEAVES = {
     'OAK': leaf([.07, .13, .03], [.36, .2, .05]), 'OAK_2': leaf([.09, .15, .035], [.42, .27, .06]),
     'BEECH': leaf([.065, .14, .03], [.45, .22, .05]), 'BEECH_2': leaf([.085, .16, .035], [.5, .3, .06]),
     'MAPLE': leaf([.075, .14, .035], [.5, .27, .04], [.48, .1, .04]),
-    'BIRCH': leaf([.1, .17, .04], [.5, .36, .05]), 'ALDER': leaf([.06, .12, .035], [.2, .19, .05]),
+    'CHESTNUT': leaf([.12, .165, .035]), 'DOWNY_OAK': leaf([.085, .11, .045]), 'BIRCH': leaf([.1, .17, .04], [.5, .36, .05]), 'ALDER': leaf([.06, .12, .035], [.2, .19, .05]),
     'WILLOW': leaf([.11, .16, .06], [.4, .36, .1]), 'FRUIT': leaf([.09, .15, .045], [.4, .26, .06]),
     'HAZEL': leaf([.08, .15, .035], [.42, .33, .08]), 'HAWTHORN': leaf([.06, .125, .03], [.4, .16, .05]),
     'OLIVE': leaf([.13, .15, .09]), 'VINE': leaf([.09, .16, .035], [.45, .3, .06]),
@@ -310,15 +314,18 @@ TREES = {
     'fruit': [('hawthorn', 5, 1, 'OAK_BARK', ['FRUIT'])],
     'olive': [('olive', 7, 1, 'OAK_BARK', ['OLIVE'])],
     'cypress': [('italian-cypress', 15, 1, 'OAK_BARK', ['CYPRESS'])],
+    'scrub': [('shrub', 2, 3, 'FAR_BARK', ['HAZEL']), ('juniper', 2.5, 2, 'FAR_BARK', ['CYPRESS']), ('hawthorn', 5, 2, 'FAR_BARK', ['HAWTHORN'])],
     'vine': [('hazel', 4.5, 1, 'FAR_BARK', ['VINE'])],
     'conifer': [('norway-spruce', 25, 6, 'FAR_BARK', ['SPRUCE', 'SPRUCE_2']), ('scots-pine', 20, 2, 'FAR_BARK', ['PINE']), ('european-larch', 28, 1, 'FAR_BARK', ['LARCH'])],
     'wood': [('european-beech', 28, 4, 'FAR_BARK', ['BEECH', 'BEECH_2']), ('english-oak', 20, 2, 'FAR_BARK', ['OAK', 'OAK_2']), ('silver-birch', 18, 1, 'FAR_PALE_BARK', ['BIRCH'])],
     'hedge': [('hawthorn', 5, 3, 'FAR_BARK', ['HAWTHORN']), ('hazel', 4.5, 3, 'FAR_BARK', ['HAZEL']), ('english-oak', 20, 1, 'FAR_BARK', ['OAK', 'OAK_2'])],
 }
+# The woods by the lakes: sweet chestnut (an oak's habit in paler leaf), oak and beech.
+SOUTHERN = dict(TREES, wood=[('english-oak', 20, 4, 'FAR_BARK', ['CHESTNUT']), ('english-oak', 18, 3, 'FAR_BARK', ['DOWNY_OAK', 'OAK']), ('european-beech', 28, 2, 'FAR_BARK', ['BEECH', 'BEECH_2']), ('silver-birch', 18, 1, 'FAR_PALE_BARK', ['BIRCH'])])
 # How far through autumn: the village's trees green, the hills' just turning.
-AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'olive': (0, 0), 'cypress': (0, 0), 'vine': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
-# Leaves a twig on the trees seen close to, in full summer crowns (each species' own is 30 to 45).
-FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birch': 50, 'grey-alder': 55}
+AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'olive': (0, 0), 'cypress': (0, 0), 'scrub': (0, 0), 'vine': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
+# Leaves a twig on the trees seen close to, in full summer crowns (each species' own is 30 to 45, an olive's small ones 120).
+FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birch': 50, 'grey-alder': 55, 'olive': 300}
 GROUND = ['village-ground', 'hills-ground']
 
 
@@ -327,18 +334,18 @@ GROUND = ['village-ground', 'hills-ground']
 CARDS = {'panorama': (3, 5)}
 
 
-def trees(plants, cache, view):
-    """A forest of each kind, a tree at each of its places, as finely as `view` needs."""
+def trees(plants, cache, view, lake=False):
+    """A forest of each kind, a tree at each of its places, as finely as `view` needs; by a `lake` in summer leaf."""
     fine, coarse = CARDS.get(view, (2, 3))
     rng = np.random.default_rng(5)
     made = []
     for n, (kind, at) in enumerate(plants.items()):
-        mix = TREES[kind]
+        mix = (SOUTHERN if lake else TREES)[kind]
         share = np.array([s[2] for s in mix], float)
         of = rng.choice(len(mix), len(at), p=share / share.sum())
         near = kind in ('village', 'waterside', 'fruit', 'olive', 'cypress')
         made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
-                         autumn=AUTUMN[kind][0], autumn_spread=AUTUMN[kind][1],
+                         autumn=0 if lake else AUTUMN[kind][0], autumn_spread=0 if lake else AUTUMN[kind][1],
                          places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
                          species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))
     return made
@@ -360,14 +367,14 @@ def masks(out, region, plan, half=125., size=1250):
     return nodes
 
 
-def grass(mask):
+def grass(mask, dry=False):
     """The grass about the camera: every blade near it, and past that fewer, broader ones."""
     meadow = [dict(preset='meadow', weight=3), dict(preset='rough', weight=2, height=.3), dict(preset='bent', weight=1), dict(preset='fescue', weight=1),
               dict(preset='timothy', weight=.3), dict(preset='clover', weight=.4), dict(preset='oxeye', weight=.25), dict(preset='buttercup', weight=.4), dict(preset='daisy', weight=.3)]
     kept = [dict(preset='rough', weight=2, height=.16), dict(preset='fescue', weight=2, height=.14), dict(preset='meadow', weight=1, height=.18),
             dict(preset='clover', weight=.5), dict(preset='daisy', weight=.4), dict(preset='dandelion', weight=.1)]
     rushes = [dict(preset='sedge', weight=3), dict(preset='reed', weight=.6, height=.9), dict(preset='tall', weight=1)]
-    summer = dict(preset='summer', patchiness=.1, species_zones=5, dead_fraction=.06, wind=dict(direction=[1, .4], strength=.2, gustiness=.5, scale=6))
+    summer = dict(preset='summer', **(dict(dryness=.5, patchiness=.45, patch_scale=7) if dry else dict(patchiness=.1)), species_zones=5, dead_fraction=.18 if dry else .06, wind=dict(direction=[1, .4], strength=.2, gustiness=.5, scale=6))
     population = lambda name, reach, density, species, seed, **k: dict(grass=dict(
         reach=reach, density=density, species=species, conditions=summer, seed=seed, where=mask[name], cell=.25 if reach < 50 else .5, **k))
     # Past where blades can be told apart, a few as wide as many.
@@ -423,7 +430,7 @@ def main():
         if L is not None and shader in ('wood', 'paint'):
             L = np.stack([-L[:, 1], L[:, 0], L[:, 2]], 1)
         if shader == 'ground':
-            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F, getattr(plan, 'colour', None))):
+            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F, *(planting.sward(a.region) if lake else ()))):
                 geometries[name] = dict(type='smoothmesh', src=src)
                 objects.append(dict(type='smoothmesh', src=src, material=named(definition, 'ground')))
             continue
@@ -441,7 +448,7 @@ def main():
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
     # The grass, which each view has about its own camera; the trees are each view's.
-    lawn = grass(masks(a.out, a.region, plan))
+    lawn = grass(masks(a.out, a.region, plan), dry=lake)
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
@@ -460,7 +467,7 @@ def main():
                 far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > a.afar  # 8 m: about its eaves
                 o['places'] = [p for p in o['places'] if far(p) == (of != base)]
             if o.get('places', True): seen.append(o)
-        planted = trees(plan.plants, a.out / '.forest-cache', name) + [lawn]
+        planted = trees(plan.plants, a.out / '.forest-cache', name, lake) + [lawn]
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
                      output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),

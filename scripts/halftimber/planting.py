@@ -73,12 +73,55 @@ def village(p, gardens):
     return P
 
 
+LAKES = ('ticino', 'collina')
+
+
+def patches(x, y, scale, sd):
+    """Smooth noise in 0 to 1, its patches about `scale` across."""
+    g = np.random.default_rng(sd).random((256, 256)); u, v = np.asarray(x, float) / scale, np.asarray(y, float) / scale; i, j = np.floor(u).astype(int), np.floor(v).astype(int); a, b = smooth(u - i), smooth(v - j); i, j, i_, j_ = i % 256, j % 256, (i + 1) % 256, (j + 1) % 256
+    return (g[j, i] * (1 - a) + g[j, i_] * a) * (1 - b) + (g[j_, i] * (1 - a) + g[j_, i_] * a) * b
+
+
+def rough(x, y, sd): return .5 * patches(x, y, 19., sd) + .3 * patches(x, y, 7.3, sd + 1) + .2 * patches(x, y, 2.9, sd + 2)
+
+
+def glade(x, y): return np.sin(x * .03 + 1) + np.sin(y * .037 + x * .01) < -1.5  # clearings in the woods
+
+
+def open_ground(region, x, y):
+    """By a lake: how far a point is into the open ground about the town (m, less than 0 in it), and
+    how far into the woods (1: closed)."""
+    if region == 'ticino': side = np.abs(x) - 32.5; return np.where(y > 20.8, y - 20.8, np.minimum(side, y - .8)), np.where(glade(x, y), 0, (y - 64) / 25)
+    from .hillside import RC, SITE, TOP
+    a, b = SITE.a, SITE.b_; q, t = np.hypot(x, y + RC), np.arctan2(x, y + RC); beside = np.maximum(a - t, t - b) * q; shore = np.where((t > b + .05) & (t < .98), q - RC - 34, q - RC - 1.2)  # its hotels' ground is level
+    return np.where(beside > 0, np.maximum(np.minimum(beside - .6, shore), q - TOP - 1.), q - TOP - 1.), np.where(glade(x, y), 0, np.where(beside < .06 * q, q - TOP - 24, q - RC - 75) / 25)
+
+
+def sward(region):
+    """The colour of a lake's ground, and how much of it is trodden earth, by x and y: turf burnt
+    straw in patches, greener in the hollows, leaf mould under the woods, and their green beyond the last tree planted."""
+    green, straw, mould, canopy, earth = (np.array(c) for c in ((.095, .115, .038), (.21, .18, .085), (.065, .06, .03), (.04, .066, .024), (.2, .18, .145)))
+
+    def colour(x, y):
+        out, d = open_ground(region, x, y); blend = lambda a, b, t: a + (b - a) * t[..., None]; c = blend(green, straw, smooth((rough(x, y, 11) - .36) / .3)); c = blend(c, mould, np.clip(d, 0, 1)); far = smooth((np.maximum(np.abs(x), y - 60) - 480) / 160)
+        c = blend(c, canopy * (.75 + .5 * patches(x, y, 23., 15))[..., None], far); return blend(earth, c, smooth(out / 1.2))
+    return colour, lambda x, y: 1 - smooth((open_ground(region, x, y)[0] - .1) / 1.4 - .5 * (patches(x, y, 1.7, 16) - .5))
+
+
+def scrub(region, P, n, reach):
+    """Bushes in thickets over the open slopes: broom, juniper and thorn, thicker towards the woods."""
+    x, y = N.uniform(-reach, reach, n), N.uniform(0, reach, n); out, d = open_ground(region, x, y); k = (out > 1.5) & (d < .7) & (N.random(n) < smooth((rough(x, y, 21) - .4) / .2) * np.clip(.6 + .5 * d + out / 90, .12, 1))
+    for i in np.flatnonzero(k):
+        if P.clear(x[i], y[i], 1.): P.plant('scrub', x[i], y[i], R.uniform(.8, 2.4), .55)
+
+
 def lakeside(p):
     """Trees about the quay's houses: olives and a few shade trees on the terrace, woods up the hill."""
     seed(51); P = Plants([q['box'] for q in p.placed], lambda x, y, m: True)
     for _ in range(260):
         x, y = R.uniform(-90, 100), R.uniform(23, 60)
         if P.clear(x, y, 3.2): southern(P, x, y)
+    scrub('ticino', P, 9000, 120)
     seed(57); n = 30000; x, y = N.uniform(-650, 650, n), 58 + 700 * N.random(n) ** 1.5; return slope(P, x, y, (y - 64) / 25)
 
 
@@ -87,8 +130,9 @@ def hillside(p):
     from .hillside import RC, SITE, TOP
     a, b = SITE.a, SITE.b_; polar = lambda x, y: (np.hypot(x, np.asarray(y) + RC), np.arctan2(x, np.asarray(y) + RC)); seed(51); P = Plants([q['box'] for q in p.placed], lambda x, y, m: True)
     for _ in range(900):
-        x, y = R.uniform(-120, 130), R.uniform(0, 110); q, t = polar(x, y); off = (t < a - .05 or t > b + .05) and q > RC + 26 or q > TOP + 14
+        x, y = R.uniform(-120, 130), R.uniform(0, 110); q, t = polar(x, y); off = (t < a - .05 and q > RC + 8 or t > b + .05 and q > RC + 26) or q > TOP + 14
         if off and P.clear(x, y, 3.): southern(P, x, y)
+    scrub('collina', P, 24000, 150)
     seed(57); n = 42000; q, t = RC + 40 + 620 * N.random(n) ** 1.3, N.uniform(-1.3, 1.3, n); inside = (t > a - .06) & (t < b + .06); x, y = q * np.sin(t), q * np.cos(t) - RC; return slope(P, x, y, np.where(inside, q - TOP - 24, q - RC - 75) / 25)
 
 
@@ -97,7 +141,7 @@ def southern(P, x, y): kind, lo, hi = R.choices((('olive', 4, 6), ('cypress', 8,
 
 def slope(P, x, y, d):
     """Woods where d is over 0, closed by 1."""
-    k = (N.random(len(x)) < np.clip(d, 0, 1)) & (np.sin(x * .03 + 1) + np.sin(y * .037 + x * .01) > -1.5)
+    k = (N.random(len(x)) < np.clip(d, 0, 1)) & ~glade(x, y)
     for b in P.boxes: k &= b.dist(x, y) > 5
     for i in np.flatnonzero(k): P.setdefault('wood' if R.random() < .85 else 'conifer', []).append((float(x[i]), float(y[i]), R.uniform(8, 15)))
     return P
@@ -105,12 +149,8 @@ def slope(P, x, y, d):
 
 def turf(region, p, x, y, houses):
     """How thickly grass grows: kept short, left long, and rushes at the water."""
-    if region == 'ticino': on = smooth((y - 21.) / 1.) ; d = y - 46
-    elif region == 'collina':
-        from .hillside import RC, SITE, TOP
-        q, t = np.hypot(x, y + RC), np.arctan2(x, y + RC); out = (t < SITE.a - .02) | (t > SITE.b_ + .02); on = np.where(out, smooth((q - RC - 35) / 3), smooth((q - TOP - 1.5) / 2)); d = q - TOP - 12
-    else:
+    if region not in LAKES:
         k, m, b = village_turf(x, y, houses)
         for o in getattr(p, 'yards', ()): f = smooth((o.dist(x, y) - .2) / .8); k, m = k * f, m * f
         return k, m, b
-    on = on * smooth((houses - .25) / .7) * (1 - smooth((np.hypot(x, y - 20) - 118) / 8)); long = smooth(d / 12); return on * (1 - long), on * long, 0. * x
+    out, d = open_ground(region, x, y); on = smooth(out / 1.5) * (1 - .8 * np.clip(d, 0, 1)) * smooth((houses - .25) / .7) * (1 - smooth((np.hypot(x, y - 20) - 118) / 8)); long = smooth((out - 4) / 12) * smooth((rough(x, y, 11) - .3) / .25); return on * (1 - long), on * long, 0. * x

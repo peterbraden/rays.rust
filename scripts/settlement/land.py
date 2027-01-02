@@ -39,6 +39,13 @@ class Land:
         return Land(ndimage.map_coordinates(self.z, at, order=3, mode='nearest'), cell, ndimage.map_coordinates(self.water.astype(float), at, order=1, mode='nearest') > .5)
 
 
+def surveyed(A, spacing, cell=4.):
+    """A landscape's `survey` (north row first: height, water's level or NaN, colour) as land to
+    plan on, `cell` metres apart."""
+    A = A[::-1].astype(float); k = max(1, int(round(cell / spacing))); wet = ~np.isnan(A[..., 1]); z = np.where(wet, A[..., 1], A[..., 0]); mean = lambda f: ndimage.uniform_filter(f, k, mode='nearest')[::k, ::k]
+    return Land(mean(z), k * spacing, mean(wet.astype(float)) > .5)
+
+
 def noise(x, y, scale, rng, octaves=4, gain=.45):
     """Smooth noise of about -1 to 1."""
     out = 0.

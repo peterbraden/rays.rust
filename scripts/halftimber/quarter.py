@@ -12,7 +12,7 @@ import math
 from itertools import product
 from multiprocessing import cpu_count, get_context
 import numpy as np
-from .buildings import arch_holes, voussoirs
+from .buildings import arch_holes, stone_frame, voussoirs
 from .collapse import collapse
 from .fronts import arcade, shop, turret
 from .layout import Box
@@ -25,7 +25,7 @@ from .rhine import finial
 from .rng import R, seed
 from .roofs import caps, cover
 from .terrain import AT, in_poly
-from .walls import chimney, curve, edges, gable, rect, stones, storey
+from .walls import arch_door, chimney, curve, edges, gable, rect, stones, storey
 
 MORTAR = (.42, .37, .3)  # between bricks
 WALK = 2.3  # depth of an arcade (m)
@@ -210,6 +210,35 @@ def jetty(K, F, w, j, posts, door=None, brackets=True):
         if door is None or abs(x - door) > 1.05: K.path('timber', frame(F(x, 0, -j), n, u), curve((-.02, -.85), (j - .04, -.2), -.14), .14, -.085, .085, wob=0)
 
 
+def above_ground(h, F, w, bays):
+    """A storey's bays, without windows where the slope behind would cover them."""
+    if h.ground is None: return bays
+    E = edges(bays, w); return ''.join('.' if t in 'wb' and float(h.ground(*F((a + b) / 2, 0, .4)[:2])) > F(0, 0)[2] + .6 else t for t, a, b in zip(bays, E, E[1:]))
+
+
+def foundation(K, h, u, v, rng, skip=False):
+    """The stone foot of a wall from u to v, down to the lowest ground; where the slope leaves a storey
+    of it standing free, a cellar with its door and small windows."""
+    F, w = wall(u, v, h.z - h.deep); H = h.deep + BASE
+    if h.ground is None or w < 1.6: stones(K, F, w, H, d=.1, row=.33, ln=(.4, .9)); return
+    free = lambda x: h.z - float(h.ground(*F(x, 0, .4)[:2])); n = max(1, round(w / 2.6)); at = [w * (i + .5) / n for i in range(n)]; door = max(at, key=free); door = door if free(door) > 2.15 and not skip else None; holes, wins = [], []
+    for x in at:
+        if x != door and free(x) > 1.35: wins.append((x - .36, h.deep - .98, x + .36, h.deep - .4)); holes.append((x - .5, h.deep - 1.12, x + .5, h.deep - .25))
+    if door is not None: b = h.deep - free(door); holes.append((door - .84, b - .3, door + .84, b + 2.2))
+    stones(K, F, w, H, holes, d=.1, row=.33, ln=(.4, .9))
+    for r in wins: K.prism('leaded', [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])], -.02, .015, F); stone_frame(K, F, *r)
+    if door is not None: G = frame(F(0, b), F(1, 0) - F(0, 0), F(0, 0, 1) - F(0, 0)); arch_door(K, G, door, 1.2, 2.); K.prism('sand', [(door - .85, -.35), (door + .85, -.35), (door + .85, 0), (door - .85, 0)], 0, .5, G)
+
+
+def doorsteps(K, h, F, x):
+    """More steps to a door whose street lies lower than the house's foot."""
+    if h.ground is None: return
+    for i in range(7):
+        top = -.35 - .17 * (i + 1); d = .62 + .28 * (i + 1)
+        if float(h.ground(*F(x, 0, d)[:2])) > F(0, 0)[2] + top + .02: break
+        K.prism('sand', [(x - .95, top - .6), (x + .95, top - .6), (x + .95, top + .17), (x - .95, top + .17)], -.05, d, F)
+
+
 def openings(w, skip=None):
     n = int(round(w / 2.3)); return [(c - .5, .95, c + .5, 2.15) for c in (w * (i + .5) / n for i in range(n)) if skip is None or abs(c - skip) > 1.45]
 
@@ -235,6 +264,9 @@ class House:
     def __init__(s, cells, T):
         s.cells, s.tile, s.n = cells, cells[0].tile, len(cells); s.row = cells[0].row; s.arch = cells[0].i in s.row.arches
         f = [np.mean(c.front(.3), 0) for c in cells]; s.z = float(max(T.base(*p) for p in f)); s.jut = s.tile['jetty'] * s.tile['floors'] if not s.arch else .3
+        s.ground = getattr(T, 'ground', None); s.deep = 1.4  # the land as it lies about the house, if it stands on a slope, and how far its foundations go down
+        if s.ground:
+            at = np.concatenate([np.linspace(p, q, 9) for c in cells for p, q in zip([*c.front(.2), *c.back()[::-1]], [*c.front(.2)[1:], *c.back()[::-1], c.front(.2)[0]])]); s.deep = max(1.4, s.z - float(s.ground(*at.T).min()) + .6)
         s.top = (ARCH if s.arch else BASE + GROUND) + s.tile['floors'] * STOREY; s.eave = s.z + s.top; s.rise = math.tan(PITCH) * s.half
         s.name = f'{s.row.name}{cells[0].i}'; s.turret = None  # or (cell of the house, its end)
 
@@ -258,7 +290,7 @@ def raise_house(h, beside, rng):
         (a, b), (p, q) = c.front(), c.back(); foot = [a, b, q, p]
         if h.arch: passage(K, c, h.z)
         else:
-            solid(K, 'mortar', foot, h.z - 1.4, z0)
+            solid(K, 'mortar', foot, h.z - h.deep, z0)
             ia, ib = c.front(-WALK) if arc else (a, b)  # an arcade's rooms are set back behind its walk
             timbered = t['ground'] in ('timber', 'shop'); th = .18 if timbered else .35; party = [0. if o == 'house' else th if o is None else .1 for _, o in ends]
             walls = shell(K, 'mortar' if t['ground'] in ('stone', 'arcade') else 'plaster', [ia, ib, q, p], [th, party[1], th, party[0]], z0, z0 + GROUND); parting(K, c, z0, z0 + GROUND)
@@ -269,23 +301,24 @@ def raise_house(h, beside, rng):
                     if o is None: F, w = wall(*((ia, a) if e == 0 else (b, ib)), z0); arcade(K, F, w, GROUND)
                 for f in np.linspace(.04, .96, max(3, int(c.width / .8))):
                     o, g = a + (b - a) * f, ia + (ib - ia) * f; K.path('timber', frame((*g, z0 + GROUND), (*unit(o - g), 0), (*c.t, 0)), [(0, -.09), (float(np.linalg.norm(o - g)) - .3, -.09)], .17, -.07, .07, wob=0)
-                for kind, u, v in (('foot', a, b),) + tuple(('foot', *((ia, a) if e == 0 else (b, ib))) for e, o in ends if o is None): F, w = wall(u, v, h.z - 1.4); stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9))
+                for kind, u, v in (('foot', a, b),) + tuple(('foot', *((ia, a) if e == 0 else (b, ib))) for e, o in ends if o is None): foundation(K, h, u, v, rng, True)
             for kind, u, v, Fw in sides:
-                F, w = wall(u, v, h.z - 1.4)
+                w = float(np.linalg.norm(v - u))
                 if w < .8: continue
-                stones(K, F, w, 1.4 + BASE, d=.1, row=.33, ln=(.4, .9)) if not (arc and kind == 'front') else None; F = Fw; door = kind == 'front' and i == di; dx = None
+                foundation(K, h, u, v, rng, kind == 'front') if not (arc and kind == 'front') else None; F = Fw; door = kind == 'front' and i == di; dx = None
                 if selling and kind == 'front':
                     dx = shop(K, F, w, GROUND, rng, door, plank_door)
                     if door: x = .2 if rng.random() < .5 else w - .2; n = right(unit(v - u)); hanging_sign(K, frame(F(x, GROUND + 1.0, h.jut / t['floors']), (*n, 0), (*unit(v - u), 0)))
                 elif t['ground'] == 'timber':
                     bays = list(fitted(w, 1, rng)[0]); n = len(bays)
                     if door: k = int(rng.integers(n // 3, n - n // 3)); bays[k] = 'd'; E = edges(bays, w); dx = float(E[k] + E[k + 1]) / 2
-                    storey(K, F, w, GROUND, ''.join(bays), dict(opt, box=.4))
+                    storey(K, F, w, GROUND, above_ground(h, F, w, ''.join(bays)), dict(opt, box=.4))
                     if door: plank_door(K, F, dx, float(E[k + 1] - E[k]))
                 elif w > 1.6:
                     n = max(1, round(w / 2.3))
                     if door: dx = w * (int(rng.integers(0, n)) + .5) / n
-                    masonry_wall(K, F, w, GROUND, 'stone' if arc or selling and ST.brick else 'plaster' if selling else t['ground'], openings(w, dx), dx, opt, box=kind != 'back' and not arc, shut=shut)
+                    masonry_wall(K, F, w, GROUND, 'stone' if arc or selling and ST.brick else 'plaster' if selling else t['ground'], [r for r in openings(w, dx) if h.ground is None or float(h.ground(*F((r[0] + r[2]) / 2, 0, .4)[:2])) < z0 + .7], dx, opt, box=kind != 'back' and not arc, shut=shut)
+                if dx is not None: doorsteps(K, h, F, dx)
                 if door and not arc: h.doors.append((F(dx, 0)[:2], right(unit(v - u)), dx, w))
         front_bays = fitted(c.width, t['floors'], rng); rear_bays = fitted(float(np.linalg.norm(q - p)), t['floors'], rng, .6)
         tower = [e for e, o in ends if (i, e) == h.turret]
@@ -295,11 +328,11 @@ def raise_house(h, beside, rng):
             walls = shell(K, 'plaster', [a, b, q, p], [.18, party[1], .18, party[0]], z, z + STOREY); parting(K, c, z, z + STOREY); F, w = walls[0]
             if j: jetty(K, F, w, step, edges(front_bays[f], w), h.doors[0][2] if f == 0 and i == di and h.doors else None, f > 0 or not (arc or selling)) if not h.arch else [K.prism('timber', [(x - .09, -.2), (x + .09, -.2), (x + .09, 0), (x - .09, 0)], -.7, .02, F) for x in np.linspace(.14, w - .14, int(w / .72))]
             storey(K, F, w, STOREY, front_bays[f], opt); F, w = walls[2]
-            if w > .9: storey(K, F, w, STOREY, rear_bays[f], dict(opt, box=.2))
+            if w > .9: storey(K, F, w, STOREY, above_ground(h, F, w, rear_bays[f]), dict(opt, box=.2))
             for e, o in ends:
                 if o == 'house': continue
                 F, w = walls[3 if e == 0 else 1]
-                if o is None: s = fitted(w, 1, rng)[0]; storey(K, F, w, STOREY, (s[:-1] + '.' if e == 0 else '.' + s[1:]) if e in tower else s, opt)
+                if o is None: s = above_ground(h, F, w, fitted(w, 1, rng)[0]); storey(K, F, w, STOREY, (s[:-1] + '.' if e == 0 else '.' + s[1:]) if e in tower else s, opt)
                 elif z + STOREY > o.eave + .3: storey(K, F, w, STOREY, blank(w), opt)
         zt = zg + ground_h + t['floors'] * STOREY; a, b = c.front(h.jut); solid(K, 'wood', [a + (p - a) * .03, b + (q - b) * .03, q + (b - q) * .03, p + (a - p) * .03], zt + .005, zt + .12)
         for e in tower:

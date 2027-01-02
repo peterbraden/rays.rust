@@ -6,7 +6,9 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from scipy import ndimage
-from settlement import chart, grow, land, lanes
+from halftimber import quarter
+from halftimber.regions import use
+from settlement import chart, ground, grow, land, lanes, village
 
 
 def check(name, seed, houses):
@@ -37,8 +39,33 @@ def check(name, seed, houses):
     return at, steep, p.centre, [tuple(a.corners.ravel()) for a in p.plots], sum(w.kind != grow.ROAD for w in p.ways)
 
 
+def check_houses(name, seed, houses):
+    """One village's houses on its ground, before anything is built: what they stand on and who reaches their doors."""
+    L = land.LANDS[name](1); p = grow.grow(L, seed, houses); edge = village.HALF + 2; p.centre = np.round(np.clip(p.centre, edge, L.size - edge)); use('franken'); at = (name, seed, houses)
+    G = ground.Ground(p, village.HALF, L.z, L.cell); joined = quarter.plan(G, seed, village.rows(p)); fronts = []
+    for h in joined:
+        for q in h.cells:
+            (a, b), (e, f) = q.front(), q.back(); Q = np.array([(a * (1 - s) + b * s) * (1 - t) + (e * (1 - s) + f * s) * t for s in np.linspace(0, 1, 7) for t in np.linspace(0, 1, 7)]); z = G.base(*Q.T)
+            assert z.min() > h.z - h.deep + .2, (*at, h.name, 'hangs in the air', float(h.z - h.deep - z.min()))
+            out = np.array([b[1] - a[1], a[0] - b[0]]) / np.hypot(*(b - a)); fronts.append(h.z - G.base(*((a + b) / 2 + out * 1.2)))
+    fronts = np.abs(np.array(fronts, float)); assert np.median(fronts) < .4 and fronts.max() < 2.2, (*at, 'doors off the street', np.median(fronts), fronts.max())
+    before = G.z.copy(); G.dig([(np.array([*q.front(), *q.back()[::-1]]), h.z) for h in joined for q in h.cells]); assert (G.z <= before + 1e-9).all()
+    for h in joined:  # no grass in the parlour
+        for q in h.cells: m = np.mean([*q.front(), *q.back()], 0); assert G.at(G.z, *m) < h.z + .01, (*at, h.name, 'the slope comes in')
+    far = (G.room > 12) & (np.min([np.hypot(G.x - (h.cells[0].front()[0])[0], G.y - (h.cells[0].front()[0])[1]) for h in joined], 0) > 45)
+    if p.church: far &= np.hypot(G.x - (p.church[0] - p.centre)[0], G.y - (p.church[0] - p.centre)[1]) > 20
+    assert far.any() and np.allclose(G.z[far], G.natural[far]), (*at, 'land changed far from the village'); moved = np.abs(G.lived - G.natural)
+    return at, len(joined), float(fronts.max()), float(moved.max()), float(max(h.deep for h in joined))
+
+
+def check_survey():
+    """A survey read back: north up, the water's level where there is water, no more land than there is."""
+    n = 401; A = np.zeros((n, n, 5), '<f4'); A[..., 0] = np.linspace(40, 0, n)[:, None]; A[..., 1] = np.nan; A[-60:, :, 1] = 8.  # high in the north, a lake at the south
+    L = land.surveyed(A, 1.); assert L.cell == 4. and L.n == 101 and L.z[-3, 50] > L.z[40, 50] and abs(L.height(200., 10.) - 8) < .01 and L.water[2, 50] and not L.water[60, 50]
+
+
 if __name__ == '__main__':
-    names = sys.argv[1:] or list(land.LANDS); bad = 0
+    names = sys.argv[1:] or list(land.LANDS); bad = 0; check_survey()
     jobs = [(n, s, h) for n in names for s, h in ((1, 90), (1, 90), (5, 90), (6, 30), (7, 160), (8, 60))]
     with ProcessPoolExecutor(4) as pool:
         made = {}
@@ -47,6 +74,9 @@ if __name__ == '__main__':
                 at, steep, centre, plots, ways = f.result(); print(*at, f'ok: {len(plots)} houses, {ways} lanes, {steep:.1%} of its roads steep')
                 if job in made: assert made[job] == plots, (*job, 'not the same twice')
                 made[job] = plots
+            except AssertionError as e: bad += 1; print('FAILED', e)
+        for f in [pool.submit(check_houses, n, s, h) for n in names for s, h in ((1, 40), (4, 90))]:
+            try: at, k, off, moved, deep = f.result(); print(*at, f'ok: {k} built, doors within {off:.1f} m of the street, ground moved up to {moved:.1f} m, foundations to {deep:.1f} m')
             except AssertionError as e: bad += 1; print('FAILED', e)
     assert len({str(p) for p in made.values()}) == len(made), 'seeds alike'
     chart.draw(grow.grow(land.hill(1), 1, 20), 300, 1)

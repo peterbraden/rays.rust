@@ -185,11 +185,11 @@ def material(name, p, colour, tint):
 
 
 # ---------- the ground ----------
-def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
+def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100., shift=(0., 0.), burnt=True):
     """The ground as a mesh with texture coordinates, its vertex colours as images: one of all of
     it, and one finer of the village. They are `colour` of x and y if given; else the vertices are a
     grid, and the colours are resampled on it. `earth` is how much of it is trodden, likewise; else
-    it is told by the colours."""
+    it is told by the colours. `shift` is where in the scene its middle stands."""
     half = near, float(np.abs(P[:, [0, 2]]).max())
     at = (np.arange(size) + .5) / size * 2 - 1
     if colour is None:
@@ -213,6 +213,8 @@ def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
     inner = np.abs(P[F][:, :, [0, 2]]).max((1, 2)) < half[0]
     made = []
     for name, h, which in (('village', half[0], inner), ('hills', half[1], ~inner)):
+        if not which.any():
+            continue
         image = resample(h)
         paths = []
         for shade, k in (('dark', .55), ('light', 1.3)):
@@ -227,7 +229,7 @@ def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
         obj = out / 'meshes' / f'ground-{name}.obj'
         with open(obj, 'w') as f:
             for p in P[used]:
-                f.write(f'v {p[0]:.4f} {p[1]:.4f} {p[2]:.4f}\n')
+                f.write(f'v {p[0] + shift[0]:.4f} {p[1]:.4f} {p[2] + shift[1]:.4f}\n')
             for p in P[used]:
                 f.write(f'vt {(p[0] / h + 1) / 2:.7f} {(p[2] / h + 1) / 2:.7f}\n')
             for n in N[used]:
@@ -237,7 +239,7 @@ def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
         noise = dict(node='add', inputs=[fractal(.25, 71, .004), fractal(6., 72, .2, amplitude=.6)])
         texture = patterned(noise, [(q, dict(texture=path, wrap='clamp')) for q, path in zip((-.7, .7), paths)])
         definition = dict(type='lambertian', albedo=texture, normal=relief(fractal(.25, 71, .004, amplitude=.03)))
-        if earth is not None and name == 'village':  # burnt grass lying in it
+        if earth is not None and burnt and name == 'village':  # burnt grass lying in it
             definition = dict(type='mix', materials=[definition, dict(type='library', name='dry_grass_mat', tint=[.55, .66, .5])], amount=.25)
         if name == 'village':
             # The colours are grass turning to trodden earth, which is redder than it is green:
@@ -246,7 +248,7 @@ def ground(out, P, N, C, F, colour=None, earth=None, size=4096, near=100.):
             t = t * t * (3 - 2 * t) if earth is None else earth(*np.meshgrid(at * h, -at * h))
             share = out / 'ground-earth.png'
             Image.fromarray((t * 255 + .5).astype('u1')[::-1]).save(share)
-            turf = dict(type='mix', materials=[definition, dict(type='library', name='lawn')], amount=.5) if earth is None else definition
+            turf = dict(type='mix', materials=[definition, dict(type='library', name='lawn')], amount=.5) if earth is None or not burnt else definition
             definition = dict(type='mix', materials=[turf, dict(type='library', name='trail_dirt', tint=[1.1, 1.15, 1.3])],
                               amount=dict(texture=str(share), wrap='clamp', linear=True))
         made.append((str(obj), definition))
@@ -326,7 +328,7 @@ SOUTHERN = dict(TREES, wood=[('english-oak', 20, 4, 'FAR_BARK', ['CHESTNUT']), (
 AUTUMN = {'village': (0, 0), 'waterside': (0, 0), 'fruit': (0, 0), 'olive': (0, 0), 'cypress': (0, 0), 'scrub': (0, 0), 'vine': (.1, .1), 'conifer': (.15, .1), 'wood': (.15, .2), 'hedge': (.12, .15)}
 # Leaves a twig on the trees seen close to, in full summer crowns (each species' own is 30 to 45, an olive's small ones 120).
 FULL = {'english-oak': 85, 'european-beech': 85, 'sugar-maple': 75, 'silver-birch': 50, 'grey-alder': 55, 'olive': 300}
-GROUND = ['village-ground', 'hills-ground']
+GROUND = ['village-ground', 'hills-ground']  # a grown village has only the first
 
 
 # How wide the trees' leaf cards may look, in pixels, in the village and beyond it: at full size a view
@@ -334,7 +336,7 @@ GROUND = ['village-ground', 'hills-ground']
 CARDS = {'panorama': (3, 5)}
 
 
-def trees(plants, cache, view, lake=False):
+def trees(plants, cache, view, lake=False, shift=(0., 0.), surface=GROUND):
     """A forest of each kind, a tree at each of its places, as finely as `view` needs; by a `lake` in summer leaf."""
     fine, coarse = CARDS.get(view, (2, 3))
     rng = np.random.default_rng(5)
@@ -344,30 +346,33 @@ def trees(plants, cache, view, lake=False):
         share = np.array([s[2] for s in mix], float)
         of = rng.choice(len(mix), len(at), p=share / share.sum())
         near = kind in ('village', 'waterside', 'fruit', 'olive', 'cypress')
-        made.append(dict(type='forest', seed=80 + n, surface=GROUND, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
+        made.append(dict(type='forest', seed=80 + n, surface=surface, lod=dict(pixels=fine if near else coarse), cache=str(cache), variants=3 if near else 2,
                          autumn=0 if lake else AUTUMN[kind][0], autumn_spread=0 if lake else AUTUMN[kind][1],
-                         places=[[round(x, 3), round(-y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
+                         places=[[round(x + shift[0], 3), round(shift[1] - y, 3), round(h / mix[k][1], 4), int(k)] for (x, y, h), k in zip(at, of)],
                          species=[dict(species=s, bark=bark, leaves=leaves, params=dict(scale=height, scale_v=0, leaf_quality=.7 if near else .3, **({'leaves': FULL[s]} if near and s in FULL else {}))) for s, height, _, bark, leaves in mix]))
     return made
 
 
-def masks(out, region, plan, half=125., size=1250):
-    """`planting.turf` as images over the village: the node that reads each."""
+def masks(out, region, plan, half=125., size=1250, shift=(0., 0.)):
+    """`planting.turf` as images over the village: the node that reads each. A grown village has its own."""
+    grown = getattr(plan, 'grown', None)
+    if grown:
+        half, size = grown.half, 2400
     at = (np.arange(size) + .5) / size * 2 * half - half
     x, z = (q.ravel() for q in np.meshgrid(at, at))
     y = -z
     houses = np.full(len(x), 99.)
-    for b in [q['box'] for q in plan.placed] + getattr(plan, 'joined', []):
+    for b in [] if grown else [q['box'] for q in plan.placed] + getattr(plan, 'joined', []):
         houses = np.minimum(houses, b.dist(x, y))
     nodes = {}
-    for name, v in zip(('kept', 'meadow', 'bank'), planting.turf(region, plan, x, y, houses)):
+    for name, v in zip(('kept', 'meadow', 'bank'), grown.turf(x, y) if grown else planting.turf(region, plan, x, y, houses)):
         path = out / f'grass-{name}.png'
         Image.fromarray((np.clip(v, 0, 1).reshape(size, size) * 255 + .5).astype('u1')).save(path)
-        nodes[name] = dict(node='image', src=str(path), min=[-half, -half], max=[half, half])
+        nodes[name] = dict(node='image', src=str(path), min=[shift[0] - half, shift[1] - half], max=[shift[0] + half, shift[1] + half])
     return nodes
 
 
-def grass(mask, dry=False):
+def grass(mask, dry=False, surface=GROUND):
     """The grass about the camera: every blade near it, and past that fewer, broader ones."""
     meadow = [dict(preset='meadow', weight=3), dict(preset='rough', weight=2, height=.3), dict(preset='bent', weight=1), dict(preset='fescue', weight=1),
               dict(preset='timothy', weight=.3), dict(preset='clover', weight=.4), dict(preset='oxeye', weight=.25), dict(preset='buttercup', weight=.4), dict(preset='daisy', weight=.3)]
@@ -379,7 +384,7 @@ def grass(mask, dry=False):
         reach=reach, density=density, species=species, conditions=summer, seed=seed, where=mask[name], cell=.25 if reach < 50 else .5, **k))
     # Past where blades can be told apart, a few as wide as many.
     broad = lambda height, **k: [dict(preset='meadow', height=height, width=.018, segments=3, **k), dict(preset='rough', height=1.15 * height, width=.02, segments=3, weight=.6, **k)]
-    return dict(type='ecosystem', seed=9, surface=GROUND, populations=[
+    return dict(type='ecosystem', seed=9, surface=surface, populations=[
         population('meadow', 34, 220, meadow, 1), population('kept', 34, 420, kept, 2), population('bank', 50, 120, rushes, 3),
         population('meadow', 130, 60, broad(.32), 4), population('kept', 130, 100, broad(.17), 5), population('bank', 130, 60, broad(.5), 6)])
 
@@ -393,6 +398,9 @@ def main():
     a.add_argument('--lit', type=float, default=0., help='how many of the windows are lit, 0 to 1')
     a.add_argument('--quarter', nargs='?', type=int, const=2, metavar='SEED', help='joined houses at the square\'s corner')
     a.add_argument('--joined', nargs='?', type=int, const=4, metavar='SEED', help='joined houses along every lane; by a lake, other fronts on the water')
+    a.add_argument('--grown', type=Path, metavar='SCENE', help='grow the village on the landscape of this scene, as surveyed (see grow-village.py --survey), instead of the ones laid by hand')
+    a.add_argument('--seed', type=int, default=1, help='the grown village\'s')
+    a.add_argument('--houses', type=int, default=90, help='how many plots a grown village has')
     a.add_argument('--afar', type=float, default=AFAR, help='metres from the camera at which a joined village\'s buildings are plain; less takes less memory')
     a.add_argument('--exposure', type=float, default=1.1)
     a = a.parse_args()
@@ -402,13 +410,23 @@ def main():
     lake = a.region in ('ticino', 'collina')
     if lake and a.quarter is not None:
         raise SystemExit(f'no quarter in {a.region}: --joined chooses its fronts on the water')
-    model, kits, plan = BUILD[a.region](a.region, **{k: v for k, v in dict(quarter=a.quarter, joined=a.joined).items() if v is not None})
+    shift, around = (0., 0.), None
+    if a.grown:
+        if lake or a.quarter is not None or a.joined is not None:
+            raise SystemExit('a village is grown in a town\'s region, and its houses are joined already')
+        from settlement import village as grown
+        around = json.loads(a.grown.read_text())
+        land = next(o for o in around['objects'] if o['type'] == 'landscape')
+        model, kits, plan = grown.build(a.region, land['survey']['file'], land['survey']['spacing'], a.seed, a.houses, log=print)
+        shift = grown.place(plan, land['survey'])
+    else:
+        model, kits, plan = BUILD[a.region](a.region, **{k: v for k, v in dict(quarter=a.quarter, joined=a.joined).items() if v is not None})
     doc, blob = model.j, memoryview(b''.join(model.bin))
     here = Path(__file__).parent / 'halftimber'
     joining, cfg = (json.loads(f.read_text()) for f in (here / 'scene.json', here / f'scene-{a.region}.json' if (here / f'scene-{a.region}.json').exists() else here / 'scene.json'))
     prim = [m['primitives'][0] for m in doc['meshes']]
     params = [doc['materials'][p['material']] for p in prim]
-    found = places(doc)
+    found = {k: [[v[0] + shift[0], v[1], v[2] + shift[1], *v[3:]] for v in at] for k, at in places(doc).items()}
 
     parts, objects, materials, names, geometries = {}, [], {**LEAVES, **BARKS}, {}, {}
 
@@ -430,7 +448,7 @@ def main():
         if L is not None and shader in ('wood', 'paint'):
             L = np.stack([-L[:, 1], L[:, 0], L[:, 2]], 1)
         if shader == 'ground':
-            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F, *(planting.sward(a.region) if lake else ()))):
+            for name, (src, definition) in zip(GROUND, ground(a.out, P, N, C, F, *(planting.sward(a.region) if lake else ()), **(dict(colour=plan.grown.colour, earth=plan.grown.earth, near=plan.grown.half + 1, shift=shift, burnt=False) if a.grown else {}))):
                 geometries[name] = dict(type='smoothmesh', src=src)
                 objects.append(dict(type='smoothmesh', src=src, material=named(definition, 'ground')))
             continue
@@ -448,15 +466,17 @@ def main():
                                 material=named(material(params[m]['name'], params[m]['extras'], colour, tint), params[m]['name'])))
 
     # The grass, which each view has about its own camera; the trees are each view's.
-    lawn = grass(masks(a.out, a.region, plan), dry=lake)
+    lawn = grass(masks(a.out, a.region, plan, shift=shift), dry=lake, surface=list(geometries))
 
     el, az = math.radians(cfg['sun']['elevation']), math.radians(cfg['sun']['azimuth'])
     sun = [math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el)]
     # Haze in a shallow layer, a few times clear air's. Thicker, it pales the sky further, but its
     # glow about the sun takes the samples of the sky's light and leaves the shade noisy.
     objects.insert(0, dict(type='skysphere', sun_direction=[round(v, 5) for v in sun], mie_coefficient=6e-5, mie_thickness=600))
-    yup = lambda v: [v[0], v[2], -v[1]]
+    placed = lambda v: [v[0] + shift[0], v[2], shift[1] - v[1]]
     cameras = joining['quarter'] if a.quarter is not None else {**cfg['cameras'], **joining['quarter'], **joining['joined']} if a.joined is not None and not lake else cfg['cameras']
+    if a.grown:
+        cameras = plan.grown.cameras
     views = {k: c for k, c in cameras.items() if not a.views or k in a.views}
     for name, c in views.items():
         seen = []
@@ -464,20 +484,22 @@ def main():
             o = dict(o); of = o.pop('_of', ''); base = of.rstrip('~')
             if of.startswith(tuple(c.get('hide', ()))): continue  # what its author leaves out of the view
             if base + '~' in kits:
-                far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8), c['position']) > a.afar  # 8 m: about its eaves
+                far = lambda p: math.dist((*plan.afar.get(base, (p[0], -p[2])), 8 + c.get('ground', 0)), c['position']) > a.afar  # 8 m: about its eaves
                 o['places'] = [p for p in o['places'] if far(p) == (of != base)]
             if o.get('places', True): seen.append(o)
-        planted = trees(plan.plants, a.out / '.forest-cache', name, lake) + [lawn]
+        planted = trees(plan.plants, a.out / '.forest-cache', name, lake, shift, list(geometries)) + [lawn]
         scene = dict(width=1500, height=1000, supersamples=64, samples_per_chunk=4, chunk_size=32, max_depth=6,
                      path_termination='russian_roulette', adaptive=dict(threshold=.02, min_samples=32),
                      output=dict(exposure=round(a.exposure * EXPOSURE.get(name, 1), 3), tonemap='filmic', saturation=.85),
                      # Blender's lens is for a sensor 36 mm wide; ours the image's height at unit distance.
-                     camera=dict(location=yup(c['position']), lookat=yup(c['target']), up=[0, 1, 0],
+                     camera=dict(location=placed(c['position']), lookat=placed(c['target']), up=[0, 1, 0],
                                  angle=round(math.atan(36 / c['lens'] / 1.5), 6), aperture=0),
                      # The file's sky is brighter beside its sun than a clear evening's: the sun at two
                      # fifths of its strength (and warm) under the sky of the whole.
                      sun=dict(intensity=14, color=[.42, .39, .36], angular_radius=cfg['sun']['angle'] / 2),
                      materials=materials, geometries=geometries, objects=seen + planted)
+        if around:
+            grown.settle(scene, around, plan)
         (a.out / f'{name}.json').write_text(json.dumps(scene))
     print(f"{len(objects)} objects, {sum(len(o.get('places', [])) for o in objects):,} instances, {sum(map(len, plan.plants.values())):,} trees, "
           f"{len(materials)} materials, {sum(len(p) for p in parts.values())} meshes; views: {', '.join(views)}")

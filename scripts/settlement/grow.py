@@ -32,7 +32,7 @@ class Plot:
     way: int
     joined: bool = False  # shares a wall with the plot before it on its side
     fall: float = 0.  # how much the ground falls across it
-    row: int = 0
+    row: int = 0  # plots side by side with shared walls are of one
 
 
 @dataclass
@@ -112,6 +112,7 @@ def grow(land, seed, houses=90):
     if land.water.any():
         wide = land.out.max() > 30
         w = near(land.shore, 7 if wide else 12, 5) * np.exp(-off / (70 if wide else 130)) * (land.slope < .4) * (ways_off(plan) > (0 if wide else 16)) * (off < 340)
+        at, d = plan.points(); w = w * np.exp(-np.minimum(foot.reach(at[d < 1.5 * plan.size], limit=900)[0], 1e4) / 90)  # on the village's own bank
         if w.sum() > 1e-9:
             i, j = pick(w ** 2, rng); plan.places['landing' if wide else 'mill'] = G[i, j]; reach_out(plan, foot, G[i, j], LANE, name='landing' if wide else 'mill')
 
@@ -270,20 +271,20 @@ def plots(plan, rng, houses):
         if w.kind == PATH or len(w.P) < 4: continue
         for side in (1, -1):  # to the right, then the left, each walked with the street on its right
             P = resample(w.P[::side], 1.); far = np.interp(along(P), along(w.P[::side]), w.far[::side]); t = np.gradient(ndimage.gaussian_filter1d(P, 2., axis=0, mode='nearest'), axis=0); t /= np.hypot(*t.T)[:, None]
-            n = np.stack([-t[:, 1], t[:, 0]], 1); F = P + n * (WIDTH[w.kind] / 2 + .6); i = 0; last = None
+            n = np.stack([-t[:, 1], t[:, 0]], 1); F = P + n * (WIDTH[w.kind] / 2 + .6); i = 0; last = None; shared = None
             while i < len(P) - 5:
                 core = float(np.exp(-(far[i] / plan.size) ** 2)); wide = rng.uniform(6, 8.5) * core + rng.uniform(9, 13.5) * (1 - core); j = min(i + int(round(wide)), len(P) - 1)
                 if j - i < 5: break
                 plot = None
                 if far[i] < 330:
-                    for deep in (rng.uniform(10, 12.5), 9., 7.5):
+                    for deep in ((shared,) if last == i and core > .25 else (rng.uniform(7.2, 9.2), 7., 6.)):
                         Q = np.array([F[i], F[j], F[j] + n[j] * deep, F[i] + n[i] * deep]); front, back = np.hypot(*(Q[1] - Q[0])), np.hypot(*(Q[2] - Q[3]))
                         if front < 4.8 or back < 3.6 or back > 2.2 * front or (Q[1] - Q[0]) @ (Q[2] - Q[3]) < 0: continue
                         box, m = T.cells(Q)
                         if m.sum() < 20 or T.used[box][m].any() or T.room[box][m].min() < .2: continue
                         z = land.z[box][m]; fall = float(np.ptp(z))
                         if fall > 5. or not T.off_ways(Q) or any(overlap(Q, o.corners) > .05 for o in made if np.hypot(*(o.corners[0] - Q[0])) < 40): continue
-                        plot = Plot(Q, float(far[(i + j) // 2]), k, last == i and made[-1].joined is not None and core > .25, fall, row); break
+                        plot = Plot(Q, float(far[(i + j) // 2]), k, last == i and made[-1].joined is not None and core > .25, fall, row); shared = deep; break
                 if plot is not None and rng.random() < .55 + .45 * core:
                     if not (last == i): row += 1; plot.row = row
                     T.used[box] |= m; made.append(plot); last = j if core > .25 and rng.random() < .93 else None

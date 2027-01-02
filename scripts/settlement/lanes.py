@@ -10,7 +10,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
 STEPS = [(1, 0), (2, 1), (1, 1), (1, 2), (0, 1), (-1, 2), (-1, 1), (-2, 1), (-1, 0), (-2, -1), (-1, -1), (-1, -2), (0, -1), (1, -2), (1, -1), (2, -1)]
-TURN = 2.6  # metres' worth for each 22.5 degrees
+TURN = 2.6  # metres' worth for each 22.5 degrees, on foot
+CART = 7.  # and for a cart with its team
 
 
 class Ways:
@@ -36,7 +37,7 @@ class Ways:
             each = np.where(dry, each, 1.) + .5 * (land.slope[b] / .4) ** 2 + np.maximum(wet[a], wet[b]) + .8 * ((land.above[b] < 1.3) & dry) + rough[b]
             rows.append(d * self.m + cell[ok.ravel()]); cols.append(d * self.m + (b[0] * n + b[1])); costs.append(length * each)
             for e in ((d + 1) % 16, (d - 1) % 16):
-                rows.append(d * self.m + cell); cols.append(e * self.m + cell); costs.append(np.full(self.m, TURN))
+                rows.append(d * self.m + cell); cols.append(e * self.m + cell); costs.append(np.full(self.m, CART if road else TURN))
         self.edges = [np.concatenate(q) for q in (rows, cols, costs)]
 
     def cells(self, points):

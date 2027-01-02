@@ -1598,20 +1598,34 @@ const NEEDLE_LITTER: [f64; 3] = [0.14, 0.08, 0.045];
 const MOSS: [f64; 3] = [0.05, 0.08, 0.025];
 /// Woods from afar, broadleaved and conifers: their canopy materials' mean albedos, as the
 /// instanced trees nearer look from far off (their leaves lit, their gaps shadowed).
-const BROADLEAF_CANOPY: [f64; 3] = [0.056, 0.09, 0.035];
-const CONIFER_CANOPY: [f64; 3] = [0.035, 0.056, 0.028];
+const BROADLEAF_CANOPY: [f64; 3] = [0.035, 0.06, 0.022];
+const CONIFER_CANOPY: [f64; 3] = [0.022, 0.037, 0.018];
 /// Shrubs' crowns from afar, with their shadows.
 const SCRUB: [f64; 3] = [0.045, 0.05, 0.03];
 
-/// A canopy seen from afar (`Bare::Woods`): crowns `spacing` metres apart, each a dome of
-/// leaves (the `cells` node's `stones`: random heights, rounded, gaps between), lit on the side
-/// facing the sun by its relief (4 m tall), its colour from `gap` deep between crowns through
-/// `mid` to `top` on their tops.
-fn canopy_material(spacing: f64, gap: [f64; 3], mid: [f64; 3], top: [f64; 3], seed: u64) -> serde_json::Value {
-    let crowns = serde_json::json!({"node": "cells", "style": "stones", "plan": true, "scale": spacing, "seed": seed % 100_000});
-    serde_json::json!({"type": "lambertian",
-        "albedo": {"pattern": crowns, "color_map": [[0, gap], [0.3, mid], [1, top]], "interpolation": "smooth"},
-        "normal": {"graph": crowns, "amount": 4}})
+/// A canopy seen from afar (`Bare::Woods`), matched to instanced oaks, beeches and birches of our
+/// own under one sun, from 250 m to 1400 m: crowns of three sizes, the largest `spacing` metres
+/// apart, the highest showing (domes, the `cells` node's `stones`; one layer of them, each
+/// outlined by its gap, looked like cobbles), their outlines ragged; broken into clumps of
+/// leaves, in relief too; its colour from `gap`, deep between them, through `mid` to `tops`,
+/// which vary from tree to tree.
+fn canopy_material(spacing: f64, tall: f64, gap: [f64; 3], mid: [f64; 3], tops: [[f64; 3]; 3], seed: u64) -> serde_json::Value {
+    use serde_json::json;
+    let seed = seed % 100_000;
+    let k = spacing / 13.;
+    let crowns = |j: u64, height: f64, scale: f64| json!({"node": "multiply", "inputs": [height,
+        {"node": "cells", "style": "stones", "plan": true, "scale": scale * spacing, "seed": seed + j}]});
+    let wander = |j: u64| json!({"node": "fractal", "scale": 5. * k, "smallest": 0.8 * k, "amplitude": 3. * k, "plan": true, "seed": seed + j});
+    let shape = json!({"node": "warp", "by": [wander(10), 0, wander(11)],
+        "input": {"node": "max", "inputs": [crowns(0, 1., 1.), crowns(1, 0.9, 0.7), crowns(2, 0.75, 0.5)]}});
+    let clumps = json!({"node": "fractal", "scale": 2.4 * k, "smallest": 0.12 * k, "roughness": 0.8, "plan": true, "seed": seed + 12});
+    let light = json!({"node": "add", "inputs": [{"node": "multiply", "inputs": [0.45, shape]},
+        {"node": "multiply", "inputs": [0.62, {"node": "smoothstep", "input": clumps, "from": -0.3, "to": 0.3}]}]});
+    let tree = json!({"node": "fractal", "scale": 18. * k, "smallest": 6. * k, "plan": true, "seed": seed + 13});
+    let top = json!({"pattern": tree, "color_map": [[-0.35, tops[0]], [0, tops[1]], [0.35, tops[2]]], "interpolation": "smooth"});
+    json!({"type": "lambertian",
+        "albedo": {"pattern": light, "color_map": [[0.15, gap], [0.5, mid], [0.95, top]], "interpolation": "smooth"},
+        "normal": {"graph": {"node": "add", "inputs": [{"node": "multiply", "inputs": [tall, shape]}, {"node": "multiply", "inputs": [1.6 * k, clumps]}]}, "amount": 1}})
 }
 /// Lava's materials, close up (`Bare::Pahoehoe`, `Aa`, `OldLava`).
 ///
@@ -1745,8 +1759,10 @@ impl Ground {
                 // Forest floor is the soil material's (`material::soil`); the rest the library's.
                 let (mut definition, name) = match s {
                     Bare::Floor => (serde_json::json!({"type": "soil", "preset": "forest_floor", "seed": salt}), "forest_floor"),
-                    Bare::Woods => (canopy_material(8., [0.017, 0.028, 0.011], [0.042, 0.07, 0.028], [0.105, 0.17, 0.056], salt), "woods"),
-                    Bare::Conifers => (canopy_material(5., [0.011, 0.017, 0.01], [0.028, 0.045, 0.022], [0.063, 0.1, 0.05], salt), "conifers"),
+                    Bare::Woods => (canopy_material(13., 4., [0.005, 0.009, 0.0041], [0.029, 0.051, 0.02],
+                        [[0.062, 0.123, 0.041], [0.082, 0.148, 0.041], [0.103, 0.152, 0.045]], salt), "woods"),
+                    Bare::Conifers => (canopy_material(8., 4., [0.004, 0.007, 0.004], [0.019, 0.032, 0.016],
+                        [[0.04, 0.074, 0.036], [0.051, 0.088, 0.038], [0.063, 0.095, 0.041]], salt), "conifers"),
                     Bare::Pahoehoe | Bare::Aa | Bare::OldLava => (lava_material(s, salt), "lava"),
                     // (Matte: `weathered`.)
                     s => {
@@ -3290,34 +3306,41 @@ mod tests {
         let (_, layers, (lat, lon)) = layers();
         let frame = Frame::new(lat, lon, 6.36e6, 1.);
         let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
-        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 30, -60], "lookat": [20, 0, 20], "up": [0, 1, 0], "angle": 0.5 },
+        // (Seen from near, and from as far as vertices a metre apart are baked from, `flat::BAKE_PIXELS`:
+        // a pixel half a metre wide.)
+        let scene = |width: usize| crate::scenefile::SceneFile::from_string(r#"{ "width": WIDTH, "height": WIDTH, "supersamples": 1, "camera": { "location": [0, 30, -60], "lookat": [20, 0, 20], "up": [0, 1, 0], "angle": 0.5 },
             "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
-            "objects": [ { "type": "sphere", "location": [0, -1000, 0], "radius": 1, "material": "m" } ] }"#.to_string());
-        let object = &s.objects.items()[0];
+            "objects": [ { "type": "sphere", "location": [0, -1000, 0], "radius": 1, "material": "m" } ] }"#.replace("WIDTH", &width.to_string()));
+        let (near, far) = (scene(640), scene(64));
         let sun = Vector3::new(0.7, 0.35, 0.3).normalize();
         let lit = |n: &Vector3<f64>| n.dot(&sun).max(0.);
-        let at = |x: f64, z: f64| Intersection { dist: 1., point: Vector3::new(x, 0., z), normal: Vector3::y(), face: 0, object, part: 0 };
+        let at = |x: f64, z: f64| Intersection { dist: 1., point: Vector3::new(x, 0., z), normal: Vector3::y(), face: 0, object: &near.objects.items()[0], part: 0 };
+        const POINTS: usize = 15000;
         for kind in [Bare::Woods, Bare::Pahoehoe] {
+            let s = if kind == Bare::Woods { &far } else { &near };
             let m = ground.materials[kind.index()].as_deref().expect("a material");
-            let tilt = |x: f64, z: f64| m.baked_normal(&at(x, z), &s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&Vector3::y(), &n));
+            let tilt = |x: f64, z: f64| m.baked_normal(&at(x, z), s).map_or(Vector3::zeros(), |n| crate::material::model::tilt(&Vector3::y(), &n));
             let mut rng = crate::geometry::Pcg32::new(9, 1);
             let (mut hits, mut baked, mut diff) = (vec![], vec![], 0.);
-            for _ in 0..3000 {
+            let mut crowns = vec![(0., 0., 0.); 100]; // over each 4 m square
+            for _ in 0..POINTS {
                 let (x, z) = (rng.next_f64() * 40., rng.next_f64() * 40.);
                 let (x0, z0) = (x.floor(), z.floor());
                 let (fx, fz) = (x - x0, z - z0);
                 let t = tilt(x0, z0) * ((1. - fx) * (1. - fz)) + tilt(x0 + 1., z0) * (fx * (1. - fz))
                     + tilt(x0, z0 + 1.) * ((1. - fx) * fz) + tilt(x0 + 1., z0 + 1.) * (fx * fz);
                 let b = lit(&crate::material::model::tilted(&Vector3::y(), &t));
-                let h = lit(&m.shading_normal(&at(x, z), &s).unwrap_or(Vector3::y()));
+                let h = lit(&m.shading_normal(&at(x, z), s).unwrap_or(Vector3::y()));
                 diff += (b - h).abs();
+                let c = &mut crowns[(x / 4.) as usize * 10 + (z / 4.) as usize];
+                *c = (c.0 + h, c.1 + b, c.2 + 1.);
                 hits.push(h);
                 baked.push(b);
             }
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
             let spread = |v: &[f64]| { let m = mean(v); (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt() };
             let (mh, mb, sh, sb) = (mean(&hits), mean(&baked), spread(&hits), spread(&baked));
-            println!("{:?}: hits {:.3} ± {:.3}, baked {:.3} ± {:.3}, flat {:.3}, mean difference {:.3}", kind, mh, sh, mb, sb, lit(&Vector3::y()), diff / 3000.);
+            println!("{:?}: hits {:.3} ± {:.3}, baked {:.3} ± {:.3}, flat {:.3}, mean difference {:.3}", kind, mh, sh, mb, sb, lit(&Vector3::y()), diff / POINTS as f64);
             assert!((mb / mh - 1.).abs() < 0.05, "{:?}: baked {} hits {}", kind, mb, mh);
             assert!(sh > 0.1 * mh, "{:?} has no relief to bake: {} ± {}", kind, mh, sh);
             // (Crown by crown. Pāhoehoe's ropes, a decimetre apart, are finer than the
@@ -3325,9 +3348,43 @@ mod tests {
             // to their spacing: the baked keep its lobes' contrast, most of it.)
             let kept = if kind == Bare::Woods { 0.75 } else { 0.6 };
             assert!(sb > kept * sh && sb < 1.25 * sh, "{:?}: baked contrast {} hits {}", kind, sb, sh);
+            // (Nor are the clumps of leaves on the woods' crowns, so those agree crown by crown,
+            // not point by point.)
             if kind == Bare::Woods {
-                assert!(diff / 3000. < 0.3 * sh, "{:?}: baked {} from the hits on average", kind, diff / 3000.);
+                let (h, b): (Vec<f64>, Vec<f64>) = crowns.iter().filter(|c| c.2 > 9.).map(|c| (c.0 / c.2, c.1 / c.2)).unzip();
+                let (mh, mb) = (mean(&h), mean(&b));
+                let alike = h.iter().zip(&b).map(|(x, y)| (x - mh) * (y - mb)).sum::<f64>() / h.len() as f64 / (spread(&h) * spread(&b));
+                println!("{:?}: crown by crown the baked follow the hits by {:.2}", kind, alike);
+                assert!(alike > 0.75, "{:?}: the baked crowns follow the hits' by {}", kind, alike);
             }
+        }
+    }
+
+    /// Woods from afar are a closed canopy of uneven crowns, as bright on average as the plain
+    /// colours drawn without materials.
+    #[test]
+    fn test_woods_from_afar_are_a_closed_uneven_canopy() {
+        let (_, layers, (lat, lon)) = layers();
+        let frame = Frame::new(lat, lon, 6.36e6, 1.);
+        let ground = Ground::new(layers, None, GlacierParams::default(), 0., 3, frame, &SceneryParams::default());
+        let s = crate::scenefile::SceneFile::from_string(r#"{ "camera": { "location": [0, 30, -60], "lookat": [20, 0, 20], "up": [0, 1, 0], "angle": 0.5 },
+            "materials": { "m": { "type": "lambertian", "albedo": [0.5, 0.5, 0.5] } },
+            "objects": [ { "type": "sphere", "location": [0, -1000, 0], "radius": 1, "material": "m" } ] }"#.to_string());
+        let object = &s.objects.items()[0];
+        for (kind, plain) in [(Bare::Woods, BROADLEAF_CANOPY), (Bare::Conifers, CONIFER_CANOPY)] {
+            let m = ground.materials[kind.index()].as_deref().expect("a material");
+            let mut rng = crate::geometry::Pcg32::new(4, 1);
+            let n = 4000;
+            let greens: Vec<Vector3<f64>> = (0..n).map(|_| {
+                let point = Vector3::new(rng.next_f64() * 300., 0., rng.next_f64() * 300.);
+                m.bake(&Intersection { dist: 1., point, normal: Vector3::y(), face: 0, object, part: 0 }, &s).expect("baked").albedo.rgb
+            }).collect();
+            let mean = greens.iter().sum::<Vector3<f64>>() / n as f64;
+            let dark = greens.iter().filter(|c| c.y < 0.25 * mean.y).count() as f64 / n as f64;
+            let spread = (greens.iter().map(|c| (c.y - mean.y).powi(2)).sum::<f64>() / n as f64).sqrt() / mean.y;
+            println!("{:?}: mean {:?}, {:.0}% in the gaps, spread {:.2}", kind, mean, 100. * dark, spread);
+            for k in 0..3 { assert!((mean[k] / plain[k] - 1.).abs() < 0.2, "{:?}: {:?} for {:?}", kind, mean, plain); }
+            assert!(dark < 0.2 && spread > 0.3, "{:?}: {} in the gaps, spread {}", kind, dark, spread);
         }
     }
 

@@ -1,0 +1,863 @@
+//! # The world as data: a river network refined tile by tile, the same wherever it is seen from
+//!
+//! Step 1 of plan.md section 30. A landscape's patches are nested about the camera, each with
+//! rivers of its own, which the renderer then fits to its ground: so a river changes, or ends,
+//! where a finer patch begins, and the country is another one when the camera moves. Here the
+//! land is refined from one coarse simulation of the whole on a grid of its own, and any part of
+//! it at any level can be asked for alone (`World::node`), in any order, to the same bits.
+//!
+//! ## Refinement
+//!
+//! The land is cells, `FINER` times as many a side at each level, each with a point in it (a
+//! jittered grid), the height of the water there, the area draining through it, and the cell it
+//! drains to. A cell's *region* at the next level is the finer cells whose points are nearest
+//! its own (a Voronoi cell of the jittered grid, whose border is refined in turn at the next
+//! level, so no coarse edge stays straight). What is settled at a level is never changed below
+//! it, only filled in, region by region:
+//!
+//! - Where a cell drains to another, one pair of finer cells on their common border is the
+//!   *gate* (`World::gate`), a function of the two cells alone, so both regions find the same.
+//! - Inside a region, the ways from its gates in to its gate out are cheapest paths over costs
+//!   drawn from the seed: the *trunk* (`World::trunk`). Its water falls evenly from each gate in,
+//!   at the height of the cell upstream, to the gate out, at the cell's own: always downhill.
+//! - The rest of the region rises from the trunks about it, its own and its neighbours', as the
+//!   lowest of the slopes up from them (`World::region`), so two valleys' sides meet at the same
+//!   height on the divide between them. Pits are cut through towards the region's own trunk, by
+//!   the lowest way (Priority-Flood, Barnes, Lehman and Mulla 2014), and each cell drains to its steepest
+//!   neighbour: new, smaller valleys, which the next level refines as it did the first.
+//! - The area a cell gathers itself, what drains through it less what comes in, is shared among
+//!   its finer cells, so the gate out passes exactly what the coarse cell did.
+//!
+//! So a region needs its cell and the few cells about it and nothing else, and a river is one
+//! river at every level. Refining a coarse drainage tree within its own cells, rather than
+//! eroding each finer grid afresh, follows the hierarchical networks of Génevaux et al.,
+//! "Terrain Generation Using Procedural Models Based on Hydrology" (2013), which grow a network
+//! first and raise the land from it; the decomposition into regions that share only gates, for
+//! exactness, is ours.
+//!
+//! ## Slopes
+//!
+//! Valley sides at a level rise as the small valleys on them will: a channel draining area A is
+//! in steady erosion as steep as S = k A^-θ, θ about 0.45 (Flint's law; Whipple and Tucker
+//! 1999), its steepness k the coarse simulation's (`Root`), down to the `HEADWATER` area below
+//! which slopes are hillslopes, and no steeper than they stand (`STEEPEST`).
+//!
+//! The grid would show in rivers that run along its rows and turn at right angles: regions'
+//! borders wander (`Grid::warped`), and the whole plane is bent (`Grid::point`).
+//!
+//! What this leaves out so far: lakes (the coarse land is filled to drain), the rock, sediment
+//! and ice of the simulation, floodplains and meanders. And the coarse land is a flat square
+//! grid, not yet the planet's.
+
+use crate::sobol::hash;
+use std::collections::{BinaryHeap, BTreeMap};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::cmp::Reverse;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Cells' numbers mixed cheaply: lookups by cell are most of the work.
+#[derive(Default)]
+struct Mix(u64);
+impl Hasher for Mix {
+    fn finish(&self) -> u64 { self.0 ^ (self.0 >> 29) }
+    fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.write_u64(b as u64); } }
+    fn write_u64(&mut self, v: u64) { self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+    fn write_i64(&mut self, v: i64) { self.write_u64(v as u64); }
+    fn write_u32(&mut self, v: u32) { self.write_u64(v as u64); }
+}
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mix>>;
+
+/// How many finer cells a side of a cell.
+pub const FINER: i64 = 4;
+/// How far a cell's point lies from its middle, at most, in cells each way.
+const JITTER: f64 = 0.25;
+/// How far regions' borders wander, at most, in coarse cells.
+const WARP: f64 = 0.45;
+/// How far the plane is bent, of the scale of each of its `BENDS` (each `FINER` times finer than
+/// the last), and the first's scale, in the coarsest cells. (Small enough that it doesn't fold.)
+const BEND: (f64, f64) = (0.085, 5.);
+const BENDS: u64 = 5;
+/// Flint's law's concavity.
+const CONCAVITY: f64 = 0.45;
+/// The area a channel needs, m²; less is hillslope.
+const HEADWATER: f64 = 1e5;
+const STEEPEST: f64 = 0.5;
+/// How much more steeply than the mean slope between them a valley's side rises to a higher
+/// neighbour's.
+const OVER: f64 = 2.2;
+/// The least and most a channel's steepness is taken to be, m^0.9.
+const STEEPNESS: (f64, f64) = (1.5, 90.);
+/// What water falls at least, a metre.
+const LEAST_FALL: f64 = 1e-5;
+
+/// A cell: column and row, numbered over the whole world at its level.
+pub type Cell = (i64, i64);
+
+/// A cell's land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Node {
+    /// Its point, metres.
+    pub p: [f64; 2],
+    /// The height of the water (or valley floor) there, or the sea's bed, metres.
+    pub z: f64,
+    /// The cell it drains to: none for the sea, and where the world ends.
+    pub to: Option<Cell>,
+    /// The area draining through it, m².
+    pub area: f64,
+    pub sea: bool,
+    /// Channels' steepness about it (k of Flint's law).
+    pub steepness: f64,
+}
+
+/// The coarse land the world is refined from: a square grid of n × n cells.
+pub struct Root {
+    pub n: i64,
+    pub spacing: f64,
+    nodes: Vec<Node>,
+}
+
+/// A region's trunk: its cells, and of those the water from its gates runs through, how high it
+/// stands and where it goes on to.
+struct Trunk {
+    cells: Vec<Cell>,
+    points: Vec<[f64; 2]>,
+    /// Each cell's neighbours in the region.
+    links: Vec<Vec<usize>>,
+    /// The trunk's: index, height, receiver (the gate out's is in the next region).
+    water: Vec<(usize, f64, Option<Cell>)>,
+    /// What comes in by each gate: index and area.
+    inflow: Vec<(usize, f64)>,
+    sea: bool,
+}
+
+/// How much has been computed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Work { pub trunks: usize, pub regions: usize, pub mended: usize }
+
+/// The world, at every level, worked out where it is asked for and kept.
+pub struct World {
+    grid: Rc<Grid>,
+    root: Root,
+    trunks: HashMap<(u32, Cell), Rc<Trunk>>,
+    regions: HashMap<(u32, Cell), Rc<BTreeMap<Cell, Node>>>,
+    parents: HashMap<(u32, Cell), Cell>,
+    pub work: Work,
+}
+
+fn dist(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+fn unit(h: u64) -> f64 { (h >> 11) as f64 / (1u64 << 53) as f64 }
+
+/// The eight cells about one.
+fn about(c: Cell) -> impl Iterator<Item = Cell> {
+    (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (c.0 + i, c.1 + j))).filter(move |&d| d != c)
+}
+
+/// How far a row is moved along: every other one by half a cell, as bricks are laid, so that a
+/// cell has six neighbours about as far off as each other. (On a square grid regions touch all
+/// but only across their sides, and rivers run in four directions.)
+fn shift(row: i64) -> f64 { 0.5 * row.rem_euclid(2) as f64 }
+
+/// The six cells it touches.
+fn sides((i, j): Cell) -> [Cell; 6] {
+    let k = i + j.rem_euclid(2);
+    [(i + 1, j), (i - 1, j), (k, j + 1), (k - 1, j + 1), (k, j - 1), (k - 1, j - 1)]
+}
+
+/// Heights ordered for a heap, the lowest first.
+#[derive(PartialEq)]
+struct Entry(f64, usize);
+impl Eq for Entry {}
+impl PartialOrd for Entry { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }
+impl Ord for Entry { fn cmp(&self, o: &Self) -> std::cmp::Ordering { self.0.total_cmp(&o.0).then(self.1.cmp(&o.1)) } }
+
+/// What is kept by level and cell.
+type Kept<V> = RefCell<HashMap<(u32, Cell), Rc<V>>>;
+
+/// A region's largest piece, and the pieces cut off from it with the cells they join.
+type Pieces = (Vec<Cell>, Vec<(Vec<Cell>, Cell)>);
+
+/// Points of the jittered grid at each level, and the regions that follow from them alone; kept.
+struct Grid {
+    seed: u64,
+    spacing: f64,
+    nearest: RefCell<HashMap<(u32, Cell), Cell>>,
+    whole: Kept<Vec<Vec<Cell>>>,
+    pieces: Kept<Pieces>,
+    members: Kept<Vec<Cell>>,
+}
+
+/// What is kept under a key, or made and kept.
+fn kept<V>(map: &Kept<V>, key: (u32, Cell), make: impl FnOnce() -> V) -> Rc<V> {
+    if let Some(v) = map.borrow().get(&key) { return v.clone(); }
+    let v = Rc::new(make());
+    map.borrow_mut().insert(key, v.clone());
+    v
+}
+
+impl Grid {
+    fn new(seed: u64, spacing: f64) -> Grid { Grid { seed, spacing, nearest: RefCell::default(), whole: RefCell::default(), pieces: RefCell::default(), members: RefCell::default() } }
+
+    fn spacing(&self, level: u32) -> f64 { self.spacing / (FINER as f64).powi(level as i32) }
+
+    fn draw(&self, salt: u64, level: u32, c: Cell) -> u64 {
+        hash(hash(hash(hash(self.seed, salt), level as u64), c.0 as u64), c.1 as u64)
+    }
+
+    /// Where a cell's point lies in the world: its `spot` on the jittered grid, carried by a
+    /// bending of the whole plane, the same at every level, so that what follows the grid's rows
+    /// doesn't run straight.
+    fn point(&self, level: u32, c: Cell) -> [f64; 2] {
+        self.bent(self.spot(level, c))
+    }
+
+    fn bent(&self, p: [f64; 2]) -> [f64; 2] {
+        let (mut q, mut scale) = (p, BEND.1 * self.spacing);
+        for k in 0..BENDS {
+            for (axis, v) in q.iter_mut().enumerate() { *v += BEND.0 * scale * (2. * self.noise(1000 + 2 * k + axis as u64, p, scale) - 1.); }
+            scale /= FINER as f64;
+        }
+        q
+    }
+
+    /// Where a point of the world is on the plane before it was bent (`bent`'s inverse, by fixed
+    /// point iteration, which the bend's gentleness makes converge).
+    fn unbent(&self, p: [f64; 2]) -> [f64; 2] {
+        let mut q = p;
+        for _ in 0..40 {
+            let b = self.bent(q);
+            q = [q[0] + p[0] - b[0], q[1] + p[1] - b[1]];
+            if dist(b, p) < 1e-6 { break; }
+        }
+        q
+    }
+
+    /// A cell's point on the jittered grid, where regions are drawn.
+    fn spot(&self, level: u32, c: Cell) -> [f64; 2] {
+        let (s, h) = (self.spacing(level), self.draw(1, level, c));
+        let off = |v: u64| 0.5 + JITTER * (2. * unit(v) - 1.);
+        [(c.0 as f64 + shift(c.1) + off(h)) * s, (c.1 as f64 + off(hash(h, 1))) * s]
+    }
+
+    /// The cell a point is in.
+    fn under(&self, level: u32, p: [f64; 2]) -> Cell {
+        let s = self.spacing(level);
+        let row = (p[1] / s).floor() as i64;
+        ((p[0] / s - shift(row)).floor() as i64, row)
+    }
+
+    /// Where a cell's point counts as, for which region it is in: moved by smooth noise of the
+    /// coarse cells' size and half that, so that regions' borders wander across the grid rather
+    /// than run along it.
+    fn warped(&self, level: u32, c: Cell) -> [f64; 2] {
+        let (p, s) = (self.spot(level, c), self.spacing(level - 1));
+        let off = |k: u64| WARP * s * (1.4 * self.noise(20 + 64 * level as u64 + k, p, 0.9 * s) + 0.6 * self.noise(22 + 64 * level as u64 + k, p, 0.45 * s) - 1.);
+        [p[0] + off(0), p[1] + off(1)]
+    }
+
+    /// The cell of the level above whose point is nearest to `c`'s, warped.
+    fn nearest(&self, level: u32, c: Cell) -> Cell {
+        if let Some(&q) = self.nearest.borrow().get(&(level, c)) { return q; }
+        let p = self.warped(level, c);
+        let near = self.under(level - 1, p);
+        let q = about(near).chain([near]).map(|q| (dist(p, self.spot(level - 1, q)), q))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).unwrap().1;
+        self.nearest.borrow_mut().insert((level, c), q);
+        q
+    }
+
+    /// The cells of the level below nearest to a cell, by row.
+    fn around(&self, level: u32, c: Cell) -> Vec<Cell> {
+        let (a, b) = ((c.0 - 1) * FINER, (c.1 - 1) * FINER);
+        (b..b + 3 * FINER).flat_map(|j| (a..a + 3 * FINER + FINER / 2).map(move |i| (i, j))).filter(|&f| self.nearest(level + 1, f) == c).collect()
+    }
+
+    /// `around` in pieces that hold together by cells' sides, the largest first.
+    fn whole(&self, level: u32, c: Cell) -> Rc<Vec<Vec<Cell>>> {
+        kept(&self.whole, (level, c), || {
+            let mut pieces: Vec<Vec<Cell>> = vec![];
+            let mut left = self.around(level, c);
+            while let Some(f) = left.pop() {
+                let (mut piece, mut k) = (vec![f], 0);
+                while k < piece.len() {
+                    for d in sides(piece[k]) { if let Some(at) = left.iter().position(|&e| e == d) { piece.push(left.swap_remove(at)); } }
+                    k += 1;
+                }
+                piece.sort_by_key(|e| (e.1, e.0));
+                pieces.push(piece);
+            }
+            pieces.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+            pieces
+        })
+    }
+
+    /// The largest of a cell's pieces, and those cut off from it, each with the cell whose
+    /// largest piece it touches and joins.
+    fn pieces(&self, level: u32, c: Cell) -> Rc<Pieces> {
+        kept(&self.pieces, (level, c), || {
+            let whole = self.whole(level, c);
+            let cut = whole.iter().skip(1).map(|piece| {
+                let joins = piece.iter().flat_map(|&f| sides(f)).filter(|d| !piece.contains(d)).filter_map(|d| {
+                    let q = self.nearest(level + 1, d);
+                    self.whole(level, q).first().is_some_and(|m| m.contains(&d)).then(|| (self.draw(5, level + 1, d), q))
+                }).min().map_or(c, |t| t.1);
+                (piece.clone(), joins)
+            }).collect();
+            (whole.first().cloned().unwrap_or_default(), cut)
+        })
+    }
+
+    /// The cell of the level above whose region `c` is in.
+    fn parent(&self, level: u32, c: Cell) -> Cell {
+        let q = self.nearest(level, c);
+        self.pieces(level - 1, q).1.iter().find(|(piece, _)| piece.contains(&c)).map_or(q, |t| t.1)
+    }
+
+    /// The cells of a cell's region, at the level below it, by row.
+    fn members(&self, level: u32, c: Cell) -> Rc<Vec<Cell>> {
+        kept(&self.members, (level, c), || {
+            let mut out = self.pieces(level, c).0.clone();
+            for d in about(c).chain([c]) { out.extend(self.pieces(level, d).1.iter().filter(|t| t.1 == c).flat_map(|t| &t.0)); }
+            out.sort_by_key(|e| (e.1, e.0));
+            out
+        })
+    }
+
+    /// Whether two neighbouring cells' regions share a border: water may run from one to the
+    /// other at every level below.
+    fn adjoin(&self, a: &[Cell], b: &[Cell]) -> bool {
+        a.iter().any(|&f| sides(f).iter().any(|d| b.binary_search_by(|e| (e.1, e.0).cmp(&(d.1, d.0))).is_ok()))
+    }
+
+    /// Smooth noise, 0 to 1, varying over `scale` metres.
+    fn noise(&self, salt: u64, p: [f64; 2], scale: f64) -> f64 {
+        let (x, y) = (p[0] / scale, p[1] / scale);
+        let (i, j) = (x.floor(), y.floor());
+        let s = |t: f64| t * t * (3. - 2. * t);
+        let (u, v) = (s(x - i), s(y - j));
+        let at = |a: i64, b: i64| unit(self.draw(salt, 0, (i as i64 + a, j as i64 + b)));
+        (at(0, 0) * (1. - u) + at(1, 0) * u) * (1. - v) + (at(0, 1) * (1. - u) + at(1, 1) * u) * v
+    }
+}
+
+impl World {
+    /// A world refined from a coarse land of n × n cells, rows of columns: the height of each
+    /// (metres; the sea's bed below 0), which are sea, and how steep channels are in each (k of
+    /// Flint's law; None to take it from the heights).
+    pub fn new(seed: u64, n: usize, spacing: f64, heights: &[f64], sea: &[bool], steepness: Option<&[f64]>) -> World {
+        assert!(heights.len() == n * n && sea.len() == n * n);
+        let grid = Rc::new(Grid::new(seed, spacing));
+        let n = n as i64;
+        let cell = |k: usize| (k as i64 % n, k as i64 / n);
+        let index = |c: Cell| (c.0 >= 0 && c.1 >= 0 && c.0 < n && c.1 < n).then(|| (c.1 * n + c.0) as usize);
+        let p: Vec<[f64; 2]> = (0..heights.len()).map(|k| grid.point(0, cell(k))).collect();
+        let members: Vec<Rc<Vec<Cell>>> = (0..heights.len()).map(|k| grid.members(0, cell(k))).collect();
+        let links: Vec<Vec<usize>> = (0..heights.len()).map(|k| about(cell(k)).filter_map(index).filter(|&l| grid.adjoin(&members[k], &members[l])).collect()).collect();
+        // Filled, so that all of it drains to the sea or the world's edge.
+        let edge = |k: usize| { let c = cell(k); c.0 == 0 || c.1 == 0 || c.0 == n - 1 || c.1 == n - 1 };
+        // The land given, where each cell's point is: among the four of its cells about that.
+        let (sea, mut z): (Vec<bool>, Vec<f64>) = p.iter().map(|q| {
+            let (x, y) = ((q[0] / spacing - 0.5).clamp(0., n as f64 - 1.), (q[1] / spacing - 0.5).clamp(0., n as f64 - 1.));
+            let (i, j) = ((x as i64).min(n - 2), (y as i64).min(n - 2));
+            let (u, v) = (x - i as f64, y - j as f64);
+            let four = [((i, j), (1. - u) * (1. - v)), ((i + 1, j), u * (1. - v)), ((i, j + 1), (1. - u) * v), ((i + 1, j + 1), u * v)];
+            let mut part = [(0., 0.); 2];
+            for (c, w) in four { let k = index(c).unwrap(); let t = &mut part[sea[k] as usize]; *t = (t.0 + w, t.1 + w * heights[k]); }
+            let wet = part[1].0 > part[0].0;
+            let mean = part[wet as usize].1 / part[wet as usize].0;
+            (wet, if wet { mean.min(-1.) } else { mean.max(0.1) })
+        }).unzip();
+        let mut heap: BinaryHeap<Reverse<Entry>> = (0..z.len()).filter(|&k| sea[k] || edge(k)).map(|k| Reverse(Entry(z[k], k))).collect();
+        let mut closed: Vec<bool> = (0..z.len()).map(|k| sea[k] || edge(k)).collect();
+        let mut order = vec![];
+        while let Some(Reverse(Entry(h, k))) = heap.pop() {
+            order.push(k);
+            for &l in &links[k] {
+                if closed[l] { continue; }
+                closed[l] = true;
+                z[l] = z[l].max(h + LEAST_FALL * dist(p[k], p[l]));
+                heap.push(Reverse(Entry(z[l], l)));
+            }
+        }
+        let to: Vec<Option<usize>> = (0..z.len()).map(|k| if sea[k] || edge(k) { None } else { steepest(k, &z, &p, &links[k]) }).collect();
+        let mut area: Vec<f64> = sea.iter().map(|&s| if s { 0. } else { spacing * spacing }).collect();
+        let mut down: Vec<usize> = (0..z.len()).filter(|&k| !sea[k]).collect();
+        down.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
+        for k in down { if let Some(l) = to[k] && !sea[l] { area[l] += area[k]; } }
+        let nodes = (0..z.len()).map(|k| {
+            let fall = to[k].map_or(0., |l| (z[k] - z[l].max(0.)) / dist(p[k], p[l]));
+            let steep = steepness.map_or(fall * area[k].powf(CONCAVITY), |s| s[k]);
+            Node { p: p[k], z: z[k], to: to[k].map(cell), area: area[k], sea: sea[k], steepness: steep.clamp(STEEPNESS.0, STEEPNESS.1) }
+        }).collect();
+        World { grid, root: Root { n, spacing, nodes }, trunks: HashMap::default(), regions: HashMap::default(), parents: HashMap::default(), work: Work::default() }
+    }
+
+    pub fn spacing(&self, level: u32) -> f64 { self.grid.spacing(level) }
+
+    /// The cell of a level about a point of the world.
+    pub fn cell_at(&self, level: u32, p: [f64; 2]) -> Cell { self.grid.under(level, self.grid.unbent(p)) }
+
+    /// The height of the land (or the sea's bed) at a point, smoothly between a level's cells;
+    /// None beyond the world's edge.
+    pub fn height(&mut self, level: u32, p: [f64; 2]) -> Option<f64> {
+        let (q, s) = (self.grid.unbent(p), self.spacing(level));
+        let y = q[1] / s - 0.5;
+        let j = y.floor() as i64;
+        let mut row = |j: i64| {
+            let x = q[0] / s - 0.5 - shift(j);
+            let (i, u) = (x.floor() as i64, x - x.floor());
+            Some(self.node(level, (i, j))?.z * (1. - u) + self.node(level, (i + 1, j))?.z * u)
+        };
+        let v = y - j as f64;
+        Some(row(j)? * (1. - v) + row(j + 1)? * v)
+    }
+
+    /// The cell of the level above that a cell refines.
+    pub fn parent(&mut self, level: u32, c: Cell) -> Cell {
+        if let Some(&p) = self.parents.get(&(level, c)) { return p; }
+        let up = self.grid.parent(level, c);
+        self.parents.insert((level, c), up);
+        up
+    }
+
+    /// A cell's land; None beyond the world's edge.
+    pub fn node(&mut self, level: u32, c: Cell) -> Option<Node> {
+        if level == 0 {
+            let n = self.root.n;
+            return (c.0 >= 0 && c.1 >= 0 && c.0 < n && c.1 < n).then(|| self.root.nodes[(c.1 * n + c.0) as usize]);
+        }
+        let up = self.parent(level, c);
+        self.node(level - 1, up)?;
+        self.region(level - 1, up).get(&c).copied()
+    }
+
+    fn adjoin(&self, level: u32, a: Cell, b: Cell) -> bool {
+        self.grid.adjoin(&self.grid.members(level, a), &self.grid.members(level, b))
+    }
+
+    /// Where the water of cell `a` runs into `b`, which it drains to: the last of `a`'s region
+    /// and the first of `b`'s.
+    fn gate(&mut self, level: u32, a: Cell, b: Cell) -> (Cell, Cell) {
+        let g = self.grid.clone();
+        let (p, q) = (g.point(level, a), g.point(level, b));
+        let mid = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
+        let fine = g.spacing(level + 1);
+        let mut best: Option<(f64, Cell, Cell)> = None;
+        for &c in g.members(level, a).iter() {
+            for d in about(c) {
+                if self.parent(level + 1, d) != b || !self.adjoin(level + 1, c, d) { continue; }
+                let (u, v) = (g.point(level + 1, c), g.point(level + 1, d));
+                let off = dist([(u[0] + v[0]) / 2., (u[1] + v[1]) / 2.], mid) + 1.5 * fine * unit(hash(g.draw(2, level, c), g.draw(2, level, d)));
+                if best.is_none_or(|t| (off, c, d) < t) { best = Some((off, c, d)); }
+            }
+        }
+        if let Some((_, c, d)) = best { return (c, d); }
+        // Regions that don't touch (a piece cut off and joined again, `trunk`; about one in a
+        // thousand): over the cell between, where they are nearest.
+        let (m, n) = (g.members(level, a), g.members(level, b));
+        let far = |t: &(Cell, Cell)| dist(g.point(level + 1, t.0), g.point(level + 1, t.1));
+        m.iter().flat_map(|&c| n.iter().map(move |&d| (c, d))).min_by(|s, t| far(s).total_cmp(&far(t)).then(s.cmp(t))).unwrap()
+    }
+
+    fn trunk(&mut self, level: u32, c: Cell) -> Rc<Trunk> {
+        if let Some(t) = self.trunks.get(&(level, c)) { return t.clone(); }
+        self.work.trunks += 1;
+        let g = self.grid.clone();
+        let node = self.node(level, c).expect("a trunk of a cell in the world");
+        let cells = g.members(level, c).to_vec();
+        let points: Vec<[f64; 2]> = cells.iter().map(|&f| g.point(level + 1, f)).collect();
+        let at: HashMap<Cell, usize> = cells.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+        let (mut links, mut water, mut inflow) = (vec![vec![]; cells.len()], vec![], vec![]);
+        if !node.sea {
+            for (k, &f) in cells.iter().enumerate() {
+                for d in about(f) {
+                    if let Some(&l) = at.get(&d) && self.adjoin(level + 1, f, d) { links[k].push(l); }
+                }
+            }
+            let (out, next) = match node.to {
+                Some(to) => { let (a, b) = self.gate(level, c, to); (at[&a], Some(b)) }
+                None => ((0..cells.len()).min_by(|&a, &b| dist(points[a], node.p).total_cmp(&dist(points[b], node.p))).unwrap(), None),
+            };
+            // From the gate out, the cheapest way to every cell; parts of the region cut off
+            // from it (a few cells in many thousands) joined where they are nearest.
+            // Not along the region's border, where a lower valley may be close by.
+            let border: Vec<f64> = cells.iter().map(|&f| if sides(f).iter().any(|d| !at.contains_key(d)) { 2. } else { 1. }).collect();
+            let cost = |a: usize, b: usize| {
+                let (x, y) = (g.draw(3, level + 1, cells[a]), g.draw(3, level + 1, cells[b]));
+                dist(points[a], points[b]) * (0.4 + 1.6 * unit(hash(x.min(y), x.max(y)))) * (border[a] + border[b])
+            };
+            let (far, down) = loop {
+                let (mut far, mut down) = (vec![f64::INFINITY; cells.len()], vec![usize::MAX; cells.len()]);
+                let mut heap = BinaryHeap::from([Reverse(Entry(0., out))]);
+                far[out] = 0.;
+                while let Some(Reverse(Entry(d, k))) = heap.pop() {
+                    if d > far[k] { continue; }
+                    for &l in &links[k] {
+                        let e = d + cost(k, l);
+                        if e < far[l] { far[l] = e; down[l] = k; heap.push(Reverse(Entry(e, l))); }
+                    }
+                }
+                let cut = (0..cells.len()).filter(|&a| far[a].is_infinite()).flat_map(|a| (0..cells.len()).map(move |b| (a, b)))
+                    .filter(|&(_, b)| far[b].is_finite()).min_by(|s, t| dist(points[s.0], points[s.1]).total_cmp(&dist(points[t.0], points[t.1])).then(s.cmp(t)));
+                let Some((a, b)) = cut else { break (far, down) };
+                self.work.mended += 1;
+                links[a].push(b);
+                links[b].push(a);
+            };
+            debug_assert!(far.iter().all(|f| f.is_finite()));
+            // How far each cell is from the gate out along its way, and how steeply the water
+            // falls there: as gently as the gentlest way through it wants.
+            let length = |mut k: usize| { let mut s = 0.; while k != out { s += dist(points[k], points[down[k]]); k = down[k]; } s };
+            let mut fall: BTreeMap<usize, f64> = BTreeMap::from([(out, f64::INFINITY)]);
+            for d in about(c) {
+                let Some(up) = self.node(level, d) else { continue };
+                if up.to != Some(c) { continue; }
+                let (a, b) = self.gate(level, d, c);
+                let mut k = at[&b];
+                inflow.push((k, up.area));
+                let rate = (up.z - node.z) / (length(k) + dist(g.point(level + 1, a), points[k]));
+                loop {
+                    let f = fall.entry(k).or_insert(f64::INFINITY);
+                    *f = f.min(rate);
+                    if k == out { break; }
+                    k = down[k];
+                }
+            }
+            water = fall.iter().map(|(&k, &f)| if k == out { (k, node.z, next) } else { (k, node.z + f * length(k), Some(cells[down[k]])) }).collect();
+        }
+        let t = Rc::new(Trunk { cells, points, links, water, inflow, sea: node.sea });
+        self.trunks.insert((level, c), t.clone());
+        t
+    }
+
+    /// How steeply a cell's valley sides rise at the next level, as the channels there do by
+    /// Flint's law.
+    fn rise(&self, level: u32, node: &Node) -> f64 {
+        (node.steepness * self.spacing(level + 1).powi(2).max(HEADWATER).powf(-CONCAVITY)).min(STEEPEST)
+    }
+
+    /// The land of a cell's region at the next level.
+    fn region(&mut self, level: u32, c: Cell) -> Rc<BTreeMap<Cell, Node>> {
+        if let Some(r) = self.regions.get(&(level, c)) { return r.clone(); }
+        self.work.regions += 1;
+        let g = self.grid.clone();
+        let node = self.node(level, c).expect("a region of a cell in the world");
+        let t = self.trunk(level, c);
+        let s = g.spacing(level);
+        // The cells two about it: what its land is made of.
+        let near: Vec<(Cell, Node)> = (-2..=2).flat_map(|j| (-2..=2).map(move |i| (c.0 + i, c.1 + j))).filter_map(|d| Some((d, self.node(level, d)?))).collect();
+        let blend = |p: [f64; 2], of: &dyn Fn(usize) -> Option<f64>| {
+            let (mut sum, mut total) = (0., 0.);
+            for (k, (_, o)) in near.iter().enumerate() {
+                let w = (1. - (dist(p, o.p) / (1.6 * s)).powi(2)).max(0.).powi(2);
+                if w > 0. && let Some(v) = of(k) { sum += w * v; total += w; }
+            }
+            sum / total.max(1e-12)
+        };
+        let n = t.cells.len();
+        let out: BTreeMap<Cell, Node> = if node.sea {
+            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: blend(t.points[k], &|q| near[q].1.sea.then_some(near[q].1.z)).min(-0.5), to: None, area: 0., sea: true, steepness: node.steepness })).collect()
+        } else {
+            let rises: Vec<f64> = near.iter().map(|(_, o)| self.rise(level, o)).collect();
+            // And between a high valley and a low one beside it, steeply enough to come up to
+            // the high one's floor: about the middle of the two, as both of them see it.
+            let mut walls: Vec<([f64; 2], f64)> = vec![];
+            for (k, (d, o)) in near.iter().enumerate() {
+                for (e, q) in &near[k + 1..] {
+                    if (d.0 - e.0).abs().max((d.1 - e.1).abs()) > 1 { continue; }
+                    let apart = dist(o.p, q.p);
+                    walls.push(([(o.p[0] + q.p[0]) / 2., (o.p[1] + q.p[1]) / 2.], OVER * (o.z.max(0.) - q.z.max(0.)).abs() / apart));
+                }
+            }
+            let mut springs: Vec<([f64; 2], f64)> = vec![];
+            for &(d, _) in &near {
+                let u = self.trunk(level, d);
+                if u.sea { springs.extend(u.points.iter().map(|&p| (p, 0.))); } else { springs.extend(u.water.iter().map(|&(k, z, _)| (u.points[k], z))); }
+            }
+            let steepness: Vec<f64> = t.points.iter().map(|&p| blend(p, &|q| Some(near[q].1.steepness))).collect();
+            let mut z: Vec<f64> = t.points.iter().map(|&p| {
+                let rise = blend(p, &|q| (!near[q].1.sea).then_some(rises[q])) * (0.6 + 0.8 * g.noise(4, p, 0.7 * s));
+                let rise = walls.iter().map(|&(m, w)| w * (1. - (dist(p, m) / s).powi(2)).max(0.)).fold(rise, f64::max);
+                springs.iter().map(|&(q, h)| h + rise * dist(p, q)).fold(f64::INFINITY, f64::min)
+            }).collect();
+            let mut to: Vec<Option<Cell>> = vec![None; n];
+            // Every cell joined to the trunk by the lowest way (Priority-Flood); and where that
+            // climbs, cut through rather than filled, which would leave flats and steps, as
+            // Lindsay (2016) breaches them. Only what lies below the trunk itself is raised.
+            let (mut closed, mut down, mut least) = (vec![false; n], vec![usize::MAX; n], vec![0.; n]);
+            let mut heap = BinaryHeap::new();
+            for &(k, h, next) in &t.water {
+                (z[k], to[k], closed[k]) = (h, next, true);
+                least[k] = 0.3 * self.rise(level, &node);
+                heap.push(Reverse(Entry(h, k)));
+            }
+            while let Some(Reverse(Entry(spill, k))) = heap.pop() {
+                for &l in &t.links[k] {
+                    if closed[l] { continue; }
+                    (closed[l], down[l], least[l]) = (true, k, least[k]);
+                    heap.push(Reverse(Entry(z[l].max(spill), l)));
+                    let (mut way, mut a) = (vec![(l, 0.)], l);
+                    loop {
+                        let far = way.last().unwrap().1 + dist(t.points[a], t.points[down[a]]);
+                        a = down[a];
+                        way.push((a, far));
+                        if down[a] == usize::MAX || z[a] + LEAST_FALL * far < z[l] { break; }
+                    }
+                    let far = way.last().unwrap().1;
+                    if z[a] + LEAST_FALL * far >= z[l] { z[l] = z[a] + least[l] * far; }
+                    let (low, high) = (z[a], z[l]);
+                    for &(b, d) in &way[1..way.len() - 1] { z[b] = z[b].min(high + (low - high) * d / far); }
+                }
+            }
+            let trunk: Vec<bool> = { let mut v = vec![false; n]; for w in &t.water { v[w.0] = true; } v };
+            for k in 0..n { if !trunk[k] { to[k] = steepest(k, &z, &t.points, &t.links[k]).map(|l| t.cells[l]); } }
+            let own = (node.area - t.inflow.iter().map(|i| i.1).sum::<f64>()) / n as f64;
+            let mut area = vec![own; n];
+            for &(k, a) in &t.inflow { area[k] += a; }
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
+            for k in order {
+                if let Some(l) = to[k].and_then(|d| t.cells.iter().position(|&e| e == d)) { area[l] += area[k]; }
+            }
+            (0..n).map(|k| (t.cells[k], Node { p: t.points[k], z: z[k], to: to[k], area: area[k], sea: false, steepness: steepness[k] })).collect()
+        };
+        let r = Rc::new(out);
+        self.regions.insert((level, c), r.clone());
+        r
+    }
+}
+
+/// Of a cell's neighbours, the one the land falls to most steeply.
+fn steepest(k: usize, z: &[f64], p: &[[f64; 2]], links: &[usize]) -> Option<usize> {
+    links.iter().filter(|&&l| z[l] < z[k]).max_by(|&&a, &&b| {
+        let fall = |l: usize| (z[k] - z[l]) / dist(p[k], p[l]);
+        fall(a).total_cmp(&fall(b)).then(b.cmp(&a))
+    }).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A coarse land: an island of hills, `n` cells of 16 km a side, in the sea.
+    fn island(seed: u64, n: usize) -> World {
+        let g = Grid::new(77, 1.);
+        let (mut h, mut sea) = (vec![], vec![]);
+        for k in 0..n * n {
+            let (x, y) = ((k % n) as f64, (k / n) as f64);
+            let out = ((x / n as f64 - 0.5).hypot(y / n as f64 - 0.5)) * 2.;
+            let v = 900. * (1. - out * 1.15) + 1500. * (g.noise(9, [x, y], 5.) - 0.45) * (1. - out) + 300. * (g.noise(8, [x, y], 2.) - 0.5);
+            h.push(v);
+            sea.push(v < 0.);
+        }
+        World::new(seed, n, 16000., &h, &sea, None)
+    }
+
+    fn window(w: &mut World, level: u32, a: Cell, size: i64) -> Vec<Option<Node>> {
+        (0..size * size).map(|k| w.node(level, (a.0 + k % size, a.1 + k / size))).collect()
+    }
+
+    /// The finer cell that carries a coarse cell's water out.
+    fn way_out(w: &mut World, level: u32, c: Cell) -> (Cell, Node) {
+        let region = w.region(level, c);
+        *region.iter().filter(|(_, n)| n.to.is_none_or(|t| !region.contains_key(&t))).map(|(c, n)| (*c, *n)).collect::<Vec<_>>().first().expect("a way out")
+    }
+
+    #[test]
+    fn test_the_world_is_the_same_whatever_is_asked_first_and_from_wherever() {
+        let (level, at, size) = (4, (2000, 2050), 24);
+        let mut a = island(1, 16);
+        let first = window(&mut a, level, at, size);
+        let alone = a.work;
+        let mut b = island(1, 16);
+        for (l, c) in [(4, (1900, 2000)), (2, (100, 120)), (4, (2030, 2040)), (3, (505, 515))] { window(&mut b, l, c, 30); }
+        assert!(window(&mut b, level, at, size) == first, "another way there, another world");
+        // Cell by cell, backwards.
+        let mut c = island(1, 16);
+        for k in (0..size * size).rev() { assert_eq!(c.node(level, (at.0 + k % size, at.1 + k / size)), first[k as usize]); }
+        assert!(window(&mut island(2, 16), level, at, size) != first, "the seed changes nothing");
+        println!("{} cells, 62 m apart, from {:?}", size * size, alone);
+        assert!(alone.regions < 600, "not so lazy: {:?}", alone);
+    }
+
+    #[test]
+    fn test_water_runs_down_to_the_sea_at_every_level() {
+        let mut w = island(3, 16);
+        let mut longest = 0;
+        for (level, at, size) in [(0, (0, 0), 16), (1, (0, 0), 64), (2, (80, 80), 60), (3, (480, 500), 60), (4, (2000, 2050), 40)] {
+            for k in 0..size * size {
+                let mut c = (at.0 + k % size, at.1 + k / size);
+                let Some(mut n) = w.node(level, c) else { continue };
+                if k % 7 != 0 && level > 1 { if let Some(d) = n.to { assert!(w.node(level, d).unwrap().z < n.z); } continue; }
+                let mut steps = 0;
+                while let Some(to) = n.to {
+                    let m = w.node(level, to).expect("drains within the world");
+                    assert!(m.z < n.z, "level {}: {:?} at {} runs up to {:?} at {}", level, c, n.z, to, m.z);
+                    assert!(m.sea || m.area > n.area, "level {}: {:?} loses water to {:?}: {} {}", level, c, to, n.area, m.area);
+                    (c, n) = (to, m);
+                    steps += 1;
+                }
+                longest = longest.max(steps);
+                let up = (0..level).rev().fold(c, |q, l| w.parent(l + 1, q));
+                assert!(n.sea || up.0 == 0 || up.1 == 0 || up.0 == 15 || up.1 == 15, "level {}: {:?} ends inland", level, c);
+            }
+        }
+        println!("the longest way down {} cells; {:?}", longest, w.work);
+    }
+
+    #[test]
+    fn test_a_river_is_one_river_at_every_level() {
+        let mut w = island(5, 16);
+        let mut checked = 0;
+        for (level, at, size) in [(0, (0, 0), 16), (1, (10, 10), 40), (2, (110, 110), 24), (3, (500, 510), 20)] {
+            for k in 0..size * size {
+                let c = (at.0 + k % size, at.1 + k / size);
+                let Some(n) = w.node(level, c).filter(|n| !n.sea) else { continue };
+                let (_, out) = way_out(&mut w, level, c);
+                // The same water at the same height, and on to the same neighbour.
+                assert!((out.area / n.area - 1.).abs() < 1e-9 && out.z == n.z, "{:?}: {:?} {:?}", c, n, out);
+                assert_eq!(out.to.map(|d| w.parent(level + 1, d)), n.to);
+                checked += 1;
+            }
+        }
+        println!("{} cells, {:?}", checked, w.work);
+        assert!(w.work.mended * 50 < w.work.trunks, "{:?}", w.work);
+    }
+
+    #[test]
+    fn test_no_coarse_cell_shows_in_the_finer_land() {
+        // Steps between neighbours across two coarse cells' border are as those within one.
+        let mut w = island(4, 16);
+        let (mut within, mut across) = (vec![], vec![]);
+        let (at, size, level) = ((2000, 1960), 110, 4);
+        for k in 0..size * size {
+            let c = (at.0 + k % size, at.1 + k / size);
+            let Some(n) = w.node(level, c).filter(|n| !n.sea) else { continue };
+            for d in [(c.0 + 1, c.1), (c.0, c.1 + 1)] {
+                let Some(m) = w.node(level, d).filter(|m| !m.sea) else { continue };
+                let slope = (n.z - m.z).abs() / dist(n.p, m.p);
+                let (p, q) = ((w.parent(level, c)), w.parent(level, d));
+                if w.parent(level - 1, p) == w.parent(level - 1, q) { within.push(slope) } else { across.push(slope) }
+            }
+        }
+        let at = |v: &mut Vec<f64>, q: f64| { v.sort_by(f64::total_cmp); v[(q * (v.len() - 1) as f64) as usize] };
+        let (w5, a5, w9, a9) = (at(&mut within, 0.5), at(&mut across, 0.5), at(&mut within, 0.98), at(&mut across, 0.98));
+        println!("slopes: median {:.3} within, {:.3} across; 98th percentile {:.3}, {:.3}", w5, a5, w9, a9);
+        assert!(a5 < 1.6 * w5 && a9 < 1.6 * w9);
+    }
+
+    #[test]
+    fn test_rivers_dont_follow_the_grid() {
+        // Directions of rivers over 24 steps, a coarse cell or two, as angles doubled and
+        // doubled: their mean is no length where no direction is favoured, 1 where all run along
+        // the grid's rows and columns. And by sixes, as the rows' offsets might favour.
+        let (mut sums, mut all) = ([[0.; 2]; 2], 0.);
+        for seed in 1..13 {
+            let mut w = island(seed, 16);
+            let (at, size, level) = ((400, 400), 180, 3);
+            for k in 0..size * size {
+                let Some(n) = w.node(level, (at.0 + k % size, at.1 + k / size)).filter(|n| !n.sea) else { continue };
+                if n.area < 100. * w.spacing(level).powi(2) { continue; }
+                let mut m = n;
+                for _ in 0..24 { if let Some(d) = m.to { m = w.node(level, d).unwrap(); } }
+                let a = (m.p[1] - n.p[1]).atan2(m.p[0] - n.p[0]);
+                for (s, t) in sums.iter_mut().zip([4., 6.]) { s[0] += (t * a).cos(); s[1] += (t * a).sin(); }
+                all += 1.;
+            }
+        }
+        let [four, six] = sums.map(|s| s[0].hypot(s[1]) / all);
+        println!("{} along: by fours {:.3}, by sixes {:.3}", all, four, six);
+        assert!(four < 0.1 && six < 0.1, "{} {}", four, six);
+    }
+
+    #[test]
+    fn test_the_plane_isnt_folded() {
+        let g = Grid::new(6, 16000.);
+        let mut least = f64::INFINITY;
+        for k in 0..200_000u64 {
+            let (x, y) = (unit(hash(1, k)) * 256000., unit(hash(2, k)) * 256000.);
+            let (o, a, b) = (g.bent([x, y]), g.bent([x + 1., y]), g.bent([x, y + 1.]));
+            if k % 100 == 0 { assert!(dist(g.unbent(o), [x, y]) < 0.01, "{} {}", x, y); }
+            least = least.min((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]));
+        }
+        println!("areas shrink to {:.3} at the least", least);
+        assert!(least > 0.);
+    }
+
+    /// Maps of the refined world (`RAYS_TILES_OUT`, a directory), from a simulated patch's state
+    /// (`RAYS_TILES_ROOT`, a world's `patch-*.json`; `RAYS_TILES_SPACING`, metres) or the island:
+    /// each level about one place, `RAYS_TILES_AT` (x,y in metres).
+    #[test]
+    #[ignore]
+    fn write_tile_maps() {
+        let var = |k: &str| std::env::var(k).ok();
+        let out = var("RAYS_TILES_OUT").expect("RAYS_TILES_OUT");
+        let mut w = match var("RAYS_TILES_ROOT") {
+            None => island(1, 16),
+            Some(path) => {
+                let d: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let s = &d["state"];
+                let bed: Vec<f64> = s["bed"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+                let sea: Vec<bool> = s["sea"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+                let n = (bed.len() as f64).sqrt() as usize;
+                World::new(1, n, var("RAYS_TILES_SPACING").unwrap().parse().unwrap(), &bed, &sea, None)
+            }
+        };
+        let whole = w.root.n as f64 * w.root.spacing;
+        let at: Vec<f64> = var("RAYS_TILES_AT").map_or(vec![0.5 * whole, 0.5 * whole], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
+        let size: i64 = var("RAYS_TILES_SIZE").map_or(640, |v| v.parse().unwrap());
+        for level in 0..=6u32 {
+            let s = w.spacing(level);
+            if s < 8. { break; }
+            let start = std::time::Instant::now();
+            let size = size.min(w.root.n * FINER.pow(level));
+            let zoom = (900 / size).max(1);
+            let (wide, px) = (size * zoom, s / zoom as f64);
+            let corner: Vec<f64> = at.iter().map(|v| (v - 0.5 * size as f64 * s).clamp(0., (whole - size as f64 * s).max(0.))).collect();
+            let place = |i: i64, j: i64| [corner[0] + (i as f64 + 0.5) * px, corner[1] + (j as f64 + 0.5) * px];
+            let mut land = vec![];
+            for j in 0..wide { for i in 0..wide {
+                let p = place(i, j);
+                let c = w.cell_at(level, p);
+                land.push(w.node(level, c).map(|n| (n.sea, if n.sea { 0. } else { w.height(level, p).unwrap_or(n.z).max(0.) })));
+            } }
+            let took = start.elapsed().as_secs_f64();
+            let low = land.iter().flatten().map(|n| n.1).fold(f64::INFINITY, f64::min);
+            let high = land.iter().flatten().map(|n| n.1).fold(1., f64::max);
+            let z = |i: i64, j: i64| land[(j.clamp(0, wide - 1) * wide + i.clamp(0, wide - 1)) as usize].map_or(0., |n| n.1);
+            let mut img = image::RgbImage::new(wide as u32, wide as u32);
+            for j in 0..wide { for i in 0..wide {
+                let (dx, dy) = ((z(i + 1, j) - z(i - 1, j)) / (2. * px), (z(i, j + 1) - z(i, j - 1)) / (2. * px));
+                let gain = (s / 100.).clamp(1., 20.);
+                let light = ((1. + gain * (0.7 * dx - 0.7 * dy)) / (1. + gain * gain * (dx * dx + dy * dy)).sqrt()).clamp(0.25, 1.5) * 0.8;
+                let t = ((z(i, j) - low) / (high - low)).clamp(0., 1.);
+                let c = match land[(j * wide + i) as usize] { None => [20., 20., 20.], Some((true, _)) => [70., 110., 160.], _ => [(120. + 110. * t) * light, (150. + 70. * t) * light, (95. + 110. * t) * light] };
+                img.put_pixel(i as u32, (wide - 1 - j) as u32, image::Rgb(c.map(|v: f64| v.clamp(0., 255.) as u8)));
+            } }
+            // Rivers, each from its cell's point to the next's.
+            let mut seen: Vec<Cell> = (0..4 * size * size).map(|k| w.cell_at(level, place((k % (2 * size) * zoom + zoom / 2) / 2, (k / (2 * size) * zoom + zoom / 2) / 2))).collect();
+            seen.sort();
+            seen.dedup();
+            for c in seen {
+                let Some(n) = w.node(level, c).filter(|n| !n.sea) else { continue };
+                let least = (s * s * 40.).max(1e6);
+                if n.area < least { continue; }
+                let Some(m) = n.to.and_then(|d| w.node(level, d)) else { continue };
+                let half = (0.25 * (n.area / least).log2()).clamp(0.5, 3.) * if zoom > 1 { 1.5 } else { 1. };
+                let on = |p: [f64; 2]| ((p[0] - corner[0]) / px, wide as f64 - (p[1] - corner[1]) / px);
+                let ((x0, y0), (x1, y1)) = (on(n.p), on(m.p));
+                let steps = (2. * (x1 - x0).hypot(y1 - y0)).ceil() as usize + 1;
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    let (x, y) = (x0 + t * (x1 - x0), y0 + t * (y1 - y0));
+                    for v in (y - half) as i64..=(y + half) as i64 { for u in (x - half) as i64..=(x + half) as i64 {
+                        if (u as f64 + 0.5 - x).hypot(v as f64 + 0.5 - y) <= half && u >= 0 && v >= 0 && u < wide && v < wide { img.put_pixel(u as u32, v as u32, image::Rgb([40, 90, 190])); }
+                    } }
+                }
+            }
+            img.save(format!("{}/level{}.png", out, level)).unwrap();
+            println!("level {}: {} cells {:.0} m apart, {:.0} to {:.0} m, in {:.1} s; {:?}", level, size * size, s, low, high, took, w.work);
+        }
+    }
+}

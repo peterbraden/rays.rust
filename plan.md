@@ -4129,3 +4129,75 @@ renderer as media or surfaces.
 - Smoke simulates on the GPU when there is one, at scene load, cached; fog likely the same.
 - Saved simulations resume identically only if they keep the projection's potential
   (`Flow::potential`), which iterative solves start from.
+
+## 30. The world as data: tiles, settlements and roads the renderer reads (January 2027)
+
+Status: step 1 begun (`src/terrain/tiles.rs`): a river network refined tile by tile, the same
+from wherever it is asked for. Nothing renders from it yet. Goal: generating the world writes
+geospatial data, heights, soil, rivers, lakes, later settlements and roads, on a grid fixed to
+the planet; the renderer reads that and decides nothing about it.
+
+### Known: why rivers, and villages, aren't consistent now
+
+- A full-scale landscape is patches nested about the camera's focus (18.75 km cells to 150 m,
+  and a close level), each simulated by itself from the one around it. Each finds its own
+  rivers; the finest, whose sides are close, lacks the water that should flow in. Move the focus
+  and the patches, so the rivers, are others.
+- The ground drawn isn't the simulation's: it is smoothed, given synthetic relief and carved
+  along courses found at load (`terrain::rivers`), and water surfaces are made only near the
+  camera. Each step can put water off its valley floor.
+- A village grown on that (`scripts/settlement/`) belongs to one focus, and a landscape takes one
+  clearing.
+
+### The design
+
+- **Coarse decides, fine fills in.** What is settled at a level never changes below it. A river
+  enters and leaves a tile where its neighbour says, at that height, with that flow.
+- **Any tile alone.** A tile depends on the seed, its parents and a fixed margin: made when
+  looked at, kept on disk by key as `world::Store` keeps stages, the same in any order. So a
+  village over the hill costs nothing until something needs it, and is there when one returns.
+- **The renderer may add detail finer than the data**, never move water, valleys or roads.
+  Roads and village ground are edits to the height tiles, any number of them.
+- Built beside the present landscape, which stays the default until this is better.
+
+### The pieces
+
+1. **Fixed tiles with consistent rivers**, as maps, with tests (begun, below).
+2. **Settlements and roads on those tiles**: good sites (confluences, fords, river mouths, level
+   ground near water) spaced by rank, and roads between them by cheapest paths that mind the
+   climb, after Galin et al. 2010. `scripts/settlement/country.py` is a draft against a survey of
+   the present landscape; its tests don't pass yet, and its highways take gigabytes (a 15 km box
+   at 25 m with 16 headings; they want a coarse search refined, which the levels here offer).
+   It then drops the survey's `"rivers"`.
+3. **The renderer reading them**: ground from height tiles, water from the river lines, edits for
+   roads and villages.
+
+### Begun
+
+1. `terrain::tiles::World`: cells on a jittered grid whose rows are offset, four times finer a
+   side at each level; each region refined alone from its cell and those about it, rivers
+   crossing between regions at gates both work out alike. The module's documentation has the
+   method. Tested on a made-up island: the same bits whatever was asked first; water runs down
+   to the sea from everywhere, at every level; each cell's water leaves its region at the same
+   height, in the same amount, to the same neighbour; slopes across coarse borders as within them
+   (median 0.25 against 0.21; 98th percentile 1.2 against 0.84); rivers' directions don't
+   favour the grid. `write_tile_maps` (ignored) draws it from a simulated patch.
+
+   Learnt: on a square grid regions touch only across their sides, so rivers ran four ways and
+   turned at right angles, whatever else was jittered; offset rows give six. And pits filled
+   level left plates on hilltops and steps at divides; cutting through them doesn't.
+
+   Left: lakes (the coarse land is filled until it drains); the simulation's rock, sediment and
+   ice, so that plains, floodplains and glacial valleys keep their shapes (now every level's
+   slopes follow one law, and lowlands come out too rough); meanders and widths; tiles kept on
+   disk; the planet, whose whole simulation should be the coarse land in place of a patch.
+
+### References
+
+Found and their citations checked by search, not read for this: Génevaux et al. 2013, "Terrain
+Generation Using Procedural Models Based on Hydrology", ACM TOG 32(4); Barnes, Lehman and Mulla
+2014, "Priority-Flood", Computers & Geosciences 62; Lindsay 2016, "Efficient hybrid
+breaching-filling sink removal methods...", Hydrological Processes 30(6); Whipple and Tucker 1999,
+"Dynamics of the stream-power river incision model", JGR 104(B8); Galin et al. 2010, "Procedural
+Generation of Roads", CGF 29(2). Unverified: Emilien et al. 2012, "Procedural generation of
+villages on arbitrary terrains".
